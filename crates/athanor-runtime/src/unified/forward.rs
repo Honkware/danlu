@@ -23,12 +23,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-const UNIFIED_T_CHUNK: usize = 16;
+const UNIFIED_DENSE_T_CHUNK: usize = 64;
+const UNIFIED_MOE_T_CHUNK: usize = 16;
 const UNIFIED_KV_SPLITS: usize = 16;
 const UNIFIED_MAX_TOPK_PARTS: usize = 256;
 const UNIFIED_MAX_GPU_TOPK: usize = 128;
 
 pub struct UnifiedScratch {
+    pub max_t_chunk: usize,
     pub tok_dev: CudaBuffer,
     pub x_res: CudaBuffer,
     pub x_norm: CudaBuffer,
@@ -94,41 +96,46 @@ impl UnifiedScratch {
             ),
             None => (0, 0, 0, 0),
         };
+        let max_t_chunk = if cfg.moe.is_some() {
+            UNIFIED_MOE_T_CHUNK
+        } else {
+            UNIFIED_DENSE_T_CHUNK
+        };
         let max_inter = (cfg.intermediate_size as usize).max(moe_shared_inter).max(1);
-        let max_unique = (UNIFIED_T_CHUNK * moe_tk).max(1);
+        let max_unique = (max_t_chunk * moe_tk).max(1);
 
-        let tok_dev = ctx.alloc(UNIFIED_T_CHUNK * 4)?;
-        let x_res = ctx.alloc(UNIFIED_T_CHUNK * hidden * 2)?;
-        let x_norm = ctx.alloc(UNIFIED_T_CHUNK * hidden * 2)?;
-        let q_buf = ctx.alloc(UNIFIED_T_CHUNK * max_q_dim * 2)?;
-        let k_buf = ctx.alloc(UNIFIED_T_CHUNK * max_kv_dim * 2)?;
-        let v_buf = ctx.alloc(UNIFIED_T_CHUNK * max_kv_dim * 2)?;
-        let attn_out = ctx.alloc(UNIFIED_T_CHUNK * max_q_dim * 2)?;
-        let branch_out = ctx.alloc(UNIFIED_T_CHUNK * hidden * 2)?;
-        let ffn_h = ctx.alloc(UNIFIED_T_CHUNK * max_inter * 2)?;
+        let tok_dev = ctx.alloc(max_t_chunk * 4)?;
+        let x_res = ctx.alloc(max_t_chunk * hidden * 2)?;
+        let x_norm = ctx.alloc(max_t_chunk * hidden * 2)?;
+        let q_buf = ctx.alloc(max_t_chunk * max_q_dim * 2)?;
+        let k_buf = ctx.alloc(max_t_chunk * max_kv_dim * 2)?;
+        let v_buf = ctx.alloc(max_t_chunk * max_kv_dim * 2)?;
+        let attn_out = ctx.alloc(max_t_chunk * max_q_dim * 2)?;
+        let branch_out = ctx.alloc(max_t_chunk * hidden * 2)?;
+        let ffn_h = ctx.alloc(max_t_chunk * max_inter * 2)?;
 
-        let router_logits = ctx.alloc((UNIFIED_T_CHUNK * moe_ne * 4).max(4))?;
-        let topk_ids = ctx.alloc((UNIFIED_T_CHUNK * moe_tk * 4).max(4))?;
-        let topk_weights = ctx.alloc((UNIFIED_T_CHUNK * moe_tk * 4).max(4))?;
-        let shared_scale = ctx.alloc((UNIFIED_T_CHUNK * 4).max(4))?;
+        let router_logits = ctx.alloc((max_t_chunk * moe_ne * 4).max(4))?;
+        let topk_ids = ctx.alloc((max_t_chunk * moe_tk * 4).max(4))?;
+        let topk_weights = ctx.alloc((max_t_chunk * moe_tk * 4).max(4))?;
+        let shared_scale = ctx.alloc((max_t_chunk * 4).max(4))?;
         let uniq_ids = ctx.alloc((max_unique * 4).max(4))?;
         let tok_mask = ctx.alloc((max_unique * 4).max(4))?;
-        let tok_weights = ctx.alloc((max_unique * UNIFIED_T_CHUNK * 4).max(4))?;
-        let tok_kslots = ctx.alloc((max_unique * UNIFIED_T_CHUNK * 4).max(4))?;
+        let tok_weights = ctx.alloc((max_unique * max_t_chunk * 4).max(4))?;
+        let tok_kslots = ctx.alloc((max_unique * max_t_chunk * 4).max(4))?;
         let uniq_count = ctx.alloc(4)?;
-        let moe_h = ctx.alloc((max_unique * UNIFIED_T_CHUNK * moe_inter * 2).max(4))?;
-        let shared_h = ctx.alloc((UNIFIED_T_CHUNK * moe_shared_inter * 2).max(4))?;
-        let shared_y = ctx.alloc(UNIFIED_T_CHUNK * hidden * 2)?;
-        let y_accum = ctx.alloc((UNIFIED_T_CHUNK * moe_tk * hidden * 4).max(4))?;
+        let moe_h = ctx.alloc((max_unique * max_t_chunk * moe_inter * 2).max(4))?;
+        let shared_h = ctx.alloc((max_t_chunk * moe_shared_inter * 2).max(4))?;
+        let shared_y = ctx.alloc(max_t_chunk * hidden * 2)?;
+        let y_accum = ctx.alloc((max_t_chunk * moe_tk * hidden * 4).max(4))?;
 
         let splitk_o = ctx.alloc(UNIFIED_KV_SPLITS * max_heads * max_hd * 4)?;
         let splitk_m = ctx.alloc(UNIFIED_KV_SPLITS * max_heads * 4)?;
         let splitk_l = ctx.alloc(UNIFIED_KV_SPLITS * max_heads * 4)?;
 
-        let lm_best_packed = ctx.alloc(UNIFIED_T_CHUNK * 8)?;
-        let lm_argmax_out = ctx.alloc(UNIFIED_T_CHUNK * 4)?;
-        let lm_topk_part_scores = ctx.alloc(UNIFIED_T_CHUNK * UNIFIED_MAX_TOPK_PARTS * 16 * 4)?;
-        let lm_topk_part_ids = ctx.alloc(UNIFIED_T_CHUNK * UNIFIED_MAX_TOPK_PARTS * 16 * 4)?;
+        let lm_best_packed = ctx.alloc(max_t_chunk * 8)?;
+        let lm_argmax_out = ctx.alloc(max_t_chunk * 4)?;
+        let lm_topk_part_scores = ctx.alloc(max_t_chunk * UNIFIED_MAX_TOPK_PARTS * 16 * 4)?;
+        let lm_topk_part_ids = ctx.alloc(max_t_chunk * UNIFIED_MAX_TOPK_PARTS * 16 * 4)?;
         let lm_topk_out_scores = ctx.alloc(UNIFIED_MAX_GPU_TOPK * 4)?;
         let lm_topk_out_ids = ctx.alloc(UNIFIED_MAX_GPU_TOPK * 4)?;
         let lm_logits_dev = ctx.alloc(vocab * 4)?;
@@ -174,6 +181,7 @@ impl UnifiedScratch {
             + lm_logits_dev.bytes;
 
         Ok(Self {
+            max_t_chunk,
             tok_dev,
             x_res,
             x_norm,
@@ -252,7 +260,7 @@ fn launch_linear(
                             (128, 1, 1),
                             smem,
                             stream,
-                            false,
+                            pdl,
                             &mut params,
                         )?;
                     }
@@ -501,6 +509,137 @@ fn launch_linear(
             Ok(())
         }
     }
+}
+
+fn launch_linear_kway_nvfp4_unified(
+    stream: &CudaStream,
+    kernels: &UnifiedKernels,
+    projs: &[(&QuantLinear, u64)],
+    x: u64,
+    t_count: usize,
+    pdl: bool,
+) -> Result<bool, RuntimeError> {
+    if projs.is_empty() || projs.len() > 4 {
+        return Ok(false);
+    }
+    let mut wp = [0u64; 4];
+    let mut ws = [0u64; 4];
+    let mut s2 = [0u64; 4];
+    let mut outs = [0u64; 4];
+    let mut ns = [0u32; 4];
+    let mut ends = [0u32; 4];
+    let mut cols_ref = None;
+    let mut had_ref = None;
+    let mut total_rows = 0u32;
+    for &(mat, _) in projs {
+        let QuantLinear::Nvfp4 {
+            rows,
+            cols,
+            use_hadamard,
+            ..
+        } = mat
+        else {
+            return Ok(false);
+        };
+        if let Some(c0) = cols_ref {
+            if c0 != *cols || had_ref != Some(*use_hadamard) {
+                return Ok(false);
+            }
+        } else {
+            cols_ref = Some(*cols);
+            had_ref = Some(*use_hadamard);
+        }
+        total_rows += *rows;
+    }
+    let mut acc_cta = 0u32;
+    let rows_per_cta = if total_rows >= 4096 { 32u32 } else { 16u32 };
+    for (i, &(mat, out_p)) in projs.iter().enumerate() {
+        let QuantLinear::Nvfp4 {
+            packed,
+            scales,
+            scale2,
+            rows,
+            ..
+        } = mat
+        else {
+            return Ok(false);
+        };
+        wp[i] = packed.dev_ptr();
+        ws[i] = scales.dev_ptr();
+        s2[i] = scale2.dev_ptr();
+        outs[i] = out_p;
+        ns[i] = *rows;
+        acc_cta += (*rows).div_ceil(rows_per_cta);
+        ends[i] = acc_cta;
+    }
+    if acc_cta == 0 {
+        return Ok(true);
+    }
+    for i in projs.len()..4 {
+        wp[i] = wp[0];
+        ws[i] = ws[0];
+        s2[i] = s2[0];
+        outs[i] = outs[0];
+        ns[i] = 0;
+        ends[i] = acc_cta;
+    }
+    let mut xp = x;
+    let mut c_u = cols_ref.unwrap_or(0);
+    let mut had_u = had_ref.unwrap_or(0);
+    let mut t_u = t_count as u32;
+    let [mut wp0, mut wp1, mut wp2, mut wp3] = wp;
+    let [mut ws0, mut ws1, mut ws2, mut ws3] = ws;
+    let [mut s20, mut s21, mut s22, mut s23] = s2;
+    let [mut o0, mut o1, mut o2, mut o3] = outs;
+    let [mut n0, mut n1, mut n2, mut n3] = ns;
+    let [mut e0, mut e1, mut e2, mut e3] = ends;
+    let mut params = [
+        std::ptr::addr_of_mut!(xp).cast(),
+        std::ptr::addr_of_mut!(wp0).cast(),
+        std::ptr::addr_of_mut!(ws0).cast(),
+        std::ptr::addr_of_mut!(s20).cast(),
+        std::ptr::addr_of_mut!(o0).cast(),
+        std::ptr::addr_of_mut!(n0).cast(),
+        std::ptr::addr_of_mut!(e0).cast(),
+        std::ptr::addr_of_mut!(wp1).cast(),
+        std::ptr::addr_of_mut!(ws1).cast(),
+        std::ptr::addr_of_mut!(s21).cast(),
+        std::ptr::addr_of_mut!(o1).cast(),
+        std::ptr::addr_of_mut!(n1).cast(),
+        std::ptr::addr_of_mut!(e1).cast(),
+        std::ptr::addr_of_mut!(wp2).cast(),
+        std::ptr::addr_of_mut!(ws2).cast(),
+        std::ptr::addr_of_mut!(s22).cast(),
+        std::ptr::addr_of_mut!(o2).cast(),
+        std::ptr::addr_of_mut!(n2).cast(),
+        std::ptr::addr_of_mut!(e2).cast(),
+        std::ptr::addr_of_mut!(wp3).cast(),
+        std::ptr::addr_of_mut!(ws3).cast(),
+        std::ptr::addr_of_mut!(s23).cast(),
+        std::ptr::addr_of_mut!(o3).cast(),
+        std::ptr::addr_of_mut!(n3).cast(),
+        std::ptr::addr_of_mut!(e3).cast(),
+        std::ptr::addr_of_mut!(t_u).cast(),
+        std::ptr::addr_of_mut!(c_u).cast(),
+        std::ptr::addr_of_mut!(had_u).cast(),
+    ];
+    let k_4way = if rows_per_cta == 32 {
+        &kernels.linear_nvfp4_4way_32r_t8
+    } else {
+        &kernels.linear_nvfp4_4way_t8
+    };
+    // SAFETY: linear_nvfp4_4way_{t8,32r_t8} use static 16576 B SMEM across (acc_cta, ceil(t/8), 1).
+    unsafe {
+        k_4way.launch(
+            (acc_cta, t_u.div_ceil(8), 1),
+            (256, 1, 1),
+            0,
+            stream,
+            pdl,
+            &mut params,
+        )?;
+    }
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1245,6 +1384,7 @@ pub struct UnifiedEngine {
     pub kv_pool: GpuPagedKvPool,
     pub scratch: UnifiedScratch,
     decode_graphs: HashMap<(usize, bool), CudaGraphExec>,
+    greedy_decode_graphs: HashMap<(usize, bool), CudaGraphExec>,
     measured_d2d_gb_s: f64,
     sm_count: u32,
 }
@@ -1295,6 +1435,7 @@ impl UnifiedEngine {
             kv_pool,
             scratch,
             decode_graphs: HashMap::new(),
+            greedy_decode_graphs: HashMap::new(),
             measured_d2d_gb_s,
             sm_count,
         })
@@ -1347,8 +1488,9 @@ impl UnifiedEngine {
             return Ok(Vec::new());
         }
         let vocab = self.config.vocab_size as usize;
+        let chunk_cap = self.scratch.max_t_chunk;
         let mut out = Vec::with_capacity(tokens.len());
-        for chunk in tokens.chunks(UNIFIED_T_CHUNK) {
+        for chunk in tokens.chunks(chunk_cap) {
             let start_pos = self.kv_mgr.slot_seq_len(slot)?;
             let _last_row = self.run_hidden_forward_chunk(slot, chunk, start_pos)?;
             for row_idx in 0..chunk.len() {
@@ -1368,8 +1510,9 @@ impl UnifiedEngine {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
+        let chunk_cap = self.scratch.max_t_chunk;
         let mut out = Vec::with_capacity(tokens.len());
-        for chunk in tokens.chunks(UNIFIED_T_CHUNK) {
+        for chunk in tokens.chunks(chunk_cap) {
             let start_pos = self.kv_mgr.slot_seq_len(slot)?;
             let _last_row = self.run_hidden_forward_chunk(slot, chunk, start_pos)?;
             let old_len = out.len();
@@ -1483,37 +1626,62 @@ impl UnifiedEngine {
             let mut q_p = scratch.q_buf.dev_ptr();
             let mut k_p = scratch.k_buf.dev_ptr();
             let mut v_p = scratch.v_buf.dev_ptr();
-            launch_linear(
-                stream,
-                kernels,
-                &lw.q_proj,
-                xnorm_p,
-                q_p,
-                t_count,
-                LinearEpilogue::StoreBf16,
-                pdl,
-            )?;
-            launch_linear(
-                stream,
-                kernels,
-                &lw.k_proj,
-                xnorm_p,
-                k_p,
-                t_count,
-                LinearEpilogue::StoreBf16,
-                pdl,
-            )?;
-            if let Some(ref vp) = lw.v_proj {
+            let fused_qkv = if t_count > 1 {
+                if let Some(ref vp) = lw.v_proj {
+                    launch_linear_kway_nvfp4_unified(
+                        stream,
+                        kernels,
+                        &[(&lw.q_proj, q_p), (&lw.k_proj, k_p), (vp, v_p)],
+                        xnorm_p,
+                        t_count,
+                        pdl,
+                    )?
+                } else {
+                    launch_linear_kway_nvfp4_unified(
+                        stream,
+                        kernels,
+                        &[(&lw.q_proj, q_p), (&lw.k_proj, k_p)],
+                        xnorm_p,
+                        t_count,
+                        pdl,
+                    )?
+                }
+            } else {
+                false
+            };
+            if !fused_qkv {
                 launch_linear(
                     stream,
                     kernels,
-                    vp,
+                    &lw.q_proj,
                     xnorm_p,
-                    v_p,
+                    q_p,
                     t_count,
                     LinearEpilogue::StoreBf16,
                     pdl,
                 )?;
+                launch_linear(
+                    stream,
+                    kernels,
+                    &lw.k_proj,
+                    xnorm_p,
+                    k_p,
+                    t_count,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+                if let Some(ref vp) = lw.v_proj {
+                    launch_linear(
+                        stream,
+                        kernels,
+                        vp,
+                        xnorm_p,
+                        v_p,
+                        t_count,
+                        LinearEpilogue::StoreBf16,
+                        pdl,
+                    )?;
+                }
             }
 
             let mut qb_p = lw.q_bias.as_ref().map_or(0u64, CudaBuffer::dev_ptr);
@@ -1838,7 +2006,7 @@ impl UnifiedEngine {
         start_pos: usize,
     ) -> Result<usize, RuntimeError> {
         let t_count = tokens.len();
-        if t_count == 0 || t_count > UNIFIED_T_CHUNK {
+        if t_count == 0 || t_count > self.scratch.max_t_chunk {
             return Err(RuntimeError::InvalidArgument(format!(
                 "invalid forward chunk len {t_count}"
             )));
@@ -2169,132 +2337,222 @@ impl UnifiedEngine {
         Ok((scores, ids))
     }
 
+    fn can_use_full_argmax_kernel(&self) -> bool {
+        let h_u = self.config.hidden_size;
+        h_u <= 3072 && h_u.is_multiple_of(32)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_full_argmax_rows(
+        stream: &CudaStream,
+        kernels: &UnifiedKernels,
+        weights: &UnifiedWeights,
+        scratch: &UnifiedScratch,
+        cfg: &ModelConfig,
+        sm_count: u32,
+        pdl: bool,
+        start_row: usize,
+        count: usize,
+    ) -> Result<(), RuntimeError> {
+        let h_u = cfg.hidden_size;
+        scratch.lm_best_packed.memset_zero_async(count * 8, stream)?;
+        let mut h_p = scratch.x_norm.slice_ptr(start_row * (h_u as usize) * 2);
+        let mut bp_p = scratch.lm_best_packed.dev_ptr();
+        let mut arg_p = scratch.lm_argmax_out.dev_ptr();
+        let mut t_u = count as u32;
+        let mut v_u = cfg.vocab_size;
+        let mut h_u_mut = h_u;
+        let full_smem = 8 * h_u * 2;
+        let full_ctas = (sm_count * 2).clamp(32, 512);
+        let grid_y = t_u.div_ceil(8);
+
+        match &weights.lm_head {
+            QuantLinear::Bf16 { w, .. } => {
+                let mut w_p = w.dev_ptr();
+                let mut params = [
+                    std::ptr::addr_of_mut!(h_p).cast(),
+                    std::ptr::addr_of_mut!(w_p).cast(),
+                    std::ptr::addr_of_mut!(bp_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(v_u).cast(),
+                    std::ptr::addr_of_mut!(h_u_mut).cast(),
+                ];
+                // SAFETY: lm_head_full_argmax_bf16 computes row argmax into lm_best_packed[0..t_u].
+                unsafe {
+                    kernels.lm_head_full_argmax_bf16.launch(
+                        (full_ctas, grid_y, 1),
+                        (128, 1, 1),
+                        full_smem,
+                        stream,
+                        false,
+                        &mut params,
+                    )?;
+                }
+            }
+            QuantLinear::Fp8 { w, scales, .. } => {
+                let mut w_p = w.dev_ptr();
+                let mut s_p = scales.dev_ptr();
+                let mut params = [
+                    std::ptr::addr_of_mut!(h_p).cast(),
+                    std::ptr::addr_of_mut!(w_p).cast(),
+                    std::ptr::addr_of_mut!(s_p).cast(),
+                    std::ptr::addr_of_mut!(bp_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(v_u).cast(),
+                    std::ptr::addr_of_mut!(h_u_mut).cast(),
+                ];
+                // SAFETY: lm_head_full_argmax_fp8 computes row argmax into lm_best_packed[0..t_u].
+                unsafe {
+                    kernels.lm_head_full_argmax_fp8.launch(
+                        (full_ctas, grid_y, 1),
+                        (128, 1, 1),
+                        full_smem,
+                        stream,
+                        false,
+                        &mut params,
+                    )?;
+                }
+            }
+            QuantLinear::Nvfp4 {
+                packed,
+                scales,
+                scale2,
+                ..
+            } => {
+                let mut wp_p = packed.dev_ptr();
+                let mut ws_p = scales.dev_ptr();
+                let mut s2_p = scale2.dev_ptr();
+                let mut params = [
+                    std::ptr::addr_of_mut!(h_p).cast(),
+                    std::ptr::addr_of_mut!(wp_p).cast(),
+                    std::ptr::addr_of_mut!(ws_p).cast(),
+                    std::ptr::addr_of_mut!(s2_p).cast(),
+                    std::ptr::addr_of_mut!(bp_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(v_u).cast(),
+                    std::ptr::addr_of_mut!(h_u_mut).cast(),
+                ];
+                // SAFETY: lm_head_full_argmax_nvfp4 computes row argmax into lm_best_packed[0..t_u].
+                unsafe {
+                    kernels.lm_head_full_argmax_nvfp4.launch(
+                        (full_ctas, grid_y, 1),
+                        (128, 1, 1),
+                        full_smem,
+                        stream,
+                        false,
+                        &mut params,
+                    )?;
+                }
+            }
+        }
+
+        let mut unpk_params = [
+            std::ptr::addr_of_mut!(bp_p).cast(),
+            std::ptr::addr_of_mut!(arg_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+        ];
+        // SAFETY: lm_head_unpack_argmax extracts best token IDs to lm_argmax_out[0..t_u].
+        unsafe {
+            kernels.lm_head_unpack_argmax.launch(
+                (1, 1, 1),
+                (64, 1, 1),
+                0,
+                stream,
+                pdl,
+                &mut unpk_params,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_greedy_decode_graph_step(
+        &mut self,
+        slot: usize,
+        token: u32,
+        start_pos: usize,
+    ) -> Result<u32, RuntimeError> {
+        let end_len = start_pos + 1;
+        let table_grew = self.kv_mgr.advance_seq_len(slot, end_len)?;
+        if table_grew || start_pos == 0 {
+            let pages = self.kv_mgr.slot_pages(slot)?;
+            self.kv_pool
+                .sync_slot_page_table(slot, pages, &self.stream)?;
+        }
+        self.scratch.tok_dev.htod_async(&[token], &self.stream)?;
+        let kv_gt_128 = end_len > 128;
+        let pos_u = [start_pos as u32];
+        let sl_u = [end_len as u32];
+        self.kv_pool.pos_dev.htod_async(&pos_u, &self.stream)?;
+        self.kv_pool.seq_len_dev.htod_async(&sl_u, &self.stream)?;
+
+        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        if let std::collections::hash_map::Entry::Vacant(e) =
+            self.greedy_decode_graphs.entry((slot, kv_gt_128))
+        {
+            self.stream.begin_capture()?;
+            Self::record_forward_chunk(
+                &self.ctx,
+                &self.stream,
+                &self.kernels,
+                &self.weights,
+                &self.kv_pool,
+                &self.scratch,
+                &self.config,
+                &self.opts,
+                slot,
+                1,
+                self.kv_pool.pos_dev.dev_ptr(),
+                0,
+                self.kv_pool.seq_len_dev.dev_ptr(),
+                0,
+                kv_gt_128,
+            )?;
+            Self::record_full_argmax_rows(
+                &self.stream,
+                &self.kernels,
+                &self.weights,
+                &self.scratch,
+                &self.config,
+                self.sm_count,
+                pdl,
+                0,
+                1,
+            )?;
+            let exec = self.stream.end_capture_instantiate()?;
+            e.insert(exec);
+        }
+        self.greedy_decode_graphs[&(slot, kv_gt_128)].launch(&self.stream)?;
+        let mut out = [0u32; 1];
+        self.scratch.lm_argmax_out.dtoh_async(&mut out, &self.stream)?;
+        self.stream.sync()?;
+        Ok(out[0])
+    }
+
     fn greedy_argmax_rows_into(&self, start_row: usize, out: &mut [u32]) -> Result<(), RuntimeError> {
         let count = out.len();
         if count == 0 {
             return Ok(());
         }
-        if start_row + count > UNIFIED_T_CHUNK {
+        if start_row + count > self.scratch.max_t_chunk {
             return Err(RuntimeError::InvalidArgument(format!(
-                "greedy_argmax_rows range [{start_row}..{}) exceeds chunk limit {UNIFIED_T_CHUNK}",
-                start_row + count
+                "greedy_argmax_rows range [{start_row}..{}) exceeds chunk limit {}",
+                start_row + count,
+                self.scratch.max_t_chunk
             )));
         }
         let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
-        let h_u = self.config.hidden_size;
-        if h_u <= 3072 && h_u.is_multiple_of(32) {
-            self.scratch
-                .lm_best_packed
-                .memset_zero_async(count * 8, &self.stream)?;
-            let mut h_p = self
-                .scratch
-                .x_norm
-                .slice_ptr(start_row * (h_u as usize) * 2);
-            let mut bp_p = self.scratch.lm_best_packed.dev_ptr();
-            let mut arg_p = self.scratch.lm_argmax_out.dev_ptr();
-            let mut t_u = count as u32;
-            let mut v_u = self.config.vocab_size;
-            let mut h_u_mut = h_u;
-            let full_smem = 8 * h_u * 2;
-            let full_ctas = (self.sm_count * 2).clamp(32, 512);
-            let grid_y = t_u.div_ceil(8);
-
-            match &self.weights.lm_head {
-                QuantLinear::Bf16 { w, .. } => {
-                    let mut w_p = w.dev_ptr();
-                    let mut params = [
-                        std::ptr::addr_of_mut!(h_p).cast(),
-                        std::ptr::addr_of_mut!(w_p).cast(),
-                        std::ptr::addr_of_mut!(bp_p).cast(),
-                        std::ptr::addr_of_mut!(t_u).cast(),
-                        std::ptr::addr_of_mut!(v_u).cast(),
-                        std::ptr::addr_of_mut!(h_u_mut).cast(),
-                    ];
-                    // SAFETY: lm_head_full_argmax_bf16 computes row argmax into lm_best_packed[0..t_u].
-                    unsafe {
-                        self.kernels.lm_head_full_argmax_bf16.launch(
-                            (full_ctas, grid_y, 1),
-                            (128, 1, 1),
-                            full_smem,
-                            &self.stream,
-                            false,
-                            &mut params,
-                        )?;
-                    }
-                }
-                QuantLinear::Fp8 { w, scales, .. } => {
-                    let mut w_p = w.dev_ptr();
-                    let mut s_p = scales.dev_ptr();
-                    let mut params = [
-                        std::ptr::addr_of_mut!(h_p).cast(),
-                        std::ptr::addr_of_mut!(w_p).cast(),
-                        std::ptr::addr_of_mut!(s_p).cast(),
-                        std::ptr::addr_of_mut!(bp_p).cast(),
-                        std::ptr::addr_of_mut!(t_u).cast(),
-                        std::ptr::addr_of_mut!(v_u).cast(),
-                        std::ptr::addr_of_mut!(h_u_mut).cast(),
-                    ];
-                    // SAFETY: lm_head_full_argmax_fp8 computes row argmax into lm_best_packed[0..t_u].
-                    unsafe {
-                        self.kernels.lm_head_full_argmax_fp8.launch(
-                            (full_ctas, grid_y, 1),
-                            (128, 1, 1),
-                            full_smem,
-                            &self.stream,
-                            false,
-                            &mut params,
-                        )?;
-                    }
-                }
-                QuantLinear::Nvfp4 {
-                    packed,
-                    scales,
-                    scale2,
-                    ..
-                } => {
-                    let mut wp_p = packed.dev_ptr();
-                    let mut ws_p = scales.dev_ptr();
-                    let mut s2_p = scale2.dev_ptr();
-                    let mut params = [
-                        std::ptr::addr_of_mut!(h_p).cast(),
-                        std::ptr::addr_of_mut!(wp_p).cast(),
-                        std::ptr::addr_of_mut!(ws_p).cast(),
-                        std::ptr::addr_of_mut!(s2_p).cast(),
-                        std::ptr::addr_of_mut!(bp_p).cast(),
-                        std::ptr::addr_of_mut!(t_u).cast(),
-                        std::ptr::addr_of_mut!(v_u).cast(),
-                        std::ptr::addr_of_mut!(h_u_mut).cast(),
-                    ];
-                    // SAFETY: lm_head_full_argmax_nvfp4 computes row argmax into lm_best_packed[0..t_u].
-                    unsafe {
-                        self.kernels.lm_head_full_argmax_nvfp4.launch(
-                            (full_ctas, grid_y, 1),
-                            (128, 1, 1),
-                            full_smem,
-                            &self.stream,
-                            false,
-                            &mut params,
-                        )?;
-                    }
-                }
-            }
-
-            let mut unpk_params = [
-                std::ptr::addr_of_mut!(bp_p).cast(),
-                std::ptr::addr_of_mut!(arg_p).cast(),
-                std::ptr::addr_of_mut!(t_u).cast(),
-            ];
-            // SAFETY: lm_head_unpack_argmax extracts best token IDs to lm_argmax_out[0..t_u].
-            unsafe {
-                self.kernels.lm_head_unpack_argmax.launch(
-                    (1, 1, 1),
-                    (64, 1, 1),
-                    0,
-                    &self.stream,
-                    pdl,
-                    &mut unpk_params,
-                )?;
-            }
+        if self.can_use_full_argmax_kernel() {
+            Self::record_full_argmax_rows(
+                &self.stream,
+                &self.kernels,
+                &self.weights,
+                &self.scratch,
+                &self.config,
+                self.sm_count,
+                pdl,
+                start_row,
+                count,
+            )?;
             self.scratch.lm_argmax_out.dtoh_async(out, &self.stream)?;
             self.stream.sync()?;
             return Ok(());
@@ -2331,8 +2589,9 @@ impl UnifiedEngine {
 
         let mut last_row = 0usize;
         let mut cursor = matched;
+        let chunk_cap = self.scratch.max_t_chunk;
         while cursor < tokens.len() {
-            let chunk_end = (cursor + UNIFIED_T_CHUNK).min(tokens.len());
+            let chunk_end = (cursor + chunk_cap).min(tokens.len());
             last_row = self.run_hidden_forward_chunk(slot, &tokens[cursor..chunk_end], cursor)?;
             cursor = chunk_end;
         }
@@ -2384,6 +2643,9 @@ impl UnifiedEngine {
 
     pub fn decode_step_greedy(&mut self, slot: usize, token: u32) -> Result<u32, RuntimeError> {
         let start_pos = self.kv_mgr.slot_seq_len(slot)?;
+        if self.opts.use_graphs && self.can_use_full_argmax_kernel() {
+            return self.run_greedy_decode_graph_step(slot, token, start_pos);
+        }
         let last_row = self.run_hidden_forward_chunk(slot, &[token], start_pos)?;
         self.greedy_argmax_row(last_row)
     }
@@ -2404,10 +2666,11 @@ impl UnifiedEngine {
         }
         self.kv_mgr.reset_slot(0)?;
         let hidden = self.config.hidden_size as usize;
+        let chunk_cap = self.scratch.max_t_chunk;
         let mut out = Vec::with_capacity(tokens.len() * hidden);
-        let mut bf16_buf = vec![0u16; tokens.len().min(UNIFIED_T_CHUNK) * hidden];
+        let mut bf16_buf = vec![0u16; tokens.len().min(chunk_cap) * hidden];
         let mut cursor = 0usize;
-        for chunk in tokens.chunks(UNIFIED_T_CHUNK) {
+        for chunk in tokens.chunks(chunk_cap) {
             let _last_row = self.run_hidden_forward_chunk(0, chunk, cursor)?;
             let elem_count = chunk.len() * hidden;
             self.scratch
@@ -2638,23 +2901,41 @@ impl UnifiedEngine {
                     && (!defer_schema_until_answer
                         || !guard.as_deref().is_some_and(LoopGuard::in_thinking));
 
-                if step > 0 {
+                let is_greedy = !sampling.temperature.is_finite()
+                    || sampling.temperature <= 0.0
+                    || sampling.top_k == 1;
+                let can_fused_greedy_graph = step > 0
+                    && !schema_active
+                    && matches!(guard_action, None | Some(GuardAction::Continue))
+                    && is_greedy
+                    && !sampling.needs_full_logits(&history, None)
+                    && self.opts.use_graphs
+                    && self.can_use_full_argmax_kernel();
+
+                let picked = if can_fused_greedy_graph {
                     let prev_tok = *generated.last().expect("step > 0 implies generated non-empty");
                     let start_pos = self.kv_mgr.slot_seq_len(slot)?;
-                    row_idx = self.run_hidden_forward_chunk(slot, &[prev_tok], start_pos)?;
-                }
-
-                let picked = pick_token(
-                    self,
-                    row_idx,
-                    &history,
-                    &mut automaton,
-                    &mut bitmask,
-                    &mut logits_buf,
-                    guard_action,
-                    schema_active,
-                    &mut rng,
-                )?;
+                    let tok = self.run_greedy_decode_graph_step(slot, prev_tok, start_pos)?;
+                    Some((tok, false))
+                } else {
+                    if step > 0 {
+                        let prev_tok =
+                            *generated.last().expect("step > 0 implies generated non-empty");
+                        let start_pos = self.kv_mgr.slot_seq_len(slot)?;
+                        row_idx = self.run_hidden_forward_chunk(slot, &[prev_tok], start_pos)?;
+                    }
+                    pick_token(
+                        self,
+                        row_idx,
+                        &history,
+                        &mut automaton,
+                        &mut bitmask,
+                        &mut logits_buf,
+                        guard_action,
+                        schema_active,
+                        &mut rng,
+                    )?
+                };
                 if step == 0 {
                     ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
                     decode_start = Some(Instant::now());
