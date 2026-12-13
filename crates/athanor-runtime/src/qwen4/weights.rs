@@ -1145,7 +1145,9 @@ pub fn load_qwen4_and_dflash(
     let mut scratch = GpuQuantScratch::new(ctx, dims.vocab_size * dims.hidden_size)?;
 
     let embed_bf16 = tensor_u16_bf16(&archive, "model.language_model.embed_tokens.weight")?;
-    let embed_tokens = upload_slice(ctx, stream, &embed_bf16)?;
+    let embed_tokens = ctx
+        .alloc_mapped_host_bytes(bytemuck::cast_slice(&embed_bf16))
+        .or_else(|_| upload_slice(ctx, stream, &embed_bf16))?;
     drop(embed_bf16);
 
     let lm_bf16 = tensor_u16_bf16(&archive, "lm_head.weight")?;
