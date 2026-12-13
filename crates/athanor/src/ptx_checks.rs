@@ -2638,12 +2638,77 @@ fn cell_gr_ple() -> Result<(), String> {
     }
 
     let mut x_fp8_gpu = vec![0u16; t_count * h_dim];
-    let mut x1_fp8_gpu = vec![0u16; h_dim];
+    let mut gr_rf8_gpu = vec![0u16; t_count * lowrank];
+    let mut gr_if8_gpu = vec![0.0f32; t_count * s_streams];
     xf8_dev.dtoh_async(&mut x_fp8_gpu, &stream).map_err(|e| e.to_string())?;
-    xf8_1_dev.dtoh_async(&mut x1_fp8_gpu, &stream).map_err(|e| e.to_string())?;
+    gr_rf8_dev.dtoh_async(&mut gr_rf8_gpu, &stream).map_err(|e| e.to_string())?;
+    gr_if8_dev.dtoh_async(&mut gr_if8_gpu, &stream).map_err(|e| e.to_string())?;
     stream.sync().map_err(|e| e.to_string())?;
 
+    // Check 0-ULP bit-exact parity between batch and T=1 across EVERY token t in 0..t_count
+    // for out_r, out_inj, and out_x (both with_inject=true and with_inject=false).
+    let mut x1_fp8_gpu = vec![0u16; h_dim];
+    let mut gr_rf8_1_gpu = vec![0u16; lowrank];
+    let mut gr_if8_1_gpu = vec![0.0f32; s_streams];
     for t in 0..t_count {
+        let mut xn_t_p = xn_p + (t * sh_dim * 2) as u64;
+        let mut down_t1_params = [
+            addr_of_mut!(xn_t_p).cast(),
+            addr_of_mut!(dw_f8_p).cast(),
+            addr_of_mut!(dw_sc_p).cast(),
+            addr_of_mut!(iw_p).cast(),
+            addr_of_mut!(gr_rf8_1_p).cast(),
+            addr_of_mut!(gr_if8_1_p).cast(),
+            addr_of_mut!(t1_u).cast(),
+            addr_of_mut!(sh_u).cast(),
+            addr_of_mut!(lr_u).cast(),
+            addr_of_mut!(s_u).cast(),
+        ];
+        let mut up_t1_params = [
+            addr_of_mut!(xn_t_p).cast(),
+            addr_of_mut!(gr_rf8_1_p).cast(),
+            addr_of_mut!(up_f8_p).cast(),
+            addr_of_mut!(up_sc_p).cast(),
+            addr_of_mut!(xf8_1_p).cast(),
+            addr_of_mut!(t1_u).cast(),
+            addr_of_mut!(h_u).cast(),
+            addr_of_mut!(lr_u).cast(),
+            addr_of_mut!(s_u).cast(),
+        ];
+        // SAFETY: FP8 GR T=1 buffers match token-t slice cleanly.
+        unsafe {
+            kernels
+                .gr_down_silu_inject_fp8_t1
+                .launch((lr_u + s_u, 1, 1), (256, 1, 1), 0, &stream, false, &mut down_t1_params)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .gr_up_mix_reduce_fp8_t1
+                .launch((h_u.div_ceil(4), 1, 1), (128, 1, 1), lr_u * 4, &stream, false, &mut up_t1_params)
+                .map_err(|e| e.to_string())?;
+        }
+        xf8_1_dev.dtoh_async(&mut x1_fp8_gpu, &stream).map_err(|e| e.to_string())?;
+        gr_rf8_1_dev.dtoh_async(&mut gr_rf8_1_gpu, &stream).map_err(|e| e.to_string())?;
+        gr_if8_1_dev.dtoh_async(&mut gr_if8_1_gpu, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        for lr in 0..lowrank {
+            let b = gr_rf8_gpu[t * lowrank + lr];
+            let s1 = gr_rf8_1_gpu[lr];
+            if b != s1 {
+                return Err(format!(
+                    "gr_down_fp8 out_r batch/t1 bit mismatch ({t},{lr}): {b:#06x} vs {s1:#06x}"
+                ));
+            }
+        }
+        for s in 0..s_streams {
+            let b = gr_if8_gpu[t * s_streams + s].to_bits();
+            let s1 = gr_if8_1_gpu[s].to_bits();
+            if b != s1 {
+                return Err(format!(
+                    "gr_down_fp8 out_inj batch/t1 bit mismatch ({t},{s}): {b:#010x} vs {s1:#010x}"
+                ));
+            }
+        }
         for d in 0..h_dim {
             let mut sum = 0.0f64;
             for s in 0..s_streams {
@@ -2660,17 +2725,132 @@ fn cell_gr_ple() -> Result<(), String> {
             if (got - sum).abs() > 3e-2 {
                 return Err(format!("gr_mix_fp8 err ({t},{d}): {got} vs {sum}"));
             }
-            if t == 0 {
-                let got1 = bf16_bits_to_f32(x1_fp8_gpu[d]) as f64;
-                if (got1 - sum).abs() > 3e-2 {
-                    return Err(format!("gr_mix_fp8_t1 err (0,{d}): {got1} vs {sum}"));
-                }
-                if x_fp8_gpu[d] != x1_fp8_gpu[d] {
-                    return Err(format!(
-                        "gr_mix_fp8 batch/t1 bit mismatch (0,{d}): {:#06x} vs {:#06x}",
-                        x_fp8_gpu[d], x1_fp8_gpu[d]
-                    ));
-                }
+            let got1 = bf16_bits_to_f32(x1_fp8_gpu[d]) as f64;
+            if (got1 - sum).abs() > 3e-2 {
+                return Err(format!("gr_mix_fp8_t1 err ({t},{d}): {got1} vs {sum}"));
+            }
+            if x_fp8_gpu[t * h_dim + d] != x1_fp8_gpu[d] {
+                return Err(format!(
+                    "gr_mix_fp8 batch/t1 bit mismatch ({t},{d}): {:#06x} vs {:#06x}",
+                    x_fp8_gpu[t * h_dim + d], x1_fp8_gpu[d]
+                ));
+            }
+        }
+    }
+
+    // Also verify multi-tile (T=9 > T_CHUNK=8) and final-collapse (with_inject=false, down_rows=lowrank)
+    // bit-exact parity between FP8 batch and T=1.
+    let t_multi = 9usize;
+    let mut t_multi_u = t_multi as u32;
+    let mut xn_multi_h = vec![0u16; t_multi * sh_dim];
+    for t in 0..t_multi {
+        for i in 0..sh_dim {
+            let v = (((t * 131 + i * 17) % 97) as f32 - 48.0) * 0.015;
+            xn_multi_h[t * sh_dim + i] = f32_to_bf16_bits(v);
+        }
+    }
+    let xn_multi_dev = upload_slice(&ctx, &stream, &xn_multi_h).map_err(|e| e.to_string())?;
+    let gr_rm_dev = alloc_dev_bytes(&ctx, &stream, t_multi * lowrank * 2)?;
+    let gr_im_dev = alloc_dev_bytes(&ctx, &stream, t_multi * s_streams * 4)?;
+    let xm_dev = alloc_dev_bytes(&ctx, &stream, t_multi * h_dim * 2)?;
+    let mut xn_m_p = xn_multi_dev.dev_ptr();
+    let mut gr_rm_p = gr_rm_dev.dev_ptr();
+    let mut gr_im_p = gr_im_dev.dev_ptr();
+    let mut xm_p = xm_dev.dev_ptr();
+    let mut down_m_params = [
+        addr_of_mut!(xn_m_p).cast(),
+        addr_of_mut!(dw_f8_p).cast(),
+        addr_of_mut!(dw_sc_p).cast(),
+        addr_of_mut!(dw_f8_p).cast(),
+        addr_of_mut!(gr_rm_p).cast(),
+        addr_of_mut!(gr_im_p).cast(),
+        addr_of_mut!(t_multi_u).cast(),
+        addr_of_mut!(sh_u).cast(),
+        addr_of_mut!(lr_u).cast(),
+        addr_of_mut!(s_u).cast(),
+    ];
+    let mut up_m_params = [
+        addr_of_mut!(xn_m_p).cast(),
+        addr_of_mut!(gr_rm_p).cast(),
+        addr_of_mut!(up_f8_p).cast(),
+        addr_of_mut!(up_sc_p).cast(),
+        addr_of_mut!(xm_p).cast(),
+        addr_of_mut!(t_multi_u).cast(),
+        addr_of_mut!(h_u).cast(),
+        addr_of_mut!(lr_u).cast(),
+        addr_of_mut!(s_u).cast(),
+    ];
+    // SAFETY: Multi-tile T=9 final-collapse (down_rows=lr_u) buffers match FP8 kernel signatures.
+    unsafe {
+        kernels
+            .gr_down_silu_inject_fp8_batch
+            .launch((lr_u, t_multi_u.div_ceil(8), 1), (256, 1, 1), 0, &stream, false, &mut down_m_params)
+            .map_err(|e| e.to_string())?;
+        kernels
+            .gr_up_mix_reduce_fp8_batch
+            .launch((h_u.div_ceil(4), t_multi_u.div_ceil(8), 1), (128, 1, 1), t_multi_u.min(8) * lr_u * 4, &stream, false, &mut up_m_params)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut gr_rm_gpu = vec![0u16; t_multi * lowrank];
+    let mut xm_gpu = vec![0u16; t_multi * h_dim];
+    gr_rm_dev.dtoh_async(&mut gr_rm_gpu, &stream).map_err(|e| e.to_string())?;
+    xm_dev.dtoh_async(&mut xm_gpu, &stream).map_err(|e| e.to_string())?;
+    stream.sync().map_err(|e| e.to_string())?;
+
+    for t in 0..t_multi {
+        let mut xn_t_p = xn_m_p + (t * sh_dim * 2) as u64;
+        let mut down_t1_params = [
+            addr_of_mut!(xn_t_p).cast(),
+            addr_of_mut!(dw_f8_p).cast(),
+            addr_of_mut!(dw_sc_p).cast(),
+            addr_of_mut!(dw_f8_p).cast(),
+            addr_of_mut!(gr_rf8_1_p).cast(),
+            addr_of_mut!(gr_if8_1_p).cast(),
+            addr_of_mut!(t1_u).cast(),
+            addr_of_mut!(sh_u).cast(),
+            addr_of_mut!(lr_u).cast(),
+            addr_of_mut!(s_u).cast(),
+        ];
+        let mut up_t1_params = [
+            addr_of_mut!(xn_t_p).cast(),
+            addr_of_mut!(gr_rf8_1_p).cast(),
+            addr_of_mut!(up_f8_p).cast(),
+            addr_of_mut!(up_sc_p).cast(),
+            addr_of_mut!(xf8_1_p).cast(),
+            addr_of_mut!(t1_u).cast(),
+            addr_of_mut!(h_u).cast(),
+            addr_of_mut!(lr_u).cast(),
+            addr_of_mut!(s_u).cast(),
+        ];
+        // SAFETY: T=1 final-collapse buffers match token-t slice.
+        unsafe {
+            kernels
+                .gr_down_silu_inject_fp8_t1
+                .launch((lr_u, 1, 1), (256, 1, 1), 0, &stream, false, &mut down_t1_params)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .gr_up_mix_reduce_fp8_t1
+                .launch((h_u.div_ceil(4), 1, 1), (128, 1, 1), lr_u * 4, &stream, false, &mut up_t1_params)
+                .map_err(|e| e.to_string())?;
+        }
+        gr_rf8_1_dev.dtoh_async(&mut gr_rf8_1_gpu, &stream).map_err(|e| e.to_string())?;
+        xf8_1_dev.dtoh_async(&mut x1_fp8_gpu, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        for lr in 0..lowrank {
+            if gr_rm_gpu[t * lowrank + lr] != gr_rf8_1_gpu[lr] {
+                return Err(format!(
+                    "gr_down_fp8 no-inject T=9 bit mismatch ({t},{lr}): {:#06x} vs {:#06x}",
+                    gr_rm_gpu[t * lowrank + lr], gr_rf8_1_gpu[lr]
+                ));
+            }
+        }
+        for d in 0..h_dim {
+            if xm_gpu[t * h_dim + d] != x1_fp8_gpu[d] {
+                return Err(format!(
+                    "gr_up_fp8 no-inject T=9 bit mismatch ({t},{d}): {:#06x} vs {:#06x}",
+                    xm_gpu[t * h_dim + d], x1_fp8_gpu[d]
+                ));
             }
         }
     }
