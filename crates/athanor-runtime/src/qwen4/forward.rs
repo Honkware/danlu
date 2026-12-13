@@ -2744,10 +2744,10 @@ impl Qwen4Engine {
                 std::ptr::addr_of_mut!(h_u).cast(),
                 std::ptr::addr_of_mut!(inter_u).cast(),
             ];
-            // SAFETY: moe_up_swiglu_nvfp4_t1 processes 8 rows/CTA with static 8192 B SMEM across 8 warps.
+            // SAFETY: moe_up_swiglu_nvfp4_t1 processes 16 rows/CTA with static 16608 B SMEM across 8 warps.
             unsafe {
                 kernels.moe_up_swiglu_nvfp4_t1.launch(
-                    (inter_u.div_ceil(8), tk_u, 1),
+                    (inter_u.div_ceil(16), tk_u, 1),
                     (256, 1, 1),
                     0,
                     stream,
@@ -2766,10 +2766,10 @@ impl Qwen4Engine {
                 std::ptr::addr_of_mut!(h_u).cast(),
                 std::ptr::addr_of_mut!(inter_u).cast(),
             ];
-            // SAFETY: moe_down_combine_nvfp4_t1 processes 16 rows/CTA with static 2048 B SMEM across 8 warps.
+            // SAFETY: moe_down_combine_nvfp4_t1 processes 32 rows/CTA with static 8384 B SMEM across 8 warps.
             unsafe {
                 kernels.moe_down_combine_nvfp4_t1.launch(
-                    (h_u.div_ceil(16), tk_u, 1),
+                    (h_u.div_ceil(32), tk_u, 1),
                     (256, 1, 1),
                     0,
                     stream,

@@ -4280,12 +4280,12 @@ fn cell_moe_dedup() -> Result<(), String> {
         addr_of_mut!(h_u).cast(),
         addr_of_mut!(inter_u).cast(),
     ];
-    // SAFETY: Token-0 _t1 streaming buffers match [top_k, inter_dim] and [top_k, h_dim] contracts.
+    // SAFETY: Token-0 _t1 MMA buffers match [top_k, inter_dim] and [top_k, h_dim] contracts.
     unsafe {
         kernels
             .moe_up_swiglu_nvfp4_t1
             .launch(
-                (inter_u.div_ceil(8), tk_u, 1),
+                (inter_u.div_ceil(16), tk_u, 1),
                 (256, 1, 1),
                 0,
                 &stream,
@@ -4296,7 +4296,7 @@ fn cell_moe_dedup() -> Result<(), String> {
         kernels
             .moe_down_combine_nvfp4_t1
             .launch(
-                (h_u.div_ceil(16), tk_u, 1),
+                (h_u.div_ceil(32), tk_u, 1),
                 (256, 1, 1),
                 0,
                 &stream,
@@ -4316,15 +4316,15 @@ fn cell_moe_dedup() -> Result<(), String> {
     if ucnt_h[0] != 6 {
         return Err(format!("expected 6 unique experts, got {}", ucnt_h[0]));
     }
-    // G12: _t1 runs dedicated streaming BF16->F32 GEMVs while _dedup uses mma.m16n8k16,
-    // so verify tight FP32 agreement per (k_s, d) in addition to the FP64 CPU reference below.
+    // Both _t1 and _dedup run identical mma.m16n8k16 NVFP4 paths, so token-0 outputs must be 0-ULP bit-exact.
     for (idx, (&g1, &gd)) in y_t1_gpu.iter().zip(y_gpu[..top_k * h_dim].iter()).enumerate() {
-        if !g1.is_finite() || (g1 - gd).abs() > 2e-3 {
+        if !g1.is_finite() || g1.to_bits() != gd.to_bits() {
             let k_s = idx / h_dim;
             let d = idx % h_dim;
             return Err(format!(
-                "moe_t1 vs dedup token-0 mismatch ({k_s},{d}): {g1} vs {gd} (diff {})",
-                (g1 - gd).abs()
+                "moe_t1 vs dedup token-0 bit mismatch ({k_s},{d}): {g1} ({:#010x}) vs {gd} ({:#010x})",
+                g1.to_bits(),
+                gd.to_bits()
             ));
         }
     }

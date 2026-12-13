@@ -923,10 +923,10 @@ fn launch_moe_ffn(
                     std::ptr::addr_of_mut!(inter_u_mut).cast(),
                     std::ptr::addr_of_mut!(act_u).cast(),
                 ];
-                // SAFETY: moe_up_act_nvfp4_t1 processes 8 rows/CTA with 8192 B static SMEM.
+                // SAFETY: moe_up_act_nvfp4_t1 processes 16 rows/CTA with 16608 B static SMEM.
                 unsafe {
                     kernels.moe_up_act_nvfp4_t1.launch(
-                        (inter_u.div_ceil(8), tk_u, 1),
+                        (inter_u.div_ceil(16), tk_u, 1),
                         (256, 1, 1),
                         0,
                         stream,
@@ -948,10 +948,10 @@ fn launch_moe_ffn(
                     std::ptr::addr_of_mut!(h_u_mut).cast(),
                     std::ptr::addr_of_mut!(inter_u_mut).cast(),
                 ];
-                // SAFETY: moe_down_combine_nvfp4_t1 processes 16 rows/CTA with 2048 B static SMEM.
+                // SAFETY: moe_down_combine_nvfp4_t1 processes 32 rows/CTA with 8384 B static SMEM.
                 unsafe {
                     kernels.moe_down_combine_nvfp4_t1.launch(
-                        (h_u.div_ceil(16), tk_u, 1),
+                        (h_u.div_ceil(32), tk_u, 1),
                         (256, 1, 1),
                         0,
                         stream,
