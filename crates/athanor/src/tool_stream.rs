@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const STOPS: &[&str] = &["</parameter>", "</function>", "</tool_call>", "</think>"];
 const TOOL_OPEN_TAG: &str = "<tool_call>";
@@ -59,6 +59,15 @@ struct JsonScanState {
     escaped: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParamEncoding {
+    /// Stream immediately as a JSON string value (`"..."`).
+    StreamString,
+    /// Buffer until `</parameter>` so numeric/boolean/object/array JSON literals
+    /// can be emitted unquoted when valid JSON.
+    BufferTypedJson,
+}
+
 struct ActiveToolCall {
     index: usize,
     id: String,
@@ -66,6 +75,10 @@ struct ActiveToolCall {
     args_json: String,
     param_count: usize,
     current_param_value: String,
+    param_encoding: ParamEncoding,
+    strip_leading_nl: bool,
+    pending_leading_cr: bool,
+    pending_trailing_nl: String,
 }
 
 pub struct ToolStreamEmitter {
@@ -77,6 +90,7 @@ pub struct ToolStreamEmitter {
     think_close: String,
     tools_enabled: bool,
     json_scan: JsonScanState,
+    typed_params: HashMap<(String, String), bool>,
 }
 
 impl Default for ToolStreamEmitter {
@@ -100,6 +114,7 @@ impl ToolStreamEmitter {
             think_close: close.into(),
             tools_enabled: true,
             json_scan: JsonScanState::default(),
+            typed_params: HashMap::new(),
         }
     }
 
@@ -120,11 +135,36 @@ impl ToolStreamEmitter {
             think_close: close,
             tools_enabled: true,
             json_scan: JsonScanState::default(),
+            typed_params: HashMap::new(),
         }
     }
 
     pub fn set_tools_enabled(&mut self, enabled: bool) {
         self.tools_enabled = enabled;
+    }
+
+    /// Register OpenAI or Anthropic tool schemas so non-string XML parameter values
+    /// (integers, numbers, booleans, arrays, objects) are emitted as native JSON literals.
+    pub fn set_tool_schemas(&mut self, tools: &[Value]) {
+        self.typed_params.clear();
+        for tool in tools {
+            let Some((tool_name, Some(params))) = extract_tool_spec(tool) else {
+                continue;
+            };
+            let Some(props) = params.get("properties").and_then(Value::as_object) else {
+                continue;
+            };
+            for (param_name, prop_schema) in props {
+                let is_non_string = match prop_schema.get("type").and_then(Value::as_str) {
+                    Some("integer" | "number" | "boolean" | "array" | "object" | "null") => true,
+                    _ => false,
+                };
+                if is_non_string {
+                    self.typed_params
+                        .insert((tool_name.to_string(), param_name.clone()), true);
+                }
+            }
+        }
     }
 
     pub fn push_str(&mut self, chunk: &str) -> Vec<ToolStreamEvent> {
@@ -268,6 +308,10 @@ impl ToolStreamEmitter {
                                 args_json: "{".to_string(),
                                 param_count: 0,
                                 current_param_value: String::new(),
+                                param_encoding: ParamEncoding::StreamString,
+                                strip_leading_nl: false,
+                                pending_leading_cr: false,
+                                pending_trailing_nl: String::new(),
                             });
                             self.mode = ParseMode::InFunction;
                             continue;
@@ -358,6 +402,10 @@ impl ToolStreamEmitter {
                             let drain_len = "<parameter=".len() + rel_gt + 1;
                             self.buf.drain(..drain_len);
 
+                            let is_typed_json = self.active.as_ref().is_some_and(|active| {
+                                self.typed_params
+                                    .contains_key(&(active.name.clone(), key.clone()))
+                            });
                             if let Some(active) = self.active.as_mut() {
                                 let quoted_key = serde_json::to_string(&key).unwrap_or_default();
                                 let mut delta = String::with_capacity(quoted_key.len() + 4);
@@ -365,10 +413,19 @@ impl ToolStreamEmitter {
                                     delta.push(',');
                                 }
                                 delta.push_str(&quoted_key);
-                                delta.push_str(":\"");
+                                if is_typed_json {
+                                    delta.push(':');
+                                    active.param_encoding = ParamEncoding::BufferTypedJson;
+                                } else {
+                                    delta.push_str(":\"");
+                                    active.param_encoding = ParamEncoding::StreamString;
+                                }
                                 active.args_json.push_str(&delta);
                                 active.param_count += 1;
                                 active.current_param_value.clear();
+                                active.strip_leading_nl = true;
+                                active.pending_leading_cr = false;
+                                active.pending_trailing_nl.clear();
                                 events.push(ToolStreamEvent::ToolArgumentsDelta {
                                     index: active.index,
                                     delta,
@@ -397,7 +454,7 @@ impl ToolStreamEmitter {
                     if let Some(idx) = self.buf.find("</parameter>") {
                         let raw_val = self.buf[..idx].to_string();
                         self.emit_param_fragment(&raw_val, &mut events);
-                        self.close_active_param(&mut events);
+                        self.close_active_param(true, &mut events);
                         self.buf.drain(..idx + "</parameter>".len());
                         self.mode = ParseMode::InFunction;
                         continue;
@@ -452,7 +509,7 @@ impl ToolStreamEmitter {
             ParseMode::InParameter => {
                 let tail = std::mem::take(&mut self.buf);
                 self.emit_param_fragment(&tail, &mut events);
-                self.close_active_param(&mut events);
+                self.close_active_param(false, &mut events);
                 self.close_active_function(&mut events);
                 self.mode = ParseMode::Text;
             }
@@ -546,9 +603,80 @@ impl ToolStreamEmitter {
         if fragment.is_empty() {
             return;
         }
-        if let Some(active) = self.active.as_mut() {
-            active.current_param_value.push_str(fragment);
-            let escaped = escape_json_str_inner(fragment);
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+
+        let mut s = fragment;
+        if active.strip_leading_nl {
+            if active.pending_leading_cr {
+                active.pending_leading_cr = false;
+                active.strip_leading_nl = false;
+                if let Some(rest) = s.strip_prefix('\n') {
+                    s = rest;
+                } else {
+                    Self::push_param_payload(active, "\r", events);
+                }
+            } else if let Some(rest) = s.strip_prefix("\r\n") {
+                active.strip_leading_nl = false;
+                s = rest;
+            } else if let Some(rest) = s.strip_prefix('\n') {
+                active.strip_leading_nl = false;
+                s = rest;
+            } else if s == "\r" {
+                active.pending_leading_cr = true;
+                return;
+            } else if let Some(rest) = s.strip_prefix('\r') {
+                active.strip_leading_nl = false;
+                Self::push_param_payload(active, "\r", events);
+                s = rest;
+            } else {
+                active.strip_leading_nl = false;
+            }
+        }
+        if s.is_empty() {
+            return;
+        }
+
+        // Hold at most one trailing `\r`, `\n`, or `\r\n` so Qwen4's framing
+        // newline before `</parameter>` can be dropped without breaking streaming.
+        if active.pending_trailing_nl == "\r" && s.starts_with('\n') {
+            active.pending_trailing_nl.push('\n');
+            s = &s[1..];
+            if s.is_empty() {
+                return;
+            }
+        }
+        if !active.pending_trailing_nl.is_empty() {
+            let prev = std::mem::take(&mut active.pending_trailing_nl);
+            Self::push_param_payload(active, &prev, events);
+        }
+
+        if let Some(body) = s.strip_suffix("\r\n") {
+            Self::push_param_payload(active, body, events);
+            active.pending_trailing_nl.push_str("\r\n");
+        } else if let Some(body) = s.strip_suffix('\n') {
+            Self::push_param_payload(active, body, events);
+            active.pending_trailing_nl.push('\n');
+        } else if let Some(body) = s.strip_suffix('\r') {
+            Self::push_param_payload(active, body, events);
+            active.pending_trailing_nl.push('\r');
+        } else {
+            Self::push_param_payload(active, s, events);
+        }
+    }
+
+    fn push_param_payload(
+        active: &mut ActiveToolCall,
+        payload: &str,
+        events: &mut Vec<ToolStreamEvent>,
+    ) {
+        if payload.is_empty() {
+            return;
+        }
+        active.current_param_value.push_str(payload);
+        if active.param_encoding == ParamEncoding::StreamString {
+            let escaped = escape_json_str_inner(payload);
             if !escaped.is_empty() {
                 active.args_json.push_str(&escaped);
                 events.push(ToolStreamEvent::ToolArgumentsDelta {
@@ -559,15 +687,45 @@ impl ToolStreamEmitter {
         }
     }
 
-    fn close_active_param(&mut self, events: &mut Vec<ToolStreamEvent>) {
-        if let Some(active) = self.active.as_mut() {
-            active.args_json.push('"');
-            events.push(ToolStreamEvent::ToolArgumentsDelta {
-                index: active.index,
-                delta: "\"".to_string(),
-            });
-            active.current_param_value.clear();
+    fn close_active_param(&mut self, saw_close_tag: bool, events: &mut Vec<ToolStreamEvent>) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        if active.pending_leading_cr {
+            active.pending_leading_cr = false;
+            if !saw_close_tag {
+                Self::push_param_payload(active, "\r", events);
+            }
         }
+        let trailing = std::mem::take(&mut active.pending_trailing_nl);
+        if !saw_close_tag && !trailing.is_empty() {
+            Self::push_param_payload(active, &trailing, events);
+        }
+
+        match active.param_encoding {
+            ParamEncoding::StreamString => {
+                active.args_json.push('"');
+                events.push(ToolStreamEvent::ToolArgumentsDelta {
+                    index: active.index,
+                    delta: "\"".to_string(),
+                });
+            }
+            ParamEncoding::BufferTypedJson => {
+                let trimmed = active.current_param_value.trim();
+                let rendered = match serde_json::from_str::<Value>(trimmed) {
+                    Ok(v) if !v.is_string() => v.to_string(),
+                    _ => serde_json::to_string(&active.current_param_value)
+                        .unwrap_or_else(|_| "\"\"".to_string()),
+                };
+                active.args_json.push_str(&rendered);
+                events.push(ToolStreamEvent::ToolArgumentsDelta {
+                    index: active.index,
+                    delta: rendered,
+                });
+            }
+        }
+        active.current_param_value.clear();
+        active.strip_leading_nl = false;
     }
 
     fn close_active_function(&mut self, events: &mut Vec<ToolStreamEvent>) {
@@ -1106,5 +1264,76 @@ mod tests {
             &choice,
             r#"{"name":"add_numbers","arguments":{"bogus":1}}"#
         ));
+    }
+
+    #[test]
+    fn qwen4_xml_framing_newlines_and_typed_parameters_all_splits() {
+        let tools = vec![json!({
+            "name": "search_files",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "limit": { "type": "integer" },
+                    "recursive": { "type": "boolean" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "code": { "type": "string" }
+                }
+            }
+        })];
+        let raw = "<think>checking</think><tool_call>\n\
+                   <function=search_files>\n\
+                   <parameter=path>\nsrc/lib.rs\n</parameter>\n\
+                   <parameter=limit>\n50\n</parameter>\n\
+                   <parameter=recursive>\ntrue\n</parameter>\n\
+                   <parameter=tags>\n[\"rust\",\"gpu\"]\n</parameter>\n\
+                   <parameter=code>\nfn a() {}\nfn b() {}\n\n</parameter>\n\
+                   </function>\n\
+                   </tool_call>";
+
+        let expected = json!({
+            "path": "src/lib.rs",
+            "limit": 50,
+            "recursive": true,
+            "tags": ["rust", "gpu"],
+            "code": "fn a() {}\nfn b() {}\n"
+        });
+
+        for chunk_size in [1usize, 2, 3, 5, 11, raw.len()] {
+            let mut emitter = ToolStreamEmitter::new();
+            emitter.set_tool_schemas(&tools);
+            let mut arg_deltas = String::new();
+            let mut reasoning = String::new();
+
+            for chunk in raw.as_bytes().chunks(chunk_size) {
+                let s = std::str::from_utf8(chunk).expect("ascii");
+                for ev in emitter.push_str(s) {
+                    match ev {
+                        ToolStreamEvent::ReasoningDelta(r) => reasoning.push_str(&r),
+                        ToolStreamEvent::ToolArgumentsDelta { delta, .. } => {
+                            arg_deltas.push_str(&delta);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for ev in emitter.finish() {
+                match ev {
+                    ToolStreamEvent::ReasoningDelta(r) => reasoning.push_str(&r),
+                    ToolStreamEvent::ToolArgumentsDelta { delta, .. } => {
+                        arg_deltas.push_str(&delta);
+                    }
+                    _ => {}
+                }
+            }
+
+            assert_eq!(reasoning, "checking");
+            let calls = emitter.into_completed_calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "search_files");
+            assert_eq!(arg_deltas, calls[0].arguments, "chunk_size={chunk_size}");
+            let parsed: Value = serde_json::from_str(&calls[0].arguments).expect("valid json");
+            assert_eq!(parsed, expected, "chunk_size={chunk_size}");
+        }
     }
 }

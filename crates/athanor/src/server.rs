@@ -1,4 +1,7 @@
-use crate::chat_template::{ChatMessage, ChatRenderOptions, render_chat_prompt, stop_strings};
+use crate::chat_template::{
+    ChatMessage, ChatRenderOptions, ChatToolCall, normalize_tools_for_template, render_chat_prompt,
+    stop_strings,
+};
 use crate::lifecycle::{
     ActiveModel, CountedBody, LifecycleError, ModelSupervisor, ModelTarget,
 };
@@ -416,11 +419,25 @@ async fn reload_model_handler(State(state): State<AppState>) -> Response {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: Option<bool>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct ChatMessageInput {
     role: String,
     #[serde(default)]
     content: Value,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<Value>>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -576,6 +593,8 @@ struct ChatCompletionRequest {
     #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
+    stream_options: Option<StreamOptions>,
+    #[serde(default)]
     stop: Option<StringOrVec>,
     #[serde(default)]
     response_format: Option<ChatResponseFormat>,
@@ -585,6 +604,8 @@ struct ChatCompletionRequest {
     tool_choice: Option<Value>,
     #[serde(default)]
     enable_thinking: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
     #[serde(default)]
     chat_template_kwargs: Option<Value>,
     #[serde(default)]
@@ -633,6 +654,8 @@ struct CompletionRequest {
     dry_penalty_last_n: Option<usize>,
     #[serde(default)]
     stream: Option<bool>,
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
     #[serde(default)]
     stop: Option<StringOrVec>,
     #[serde(default)]
@@ -788,18 +811,24 @@ fn extract_text_from_value(val: &Value) -> String {
         Value::Array(parts) => {
             let mut out = String::new();
             for part in parts {
-                if let Some(txt) = part.get("text").and_then(Value::as_str) {
+                if let Some(s) = part.as_str() {
+                    if !out.is_empty() && !s.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(s);
+                } else if let Some(txt) = part.get("text").and_then(Value::as_str) {
+                    if !out.is_empty() && !txt.is_empty() {
+                        out.push('\n');
+                    }
                     out.push_str(txt);
-                } else if let Some(txt) = part.get("content").and_then(Value::as_str) {
-                    out.push_str(txt);
-                } else if part.get("type").and_then(Value::as_str) == Some("tool_use")
-                    && let Some(name) = part.get("name").and_then(Value::as_str)
-                {
-                    let args = part
-                        .get("input")
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "{}".into());
-                    out.push_str(&format!("<tool_call><function={name}>{args}</function></tool_call>"));
+                } else if let Some(content) = part.get("content") {
+                    let nested = extract_text_from_value(content);
+                    if !nested.is_empty() {
+                        if !out.is_empty() {
+                            out.push('\n');
+                        }
+                        out.push_str(&nested);
+                    }
                 }
             }
             out
@@ -809,28 +838,221 @@ fn extract_text_from_value(val: &Value) -> String {
     }
 }
 
+fn parse_tool_arguments_value(raw: Option<&Value>) -> Value {
+    match raw {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::Object(_)) => raw.cloned().unwrap_or_else(|| json!({})),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                json!({})
+            } else if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+                parsed
+            } else {
+                Value::String(s.clone())
+            }
+        }
+        Some(other) => other.clone(),
+    }
+}
+
+fn parse_openai_tool_calls(raw_calls: Option<&[Value]>) -> Vec<ChatToolCall> {
+    let Some(items) = raw_calls else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let (name, raw_args) = if let Some(func) = obj.get("function").and_then(Value::as_object)
+            && let Some(n) = func.get("name").and_then(Value::as_str)
+        {
+            (n, func.get("arguments"))
+        } else if let Some(n) = obj.get("name").and_then(Value::as_str) {
+            (n, obj.get("arguments").or_else(|| obj.get("input")))
+        } else {
+            continue;
+        };
+        if name.trim().is_empty() {
+            continue;
+        }
+        out.push(ChatToolCall {
+            id,
+            name: name.to_string(),
+            arguments: parse_tool_arguments_value(raw_args),
+        });
+    }
+    out
+}
+
+fn map_openai_reasoning_effort(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("none" | "off" | "disabled") => Some("off"),
+        Some("low" | "minimal") => Some("low"),
+        Some("medium" | "high") => Some("high"),
+        Some("xhigh" | "max") => Some("xhigh"),
+        _ => None,
+    }
+}
+
 fn format_openai_prompt(
     active: &ActiveModel,
     messages: &[ChatMessageInput],
     tools: Option<&[Value]>,
     enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
 ) -> String {
     let chat_msgs: Vec<ChatMessage> = messages
         .iter()
         .map(|msg| ChatMessage {
             role: msg.role.clone(),
             content: extract_text_from_value(&msg.content),
+            reasoning_content: msg.reasoning_content.clone(),
+            tool_calls: parse_openai_tool_calls(msg.tool_calls.as_deref()),
+            tool_call_id: msg.tool_call_id.clone(),
+            name: msg.name.clone(),
         })
         .collect();
+    let normalized_tools = tools.map(normalize_tools_for_template);
     render_chat_prompt(
         &active.chat_template,
         &chat_msgs,
         &ChatRenderOptions {
-            tools,
+            tools: normalized_tools.as_deref(),
             enable_thinking,
+            reasoning_effort,
             add_generation_prompt: true,
         },
     )
+}
+
+fn anthropic_messages_to_chat_messages(
+    system: Option<&Value>,
+    messages: &[AnthropicMessageInput],
+) -> Vec<ChatMessage> {
+    let mut chat_msgs = Vec::with_capacity(messages.len() + 1);
+    if let Some(sys) = system {
+        let sys_text = extract_text_from_value(sys);
+        if !sys_text.is_empty() {
+            chat_msgs.push(ChatMessage::text("system", sys_text));
+        }
+    }
+    for msg in messages {
+        match &msg.content {
+            Value::Array(parts) => {
+                if msg.role.eq_ignore_ascii_case("assistant") {
+                    let mut text_parts = Vec::new();
+                    let mut think_parts = Vec::new();
+                    let mut tool_calls = Vec::new();
+                    for part in parts {
+                        let kind = part.get("type").and_then(Value::as_str);
+                        match kind {
+                            Some("thinking") => {
+                                if let Some(t) = part.get("thinking").and_then(Value::as_str)
+                                    && !t.is_empty()
+                                {
+                                    think_parts.push(t.to_string());
+                                }
+                            }
+                            Some("tool_use") => {
+                                if let Some(name) = part.get("name").and_then(Value::as_str)
+                                    && !name.trim().is_empty()
+                                {
+                                    let id = part
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string);
+                                    tool_calls.push(ChatToolCall {
+                                        id,
+                                        name: name.to_string(),
+                                        arguments: parse_tool_arguments_value(part.get("input")),
+                                    });
+                                }
+                            }
+                            Some("text") | None => {
+                                if let Some(t) = part.get("text").and_then(Value::as_str)
+                                    && !t.is_empty()
+                                {
+                                    text_parts.push(t.to_string());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    chat_msgs.push(ChatMessage {
+                        role: "assistant".to_string(),
+                        content: text_parts.join("\n"),
+                        reasoning_content: (!think_parts.is_empty())
+                            .then(|| think_parts.join("\n")),
+                        tool_calls,
+                        tool_call_id: None,
+                        name: None,
+                    });
+                } else {
+                    let mut tool_msgs = Vec::new();
+                    let mut user_text_parts = Vec::new();
+                    for part in parts {
+                        let kind = part.get("type").and_then(Value::as_str);
+                        if kind == Some("tool_result") {
+                            let tool_use_id = part
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string);
+                            let mut body = part
+                                .get("content")
+                                .map(extract_text_from_value)
+                                .unwrap_or_default();
+                            if part.get("is_error").and_then(Value::as_bool) == Some(true) {
+                                body = if body.is_empty() {
+                                    "[Tool Error]".to_string()
+                                } else {
+                                    format!("[Tool Error]\n{body}")
+                                };
+                            }
+                            tool_msgs.push(ChatMessage {
+                                role: "tool".to_string(),
+                                content: body,
+                                reasoning_content: None,
+                                tool_calls: Vec::new(),
+                                tool_call_id: tool_use_id,
+                                name: None,
+                            });
+                        } else if let Some(s) = part.as_str() {
+                            if !s.is_empty() {
+                                user_text_parts.push(s.to_string());
+                            }
+                        } else if let Some(t) = part.get("text").and_then(Value::as_str)
+                            && !t.is_empty()
+                        {
+                            user_text_parts.push(t.to_string());
+                        }
+                    }
+                    chat_msgs.extend(tool_msgs);
+                    if !user_text_parts.is_empty() || chat_msgs.last().is_none_or(|m| m.role != "tool") {
+                        chat_msgs.push(ChatMessage::text(
+                            msg.role.clone(),
+                            user_text_parts.join("\n"),
+                        ));
+                    }
+                }
+            }
+            other => {
+                chat_msgs.push(ChatMessage::text(
+                    msg.role.clone(),
+                    extract_text_from_value(other),
+                ));
+            }
+        }
+    }
+    chat_msgs
 }
 
 fn format_anthropic_prompt(
@@ -840,28 +1062,15 @@ fn format_anthropic_prompt(
     tools: Option<&[Value]>,
     enable_thinking: Option<bool>,
 ) -> String {
-    let mut chat_msgs = Vec::with_capacity(messages.len() + 1);
-    if let Some(sys) = system {
-        let sys_text = extract_text_from_value(sys);
-        if !sys_text.is_empty() {
-            chat_msgs.push(ChatMessage {
-                role: "system".to_string(),
-                content: sys_text,
-            });
-        }
-    }
-    for msg in messages {
-        chat_msgs.push(ChatMessage {
-            role: msg.role.clone(),
-            content: extract_text_from_value(&msg.content),
-        });
-    }
+    let chat_msgs = anthropic_messages_to_chat_messages(system, messages);
+    let normalized_tools = tools.map(normalize_tools_for_template);
     render_chat_prompt(
         &active.chat_template,
         &chat_msgs,
         &ChatRenderOptions {
-            tools,
+            tools: normalized_tools.as_deref(),
             enable_thinking,
+            reasoning_effort: None,
             add_generation_prompt: true,
         },
     )
@@ -890,6 +1099,7 @@ fn push_piece_with_stops(
     generated: &mut String,
     piece: &str,
     stop_sequences: &[String],
+    matched_stop: &mut Option<String>,
     on_piece: &mut impl FnMut(&str) -> bool,
 ) -> Option<StopReason> {
     if piece.is_empty() {
@@ -897,7 +1107,7 @@ fn push_piece_with_stops(
     }
     let prev_len = generated.len();
     generated.push_str(piece);
-    let mut earliest: Option<usize> = None;
+    let mut earliest: Option<(usize, &str)> = None;
     for s in stop_sequences {
         if s.is_empty() {
             continue;
@@ -908,10 +1118,13 @@ fn push_piece_with_stops(
         }
         if let Some(rel) = generated[from..].find(s.as_str()) {
             let abs = from + rel;
-            earliest = Some(earliest.map_or(abs, |cur| cur.min(abs)));
+            if earliest.is_none_or(|(cur, _)| abs < cur) {
+                earliest = Some((abs, s.as_str()));
+            }
         }
     }
-    if let Some(cut) = earliest {
+    if let Some((cut, stop_str)) = earliest {
+        *matched_stop = Some(stop_str.to_string());
         if cut > prev_len && !on_piece(&generated[prev_len..cut]) {
             generated.truncate(cut);
             return Some(StopReason::Cancelled);
@@ -997,6 +1210,7 @@ struct GenerationOutcome {
     prompt_tokens: usize,
     completion_tokens: usize,
     stop_reason: StopReason,
+    matched_stop_sequence: Option<String>,
     ttft_ms: f64,
     drafted_tokens: usize,
     accepted_tokens: usize,
@@ -1066,6 +1280,7 @@ impl ToolFeed {
         starts_in_thinking: bool,
         tools_enabled: bool,
         inject_on_brace: bool,
+        tools: Option<&[Value]>,
     ) -> Self {
         let mut emitter = if starts_in_thinking {
             ToolStreamEmitter::new_in_thinking(
@@ -1079,6 +1294,9 @@ impl ToolFeed {
             )
         };
         emitter.set_tools_enabled(tools_enabled);
+        if let Some(t) = tools {
+            emitter.set_tool_schemas(t);
+        }
         Self {
             emitter,
             inject_on_brace,
@@ -1213,6 +1431,7 @@ fn run_generation_sync(
             prompt_tokens: req_cfg.prompt_tokens.len(),
             completion_tokens: 0,
             stop_reason: StopReason::Length,
+            matched_stop_sequence: None,
             ttft_ms: 0.0,
             drafted_tokens: 0,
             accepted_tokens: 0,
@@ -1226,6 +1445,7 @@ fn run_generation_sync(
     let mut generated = String::new();
     let mut completion_tokens = 0usize;
     let mut stop_reason = StopReason::Length;
+    let mut matched_stop_sequence: Option<String> = None;
 
     if let Some(ref draft_mutex) = active.draft_model {
         let bos_id = active.config.bos_token_id;
@@ -1266,6 +1486,7 @@ fn run_generation_sync(
                         &mut generated,
                         &piece,
                         req_cfg.stop_sequences,
+                        &mut matched_stop_sequence,
                         &mut on_piece,
                     ) {
                         local_stop = reason;
@@ -1306,6 +1527,7 @@ fn run_generation_sync(
             prompt_tokens: req_cfg.prompt_tokens.len(),
             completion_tokens,
             stop_reason,
+            matched_stop_sequence,
             ttft_ms: spec_stats.ttft_ms,
             drafted_tokens: spec_stats.drafted_tokens,
             accepted_tokens: spec_stats.accepted_tokens,
@@ -1350,6 +1572,7 @@ fn run_generation_sync(
                             &mut generated,
                             &piece,
                             req_cfg.stop_sequences,
+                            &mut matched_stop_sequence,
                             &mut on_piece,
                         ) {
                             stop_reason = reason;
@@ -1390,6 +1613,7 @@ fn run_generation_sync(
                     prompt_tokens: req_cfg.prompt_tokens.len(),
                     completion_tokens,
                     stop_reason,
+                    matched_stop_sequence,
                     ttft_ms: stats.ttft_ms,
                     drafted_tokens,
                     accepted_tokens,
@@ -1547,9 +1771,13 @@ fn run_generation_sync(
             let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
             decode_token_piece(model.tokenizer(), cur_tok, &mut utf8)
         };
-        if let Some(reason) =
-            push_piece_with_stops(&mut generated, &piece, req_cfg.stop_sequences, &mut on_piece)
-        {
+        if let Some(reason) = push_piece_with_stops(
+            &mut generated,
+            &piece,
+            req_cfg.stop_sequences,
+            &mut matched_stop_sequence,
+            &mut on_piece,
+        ) {
             stop_reason = reason;
             break;
         }
@@ -1591,6 +1819,7 @@ fn run_generation_sync(
         prompt_tokens: req_cfg.prompt_tokens.len(),
         completion_tokens,
         stop_reason,
+        matched_stop_sequence,
         ttft_ms: t_prefill_ms,
         drafted_tokens: 0,
         accepted_tokens: 0,
@@ -1741,7 +1970,21 @@ async fn openai_chat_completions(
             .and_then(|v| v.get("enable_thinking"))
             .and_then(Value::as_bool)
     });
-    let prompt_str = format_openai_prompt(&active, &req.messages, effective_tools, enable_thinking);
+    let reasoning_effort = map_openai_reasoning_effort(req.reasoning_effort.as_deref()).or_else(|| {
+        map_openai_reasoning_effort(
+            req.chat_template_kwargs
+                .as_ref()
+                .and_then(|v| v.get("reasoning_effort"))
+                .and_then(Value::as_str),
+        )
+    });
+    let prompt_str = format_openai_prompt(
+        &active,
+        &req.messages,
+        effective_tools,
+        enable_thinking,
+        reasoning_effort,
+    );
     let starts_in_thinking = prompt_opens_thinking(&prompt_str, &active.thinking_tags);
     let prompt_tokens = {
         let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
@@ -1796,6 +2039,13 @@ async fn openai_chat_completions(
     let chat_id = state.next_id("chatcmpl");
     let created = unix_timestamp();
 
+    let include_usage = req
+        .stream_options
+        .as_ref()
+        .and_then(|o| o.include_usage)
+        .unwrap_or(false);
+    let tools_owned: Option<Vec<Value>> = effective_tools.map(|t| t.to_vec());
+
     if req.stream.unwrap_or(false) {
         let pre_loop_header = (loop_guard_enabled && starts_in_thinking && thinking_budget == Some(0))
             .then_some(LoopEvent::ThinkingBudgetReached.as_str());
@@ -1825,7 +2075,13 @@ async fn openai_chat_completions(
                 return;
             }
 
-            let mut feed = ToolFeed::new(&active_c, starts_in_thinking, tools_enabled, tool_choice_forced);
+            let mut feed = ToolFeed::new(
+                &active_c,
+                starts_in_thinking,
+                tools_enabled,
+                tool_choice_forced,
+                tools_owned.as_deref(),
+            );
             let cfg = GenerationRequestCfg {
                 prompt_tokens: &prompt_tokens,
                 max_new_tokens: max_new,
@@ -1847,10 +2103,10 @@ async fn openai_chat_completions(
             let (tail_evs, completed) = feed.finish();
             let _ = push_openai_tool_events(tail_evs, &chat_c, created, &model_c, &tx); // ignore: receiver may close early.
 
-            let finish_reason = match &gen_res {
+            let (finish_reason, usage_pair) = match &gen_res {
                 Ok(out) => {
                     record_outcome_metrics(&metrics_c, out);
-                    if !completed.is_empty() {
+                    let reason = if !completed.is_empty() {
                         "tool_calls"
                     } else if out.stop_reason == StopReason::RepetitionDetected {
                         "repetition_detected"
@@ -1858,11 +2114,12 @@ async fn openai_chat_completions(
                         "length"
                     } else {
                         "stop"
-                    }
+                    };
+                    (reason, Some((out.prompt_tokens, out.completion_tokens)))
                 }
                 Err(_) => {
                     req_guard.mark_error();
-                    "stop"
+                    ("stop", None)
                 }
             };
             let done_chunk = json!({
@@ -1877,6 +2134,21 @@ async fn openai_chat_completions(
                 }]
             });
             let _ = tx.blocking_send(Ok(Event::default().data(done_chunk.to_string()))); // ignore: client disconnect on close.
+            if include_usage && let Some((p_toks, c_toks)) = usage_pair {
+                let usage_chunk = json!({
+                    "id": chat_c,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_c,
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": p_toks,
+                        "completion_tokens": c_toks,
+                        "total_tokens": p_toks + c_toks,
+                    }
+                });
+                let _ = tx.blocking_send(Ok(Event::default().data(usage_chunk.to_string()))); // ignore: client disconnect on usage chunk.
+            }
             let _ = tx.blocking_send(Ok(Event::default().data("[DONE]"))); // ignore: client disconnect on [DONE].
         });
 
@@ -1925,7 +2197,13 @@ async fn openai_chat_completions(
     };
     record_outcome_metrics(&state.metrics, &outcome);
 
-    let mut feed = ToolFeed::new(&active, starts_in_thinking, tools_enabled, tool_choice_forced);
+    let mut feed = ToolFeed::new(
+        &active,
+        starts_in_thinking,
+        tools_enabled,
+        tool_choice_forced,
+        tools_owned.as_deref(),
+    );
     let mut text = String::new();
     let mut reasoning = String::new();
     let head_evs = feed.push_str(&outcome.text);
@@ -2053,6 +2331,12 @@ async fn openai_completions(
     let cmpl_id = state.next_id("cmpl");
     let created = unix_timestamp();
 
+    let include_usage = req
+        .stream_options
+        .as_ref()
+        .and_then(|o| o.include_usage)
+        .unwrap_or(false);
+
     if req.stream.unwrap_or(false) {
         let pre_loop_header = (loop_guard_enabled && starts_in_thinking && thinking_budget == Some(0))
             .then_some(LoopEvent::ThinkingBudgetReached.as_str());
@@ -2088,20 +2372,21 @@ async fn openai_completions(
                 tx.blocking_send(Ok(Event::default().data(payload.to_string())))
                     .is_ok()
             });
-            let finish_reason = match &res {
+            let (finish_reason, usage_pair) = match &res {
                 Ok(out) => {
                     record_outcome_metrics(&metrics_c, out);
-                    if out.stop_reason == StopReason::RepetitionDetected {
+                    let reason = if out.stop_reason == StopReason::RepetitionDetected {
                         "repetition_detected"
                     } else if out.stop_reason == StopReason::Length {
                         "length"
                     } else {
                         "stop"
-                    }
+                    };
+                    (reason, Some((out.prompt_tokens, out.completion_tokens)))
                 }
                 Err(_) => {
                     req_guard.mark_error();
-                    "stop"
+                    ("stop", None)
                 }
             };
             let done_payload = json!({
@@ -2112,6 +2397,21 @@ async fn openai_completions(
                 "choices": [{ "text": "", "index": 0, "finish_reason": finish_reason }]
             });
             let _ = tx.blocking_send(Ok(Event::default().data(done_payload.to_string()))); // ignore: client disconnect on close.
+            if include_usage && let Some((p_toks, c_toks)) = usage_pair {
+                let usage_payload = json!({
+                    "id": id_c,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model_c,
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": p_toks,
+                        "completion_tokens": c_toks,
+                        "total_tokens": p_toks + c_toks,
+                    }
+                });
+                let _ = tx.blocking_send(Ok(Event::default().data(usage_payload.to_string()))); // ignore: client disconnect on usage chunk.
+            }
             let _ = tx.blocking_send(Ok(Event::default().data("[DONE]"))); // ignore: client disconnect on [DONE].
         });
 
@@ -2344,7 +2644,8 @@ async fn anthropic_messages(
         .or_else(|| (enable_thinking == Some(false)).then_some(0))
         .or(state.config.default_thinking_budget);
 
-    let mut stop_seqs = req.stop_sequences.unwrap_or_default();
+    let user_stop_seqs = req.stop_sequences.unwrap_or_default();
+    let mut stop_seqs = user_stop_seqs.clone();
     for stop in stop_strings(active.template_family) {
         if !stop_seqs.iter().any(|s| s == stop) {
             stop_seqs.push((*stop).to_string());
@@ -2352,6 +2653,7 @@ async fn anthropic_messages(
     }
     let model_name = req.model.unwrap_or_else(|| active.id.clone());
     let msg_id = state.next_id("msg");
+    let tools_owned: Option<Vec<Value>> = effective_tools.map(|t| t.to_vec());
 
     if req.stream.unwrap_or(false) {
         let pre_loop_header = (loop_guard_enabled && starts_in_thinking && thinking_budget == Some(0))
@@ -2392,7 +2694,13 @@ async fn anthropic_messages(
 
             let mut block_kind = BlockKind::None;
             let mut block_index = 0usize;
-            let mut feed = ToolFeed::new(&active_c, starts_in_thinking, tools_enabled, tool_choice_forced);
+            let mut feed = ToolFeed::new(
+                &active_c,
+                starts_in_thinking,
+                tools_enabled,
+                tool_choice_forced,
+                tools_owned.as_deref(),
+            );
 
             let close_block = |bk: &mut BlockKind, bi: &mut usize| -> bool {
                 if *bk != BlockKind::None {
@@ -2539,29 +2847,33 @@ async fn anthropic_messages(
             }
 
             let has_tools = !completed.is_empty();
-            let (stop_reason, output_tokens) = match gen_res {
+            let (stop_reason, stop_seq_out, output_tokens) = match gen_res {
                 Ok(out) => {
                     record_outcome_metrics(&metrics_c, &out);
-                    let reason = if has_tools {
-                        "tool_use"
+                    let user_matched = out
+                        .matched_stop_sequence
+                        .filter(|s| user_stop_seqs.iter().any(|u| u == s));
+                    let (reason, matched) = if has_tools {
+                        ("tool_use", None)
                     } else if out.stop_reason == StopReason::Length {
-                        "max_tokens"
-                    } else if out.stop_reason == StopReason::StopSequence {
-                        "stop_sequence"
+                        ("max_tokens", None)
+                    } else if out.stop_reason == StopReason::StopSequence && user_matched.is_some()
+                    {
+                        ("stop_sequence", user_matched)
                     } else {
-                        "end_turn"
+                        ("end_turn", None)
                     };
-                    (reason, out.completion_tokens)
+                    (reason, matched, out.completion_tokens)
                 }
                 Err(_) => {
                     req_guard.mark_error();
-                    ("end_turn", 0)
+                    ("end_turn", None, 0)
                 }
             };
 
             let msg_delta = json!({
                 "type": "message_delta",
-                "delta": { "stop_reason": stop_reason, "stop_sequence": null },
+                "delta": { "stop_reason": stop_reason, "stop_sequence": stop_seq_out },
                 "usage": { "output_tokens": output_tokens }
             });
             let _ = send_anthropic_event(&tx, "message_delta", msg_delta); // ignore: client disconnect on terminal delta.
@@ -2609,7 +2921,13 @@ async fn anthropic_messages(
     };
     record_outcome_metrics(&state.metrics, &outcome);
 
-    let mut feed = ToolFeed::new(&active, starts_in_thinking, tools_enabled, tool_choice_forced);
+    let mut feed = ToolFeed::new(
+        &active,
+        starts_in_thinking,
+        tools_enabled,
+        tool_choice_forced,
+        tools_owned.as_deref(),
+    );
     let mut text = String::new();
     let mut reasoning = String::new();
     let head_evs = feed.push_str(&outcome.text);
@@ -2637,14 +2955,17 @@ async fn anthropic_messages(
             "input": input_val,
         }));
     }
-    let stop_reason = if !tool_calls.is_empty() {
-        "tool_use"
+    let user_matched = outcome
+        .matched_stop_sequence
+        .filter(|s| user_stop_seqs.iter().any(|u| u == s));
+    let (stop_reason, stop_seq_out) = if !tool_calls.is_empty() {
+        ("tool_use", None)
     } else if outcome.stop_reason == StopReason::Length {
-        "max_tokens"
-    } else if outcome.stop_reason == StopReason::StopSequence {
-        "stop_sequence"
+        ("max_tokens", None)
+    } else if outcome.stop_reason == StopReason::StopSequence && user_matched.is_some() {
+        ("stop_sequence", user_matched)
     } else {
-        "end_turn"
+        ("end_turn", None)
     };
 
     let mut resp = (
@@ -2656,7 +2977,7 @@ async fn anthropic_messages(
             "model": model_name,
             "content": blocks,
             "stop_reason": stop_reason,
-            "stop_sequence": null,
+            "stop_sequence": stop_seq_out,
             "usage": {
                 "input_tokens": outcome.prompt_tokens,
                 "output_tokens": outcome.completion_tokens,

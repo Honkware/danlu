@@ -47,17 +47,11 @@ impl ChatSession {
     }
 
     pub fn push_user(&mut self, content: impl Into<String>) {
-        self.turns.push(ChatMessage {
-            role: "user".to_string(),
-            content: content.into(),
-        });
+        self.turns.push(ChatMessage::text("user", content));
     }
 
     pub fn push_assistant(&mut self, content: impl Into<String>) {
-        self.turns.push(ChatMessage {
-            role: "assistant".to_string(),
-            content: content.into(),
-        });
+        self.turns.push(ChatMessage::text("assistant", content));
     }
 
     pub fn clear(&mut self) {
@@ -73,10 +67,7 @@ impl ChatSession {
     pub fn messages(&self) -> Vec<ChatMessage> {
         let mut out = Vec::with_capacity(self.turns.len() + usize::from(self.system_prompt.is_some()));
         if let Some(sys) = self.system_prompt.as_ref().filter(|s| !s.is_empty()) {
-            out.push(ChatMessage {
-                role: "system".to_string(),
-                content: sys.clone(),
-            });
+            out.push(ChatMessage::text("system", sys.clone()));
         }
         out.extend(self.turns.iter().cloned());
         out

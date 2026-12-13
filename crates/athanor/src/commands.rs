@@ -927,6 +927,7 @@ pub fn chat_cmd(
             &ChatRenderOptions {
                 tools: None,
                 enable_thinking: Some(session.enable_thinking),
+                reasoning_effort: None,
                 add_generation_prompt: true,
             },
         );
