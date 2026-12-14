@@ -3,10 +3,10 @@ use athanor_ir::model::{DType, GgufMetaValue, ModelConfig};
 use athanor_ir::quant::WeightFormat;
 use memmap2::Mmap;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
-use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
@@ -188,26 +188,228 @@ impl TensorMeta {
     }
 }
 
-/// Zero-copy tensor storage abstraction over mapped checkpoint files.
+/// Zero-copy tensor storage abstraction over mapped or O_DIRECT checkpoint files.
 pub trait TensorSource: Send + Sync {
     fn model_config(&self) -> Option<&ModelConfig>;
     fn tensor_names(&self) -> Vec<&str>;
     fn tensor_meta(&self, name: &str) -> Option<&TensorMeta>;
     fn tensor_bytes(&self, name: &str) -> Result<&[u8], QuantError>;
+
+    /// Reads tensor bytes with zero-copy borrowing for mapped shards and O_DIRECT pread for large files.
+    fn read_tensor_cow<'a>(&'a self, name: &str) -> Result<Cow<'a, [u8]>, QuantError> {
+        self.tensor_bytes(name).map(Cow::Borrowed)
+    }
+}
+
+/// Threshold above which Linux GGUF shards use O_DIRECT + pread64 instead of mmap
+/// to avoid WSL2/Linux page-cache thrashing on 4-35 GB checkpoints.
+#[cfg(target_os = "linux")]
+const DIRECT_IO_THRESHOLD_BYTES: u64 = 256 << 20;
+
+#[cfg(target_os = "linux")]
+const DIRECT_ALIGN: usize = 4096;
+
+#[cfg(target_os = "linux")]
+struct AlignedBuf {
+    ptr: *mut u8,
+    len: usize,
+    layout: std::alloc::Layout,
+}
+
+#[cfg(target_os = "linux")]
+// SAFETY: AlignedBuf owns an exclusively allocated heap buffer and transfers ownership cleanly.
+unsafe impl Send for AlignedBuf {}
+#[cfg(target_os = "linux")]
+// SAFETY: AlignedBuf provides immutable shared slices or disjoint mutable chunks cleanly.
+unsafe impl Sync for AlignedBuf {}
+
+#[cfg(target_os = "linux")]
+impl AlignedBuf {
+    fn new(len: usize) -> Result<Self, QuantError> {
+        let alloc_len = len.max(DIRECT_ALIGN);
+        let layout = std::alloc::Layout::from_size_align(alloc_len, DIRECT_ALIGN)
+            .map_err(|e| QuantError::InvalidHeader(format!("aligned layout error: {e}")))?;
+        // SAFETY: alloc_len >= DIRECT_ALIGN > 0 and DIRECT_ALIGN is a power of two.
+        let ptr = unsafe { std::alloc::alloc(layout) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Ok(Self {
+            ptr,
+            len: alloc_len,
+            layout,
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: ptr is valid for self.len bytes for the lifetime of Self.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: ptr is exclusively owned and valid for self.len bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        // SAFETY: ptr was allocated with self.layout via std::alloc::alloc.
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub struct DirectFile {
+    file: File,
+    file_len: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl DirectFile {
+    pub fn open(path: &Path) -> Result<Self, QuantError> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        #[cfg(target_arch = "x86_64")]
+        const O_DIRECT: i32 = 0x4000;
+        #[cfg(target_arch = "aarch64")]
+        const O_DIRECT: i32 = 0x10000;
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        const O_DIRECT: i32 = 0;
+
+        let file = if O_DIRECT != 0 {
+            match fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(O_DIRECT)
+                .open(path)
+            {
+                Ok(f) => f,
+                Err(_) => File::open(path)?,
+            }
+        } else {
+            File::open(path)?
+        };
+        let file_len = file.metadata()?.len();
+        Ok(Self { file, file_len })
+    }
+
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    fn read_chunk_at(&self, mut dst: &mut [u8], mut file_off: u64) -> Result<(), QuantError> {
+        use std::os::unix::fs::FileExt;
+        while !dst.is_empty() && file_off < self.file_len {
+            let n = self.file.read_at(dst, file_off)?;
+            if n == 0 {
+                break;
+            }
+            dst = &mut dst[n..];
+            file_off += n as u64;
+        }
+        Ok(())
+    }
+
+    pub fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>, QuantError> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| QuantError::OutOfBounds("direct read end overflow".into()))?;
+        if end > self.file_len {
+            return Err(QuantError::OutOfBounds(format!(
+                "direct read [{offset}, {end}) exceeds file len {}",
+                self.file_len
+            )));
+        }
+        let align = DIRECT_ALIGN as u64;
+        let aligned_start = offset & !(align - 1);
+        let head_pad = (offset - aligned_start) as usize;
+        let aligned_end = ((end + align - 1) & !(align - 1)).min((self.file_len + align - 1) & !(align - 1));
+        let aligned_len = usize::try_from(aligned_end - aligned_start)
+            .map_err(|_| QuantError::OutOfBounds("direct read len overflow".into()))?;
+
+        let mut buf = AlignedBuf::new(aligned_len)?;
+        let slice = &mut buf.as_mut_slice()[..aligned_len];
+        const PARALLEL_THRESHOLD: usize = 8 << 20;
+        const CHUNK_BYTES: usize = 4 << 20;
+        if aligned_len >= PARALLEL_THRESHOLD {
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(8);
+            let per_thread = (aligned_len.div_ceil(n_threads) + (CHUNK_BYTES - 1)) & !(CHUNK_BYTES - 1);
+            let mut results: Vec<Result<(), QuantError>> = Vec::new();
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                let mut cur_off = aligned_start;
+                for chunk in slice.chunks_mut(per_thread.max(CHUNK_BYTES)) {
+                    let off = cur_off;
+                    cur_off += chunk.len() as u64;
+                    handles.push(s.spawn(move || self.read_chunk_at(chunk, off)));
+                }
+                for h in handles {
+                    match h.join() {
+                        Ok(res) => results.push(res),
+                        Err(_) => results.push(Err(QuantError::InvalidHeader(
+                            "direct read worker thread panicked".into(),
+                        ))),
+                    }
+                }
+            });
+            for r in results {
+                r?;
+            }
+        } else {
+            self.read_chunk_at(slice, aligned_start)?;
+        }
+        Ok(buf.as_slice()[head_pad..head_pad + len].to_vec())
+    }
 }
 
 enum ByteBacking {
     Mmap(Mmap),
     Owned(Vec<u8>),
+    #[cfg(target_os = "linux")]
+    Direct(DirectFile),
 }
 
-impl Deref for ByteBacking {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
+impl ByteBacking {
+    fn as_slice_opt(&self) -> Option<&[u8]> {
         match self {
-            Self::Mmap(m) => m,
-            Self::Owned(v) => v,
+            Self::Mmap(m) => Some(m),
+            Self::Owned(v) => Some(v),
+            #[cfg(target_os = "linux")]
+            Self::Direct(_) => None,
+        }
+    }
+
+    fn read_range_cow(&self, start: u64, len: usize, name: &str) -> Result<Cow<'_, [u8]>, QuantError> {
+        match self {
+            Self::Mmap(m) => {
+                let s = usize::try_from(start)
+                    .map_err(|_| QuantError::OutOfBounds("tensor offset overflows usize".into()))?;
+                let e = s
+                    .checked_add(len)
+                    .ok_or_else(|| QuantError::OutOfBounds("tensor end overflows usize".into()))?;
+                m.get(s..e)
+                    .map(Cow::Borrowed)
+                    .ok_or_else(|| QuantError::OutOfBounds(format!("tensor {name} out of GGUF bounds")))
+            }
+            Self::Owned(v) => {
+                let s = usize::try_from(start)
+                    .map_err(|_| QuantError::OutOfBounds("tensor offset overflows usize".into()))?;
+                let e = s
+                    .checked_add(len)
+                    .ok_or_else(|| QuantError::OutOfBounds("tensor end overflows usize".into()))?;
+                v.get(s..e)
+                    .map(Cow::Borrowed)
+                    .ok_or_else(|| QuantError::OutOfBounds(format!("tensor {name} out of GGUF bounds")))
+            }
+            #[cfg(target_os = "linux")]
+            Self::Direct(df) => df.read_range(start, len).map(Cow::Owned),
         }
     }
 }
@@ -469,12 +671,35 @@ pub struct GgufArchive {
 }
 
 impl GgufArchive {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, QuantError> {
-        let path = path.as_ref();
+    fn open_shard(path: &Path, file_idx: usize) -> Result<(ByteBacking, ParsedGgufShard), QuantError> {
+        #[cfg(target_os = "linux")]
+        {
+            let meta_len = fs::metadata(path)?.len();
+            if meta_len >= DIRECT_IO_THRESHOLD_BYTES {
+                let df = DirectFile::open(path)?;
+                let mut hdr_len = (16usize << 20).min(meta_len as usize);
+                loop {
+                    let hdr = df.read_range(0, hdr_len)?;
+                    match parse_gguf_shard_with_len(&hdr, meta_len, file_idx) {
+                        Ok(parsed) => return Ok((ByteBacking::Direct(df), parsed)),
+                        Err(QuantError::OutOfBounds(_)) if (hdr_len as u64) < meta_len && hdr_len < (256 << 20) => {
+                            hdr_len = (hdr_len * 2).min(meta_len as usize);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
         let file = File::open(path)?;
         // SAFETY: GGUF file is opened read-only and stays immutable while mapped.
         let mmap = unsafe { Mmap::map(&file)? };
-        let parsed = parse_gguf_shard(&mmap, 0)?;
+        let parsed = parse_gguf_shard(&mmap, file_idx)?;
+        Ok((ByteBacking::Mmap(mmap), parsed))
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, QuantError> {
+        let path = path.as_ref();
+        let (backing, parsed) = Self::open_shard(path, 0)?;
 
         let split_count = parsed
             .kv
@@ -490,7 +715,7 @@ impl GgufArchive {
             let mut config = ModelConfig::from_gguf_kv(&parsed.kv).ok();
             reconcile_gguf_config(&mut config, &parsed.tensors);
             return Ok(Self {
-                shards: vec![ByteBacking::Mmap(mmap)],
+                shards: vec![backing],
                 kv: parsed.kv,
                 string_arrays: parsed.string_arrays,
                 tensors: parsed.tensors,
@@ -518,10 +743,7 @@ impl GgufArchive {
         let mut alignment = DEFAULT_GGUF_ALIGNMENT;
 
         for (file_idx, p) in paths.iter().enumerate() {
-            let file = File::open(p.as_ref())?;
-            // SAFETY: GGUF split shard is opened read-only and stays immutable while mapped.
-            let mmap = unsafe { Mmap::map(&file)? };
-            let parsed = parse_gguf_shard(&mmap, file_idx)?;
+            let (backing, parsed) = Self::open_shard(p.as_ref(), file_idx)?;
             if file_idx == 0 {
                 kv = parsed.kv;
                 string_arrays = parsed.string_arrays;
@@ -540,7 +762,7 @@ impl GgufArchive {
                 }
                 tensors.insert(name, meta);
             }
-            shards.push(ByteBacking::Mmap(mmap));
+            shards.push(backing);
         }
 
         let mut config = ModelConfig::from_gguf_kv(&kv).ok();
@@ -620,6 +842,11 @@ impl TensorSource for GgufArchive {
             .shards
             .get(meta.range.file_index)
             .ok_or_else(|| QuantError::OutOfBounds("invalid GGUF shard index".into()))?;
+        let slice = shard.as_slice_opt().ok_or_else(|| {
+            QuantError::CodecError(format!(
+                "tensor {name} is backed by O_DIRECT file; call read_tensor_cow"
+            ))
+        })?;
         let start = usize::try_from(meta.range.offset)
             .map_err(|_| QuantError::OutOfBounds("tensor offset overflows usize".into()))?;
         let len = usize::try_from(meta.range.len)
@@ -627,9 +854,23 @@ impl TensorSource for GgufArchive {
         let end = start
             .checked_add(len)
             .ok_or_else(|| QuantError::OutOfBounds("tensor end overflows usize".into()))?;
-        shard
+        slice
             .get(start..end)
             .ok_or_else(|| QuantError::OutOfBounds(format!("tensor {name} out of GGUF bounds")))
+    }
+
+    fn read_tensor_cow<'a>(&'a self, name: &str) -> Result<Cow<'a, [u8]>, QuantError> {
+        let meta = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| QuantError::MissingTensor(name.to_string()))?;
+        let shard = self
+            .shards
+            .get(meta.range.file_index)
+            .ok_or_else(|| QuantError::OutOfBounds("invalid GGUF shard index".into()))?;
+        let len = usize::try_from(meta.range.len)
+            .map_err(|_| QuantError::OutOfBounds("tensor len overflows usize".into()))?;
+        shard.read_range_cow(meta.range.offset, len, name)
     }
 }
 
@@ -1139,6 +1380,14 @@ fn read_gguf_kv_value(
 }
 
 fn parse_gguf_shard(bytes: &[u8], file_index: usize) -> Result<ParsedGgufShard, QuantError> {
+    parse_gguf_shard_with_len(bytes, bytes.len() as u64, file_index)
+}
+
+fn parse_gguf_shard_with_len(
+    bytes: &[u8],
+    file_len: u64,
+    file_index: usize,
+) -> Result<ParsedGgufShard, QuantError> {
     let mut cur = BinCursor { buf: bytes, pos: 0 };
     let magic = cur.read_u32()?;
     if magic != GGUF_MAGIC {
@@ -1225,10 +1474,9 @@ fn parse_gguf_shard(bytes: &[u8], file_index: usize) -> Result<ParsedGgufShard, 
     }
 
     let data_start = align_up_u64(cur.pos as u64, alignment as u64)?;
-    if data_start > bytes.len() as u64 {
+    if data_start > file_len {
         return Err(QuantError::OutOfBounds(format!(
-            "gguf data section start {data_start} exceeds file length {}",
-            bytes.len()
+            "gguf data section start {data_start} exceeds file length {file_len}"
         )));
     }
 
@@ -1240,10 +1488,9 @@ fn parse_gguf_shard(bytes: &[u8], file_index: usize) -> Result<ParsedGgufShard, 
         let abs_end = abs_offset
             .checked_add(byte_len)
             .ok_or_else(|| QuantError::OutOfBounds("gguf tensor end overflow".into()))?;
-        if abs_end > bytes.len() as u64 {
+        if abs_end > file_len {
             return Err(QuantError::OutOfBounds(format!(
-                "gguf tensor {name} range [{abs_offset}, {abs_end}) exceeds file len {}",
-                bytes.len()
+                "gguf tensor {name} range [{abs_offset}, {abs_end}) exceeds file len {file_len}"
             )));
         }
         tensors.insert(

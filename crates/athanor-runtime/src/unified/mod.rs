@@ -274,6 +274,9 @@ pub struct UnifiedKernels {
     pub lm_head_topk_fp8: CudaFunction,
     pub lm_head_topk_nvfp4: CudaFunction,
     pub lm_head_topk_reduce: CudaFunction,
+    pub dequant_q4k_to_bf16: CudaFunction,
+    pub gemv_q4k_t1_bf16: CudaFunction,
+    pub gemv_iq4xs_t1_bf16: CudaFunction,
 }
 
 impl UnifiedKernels {
@@ -296,6 +299,9 @@ impl UnifiedKernels {
         let m_tr = by_name
             .remove("transformer")
             .ok_or_else(|| QuantError::CodecError("missing transformer module".into()))?;
+        let m_gguf = by_name
+            .remove("gguf_native")
+            .ok_or_else(|| QuantError::CodecError("missing gguf_native module".into()))?;
 
         let gemv_bf16_t1_bf16 = m_lin.function("gemv_bf16_t1_bf16")?;
         gemv_bf16_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
@@ -332,6 +338,12 @@ impl UnifiedKernels {
         lm_head_full_argmax_fp8.set_max_dynamic_smem_bytes(49152)?;
         let lm_head_full_argmax_nvfp4 = m_df.function("lm_head_full_argmax_nvfp4")?;
         lm_head_full_argmax_nvfp4.set_max_dynamic_smem_bytes(49152)?;
+
+        let dequant_q4k_to_bf16 = m_gguf.function("dequant_q4k_to_bf16")?;
+        let gemv_q4k_t1_bf16 = m_gguf.function("gemv_q4k_t1_bf16")?;
+        gemv_q4k_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
+        let gemv_iq4xs_t1_bf16 = m_gguf.function("gemv_iq4xs_t1_bf16")?;
+        gemv_iq4xs_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
 
         Ok(Self {
             reduce_absmax_bf16: m_lin.function("reduce_absmax_bf16")?,
@@ -417,7 +429,10 @@ impl UnifiedKernels {
             lm_head_topk_fp8: m_df.function("lm_head_topk_fp8")?,
             lm_head_topk_nvfp4: m_df.function("lm_head_topk_nvfp4")?,
             lm_head_topk_reduce: m_df.function("lm_head_topk_reduce")?,
-            _modules: vec![m_lin, m_moe, m_df, m_tr],
+            dequant_q4k_to_bf16,
+            gemv_q4k_t1_bf16,
+            gemv_iq4xs_t1_bf16,
+            _modules: vec![m_lin, m_moe, m_df, m_tr, m_gguf],
         })
     }
 }

@@ -1,4 +1,4 @@
-use athanor_quant::blocks::{UE4M3_LUT, decode_ue4m3};
+use athanor_quant::blocks::{BlockIq4Xs, BlockQ4K, QuantFormat, UE4M3_LUT, decode_ue4m3};
 use athanor_quant::ptx::build_all_unified_modules;
 use athanor_quant::{
     CudaBuffer, CudaDriverContext, CudaStream, HyperConeIndex, PtxTarget, build_hot_vocab_ids,
@@ -90,8 +90,8 @@ pub fn run_ptx_checks(
         tracker.run_cell("ptx.module_jit_all", || {
             let (ctx, _stream, target, _kernels) = init_ptx_context()?;
             let modules = build_all_unified_modules(target);
-            if modules.len() != 7 {
-                return Err(format!("expected 7 unified PTX modules, got {}", modules.len()));
+            if modules.len() != 8 {
+                return Err(format!("expected 8 unified PTX modules, got {}", modules.len()));
             }
             for (name, ptx) in &modules {
                 if ptx.is_empty() {
@@ -7717,6 +7717,146 @@ fn cell_transformer_parity() -> Result<(), String> {
             if (gpu - cpu).abs() > 1e-4 {
                 return Err(format!("logit_softcap_f32 err {i}: {gpu} vs {cpu}"));
             }
+        }
+    }
+
+    // 6b. Native GGUF PTX kernels: dequant_q4k_to_bf16, gemv_q4k_t1_bf16, gemv_iq4xs_t1_bf16.
+    {
+        let rows = 32usize;
+        let cols = 512usize;
+        let n_blks = rows * (cols / 256);
+        let mut q4k_bytes = Vec::with_capacity(n_blks * 144);
+        let mut iq4_bytes = Vec::with_capacity(n_blks * 136);
+        let mut ref_q4k = vec![0.0f32; rows * cols];
+        let mut ref_iq4 = vec![0.0f32; rows * cols];
+        let mut st = 0x5150_444B_u64;
+        for bi in 0..n_blks {
+            let mut sc = [0u8; 12];
+            for b in &mut sc {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (st >> 56) as u8;
+            }
+            let mut qs = [0u8; 128];
+            for b in &mut qs {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (st >> 56) as u8;
+            }
+            let blk4 = BlockQ4K {
+                d: 0x21D7u16,    // ~0.015 in f16
+                dmin: 0x203Du16, // ~0.012 in f16
+                scales: sc,
+                qs,
+            };
+            blk4.dequantize_block(&mut ref_q4k[bi * 256..(bi + 1) * 256])
+                .map_err(|e| e.to_string())?;
+            q4k_bytes.extend_from_slice(bytemuck::bytes_of(&blk4));
+
+            let blki = BlockIq4Xs {
+                d: 0x1818u16, // ~0.004 in f16
+                scales_h: u16::from_le_bytes([sc[0], sc[1]]),
+                scales_l: [sc[2], sc[3], sc[4], sc[5]],
+                qs,
+            };
+            blki.dequantize_block(&mut ref_iq4[bi * 256..(bi + 1) * 256])
+                .map_err(|e| e.to_string())?;
+            iq4_bytes.extend_from_slice(bytemuck::bytes_of(&blki));
+        }
+
+        let x_bf16 = make_bf16_vec(cols, 7701, 0.5);
+        let x_dev = upload_slice(&ctx, &stream, &x_bf16).map_err(|e| e.to_string())?;
+        let q4k_dev = upload_slice(&ctx, &stream, &q4k_bytes).map_err(|e| e.to_string())?;
+        let iq4_dev = upload_slice(&ctx, &stream, &iq4_bytes).map_err(|e| e.to_string())?;
+        let dq_dev = alloc_dev_bytes(&ctx, &stream, rows * cols * 2)?;
+        let y_q4k_dev = alloc_dev_bytes(&ctx, &stream, rows * 2)?;
+        let y_iq4_dev = alloc_dev_bytes(&ctx, &stream, rows * 2)?;
+
+        let mut src_q4p = q4k_dev.dev_ptr();
+        let mut dst_dqp = dq_dev.dev_ptr();
+        let mut nb_u = n_blks as u32;
+        let mut p_dq = [
+            addr_of_mut!(src_q4p).cast(),
+            addr_of_mut!(dst_dqp).cast(),
+            addr_of_mut!(nb_u).cast(),
+        ];
+
+        let mut xp = x_dev.dev_ptr();
+        let mut y4p = y_q4k_dev.dev_ptr();
+        let mut r_u = rows as u32;
+        let mut c_u = cols as u32;
+        let mut p_g4k = [
+            addr_of_mut!(xp).cast(),
+            addr_of_mut!(src_q4p).cast(),
+            addr_of_mut!(y4p).cast(),
+            addr_of_mut!(r_u).cast(),
+            addr_of_mut!(c_u).cast(),
+        ];
+
+        let mut src_iqp = iq4_dev.dev_ptr();
+        let mut yip = y_iq4_dev.dev_ptr();
+        let mut p_giq = [
+            addr_of_mut!(xp).cast(),
+            addr_of_mut!(src_iqp).cast(),
+            addr_of_mut!(yip).cast(),
+            addr_of_mut!(r_u).cast(),
+            addr_of_mut!(c_u).cast(),
+        ];
+
+        let smem_q4k = (cols + (cols / 32) * 8) as u32;
+        let smem_iq4 = (cols + (cols / 32) * 4) as u32;
+        // SAFETY: Native GGUF kernel params and dynamic SMEM extents match gguf_native.rs contracts.
+        unsafe {
+            kernels
+                .dequant_q4k_to_bf16
+                .launch((nb_u.div_ceil(4), 1, 1), (128, 1, 1), 0, &stream, false, &mut p_dq)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .gemv_q4k_t1_bf16
+                .launch((r_u.div_ceil(4), 1, 1), (128, 1, 1), smem_q4k, &stream, false, &mut p_g4k)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .gemv_iq4xs_t1_bf16
+                .launch((r_u.div_ceil(4), 1, 1), (128, 1, 1), smem_iq4, &stream, false, &mut p_giq)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut h_dq = vec![0u16; rows * cols];
+        let mut h_y4 = vec![0u16; rows];
+        let mut h_yi = vec![0u16; rows];
+        dq_dev.dtoh_async(&mut h_dq, &stream).map_err(|e| e.to_string())?;
+        y_q4k_dev.dtoh_async(&mut h_y4, &stream).map_err(|e| e.to_string())?;
+        y_iq4_dev.dtoh_async(&mut h_yi, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        for i in 0..h_dq.len() {
+            let gpu = bf16_bits_to_f32(h_dq[i]);
+            let cpu = bf16_bits_to_f32(f32_to_bf16_bits(ref_q4k[i]));
+            if (gpu - cpu).abs() > 2e-2 {
+                return Err(format!("dequant_q4k_to_bf16 mismatch at {i}: {gpu} vs {cpu}"));
+            }
+        }
+        let mut y4_ref = Vec::with_capacity(rows);
+        let mut y4_gpu = Vec::with_capacity(rows);
+        let mut yi_ref = Vec::with_capacity(rows);
+        let mut yi_gpu = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut s4 = 0.0f64;
+            let mut si = 0.0f64;
+            for c in 0..cols {
+                let xv = bf16_bits_to_f32(x_bf16[c]) as f64;
+                s4 += (ref_q4k[r * cols + c] as f64) * xv;
+                si += (ref_iq4[r * cols + c] as f64) * xv;
+            }
+            y4_ref.push(s4);
+            y4_gpu.push(bf16_bits_to_f32(h_y4[r]) as f64);
+            yi_ref.push(si);
+            yi_gpu.push(bf16_bits_to_f32(h_yi[r]) as f64);
+        }
+        let cos_q4k = cosine_f64(&y4_gpu, &y4_ref);
+        let cos_iq4 = cosine_f64(&yi_gpu, &yi_ref);
+        if !(cos_q4k >= 0.998) {
+            return Err(format!("gemv_q4k_t1_bf16 cosine {cos_q4k:.5} < 0.998"));
+        }
+        if !(cos_iq4 >= 0.998) {
+            return Err(format!("gemv_iq4xs_t1_bf16 cosine {cos_iq4:.5} < 0.998"));
         }
     }
 

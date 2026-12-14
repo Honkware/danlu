@@ -193,6 +193,12 @@ const EXPECTED_TRANSFORMER_KERNELS: &[&str] = &[
     "logit_softcap_f32",
 ];
 
+const EXPECTED_GGUF_NATIVE_KERNELS: &[&str] = &[
+    "dequant_q4k_to_bf16",
+    "gemv_q4k_t1_bf16",
+    "gemv_iq4xs_t1_bf16",
+];
+
 struct PtxEntry<'a> {
     name: &'a str,
     header_lines: Vec<&'a str>,
@@ -826,7 +832,7 @@ fn oracle_unified_ptx_modules_validate_across_targets() {
         PtxTarget::Sm80,
     ] {
         let modules = build_all_unified_modules(target);
-        assert_eq!(modules.len(), EXPECTED_KERNELS.len() + 1);
+        assert_eq!(modules.len(), EXPECTED_KERNELS.len() + 2);
         let expected_target_str = match target {
             PtxTarget::Sm120a => ".target sm_120a",
             PtxTarget::Sm90a => ".target sm_90a",
@@ -873,6 +879,8 @@ fn oracle_unified_ptx_modules_validate_across_targets() {
             let entries = parse_ptx_entries(ptx);
             let expected_list = if *mod_name == "transformer" {
                 EXPECTED_TRANSFORMER_KERNELS
+            } else if *mod_name == "gguf_native" {
+                EXPECTED_GGUF_NATIVE_KERNELS
             } else {
                 EXPECTED_KERNELS
                     .iter()

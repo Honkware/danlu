@@ -569,16 +569,20 @@ impl Qwen4Weights {
 
 pub struct GpuQuantScratch {
     pub(crate) bf16_stage: CudaBuffer,
-    amax_dev: CudaBuffer,
+    pub(crate) raw_stage: CudaBuffer,
+    pub(crate) amax_dev: CudaBuffer,
     max_elems: usize,
+    raw_bytes: usize,
 }
 
 impl GpuQuantScratch {
     pub fn new(ctx: &CudaDriverContext, max_elems: usize) -> Result<Self, QuantError> {
         Ok(Self {
             bf16_stage: ctx.alloc(max_elems * 2)?,
+            raw_stage: ctx.alloc(256)?,
             amax_dev: ctx.alloc(4)?,
             max_elems,
+            raw_bytes: 256,
         })
     }
 
@@ -594,11 +598,27 @@ impl GpuQuantScratch {
         Ok(())
     }
 
+    pub fn ensure_raw_capacity(
+        &mut self,
+        ctx: &CudaDriverContext,
+        bytes: usize,
+    ) -> Result<(), QuantError> {
+        if bytes > self.raw_bytes {
+            self.raw_stage = ctx.alloc(bytes)?;
+            self.raw_bytes = bytes;
+        }
+        Ok(())
+    }
+
     pub fn shrink(&mut self, ctx: &CudaDriverContext, max_elems: usize) -> Result<(), QuantError> {
         if max_elems < self.max_elems {
             let next = max_elems.max(1);
             self.bf16_stage = ctx.alloc(next * 2)?;
             self.max_elems = next;
+        }
+        if self.raw_bytes > 4096 {
+            self.raw_stage = ctx.alloc(256)?;
+            self.raw_bytes = 256;
         }
         Ok(())
     }
@@ -705,31 +725,25 @@ pub fn upload_slice<T>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn quantize_bf16_matrix_fns(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quantize_staged_bf16_fns(
     ctx: &CudaDriverContext,
     stream: &CudaStream,
     reduce_absmax_fn: &athanor_quant::CudaFunction,
     quantize_fp8_fn: &athanor_quant::CudaFunction,
     quantize_nvfp4_fn: &athanor_quant::CudaFunction,
     scratch: &mut GpuQuantScratch,
-    src_bf16: &[u16],
     rows: usize,
     cols: usize,
     mode: DenseQuantMode,
 ) -> Result<QuantLinear, RuntimeError> {
     let n = rows * cols;
-    if src_bf16.len() != n {
-        return Err(QuantError::InvalidShape(format!(
-            "bf16 len {} != {}*{}",
-            src_bf16.len(),
-            rows,
-            cols
-        ))
-        .into());
-    }
     match mode {
         DenseQuantMode::Bf16 => {
-            let w = upload_slice(ctx, stream, src_bf16)?;
+            let mut host = vec![0u16; n];
+            scratch.bf16_stage.dtoh_async(&mut host, stream)?;
+            stream.sync()?;
+            let w = upload_slice(ctx, stream, &host)?;
             Ok(QuantLinear::Bf16 {
                 w,
                 rows: rows as u32,
@@ -737,8 +751,6 @@ pub(crate) fn quantize_bf16_matrix_fns(
             })
         }
         DenseQuantMode::Fp8 => {
-            scratch.ensure_capacity(ctx, n)?;
-            scratch.bf16_stage.htod_async(src_bf16, stream)?;
             let w = ctx.alloc(n)?;
             let scales = ctx.alloc(rows * 4)?;
             let mut src_p = scratch.bf16_stage.dev_ptr();
@@ -770,8 +782,6 @@ pub(crate) fn quantize_bf16_matrix_fns(
         }
         DenseQuantMode::Nvfp4 | DenseQuantMode::Nvfp4NoHad => {
             let use_hadamard = mode.use_hadamard();
-            scratch.ensure_capacity(ctx, n)?;
-            scratch.bf16_stage.htod_async(src_bf16, stream)?;
             scratch.amax_dev.memset_zero_async(4, stream)?;
 
             let mut src_p = scratch.bf16_stage.dev_ptr();
@@ -838,6 +848,51 @@ pub(crate) fn quantize_bf16_matrix_fns(
             })
         }
     }
+}
+
+pub(crate) fn quantize_bf16_matrix_fns(
+    ctx: &CudaDriverContext,
+    stream: &CudaStream,
+    reduce_absmax_fn: &athanor_quant::CudaFunction,
+    quantize_fp8_fn: &athanor_quant::CudaFunction,
+    quantize_nvfp4_fn: &athanor_quant::CudaFunction,
+    scratch: &mut GpuQuantScratch,
+    src_bf16: &[u16],
+    rows: usize,
+    cols: usize,
+    mode: DenseQuantMode,
+) -> Result<QuantLinear, RuntimeError> {
+    let n = rows * cols;
+    if src_bf16.len() != n {
+        return Err(QuantError::InvalidShape(format!(
+            "bf16 len {} != {}*{}",
+            src_bf16.len(),
+            rows,
+            cols
+        ))
+        .into());
+    }
+    if mode == DenseQuantMode::Bf16 {
+        let w = upload_slice(ctx, stream, src_bf16)?;
+        return Ok(QuantLinear::Bf16 {
+            w,
+            rows: rows as u32,
+            cols: cols as u32,
+        });
+    }
+    scratch.ensure_capacity(ctx, n)?;
+    scratch.bf16_stage.htod_async(src_bf16, stream)?;
+    quantize_staged_bf16_fns(
+        ctx,
+        stream,
+        reduce_absmax_fn,
+        quantize_fp8_fn,
+        quantize_nvfp4_fn,
+        scratch,
+        rows,
+        cols,
+        mode,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

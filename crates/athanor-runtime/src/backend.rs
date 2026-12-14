@@ -643,8 +643,8 @@ fn load_tensor_candidates(
 ) -> Result<(TensorMeta, WeightMatrix), RuntimeError> {
     for name in names {
         if let Some(meta) = source.tensor_meta(name) {
-            let bytes = source.tensor_bytes(name)?;
-            let mat = WeightMatrix::from_tensor(meta, bytes)?;
+            let bytes = source.read_tensor_cow(name)?;
+            let mat = WeightMatrix::from_tensor(meta, &bytes)?;
             return Ok((meta.clone(), mat));
         }
     }
@@ -657,8 +657,8 @@ fn try_load_tensor_candidates(
 ) -> Result<Option<(TensorMeta, WeightMatrix)>, RuntimeError> {
     for name in names {
         if let Some(meta) = source.tensor_meta(name) {
-            let bytes = source.tensor_bytes(name)?;
-            let mat = WeightMatrix::from_tensor(meta, bytes)?;
+            let bytes = source.read_tensor_cow(name)?;
+            let mat = WeightMatrix::from_tensor(meta, &bytes)?;
             return Ok(Some((meta.clone(), mat)));
         }
     }
