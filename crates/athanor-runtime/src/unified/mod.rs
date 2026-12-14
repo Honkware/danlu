@@ -172,6 +172,7 @@ pub struct UnifiedKernels {
     pub linear_nvfp4_f32: CudaFunction,
     pub linear_nvfp4_swiglu: CudaFunction,
     pub linear_nvfp4_geglu: CudaFunction,
+    pub linear_nvfp4_4way_t1: CudaFunction,
     pub linear_nvfp4_4way_t8: CudaFunction,
     pub linear_nvfp4_4way_32r_t8: CudaFunction,
     pub embed_gather_scaled_bf16: CudaFunction,
@@ -259,6 +260,8 @@ impl UnifiedKernels {
         gemv_nvfp4_t1_swiglu.set_max_dynamic_smem_bytes(65536)?;
         let gemv_nvfp4_t1_geglu = m_lin.function("gemv_nvfp4_t1_geglu")?;
         gemv_nvfp4_t1_geglu.set_max_dynamic_smem_bytes(65536)?;
+        let linear_nvfp4_4way_t1 = m_lin.function("linear_nvfp4_4way_t1")?;
+        linear_nvfp4_4way_t1.set_max_dynamic_smem_bytes(65536)?;
 
         let lm_head_full_argmax_bf16 = m_df.function("lm_head_full_argmax_bf16")?;
         lm_head_full_argmax_bf16.set_max_dynamic_smem_bytes(49152)?;
@@ -295,6 +298,7 @@ impl UnifiedKernels {
             linear_nvfp4_f32: m_lin.function("linear_nvfp4_f32")?,
             linear_nvfp4_swiglu: m_lin.function("linear_nvfp4_swiglu")?,
             linear_nvfp4_geglu: m_lin.function("linear_nvfp4_geglu")?,
+            linear_nvfp4_4way_t1,
             linear_nvfp4_4way_t8: m_lin.function("linear_nvfp4_4way_t8")?,
             linear_nvfp4_4way_32r_t8: m_lin.function("linear_nvfp4_4way_32r_t8")?,
             embed_gather_scaled_bf16: m_tr.function("embed_gather_scaled_bf16")?,
