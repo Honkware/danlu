@@ -223,7 +223,7 @@ impl Qwen4State {
         let split_elems = pre_t * dims.num_heads * QWEN4_QSA_SPLITS;
         let ple_pinned = ctx.alloc_pinned(pre_t * PLE_TOKEN_BYTES)?;
         let scb_pinned = ctx.alloc_pinned(64 * 4)?;
-        let tok_in_pinned = ctx.alloc_pinned(4)?;
+        let tok_in_pinned = ctx.alloc_pinned(QWEN4_T_MAX * 4)?;
         let topk_scores_pinned = ctx.alloc_pinned(QWEN4_GPU_TOPK * 4)?;
         let topk_ids_pinned = ctx.alloc_pinned(QWEN4_GPU_TOPK * 4)?;
 
@@ -3603,6 +3603,14 @@ impl Qwen4Engine {
     }
 
     pub fn prefill(&mut self, prompt_ids: &[u32]) -> Result<u32, RuntimeError> {
+        self.prefill_profiled(prompt_ids, None)
+    }
+
+    pub fn prefill_profiled(
+        &mut self,
+        prompt_ids: &[u32],
+        mut prof: Option<&mut Qwen4Profile>,
+    ) -> Result<u32, RuntimeError> {
         if prompt_ids.is_empty() {
             return Err(RuntimeError::InvalidArgument(
                 "prefill requires at least one token".into(),
@@ -3647,7 +3655,7 @@ impl Qwen4Engine {
                 0,
                 false,
                 false,
-                None,
+                prof.as_deref_mut(),
             )?;
             if let Some(ref df) = self.dflash
                 && self.opts.spec_mode != SpecMode::Off
@@ -4821,13 +4829,13 @@ impl Qwen4Engine {
 
         if greedy_fast_path {
             self.reset()?;
+            let mut prof = self.opts.profile.then(Qwen4Profile::default);
             let t0 = Instant::now();
-            let mut next_tok = self.prefill(prompt_ids)?;
+            let mut next_tok = self.prefill_profiled(prompt_ids, prof.as_mut())?;
             let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             let mut generated = Vec::with_capacity(max_new_tokens);
             let eos = self.dims.eos_token_id;
-            let mut prof = self.opts.profile.then(Qwen4Profile::default);
 
             let mut acc_rounds = 0usize;
             let mut acc_tokens = 0usize;
@@ -4874,66 +4882,152 @@ impl Qwen4Engine {
                         block.push(next_tok);
                         block.extend_from_slice(&sc);
                         self.gather_ple_to_pinned(&block, false)?;
-                        if self.ple_store.is_some() {
-                            // SAFETY: ple_pinned holds [bs, PLE_TOKEN_BYTES] gathered on host.
+                        for (j, &t) in block.iter().enumerate() {
+                            self.state.tok_in_pinned.as_mut_slice()[j * 4..(j + 1) * 4]
+                                .copy_from_slice(&t.to_le_bytes());
+                        }
+                        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+                        if self.opts.use_graphs && !self.opts.profile {
+                            if !self.graphed_suffix.contains_key(&bs) {
+                                self.stream.begin_capture()?;
+                                if self.ple_store.is_some() {
+                                    // SAFETY: ple_pinned holds [bs, PLE_TOKEN_BYTES] gathered on host.
+                                    unsafe {
+                                        self.stream.htod_ptr_async(
+                                            self.state.ple_fp8_dev.dev_ptr(),
+                                            self.state.ple_pinned.as_ptr(),
+                                            bs * PLE_TOKEN_BYTES,
+                                        )?;
+                                    }
+                                }
+                                // SAFETY: tok_in_pinned holds QWEN4_T_MAX * 4 bytes >= bs * 4.
+                                unsafe {
+                                    self.stream.htod_ptr_async(
+                                        self.state.tok_ids_dev.dev_ptr(),
+                                        self.state.tok_in_pinned.as_ptr(),
+                                        bs * 4,
+                                    )?;
+                                }
+                                Self::record_forward_batch(
+                                    &self.ctx,
+                                    &self.stream,
+                                    &self.kernels,
+                                    &self.weights,
+                                    &self.state,
+                                    None,
+                                    self.ple_store.as_ref(),
+                                    &self.dims,
+                                    &self.opts,
+                                    bs,
+                                    false,
+                                    0,
+                                    self.state.scb_pos.dev_ptr(),
+                                    false,
+                                    true,
+                                    None,
+                                )?;
+                                Self::launch_verify_greedy_and_roll(
+                                    &self.stream,
+                                    &self.kernels,
+                                    &self.state,
+                                    self.state.target_argmax.dev_ptr(),
+                                    bs as u32,
+                                )?;
+                                Self::launch_commit_gdn_and_ple(
+                                    &self.stream,
+                                    &self.kernels,
+                                    &self.state,
+                                    &self.dims,
+                                    self.opts.gdn_state.is_fp16(),
+                                    pdl,
+                                )?;
+                                // SAFETY: scb_pinned holds 256 bytes; offsets 0, 4, 12..12+bs*4 match verify outputs.
+                                unsafe {
+                                    let base = self.state.scb_pinned.as_mut_slice().as_mut_ptr();
+                                    self.stream.dtoh_ptr_async(
+                                        base.cast(),
+                                        self.state.scb_accept.dev_ptr(),
+                                        4,
+                                    )?;
+                                    self.stream.dtoh_ptr_async(
+                                        base.add(4).cast(),
+                                        self.state.scb_next_tok.dev_ptr(),
+                                        4,
+                                    )?;
+                                    self.stream.dtoh_ptr_async(
+                                        base.add(12).cast(),
+                                        self.state.emitted_tokens.dev_ptr(),
+                                        bs * 4,
+                                    )?;
+                                }
+                                let exec = self.stream.end_capture_instantiate()?;
+                                self.graphed_suffix.insert(bs, CapturedRoundGraph { exec });
+                            }
+                            self.graphed_suffix[&bs].exec.launch(&self.stream)?;
+                        } else {
+                            if self.ple_store.is_some() {
+                                // SAFETY: ple_pinned holds [bs, PLE_TOKEN_BYTES] gathered on host.
+                                unsafe {
+                                    self.stream.htod_ptr_async(
+                                        self.state.ple_fp8_dev.dev_ptr(),
+                                        self.state.ple_pinned.as_ptr(),
+                                        bs * PLE_TOKEN_BYTES,
+                                    )?;
+                                }
+                            }
+                            self.state.tok_ids_dev.htod_async(&block, &self.stream)?;
+                            Self::record_forward_batch(
+                                &self.ctx,
+                                &self.stream,
+                                &self.kernels,
+                                &self.weights,
+                                &self.state,
+                                None,
+                                self.ple_store.as_ref(),
+                                &self.dims,
+                                &self.opts,
+                                bs,
+                                false,
+                                0,
+                                self.state.scb_pos.dev_ptr(),
+                                false,
+                                true,
+                                prof.as_mut(),
+                            )?;
+                            Self::launch_verify_greedy_and_roll(
+                                &self.stream,
+                                &self.kernels,
+                                &self.state,
+                                self.state.target_argmax.dev_ptr(),
+                                bs as u32,
+                            )?;
+                            Self::launch_commit_gdn_and_ple(
+                                &self.stream,
+                                &self.kernels,
+                                &self.state,
+                                &self.dims,
+                                self.opts.gdn_state.is_fp16(),
+                                pdl,
+                            )?;
+                            // SAFETY: scb_pinned holds 256 bytes; offsets 0, 4, 12..12+bs*4 match verify outputs.
                             unsafe {
-                                self.stream.htod_ptr_async(
-                                    self.state.ple_fp8_dev.dev_ptr(),
-                                    self.state.ple_pinned.as_ptr(),
-                                    bs * PLE_TOKEN_BYTES,
+                                let base = self.state.scb_pinned.as_mut_slice().as_mut_ptr();
+                                self.stream.dtoh_ptr_async(
+                                    base.cast(),
+                                    self.state.scb_accept.dev_ptr(),
+                                    4,
+                                )?;
+                                self.stream.dtoh_ptr_async(
+                                    base.add(4).cast(),
+                                    self.state.scb_next_tok.dev_ptr(),
+                                    4,
+                                )?;
+                                self.stream.dtoh_ptr_async(
+                                    base.add(12).cast(),
+                                    self.state.emitted_tokens.dev_ptr(),
+                                    bs * 4,
                                 )?;
                             }
-                        }
-                        self.state.tok_ids_dev.htod_async(&block, &self.stream)?;
-                        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
-                        Self::record_forward_batch(
-                            &self.ctx,
-                            &self.stream,
-                            &self.kernels,
-                            &self.weights,
-                            &self.state,
-                            None,
-                            self.ple_store.as_ref(),
-                            &self.dims,
-                            &self.opts,
-                            bs,
-                            false,
-                            0,
-                            self.state.scb_pos.dev_ptr(),
-                            false,
-                            true,
-                            prof.as_mut(),
-                        )?;
-                        Self::launch_verify_greedy_and_roll(
-                            &self.stream,
-                            &self.kernels,
-                            &self.state,
-                            self.state.target_argmax.dev_ptr(),
-                            bs as u32,
-                        )?;
-                        Self::launch_commit_gdn_and_ple(
-                            &self.stream,
-                            &self.kernels,
-                            &self.state,
-                            &self.dims,
-                            self.opts.gdn_state.is_fp16(),
-                            pdl,
-                        )?;
-                        // SAFETY: scb_pinned holds 256 bytes; offsets 0, 4, 12..12+bs*4 match verify outputs.
-                        unsafe {
-                            let base = self.state.scb_pinned.as_mut_slice().as_mut_ptr();
-                            self.stream
-                                .dtoh_ptr_async(base.cast(), self.state.scb_accept.dev_ptr(), 4)?;
-                            self.stream.dtoh_ptr_async(
-                                base.add(4).cast(),
-                                self.state.scb_next_tok.dev_ptr(),
-                                4,
-                            )?;
-                            self.stream.dtoh_ptr_async(
-                                base.add(12).cast(),
-                                self.state.emitted_tokens.dev_ptr(),
-                                bs * 4,
-                            )?;
                         }
                         self.stream.sync()?;
                         let scb_bytes = self.state.scb_pinned.as_slice();

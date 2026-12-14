@@ -3,7 +3,7 @@ use crate::qwen4::dflash::{DFlash2LayerWeights, DFlash2Module};
 use crate::qwen4::{DenseQuantMode, Qwen4Dims, Qwen4Options};
 use athanor_ir::model::DType;
 use athanor_quant::blocks::decode_ue4m3;
-use athanor_quant::ptx::build_all_qwen4_modules;
+use athanor_quant::ptx::{build_all_qwen4_modules, build_exl3_module};
 use athanor_quant::{
     CudaBuffer, CudaDriverContext, CudaFunction, CudaModule, CudaStream, HostPleStore,
     HyperConeIndex, PtxTarget, QuantError, SafetensorsArchive, TensorSource, build_hot_vocab_ids,
@@ -135,6 +135,9 @@ pub struct Qwen4Kernels {
     pub dflash_top16_stage1_nvfp4: CudaFunction,
     pub dflash_top16_reduce: CudaFunction,
     pub dflash_candidate_selector: CudaFunction,
+    pub dequant_exl3_mul1_tiles_bf16: CudaFunction,
+    pub exl3_wht128_rows_suh_bf16: CudaFunction,
+    pub exl3_wht128_cols_svh_bf16: CudaFunction,
 }
 
 impl Qwen4Kernels {
@@ -151,6 +154,7 @@ impl Qwen4Kernels {
         let m_qsa = by_name.remove("qsa").ok_or_else(|| QuantError::CodecError("missing qsa module".into()))?;
         let m_moe = by_name.remove("moe").ok_or_else(|| QuantError::CodecError("missing moe module".into()))?;
         let m_df = by_name.remove("lm_head_dflash").ok_or_else(|| QuantError::CodecError("missing lm_head_dflash module".into()))?;
+        let m_exl3 = ctx.load_ptx(&build_exl3_module(target))?;
 
         let gdn_recurrent_chronostate16 = m_gdn.function("gdn_recurrent_chronostate16")?;
         gdn_recurrent_chronostate16.set_max_dynamic_smem_bytes(36864)?;
@@ -311,7 +315,10 @@ impl Qwen4Kernels {
             dflash_top16_stage1_nvfp4,
             dflash_top16_reduce: m_df.function("dflash_top16_reduce")?,
             dflash_candidate_selector: m_df.function("dflash_candidate_selector")?,
-            _modules: vec![m_lin, m_gr, m_gdn, m_qsa, m_moe, m_df],
+            dequant_exl3_mul1_tiles_bf16: m_exl3.function("dequant_exl3_mul1_tiles_bf16")?,
+            exl3_wht128_rows_suh_bf16: m_exl3.function("exl3_wht128_rows_suh_bf16")?,
+            exl3_wht128_cols_svh_bf16: m_exl3.function("exl3_wht128_cols_svh_bf16")?,
+            _modules: vec![m_lin, m_gr, m_gdn, m_qsa, m_moe, m_df, m_exl3],
         };
         Ok(out)
     }
@@ -1130,6 +1137,130 @@ fn load_gr_mixer(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_stage_exl3_bf16_gpu(
+    source: &dyn TensorSource,
+    weight_name: &str,
+    ctx: &CudaDriverContext,
+    stream: &CudaStream,
+    kernels: &Qwen4Kernels,
+    scratch: &mut GpuQuantScratch,
+) -> Result<Option<(usize, usize)>, RuntimeError> {
+    if source.tensor_meta(weight_name).is_some() {
+        return Ok(None);
+    }
+    let Some(stem) = weight_name.strip_suffix(".weight") else {
+        return Ok(None);
+    };
+    let tr_name = format!("{stem}.trellis");
+    let suh_name = format!("{stem}.suh");
+    let svh_name = format!("{stem}.svh");
+    let (Some(tm), Some(_), Some(_)) = (
+        source.tensor_meta(&tr_name),
+        source.tensor_meta(&suh_name),
+        source.tensor_meta(&svh_name),
+    ) else {
+        return Ok(None);
+    };
+    if tm.shape.len() != 3 {
+        return Ok(None);
+    }
+    let k_tiles = tm.shape[0] as usize;
+    let n_tiles = tm.shape[1] as usize;
+    let tile_i16 = tm.shape[2] as usize;
+    if !tile_i16.is_multiple_of(16) {
+        return Ok(None);
+    }
+    let k_bits = (tile_i16 / 16) as u32;
+    if k_bits != 4 && k_bits != 6 {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "{tr_name}: EXL3 k_bits={k_bits} currently supports 4 or 6 bpw"
+        )));
+    }
+    let cols = k_tiles * 16;
+    let rows = n_tiles * 16;
+    let cb_id = if source.tensor_meta(&format!("{stem}.mul1")).is_some() {
+        2u32
+    } else if source.tensor_meta(&format!("{stem}.mcg")).is_some() {
+        1u32
+    } else {
+        0u32
+    };
+    let trellis = source.read_tensor_cow(&tr_name)?;
+    let suh = source.read_tensor_cow(&suh_name)?;
+    let svh = source.read_tensor_cow(&svh_name)?;
+    let n = rows * cols;
+    scratch.ensure_capacity(ctx, n)?;
+    scratch.ensure_raw_capacity(ctx, trellis.len())?;
+    scratch.raw_stage.htod_async(&trellis, stream)?;
+    let suh_dev = upload_slice(ctx, stream, &suh)?;
+    let svh_dev = upload_slice(ctx, stream, &svh)?;
+
+    let mut trp = scratch.raw_stage.dev_ptr();
+    let mut wp = scratch.bf16_stage.dev_ptr();
+    let mut suhp = suh_dev.dev_ptr();
+    let mut svhp = svh_dev.dev_ptr();
+    let mut r_u = rows as u32;
+    let mut c_u = cols as u32;
+    let mut kb_u = k_bits;
+    let mut cb_u = cb_id;
+    let gx_tiles = ((k_tiles * n_tiles) as u32).div_ceil(4);
+    let gx_suh = ((rows * (cols / 128)) as u32).div_ceil(4);
+    let gx_svh = (((rows / 128) * cols) as u32).div_ceil(4);
+    let mut p_dq = [
+        std::ptr::addr_of_mut!(trp).cast(),
+        std::ptr::addr_of_mut!(wp).cast(),
+        std::ptr::addr_of_mut!(r_u).cast(),
+        std::ptr::addr_of_mut!(c_u).cast(),
+        std::ptr::addr_of_mut!(kb_u).cast(),
+        std::ptr::addr_of_mut!(cb_u).cast(),
+    ];
+    let mut p_suh = [
+        std::ptr::addr_of_mut!(wp).cast(),
+        std::ptr::addr_of_mut!(suhp).cast(),
+        std::ptr::addr_of_mut!(r_u).cast(),
+        std::ptr::addr_of_mut!(c_u).cast(),
+    ];
+    let mut p_svh = [
+        std::ptr::addr_of_mut!(wp).cast(),
+        std::ptr::addr_of_mut!(svhp).cast(),
+        std::ptr::addr_of_mut!(r_u).cast(),
+        std::ptr::addr_of_mut!(c_u).cast(),
+    ];
+    // SAFETY: EXL3 trellis dequant + WHT-128 suh/svh operate within allocated scratch extents.
+    unsafe {
+        kernels
+            .dequant_exl3_mul1_tiles_bf16
+            .launch((gx_tiles, 1, 1), (128, 1, 1), 0, stream, false, &mut p_dq)?;
+        kernels
+            .exl3_wht128_rows_suh_bf16
+            .launch((gx_suh, 1, 1), (128, 1, 1), 0, stream, false, &mut p_suh)?;
+        kernels
+            .exl3_wht128_cols_svh_bf16
+            .launch((gx_svh, 1, 1), (128, 1, 1), 0, stream, false, &mut p_svh)?;
+    }
+    stream.sync()?;
+    Ok(Some((rows, cols)))
+}
+
+fn tensor_u16_bf16_or_exl3(
+    source: &dyn TensorSource,
+    name: &str,
+    ctx: &CudaDriverContext,
+    stream: &CudaStream,
+    kernels: &Qwen4Kernels,
+    scratch: &mut GpuQuantScratch,
+) -> Result<Vec<u16>, RuntimeError> {
+    if let Some((rows, cols)) = try_stage_exl3_bf16_gpu(source, name, ctx, stream, kernels, scratch)? {
+        let mut out = vec![0u16; rows * cols];
+        scratch.bf16_stage.dtoh_async(&mut out, stream)?;
+        stream.sync()?;
+        return Ok(out);
+    }
+    tensor_u16_bf16(source, name)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_linear(
     source: &dyn TensorSource,
     name: &str,
@@ -1141,6 +1272,25 @@ fn load_linear(
     scratch: &mut GpuQuantScratch,
     mode: DenseQuantMode,
 ) -> Result<QuantLinear, RuntimeError> {
+    if let Some((er, ec)) = try_stage_exl3_bf16_gpu(source, name, ctx, stream, kernels, scratch)? {
+        if er != rows || ec != cols {
+            return Err(QuantError::InvalidShape(format!(
+                "{name} EXL3 shape ({er}, {ec}) != ({rows}, {cols})"
+            ))
+            .into());
+        }
+        return quantize_staged_bf16_fns(
+            ctx,
+            stream,
+            &kernels.reduce_absmax_bf16,
+            &kernels.quantize_bf16_to_fp8,
+            &kernels.quantize_bf16_to_nvfp4,
+            scratch,
+            rows,
+            cols,
+            mode,
+        );
+    }
     let raw = tensor_u16_bf16(source, name)?;
     quantize_bf16_matrix_gpu(ctx, stream, kernels, scratch, &raw, rows, cols, mode)
 }
@@ -1223,7 +1373,7 @@ pub fn load_qwen4_and_dflash(
         .or_else(|_| upload_slice(ctx, stream, &embed_bf16))?;
     drop(embed_bf16);
 
-    let lm_bf16 = tensor_u16_bf16(&archive, "lm_head.weight")?;
+    let lm_bf16 = tensor_u16_bf16_or_exl3(&archive, "lm_head.weight", ctx, stream, kernels, &mut scratch)?;
     let lm_mode = match opts.lm_head_quant {
         DenseQuantMode::Nvfp4 | DenseQuantMode::Nvfp4NoHad => DenseQuantMode::Nvfp4NoHad,
         other => other,
@@ -1299,6 +1449,10 @@ pub fn load_qwen4_and_dflash(
     // Skip the expensive CPU k-means build entirely when running in full LM-head mode.
     let hypercone = if opts.lm_head_mode == super::LmHeadMode::Full {
         drop(lm_bf16);
+    scratch.shrink(
+        ctx,
+        (dims.hidden_size * dims.shared_inter.max(dims.hidden_size * 4)).max(65536),
+    )?;
         stream.sync()?;
         let body_scratch_elems = (dims.num_heads * dims.head_dim * 2 * dims.hidden_size)
             .max(dims.hc_count * dims.hidden_size * dims.hidden_size)
@@ -1363,6 +1517,10 @@ pub fn load_qwen4_and_dflash(
             _ => hc_idx.compute_bounds_cpu_bf16(&lm_bf16)?,
         };
         drop(lm_bf16);
+    scratch.shrink(
+        ctx,
+        (dims.hidden_size * dims.shared_inter.max(dims.hidden_size * 4)).max(65536),
+    )?;
         stream.sync()?;
         let body_scratch_elems = (dims.num_heads * dims.head_dim * 2 * dims.hidden_size)
             .max(dims.hc_count * dims.hidden_size * dims.hidden_size)
@@ -1611,8 +1769,22 @@ pub fn load_qwen4_and_dflash(
             stream,
             &tensor_u16_bf16(&archive, &format!("{lp}.mlp.shared_expert_gate.weight"))?,
         )?;
-        let se_gate = tensor_u16_bf16(&archive, &format!("{lp}.mlp.shared_expert.gate_proj.weight"))?;
-        let se_up = tensor_u16_bf16(&archive, &format!("{lp}.mlp.shared_expert.up_proj.weight"))?;
+        let se_gate = tensor_u16_bf16_or_exl3(
+            &archive,
+            &format!("{lp}.mlp.shared_expert.gate_proj.weight"),
+            ctx,
+            stream,
+            kernels,
+            &mut scratch,
+        )?;
+        let se_up = tensor_u16_bf16_or_exl3(
+            &archive,
+            &format!("{lp}.mlp.shared_expert.up_proj.weight"),
+            ctx,
+            stream,
+            kernels,
+            &mut scratch,
+        )?;
         let shared_gate_up = quantize_swiglu_pair_gpu(
             ctx,
             stream,
@@ -1638,8 +1810,77 @@ pub fn load_qwen4_and_dflash(
 
         let half_gu_w = gu_w_expert / 2;
         let half_gu_s = gu_s_expert / 2;
+        let experts_are_exl3 = archive
+            .tensor_meta(&format!("{lp}.mlp.experts.0.gate_proj.trellis"))
+            .is_some();
         for e in 0..dims.num_experts {
             let ep = format!("{lp}.mlp.experts.{e}");
+            let gw_off = e * gu_w_expert;
+            let gs_off = e * gu_s_expert;
+            let dw_off = e * dn_w_expert;
+            let ds_off = e * dn_s_expert;
+            if experts_are_exl3 {
+                let mut transcode_exl3 = |wname: &str,
+                                          er: usize,
+                                          ec: usize,
+                                          dst_w: &mut [u8],
+                                          dst_s: &mut [u8]|
+                 -> Result<f32, RuntimeError> {
+                    try_stage_exl3_bf16_gpu(&archive, wname, ctx, stream, kernels, &mut scratch)?
+                        .ok_or_else(|| QuantError::MissingTensor(wname.to_string()))?;
+                    let ql = quantize_staged_bf16_fns(
+                        ctx,
+                        stream,
+                        &kernels.reduce_absmax_bf16,
+                        &kernels.quantize_bf16_to_fp8,
+                        &kernels.quantize_bf16_to_nvfp4,
+                        &mut scratch,
+                        er,
+                        ec,
+                        DenseQuantMode::Nvfp4NoHad,
+                    )?;
+                    match ql {
+                        QuantLinear::Nvfp4 {
+                            packed,
+                            scales,
+                            scale2,
+                            ..
+                        } => {
+                            let mut s2 = [0.0f32; 1];
+                            packed.dtoh_async(dst_w, stream)?;
+                            scales.dtoh_async(dst_s, stream)?;
+                            scale2.dtoh_async(&mut s2, stream)?;
+                            stream.sync()?;
+                            Ok(s2[0])
+                        }
+                        _ => Err(RuntimeError::InvalidArgument(
+                            "expected nvfp4 expert transcode".into(),
+                        )),
+                    }
+                };
+                stg_gs2[e] = transcode_exl3(
+                    &format!("{ep}.gate_proj.weight"),
+                    dims.moe_inter,
+                    dims.hidden_size,
+                    &mut stg_gu_w[gw_off..gw_off + half_gu_w],
+                    &mut stg_gu_s[gs_off..gs_off + half_gu_s],
+                )?;
+                stg_us2[e] = transcode_exl3(
+                    &format!("{ep}.up_proj.weight"),
+                    dims.moe_inter,
+                    dims.hidden_size,
+                    &mut stg_gu_w[gw_off + half_gu_w..gw_off + gu_w_expert],
+                    &mut stg_gu_s[gs_off + half_gu_s..gs_off + gu_s_expert],
+                )?;
+                stg_ds2[e] = transcode_exl3(
+                    &format!("{ep}.down_proj.weight"),
+                    dims.hidden_size,
+                    dims.moe_inter,
+                    &mut stg_dn_w[dw_off..dw_off + dn_w_expert],
+                    &mut stg_dn_s[ds_off..ds_off + dn_s_expert],
+                )?;
+                continue;
+            }
             let gw = archive.tensor_bytes(&format!("{ep}.gate_proj.weight"))?;
             let gs = archive.tensor_bytes(&format!("{ep}.gate_proj.weight_scale"))?;
             let uw = archive.tensor_bytes(&format!("{ep}.up_proj.weight"))?;
@@ -1652,17 +1893,13 @@ pub fn load_qwen4_and_dflash(
             if gs.len() != half_gu_s || us.len() != half_gu_s || ds.len() != dn_s_expert {
                 return Err(QuantError::InvalidShape(format!("{ep} scale size mismatch")).into());
             }
-            let gw_off = e * gu_w_expert;
             stg_gu_w[gw_off..gw_off + half_gu_w].copy_from_slice(gw);
             stg_gu_w[gw_off + half_gu_w..gw_off + gu_w_expert].copy_from_slice(uw);
 
-            let gs_off = e * gu_s_expert;
             stg_gu_s[gs_off..gs_off + half_gu_s].copy_from_slice(gs);
             stg_gu_s[gs_off + half_gu_s..gs_off + gu_s_expert].copy_from_slice(us);
 
-            let dw_off = e * dn_w_expert;
             stg_dn_w[dw_off..dw_off + dn_w_expert].copy_from_slice(dw);
-            let ds_off = e * dn_s_expert;
             stg_dn_s[ds_off..ds_off + dn_s_expert].copy_from_slice(ds);
 
             stg_gs2[e] = read_f32_scalar(&archive, &format!("{ep}.gate_proj.weight_scale_2"))?;
