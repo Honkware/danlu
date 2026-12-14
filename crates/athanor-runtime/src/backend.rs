@@ -283,14 +283,49 @@ impl WeightMatrix {
             _ => {
                 let rows = self.rows();
                 let cols = self.cols();
-                let mut row_buf = vec![0.0f32; cols];
                 let mut out = vec![0u16; rows * cols];
-                for r in 0..rows {
-                    self.gather_row(r, &mut row_buf)?;
-                    let dst = &mut out[r * cols..(r + 1) * cols];
-                    for (d, &v) in dst.iter_mut().zip(&row_buf) {
-                        *d = bf16::from_f32(v).to_bits();
+                let n_threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(rows.max(1));
+                if n_threads <= 1 || rows * cols < 65_536 {
+                    let mut row_buf = vec![0.0f32; cols];
+                    for r in 0..rows {
+                        self.gather_row(r, &mut row_buf)?;
+                        let dst = &mut out[r * cols..(r + 1) * cols];
+                        for (d, &v) in dst.iter_mut().zip(&row_buf) {
+                            *d = bf16::from_f32(v).to_bits();
+                        }
                     }
+                    return Ok(out);
+                }
+                let chunk_rows = rows.div_ceil(n_threads);
+                let first_err: std::sync::Mutex<Option<RuntimeError>> = std::sync::Mutex::new(None);
+                std::thread::scope(|s| {
+                    for (t_idx, dst_chunk) in out.chunks_mut(chunk_rows * cols).enumerate() {
+                        let start_r = t_idx * chunk_rows;
+                        let count_r = dst_chunk.len() / cols;
+                        let err_ref = &first_err;
+                        s.spawn(move || {
+                            let mut row_buf = vec![0.0f32; cols];
+                            for local_r in 0..count_r {
+                                if let Err(e) = self.gather_row(start_r + local_r, &mut row_buf) {
+                                    let mut guard = err_ref.lock().unwrap_or_else(|p| p.into_inner());
+                                    if guard.is_none() {
+                                        *guard = Some(e);
+                                    }
+                                    return;
+                                }
+                                let dst = &mut dst_chunk[local_r * cols..(local_r + 1) * cols];
+                                for (d, &v) in dst.iter_mut().zip(&row_buf) {
+                                    *d = bf16::from_f32(v).to_bits();
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Some(e) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                    return Err(e);
                 }
                 Ok(out)
             }
