@@ -1757,9 +1757,9 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
                 PtxTarget::Sm120a,
             ] {
                 let modules = build_all_unified_modules(target);
-                if modules.len() != 8 || modules.iter().any(|(_, ptx)| ptx.is_empty()) {
+                if modules.len() != 9 || modules.iter().any(|(_, ptx)| ptx.is_empty()) {
                     return Err(format!(
-                        "expected 8 non-empty unified PTX modules for {:?}, got {}",
+                        "expected 9 non-empty unified PTX modules for {:?}, got {}",
                         target,
                         modules.len()
                     ));

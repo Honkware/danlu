@@ -199,6 +199,13 @@ const EXPECTED_GGUF_NATIVE_KERNELS: &[&str] = &[
     "gemv_iq4xs_t1_bf16",
 ];
 
+const EXPECTED_EXL3_KERNELS: &[&str] = &[
+    "dequant_exl3_mul1_tiles_bf16",
+    "exl3_wht128_rows_suh_bf16",
+    "exl3_wht128_cols_svh_bf16",
+    "gemv_exl3_4bit_t1_bf16",
+];
+
 struct PtxEntry<'a> {
     name: &'a str,
     header_lines: Vec<&'a str>,
@@ -832,7 +839,7 @@ fn oracle_unified_ptx_modules_validate_across_targets() {
         PtxTarget::Sm80,
     ] {
         let modules = build_all_unified_modules(target);
-        assert_eq!(modules.len(), EXPECTED_KERNELS.len() + 2);
+        assert_eq!(modules.len(), EXPECTED_KERNELS.len() + 3);
         let expected_target_str = match target {
             PtxTarget::Sm120a => ".target sm_120a",
             PtxTarget::Sm90a => ".target sm_90a",
@@ -881,6 +888,8 @@ fn oracle_unified_ptx_modules_validate_across_targets() {
                 EXPECTED_TRANSFORMER_KERNELS
             } else if *mod_name == "gguf_native" {
                 EXPECTED_GGUF_NATIVE_KERNELS
+            } else if *mod_name == "exl3" {
+                EXPECTED_EXL3_KERNELS
             } else {
                 EXPECTED_KERNELS
                     .iter()

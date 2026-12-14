@@ -278,6 +278,10 @@ pub struct UnifiedKernels {
     pub dequant_q4k_to_bf16: CudaFunction,
     pub gemv_q4k_t1_bf16: CudaFunction,
     pub gemv_iq4xs_t1_bf16: CudaFunction,
+    pub dequant_exl3_mul1_tiles_bf16: CudaFunction,
+    pub exl3_wht128_rows_suh_bf16: CudaFunction,
+    pub exl3_wht128_cols_svh_bf16: CudaFunction,
+    pub gemv_exl3_4bit_t1_bf16: CudaFunction,
 }
 
 impl UnifiedKernels {
@@ -303,6 +307,9 @@ impl UnifiedKernels {
         let m_gguf = by_name
             .remove("gguf_native")
             .ok_or_else(|| QuantError::CodecError("missing gguf_native module".into()))?;
+        let m_exl3 = by_name
+            .remove("exl3")
+            .ok_or_else(|| QuantError::CodecError("missing exl3 module".into()))?;
 
         let gemv_bf16_t1_bf16 = m_lin.function("gemv_bf16_t1_bf16")?;
         gemv_bf16_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
@@ -345,6 +352,12 @@ impl UnifiedKernels {
         gemv_q4k_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
         let gemv_iq4xs_t1_bf16 = m_gguf.function("gemv_iq4xs_t1_bf16")?;
         gemv_iq4xs_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
+
+        let dequant_exl3_mul1_tiles_bf16 = m_exl3.function("dequant_exl3_mul1_tiles_bf16")?;
+        let exl3_wht128_rows_suh_bf16 = m_exl3.function("exl3_wht128_rows_suh_bf16")?;
+        let exl3_wht128_cols_svh_bf16 = m_exl3.function("exl3_wht128_cols_svh_bf16")?;
+        let gemv_exl3_4bit_t1_bf16 = m_exl3.function("gemv_exl3_4bit_t1_bf16")?;
+        gemv_exl3_4bit_t1_bf16.set_max_dynamic_smem_bytes(65536)?;
 
         Ok(Self {
             reduce_absmax_bf16: m_lin.function("reduce_absmax_bf16")?,
@@ -433,7 +446,11 @@ impl UnifiedKernels {
             dequant_q4k_to_bf16,
             gemv_q4k_t1_bf16,
             gemv_iq4xs_t1_bf16,
-            _modules: vec![m_lin, m_moe, m_df, m_tr, m_gguf],
+            dequant_exl3_mul1_tiles_bf16,
+            exl3_wht128_rows_suh_bf16,
+            exl3_wht128_cols_svh_bf16,
+            gemv_exl3_4bit_t1_bf16,
+            _modules: vec![m_lin, m_moe, m_df, m_tr, m_gguf, m_exl3],
         })
     }
 }

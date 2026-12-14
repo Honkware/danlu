@@ -90,8 +90,8 @@ pub fn run_ptx_checks(
         tracker.run_cell("ptx.module_jit_all", || {
             let (ctx, _stream, target, _kernels) = init_ptx_context()?;
             let modules = build_all_unified_modules(target);
-            if modules.len() != 8 {
-                return Err(format!("expected 8 unified PTX modules, got {}", modules.len()));
+            if modules.len() != 9 {
+                return Err(format!("expected 9 unified PTX modules, got {}", modules.len()));
             }
             for (name, ptx) in &modules {
                 if ptx.is_empty() {
@@ -7857,6 +7857,120 @@ fn cell_transformer_parity() -> Result<(), String> {
         }
         if !(cos_iq4 >= 0.998) {
             return Err(format!("gemv_iq4xs_t1_bf16 cosine {cos_iq4:.5} < 0.998"));
+        }
+    }
+
+    // 6c. Native EXL3 mul1 PTX kernels: dequant_exl3_mul1_tiles_bf16 + WHT-128 suh/svh vs gemv_exl3_4bit_t1_bf16.
+    {
+        let rows = 128usize;
+        let cols = 256usize;
+        let k_tiles = cols / 16;
+        let n_tiles = rows / 16;
+        let mut trellis = vec![0u8; k_tiles * n_tiles * 128];
+        let mut st = 0x4558_4C33_u64;
+        for b in &mut trellis {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (st >> 56) as u8;
+        }
+        // suh / svh in f16 (+1.0 = 0x3c00, -1.0 = 0xbc00).
+        let suh: Vec<u16> = (0..cols)
+            .map(|i| if (i * 7 + 3) % 3 == 0 { 0xbc00u16 } else { 0x3c00u16 })
+            .collect();
+        let svh: Vec<u16> = (0..rows)
+            .map(|i| if (i * 5 + 1) % 2 == 0 { 0xbc00u16 } else { 0x3c00u16 })
+            .collect();
+        let x_bf16 = make_bf16_vec(cols, 7801, 0.4);
+
+        let tr_dev = upload_slice(&ctx, &stream, &trellis).map_err(|e| e.to_string())?;
+        let suh_dev = upload_slice(&ctx, &stream, &suh).map_err(|e| e.to_string())?;
+        let svh_dev = upload_slice(&ctx, &stream, &svh).map_err(|e| e.to_string())?;
+        let x_dev = upload_slice(&ctx, &stream, &x_bf16).map_err(|e| e.to_string())?;
+        let w_dev = alloc_dev_bytes(&ctx, &stream, rows * cols * 2)?;
+        let y_dev = alloc_dev_bytes(&ctx, &stream, rows * 2)?;
+
+        let mut trp = tr_dev.dev_ptr();
+        let mut wp = w_dev.dev_ptr();
+        let mut suhp = suh_dev.dev_ptr();
+        let mut svhp = svh_dev.dev_ptr();
+        let mut xp = x_dev.dev_ptr();
+        let mut yp = y_dev.dev_ptr();
+        let mut r_u = rows as u32;
+        let mut c_u = cols as u32;
+        let mut kb_u = 4u32;
+        let mut cb_u = 2u32;
+
+        let mut p_dq = [
+            addr_of_mut!(trp).cast(),
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(r_u).cast(),
+            addr_of_mut!(c_u).cast(),
+            addr_of_mut!(kb_u).cast(),
+            addr_of_mut!(cb_u).cast(),
+        ];
+        let mut p_suh = [
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(suhp).cast(),
+            addr_of_mut!(r_u).cast(),
+            addr_of_mut!(c_u).cast(),
+        ];
+        let mut p_svh = [
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(svhp).cast(),
+            addr_of_mut!(r_u).cast(),
+            addr_of_mut!(c_u).cast(),
+        ];
+        let mut p_gemv = [
+            addr_of_mut!(xp).cast(),
+            addr_of_mut!(trp).cast(),
+            addr_of_mut!(suhp).cast(),
+            addr_of_mut!(svhp).cast(),
+            addr_of_mut!(yp).cast(),
+            addr_of_mut!(r_u).cast(),
+            addr_of_mut!(c_u).cast(),
+        ];
+        let gx_tiles = ((k_tiles * n_tiles) as u32).div_ceil(4);
+        let gx_suh = ((rows * (cols / 128)) as u32).div_ceil(4);
+        let gx_svh = (((rows / 128) * cols) as u32).div_ceil(4);
+        let smem_exl3 = (cols * 4 + 512) as u32;
+        // SAFETY: EXL3 dequant, WHT-128 suh/svh, and native 4-bit GEMV match exl3.rs contracts.
+        unsafe {
+            kernels
+                .dequant_exl3_mul1_tiles_bf16
+                .launch((gx_tiles, 1, 1), (128, 1, 1), 0, &stream, false, &mut p_dq)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .exl3_wht128_rows_suh_bf16
+                .launch((gx_suh, 1, 1), (128, 1, 1), 0, &stream, false, &mut p_suh)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .exl3_wht128_cols_svh_bf16
+                .launch((gx_svh, 1, 1), (128, 1, 1), 0, &stream, false, &mut p_svh)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .gemv_exl3_4bit_t1_bf16
+                .launch((r_u.div_ceil(128), 1, 1), (128, 1, 1), smem_exl3, &stream, false, &mut p_gemv)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut h_w = vec![0u16; rows * cols];
+        let mut h_y = vec![0u16; rows];
+        w_dev.dtoh_async(&mut h_w, &stream).map_err(|e| e.to_string())?;
+        y_dev.dtoh_async(&mut h_y, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        let mut ref_y = Vec::with_capacity(rows);
+        let mut gpu_y = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut s = 0.0f64;
+            for c in 0..cols {
+                s += (bf16_bits_to_f32(h_w[r * cols + c]) as f64)
+                    * (bf16_bits_to_f32(x_bf16[c]) as f64);
+            }
+            ref_y.push(s);
+            gpu_y.push(bf16_bits_to_f32(h_y[r]) as f64);
+        }
+        let cos_exl3 = cosine_f64(&gpu_y, &ref_y);
+        if !(cos_exl3 >= 0.998) {
+            return Err(format!("gemv_exl3_4bit_t1_bf16 vs dequant+WHT128 cosine {cos_exl3:.5} < 0.998"));
         }
     }
 
