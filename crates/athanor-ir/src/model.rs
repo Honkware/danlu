@@ -107,6 +107,12 @@ pub enum ActivationKind {
     GeLu,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AttnOutputGateKind {
+    Sigmoid,
+    Swish,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum RopeScaling {
     #[default]
@@ -212,6 +218,10 @@ pub struct ModelConfig {
     pub global_k_eq_v: bool,
     #[serde(default)]
     pub global_partial_rotary_factor: Option<f32>,
+    #[serde(default)]
+    pub attn_output_gate: Option<AttnOutputGateKind>,
+    #[serde(default)]
+    pub mtp_num_hidden_layers: u32,
 }
 
 impl Default for ModelConfig {
@@ -256,15 +266,23 @@ impl Default for ModelConfig {
             num_global_kv_heads: None,
             global_k_eq_v: false,
             global_partial_rotary_factor: None,
+            attn_output_gate: None,
+            mtp_num_hidden_layers: 0,
         }
     }
 }
 
 impl ModelConfig {
     pub fn is_qwen4_moe(&self) -> bool {
-        self.model_type == "qwen4_moe"
-            || self.model_type == "qwen4_moe_text"
-            || self.qwen4_hc.is_some()
+        matches!(
+            self.model_type.as_str(),
+            "qwen4_moe"
+                | "qwen4_moe_text"
+                | "qwen4_exp"
+                | "qwen4_exp_text"
+                | "qwen4moe"
+                | "qwen4exp"
+        ) || self.qwen4_hc.is_some()
     }
 
     pub fn kv_layer_count(&self) -> usize {
@@ -750,8 +768,14 @@ impl ModelConfig {
                 "qwen3"
                     | "qwen3_moe"
                     | "qwen3_next"
+                    | "qwen3_5"
+                    | "qwen3_5_text"
+                    | "qwen3_5_moe"
+                    | "qwen3_5_moe_text"
                     | "qwen4_moe"
                     | "qwen4_moe_text"
+                    | "qwen4_exp"
+                    | "qwen4_exp_text"
                     | "gemma3"
                     | "gemma3_text"
                     | "gemma4"
@@ -796,6 +820,24 @@ impl ModelConfig {
             .or_else(|| text.get("partial_rotary_factor"))
             .and_then(Value::as_f64)
             .map(|v| v as f32);
+        let attn_output_gate = match text.get("output_gate_type").and_then(Value::as_str) {
+            Some("sigmoid") => Some(AttnOutputGateKind::Sigmoid),
+            Some("swish" | "silu") => Some(AttnOutputGateKind::Swish),
+            Some("none") => None,
+            _ => text
+                .get("attn_output_gate")
+                .and_then(Value::as_bool)
+                .filter(|&v| v)
+                .map(|_| AttnOutputGateKind::Sigmoid),
+        };
+        let mtp_num_hidden_layers = text
+            .get("mtp_num_hidden_layers")
+            .or_else(|| text.get("num_nextn_predict_layers"))
+            .or_else(|| root.get("mtp_num_hidden_layers"))
+            .or_else(|| root.get("num_nextn_predict_layers"))
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .unwrap_or(0);
 
         let mut rope_scaling = parse_hf_rope_scaling(rope_scaling_obj);
         if is_gemma4
@@ -847,6 +889,8 @@ impl ModelConfig {
             num_global_kv_heads,
             global_k_eq_v,
             global_partial_rotary_factor,
+            attn_output_gate,
+            mtp_num_hidden_layers,
         })
     }
 
@@ -1085,6 +1129,10 @@ impl ModelConfig {
                 "qwen3"
                     | "qwen3moe"
                     | "qwen3next"
+                    | "qwen35"
+                    | "qwen35moe"
+                    | "qwen4moe"
+                    | "qwen4exp"
                     | "gemma3"
                     | "gemma3_text"
                     | "gemma4"
@@ -1173,6 +1221,160 @@ impl ModelConfig {
             _ => RopeScaling::None,
         };
 
+        let is_qwen4_arch = matches!(arch_str.as_str(), "qwen4moe" | "qwen4exp");
+        let attn_output_gate = match kv
+            .get(&key("attention.output_gate_type"))
+            .or_else(|| kv.get(&key("output_gate_type")))
+            .and_then(GgufMetaValue::as_str)
+        {
+            Some("sigmoid") => Some(AttnOutputGateKind::Sigmoid),
+            Some("swish" | "silu") => Some(AttnOutputGateKind::Swish),
+            Some("none") => None,
+            _ => kv
+                .get(&key("attention.output_gate"))
+                .or_else(|| kv.get(&key("attn_output_gate")))
+                .and_then(GgufMetaValue::as_bool)
+                .filter(|&v| v)
+                .map(|_| AttnOutputGateKind::Sigmoid),
+        };
+        let mtp_num_hidden_layers = kv
+            .get(&key("nextn_predict_layers"))
+            .or_else(|| kv.get(&key("mtp_num_hidden_layers")))
+            .and_then(GgufMetaValue::as_u32)
+            .unwrap_or(0);
+
+        let hc_count = kv
+            .get(&key("hc_count"))
+            .or_else(|| kv.get(&key("hyper_connection.count")))
+            .or_else(|| kv.get(&key("hyper_connection_count")))
+            .or_else(|| kv.get(&key("hc.count")))
+            .and_then(GgufMetaValue::as_u32);
+        let hc_lowrank = kv
+            .get(&key("hc_lowrank"))
+            .or_else(|| kv.get(&key("hyper_connection.lowrank")))
+            .or_else(|| kv.get(&key("hyper_connection_lowrank")))
+            .or_else(|| kv.get(&key("hc.lowrank")))
+            .and_then(GgufMetaValue::as_u32);
+        let hc_flag = kv
+            .get(&key("hyper_connection"))
+            .and_then(GgufMetaValue::as_bool)
+            .unwrap_or(false);
+        let qwen4_hc = if hc_count.is_some() || hc_flag || (is_qwen4_arch && hc_lowrank.is_some()) {
+            Some(Qwen4HyperConnConfig {
+                hc_count: hc_count.unwrap_or(4),
+                hc_lowrank: hc_lowrank.unwrap_or(256),
+            })
+        } else {
+            None
+        };
+
+        let indexer_n_heads = kv
+            .get(&key("indexer_n_heads"))
+            .or_else(|| kv.get(&key("qsa.indexer_n_heads")))
+            .or_else(|| kv.get(&key("qsa.indexer_head_count")))
+            .and_then(GgufMetaValue::as_u32);
+        let qsa_flag = kv
+            .get(&key("qsa"))
+            .and_then(GgufMetaValue::as_bool)
+            .unwrap_or(false);
+        let has_qsa_budget = kv.contains_key(&key("indexer_budget"))
+            || kv.contains_key(&key("qsa.indexer_budget"));
+        let qsa = if indexer_n_heads.is_some() || qsa_flag || (is_qwen4_arch && has_qsa_budget) {
+            Some(QsaConfig {
+                partial_rotary_factor: kv
+                    .get(&key("qsa.partial_rotary_factor"))
+                    .or_else(|| kv.get(&key("partial_rotary_factor")))
+                    .and_then(GgufMetaValue::as_f32)
+                    .or(global_partial_rotary_factor)
+                    .unwrap_or(if is_qwen4_arch { 0.25 } else { 1.0 }),
+                output_gate_sigmoid: kv
+                    .get(&key("qsa.output_gate_sigmoid"))
+                    .and_then(GgufMetaValue::as_bool)
+                    .unwrap_or_else(|| {
+                        matches!(attn_output_gate, Some(AttnOutputGateKind::Sigmoid))
+                            || (is_qwen4_arch && attn_output_gate.is_none())
+                    }),
+                indexer_n_heads: indexer_n_heads.unwrap_or(4),
+                indexer_kv_heads: kv
+                    .get(&key("indexer_kv_heads"))
+                    .or_else(|| kv.get(&key("qsa.indexer_kv_heads")))
+                    .or_else(|| kv.get(&key("qsa.indexer_head_count_kv")))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(1),
+                indexer_head_dim: kv
+                    .get(&key("indexer_head_dim"))
+                    .or_else(|| kv.get(&key("qsa.indexer_head_dim")))
+                    .or_else(|| kv.get(&key("qsa.indexer_key_length")))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(128),
+                indexer_compress_ratio: kv
+                    .get(&key("indexer_compress_ratio"))
+                    .or_else(|| kv.get(&key("qsa.indexer_compress_ratio")))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(4),
+                indexer_budget: kv
+                    .get(&key("indexer_budget"))
+                    .or_else(|| kv.get(&key("qsa.indexer_budget")))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(2048),
+            })
+        } else {
+            None
+        };
+
+        let ple_flag = kv
+            .get(&key("ple"))
+            .and_then(GgufMetaValue::as_bool)
+            .unwrap_or(false);
+        let has_ple_keys = kv.contains_key(&key("ngram_vocab_size_base"))
+            || kv.contains_key(&key("ple.ngram_vocab_size_base"))
+            || kv.contains_key(&key("ple_embed_dim"))
+            || kv.contains_key(&key("ple.embed_dim"))
+            || (is_qwen4_arch
+                && (kv.contains_key(&key("ngram_size"))
+                    || kv.contains_key(&key("ple.ngram_size"))));
+        let ple = if ple_flag || has_ple_keys {
+            Some(PleConfig {
+                layer_id: kv
+                    .get(&key("ple.layer_id"))
+                    .or_else(|| kv.get(&key("ple_layer_id")))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(1),
+                ngram_size: kv
+                    .get(&key("ple.ngram_size"))
+                    .or_else(|| kv.get(&key("ngram_size")))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(3),
+                heads_per_ngram: kv
+                    .get(&key("ple.heads_per_ngram"))
+                    .or_else(|| kv.get(&key("heads_per_ngram")))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(8),
+                split_ngram_parts: kv
+                    .get(&key("ple.split_ngram_parts"))
+                    .or_else(|| kv.get(&key("split_ngram_parts")))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(128),
+                conv_kernel_size: kv
+                    .get(&key("ple.conv_kernel_size"))
+                    .or_else(|| kv.get(&key("ple_conv_kernel_size")))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(4),
+                conv_dilation: kv
+                    .get(&key("ple.conv_dilation"))
+                    .or_else(|| kv.get(&key("ple_conv_dilation")))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(3),
+                embed_dim: kv
+                    .get(&key("ple.embed_dim"))
+                    .or_else(|| kv.get(&key("ple_embed_dim")))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(hidden_size),
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             arch,
             model_type: arch_str,
@@ -1193,9 +1395,9 @@ impl ModelConfig {
             bos_token_id,
             eos_token_ids,
             gdn_defaults,
-            qwen4_hc: None,
-            qsa: None,
-            ple: None,
+            qwen4_hc,
+            qsa,
+            ple,
             activation,
             rms_norm_add_one,
             has_post_attn_norm,
@@ -1213,6 +1415,8 @@ impl ModelConfig {
             num_global_kv_heads,
             global_k_eq_v,
             global_partial_rotary_factor,
+            attn_output_gate,
+            mtp_num_hidden_layers,
         })
     }
 
@@ -1486,6 +1690,7 @@ impl ModelConfig {
                 embed_dim: 2048,
             }),
             has_qk_norm: true,
+            attn_output_gate: Some(AttnOutputGateKind::Sigmoid),
             ..Self::default()
         }
     }
