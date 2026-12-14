@@ -11,16 +11,28 @@ pub fn build_transformer_module(target: PtxTarget) -> String {
         emit_post_norm_residual_pre_norm_bf16,
     );
     m.add_kernel("qk_norm_rope_paged_kv_append", |k| {
-        emit_qk_norm_rope_paged_kv_append_impl(k, false);
+        emit_qk_norm_rope_paged_kv_append_impl(k, false, false);
     });
     m.add_kernel("qk_norm_rope_paged_kv_append_k8v4", |k| {
-        emit_qk_norm_rope_paged_kv_append_impl(k, true);
+        emit_qk_norm_rope_paged_kv_append_impl(k, true, false);
+    });
+    m.add_kernel("qk_norm_rope_paged_kv_append_batch", |k| {
+        emit_qk_norm_rope_paged_kv_append_impl(k, false, true);
+    });
+    m.add_kernel("qk_norm_rope_paged_kv_append_batch_k8v4", |k| {
+        emit_qk_norm_rope_paged_kv_append_impl(k, true, true);
     });
     m.add_kernel("paged_gqa_flash_decode_direct", |k| {
         emit_paged_gqa_attn_body(k, GqaMode::DecodeDirect, false);
     });
     m.add_kernel("paged_gqa_flash_decode_direct_k8v4", |k| {
         emit_paged_gqa_attn_body(k, GqaMode::DecodeDirect, true);
+    });
+    m.add_kernel("paged_gqa_flash_decode_direct_batch", |k| {
+        emit_paged_gqa_attn_body(k, GqaMode::DecodeDirectBatch, false);
+    });
+    m.add_kernel("paged_gqa_flash_decode_direct_batch_k8v4", |k| {
+        emit_paged_gqa_attn_body(k, GqaMode::DecodeDirectBatch, true);
     });
     m.add_kernel("paged_gqa_flash_decode_splitk", |k| {
         emit_paged_gqa_attn_body(k, GqaMode::DecodeSplitK, false);
@@ -821,7 +833,7 @@ fn emit_block128_max_reduce(k: &mut PtxKernel, red_smem: PtxReg, tid: PtxReg, va
     m0
 }
 
-fn emit_qk_norm_rope_paged_kv_append_impl(k: &mut PtxKernel, k8v4: bool) {
+fn emit_qk_norm_rope_paged_kv_append_impl(k: &mut PtxKernel, k8v4: bool, batched: bool) {
     let q_buf = k.param_u64("q_buf");
     let k_in = k.param_u64("k_in");
     let v_in = k.param_u64("v_in");
@@ -836,8 +848,26 @@ fn emit_qk_norm_rope_paged_kv_append_impl(k: &mut PtxKernel, k8v4: bool) {
     let k_scales_p = k8v4.then(|| k.param_u64("k_scales"));
     let v_scales_p = k8v4.then(|| k.param_u64("v_scales"));
     let page_table = k.param_u64("page_table");
-    let pos_ptr = k.param_u64("pos_ptr");
-    let pos_imm = k.param_u32("pos_imm");
+    let (pos_ptr_p, pos_imm_p, slot_ids_ptr_p, pos_ids_ptr_p, max_pages_per_slot_p) = if batched {
+        let slot_ids_ptr = k.param_u64("slot_ids_ptr");
+        let pos_ids_ptr = k.param_u64("pos_ids_ptr");
+        let max_pages_per_slot = k.param_u32("max_pages_per_slot");
+        (
+            None,
+            None,
+            Some(slot_ids_ptr),
+            Some(pos_ids_ptr),
+            Some(max_pages_per_slot),
+        )
+    } else {
+        (
+            Some(k.param_u64("pos_ptr")),
+            Some(k.param_u32("pos_imm")),
+            None,
+            None,
+            None,
+        )
+    };
     let t_count = k.param_u32("t_count");
     let num_heads = k.param_u32("num_heads");
     let num_kv_heads = k.param_u32("num_kv_heads");
@@ -884,13 +914,26 @@ fn emit_qk_norm_rope_paged_kv_append_impl(k: &mut PtxKernel, k8v4: bool) {
     k.emit(format!("setp.lt.u32 {p_l4}, {lane}, 4;"));
     k.emit(format!("and.pred {p_act4}, {p_w0}, {p_l4};"));
 
-    let p_pos_ptr = k.reg(PtxType::Pred);
-    let base_pos = k.reg(PtxType::U32);
-    let pos = k.reg(PtxType::U32);
-    k.emit(format!("setp.ne.u64 {p_pos_ptr}, {pos_ptr}, 0;"));
-    k.emit(format!("mov.u32 {base_pos}, {pos_imm};"));
-    k.emit(format!("@{p_pos_ptr} ld.global.nc.u32 {base_pos}, [{pos_ptr}];"));
-    k.emit(format!("add.u32 {pos}, {base_pos}, {t_idx};"));
+    let (pos, slot_p) = if batched {
+        let slot_ptr = k.addr_add_u32_elem(slot_ids_ptr_p.expect("slot_ids_ptr"), t_idx, 4);
+        let pos_p = k.addr_add_u32_elem(pos_ids_ptr_p.expect("pos_ids_ptr"), t_idx, 4);
+        let slot = k.reg(PtxType::U32);
+        let pos = k.reg(PtxType::U32);
+        k.emit(format!("ld.global.nc.u32 {slot}, [{slot_ptr}];"));
+        k.emit(format!("ld.global.nc.u32 {pos}, [{pos_p}];"));
+        (pos, Some(slot))
+    } else {
+        let pos_ptr = pos_ptr_p.expect("pos_ptr");
+        let pos_imm = pos_imm_p.expect("pos_imm");
+        let p_pos_ptr = k.reg(PtxType::Pred);
+        let base_pos = k.reg(PtxType::U32);
+        let pos = k.reg(PtxType::U32);
+        k.emit(format!("setp.ne.u64 {p_pos_ptr}, {pos_ptr}, 0;"));
+        k.emit(format!("mov.u32 {base_pos}, {pos_imm};"));
+        k.emit(format!("@{p_pos_ptr} ld.global.nc.u32 {base_pos}, [{pos_ptr}];"));
+        k.emit(format!("add.u32 {pos}, {base_pos}, {t_idx};"));
+        (pos, None)
+    };
 
     let b0 = k.reg(PtxType::U32);
     let b1 = k.reg(PtxType::U32);
@@ -1151,7 +1194,22 @@ fn emit_qk_norm_rope_paged_kv_append_impl(k: &mut PtxKernel, k8v4: bool) {
     let slot_in_page = k.reg(PtxType::U32);
     k.emit(format!("shr.u32 {page_idx}, {pos}, 6;"));
     k.emit(format!("and.b32 {slot_in_page}, {pos}, 63;"));
-    let ptp = k.addr_add_u32_elem(page_table, page_idx, 4);
+    let ptp = if let Some(slot) = slot_p {
+        let max_pages = max_pages_per_slot_p.expect("max_pages_per_slot");
+        let slot_base = k.reg(PtxType::U64);
+        let pg64 = k.reg(PtxType::U64);
+        let pt_el = k.reg(PtxType::U64);
+        let pt_boff = k.reg(PtxType::U64);
+        let ptr = k.reg(PtxType::U64);
+        k.emit(format!("mul.wide.u32 {slot_base}, {slot}, {max_pages};"));
+        k.emit(format!("cvt.u64.u32 {pg64}, {page_idx};"));
+        k.emit(format!("add.u64 {pt_el}, {slot_base}, {pg64};"));
+        k.emit(format!("shl.b64 {pt_boff}, {pt_el}, 2;"));
+        k.emit(format!("add.u64 {ptr}, {page_table}, {pt_boff};"));
+        ptr
+    } else {
+        k.addr_add_u32_elem(page_table, page_idx, 4)
+    };
     let phys_page = k.reg(PtxType::U32);
     k.emit(format!("ld.global.nc.u32 {phys_page}, [{ptp}];"));
 
@@ -1319,6 +1377,7 @@ fn emit_qk_norm_rope_paged_kv_append_impl(k: &mut PtxKernel, k8v4: bool) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GqaMode {
     DecodeDirect,
+    DecodeDirectBatch,
     DecodeSplitK,
     PrefillCausal,
 }
@@ -1336,16 +1395,43 @@ fn emit_paged_gqa_attn_body(k: &mut PtxKernel, mode: GqaMode, k8v4: bool) {
             Some(k.param_u64("partial_m")),
             Some(k.param_u64("partial_l")),
         ),
-        GqaMode::DecodeDirect | GqaMode::PrefillCausal => (k.param_u64("out"), None, None),
+        GqaMode::DecodeDirect | GqaMode::DecodeDirectBatch | GqaMode::PrefillCausal => {
+            (k.param_u64("out"), None, None)
+        }
     };
-    let (seq_len_ptr_p, seq_len_imm_p, start_pos_p, t_count_p) = match mode {
+    let (
+        seq_len_ptr_p,
+        seq_len_imm_p,
+        slot_ids_ptr_p,
+        max_pages_per_slot_p,
+        start_pos_p,
+        t_count_p,
+    ) = match mode {
         GqaMode::DecodeDirect | GqaMode::DecodeSplitK => (
             Some(k.param_u64("seq_len_ptr")),
             Some(k.param_u32("seq_len_imm")),
             None,
             None,
+            None,
+            None,
         ),
+        GqaMode::DecodeDirectBatch => {
+            let slot_ids = k.param_u64("slot_ids_ptr");
+            let seq_lens = k.param_u64("seq_lens_ptr");
+            let max_pages = k.param_u32("max_pages_per_slot");
+            let t_count = k.param_u32("t_count");
+            (
+                Some(seq_lens),
+                None,
+                Some(slot_ids),
+                Some(max_pages),
+                None,
+                Some(t_count),
+            )
+        }
         GqaMode::PrefillCausal => (
+            None,
+            None,
             None,
             None,
             Some(k.param_u32("start_pos")),
@@ -1405,6 +1491,13 @@ fn emit_paged_gqa_attn_body(k: &mut PtxKernel, mode: GqaMode, k8v4: bool) {
             k.emit(format!("@{p_slp} ld.global.nc.u32 {sl}, [{slp}];"));
             sl
         }
+        GqaMode::DecodeDirectBatch => {
+            let slp = seq_len_ptr_p.expect("seq_lens_ptr");
+            let sl_addr = k.addr_add_u32_elem(slp, cid_y, 4);
+            let sl = k.reg(PtxType::U32);
+            k.emit(format!("ld.global.nc.u32 {sl}, [{sl_addr}];"));
+            sl
+        }
         GqaMode::PrefillCausal => {
             let start_pos = start_pos_p.expect("start_pos");
             let r = k.reg(PtxType::U32);
@@ -1412,6 +1505,22 @@ fn emit_paged_gqa_attn_body(k: &mut PtxKernel, mode: GqaMode, k8v4: bool) {
             k.emit(format!("add.u32 {r}, {r}, 1;"));
             r
         }
+    };
+
+    let slot_page_table = if let Some(slot_ids_ptr) = slot_ids_ptr_p {
+        let max_pages = max_pages_per_slot_p.expect("max_pages_per_slot");
+        let sp_addr = k.addr_add_u32_elem(slot_ids_ptr, cid_y, 4);
+        let slot_id = k.reg(PtxType::U32);
+        k.emit(format!("ld.global.nc.u32 {slot_id}, [{sp_addr}];"));
+        let slot_pg_off = k.reg(PtxType::U64);
+        let slot_pt_boff = k.reg(PtxType::U64);
+        let slot_pt = k.reg(PtxType::U64);
+        k.emit(format!("mul.wide.u32 {slot_pg_off}, {slot_id}, {max_pages};"));
+        k.emit(format!("shl.b64 {slot_pt_boff}, {slot_pg_off}, 2;"));
+        k.emit(format!("add.u64 {slot_pt}, {page_table}, {slot_pt_boff};"));
+        slot_pt
+    } else {
+        page_table
     };
 
     let t_win_start = k.reg(PtxType::U32);
@@ -1451,7 +1560,7 @@ fn emit_paged_gqa_attn_body(k: &mut PtxKernel, mode: GqaMode, k8v4: bool) {
     };
 
     // Load Q head into q_smem[0..head_dim] as F32.
-    let q_head_slot = if mode == GqaMode::PrefillCausal {
+    let q_head_slot = if matches!(mode, GqaMode::PrefillCausal | GqaMode::DecodeDirectBatch) {
         let r = k.reg(PtxType::U32);
         k.emit(format!("mad.lo.u32 {r}, {cid_y}, {num_heads}, {qh};"));
         r
@@ -1521,7 +1630,7 @@ fn emit_paged_gqa_attn_body(k: &mut PtxKernel, mode: GqaMode, k8v4: bool) {
         let sl_i = k.reg(PtxType::U32);
         k.emit(format!("shr.u32 {pg_i}, {tf}, 6;"));
         k.emit(format!("and.b32 {sl_i}, {tf}, 63;"));
-        let ptp_f = k.addr_add_u32_elem(page_table, pg_i, 4);
+        let ptp_f = k.addr_add_u32_elem(slot_page_table, pg_i, 4);
         let ppg = k.reg(PtxType::U32);
         k.emit(format!("ld.global.nc.u32 {ppg}, [{ptp_f}];"));
 
@@ -1775,7 +1884,7 @@ fn emit_paged_gqa_attn_body(k: &mut PtxKernel, mode: GqaMode, k8v4: bool) {
     let slot_in_page = k.reg(PtxType::U32);
     k.emit(format!("shr.u32 {page_idx}, {t}, 6;"));
     k.emit(format!("and.b32 {slot_in_page}, {t}, 63;"));
-    let ptp = k.addr_add_u32_elem(page_table, page_idx, 4);
+    let ptp = k.addr_add_u32_elem(slot_page_table, page_idx, 4);
     let phys_page = k.reg(PtxType::U32);
     k.emit(format!("ld.global.nc.u32 {phys_page}, [{ptp}];"));
 

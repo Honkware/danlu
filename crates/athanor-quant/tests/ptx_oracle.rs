@@ -188,8 +188,12 @@ const EXPECTED_TRANSFORMER_KERNELS: &[&str] = &[
     "post_norm_residual_pre_norm_bf16",
     "qk_norm_rope_paged_kv_append",
     "qk_norm_rope_paged_kv_append_k8v4",
+    "qk_norm_rope_paged_kv_append_batch",
+    "qk_norm_rope_paged_kv_append_batch_k8v4",
     "paged_gqa_flash_decode_direct",
     "paged_gqa_flash_decode_direct_k8v4",
+    "paged_gqa_flash_decode_direct_batch",
+    "paged_gqa_flash_decode_direct_batch_k8v4",
     "paged_gqa_flash_decode_splitk",
     "paged_gqa_flash_decode_splitk_k8v4",
     "paged_gqa_flash_decode_merge",
@@ -213,6 +217,8 @@ const EXPECTED_EXL3_KERNELS: &[&str] = &[
     "exl3_wht128_cols_svh_bf16",
     "gemv_exl3_4bit_t1_bf16",
     "gemv_exl3_4bit_batch_bf16",
+    "exl3_4bit_splitk_part_f32",
+    "exl3_splitk_wht128_svh_bf16",
 ];
 
 struct PtxEntry<'a> {

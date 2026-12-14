@@ -1068,6 +1068,34 @@ impl LoadedModel {
         }
     }
 
+    pub fn supports_batch_decode(&self) -> bool {
+        matches!(self.backend, ExecutionBackend::Ptx(_)) && self.max_slots() > 1
+    }
+
+    pub fn decode_batch_greedy(
+        &mut self,
+        batch: &[(u32, u32)],
+    ) -> Result<Vec<u32>, RuntimeError> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => {
+                let pairs: Vec<(usize, u32)> =
+                    batch.iter().map(|&(slot, tok)| (slot as usize, tok)).collect();
+                eng.decode_batch_greedy(&pairs)
+            }
+            _ => {
+                let mut out = Vec::with_capacity(batch.len());
+                for &(slot, tok) in batch {
+                    let (next_tok, _) = self.decode_step_greedy(slot, tok)?;
+                    out.push(next_tok);
+                }
+                Ok(out)
+            }
+        }
+    }
+
     pub fn decode_greedy_loop(
         &mut self,
         slot: u32,

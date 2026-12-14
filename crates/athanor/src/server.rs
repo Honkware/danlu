@@ -1565,6 +1565,160 @@ fn run_generation_sync(
         });
     }
 
+    if active.supports_batch_decode
+        && sampling_params.temperature <= 0.0
+        && !sampling_params.has_token_penalties()
+        && automaton.is_none()
+    {
+        let bos_id = active.config.bos_token_id;
+        let track_history = sampling_params.has_dry() || guard.is_some();
+        let mut history = if track_history {
+            let mut v = Vec::with_capacity(effective_prompt.len() + req_cfg.max_new_tokens as usize);
+            v.extend_from_slice(&effective_prompt);
+            v
+        } else {
+            Vec::new()
+        };
+        let mut rng = SplitMix64(
+            req_cfg
+                .sampling
+                .seed
+                .unwrap_or_else(|| (slot as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+        );
+        let t_req = Instant::now();
+        let mut ttft_ms = 0.0f64;
+        let mut cur_tok = 0u32;
+
+        for step in 0..req_cfg.max_new_tokens {
+            if req_cfg.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                stop_reason = StopReason::Cancelled;
+                break;
+            }
+            let guard_action = guard.as_ref().map(LoopGuard::next_action);
+            if guard_action == Some(GuardAction::StopRepetition) {
+                stop_reason = StopReason::RepetitionDetected;
+                break;
+            }
+            let mut active_bias = None;
+            let mut forced_guard = None;
+            if let Some(act) = guard_action {
+                match act {
+                    GuardAction::ForceToken(ft) => forced_guard = Some(ft),
+                    GuardAction::BiasToken { token, bias } => active_bias = Some((token, bias)),
+                    GuardAction::Continue | GuardAction::StopRepetition => {}
+                }
+            }
+
+            let chosen = if step == 0 {
+                let needs_logits = sampling_params.needs_full_logits(&history, active_bias);
+                let tok = active.run_prefill_turn(|model| {
+                    if needs_logits && forced_guard.is_none() {
+                        let pre = model
+                            .prefill(slot, &effective_prompt)
+                            .map_err(|e| e.to_string())?;
+                        Ok(sample_logits_with_bias(
+                            &pre.logits,
+                            None,
+                            None,
+                            &history,
+                            &sampling_params,
+                            active_bias,
+                            &mut rng,
+                        )
+                        .unwrap_or(pre.next_token))
+                    } else {
+                        let (next_tok, _) = model
+                            .prefill_greedy(slot, &effective_prompt)
+                            .map_err(|e| e.to_string())?;
+                        Ok(forced_guard.unwrap_or(next_tok))
+                    }
+                })?;
+                ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
+                tok
+            } else {
+                let needs_logits = sampling_params.needs_full_logits(&history, active_bias);
+                if needs_logits && forced_guard.is_none() {
+                    let step_res = {
+                        let mut model = active.model.lock().unwrap_or_else(|p| p.into_inner());
+                        model.decode_step(slot, cur_tok).map_err(|e| e.to_string())?
+                    };
+                    sample_logits_with_bias(
+                        &step_res.logits,
+                        None,
+                        None,
+                        &history,
+                        &sampling_params,
+                        active_bias,
+                        &mut rng,
+                    )
+                    .unwrap_or(step_res.next_token)
+                } else {
+                    let next_tok = active.submit_batch_decode_greedy(slot, cur_tok)?;
+                    forced_guard.unwrap_or(next_tok)
+                }
+            };
+
+            if active.trie.is_eos(chosen) || active.config.eos_token_ids.contains(&chosen) {
+                stop_reason = StopReason::Eos;
+                break;
+            }
+            if track_history {
+                history.push(chosen);
+            }
+            completion_tokens += 1;
+            let piece = if bos_id == Some(chosen) {
+                String::new()
+            } else if let Ok(bytes) = active.trie.token_bytes(chosen) {
+                utf8.push(bytes)
+            } else {
+                String::new()
+            };
+            if let Some(g) = guard.as_mut()
+                && g.observe_token(chosen, &piece, false) == GuardAction::StopRepetition
+            {
+                stop_reason = StopReason::RepetitionDetected;
+                break;
+            }
+            if let Some(reason) = push_piece_with_stops(
+                &mut generated,
+                &piece,
+                req_cfg.stop_sequences,
+                &mut matched_stop_sequence,
+                &mut on_piece,
+            ) {
+                stop_reason = reason;
+                break;
+            }
+            cur_tok = chosen;
+        }
+
+        let tail = utf8.finish();
+        if !tail.is_empty() && stop_reason != StopReason::Cancelled {
+            generated.push_str(&tail);
+            let _ = on_piece(&tail); // ignore: downstream receiver may already have closed.
+        }
+        let loop_events = guard.as_ref().map(|g| g.events().to_vec()).unwrap_or_default();
+        let loop_event_header = guard
+            .as_ref()
+            .and_then(LoopGuard::primary_event_header)
+            .or_else(|| {
+                (stop_reason == StopReason::RepetitionDetected)
+                    .then(|| LoopEvent::RepetitionDetected.as_str())
+            });
+        return Ok(GenerationOutcome {
+            text: generated,
+            prompt_tokens: req_cfg.prompt_tokens.len(),
+            completion_tokens,
+            stop_reason,
+            matched_stop_sequence,
+            ttft_ms,
+            drafted_tokens: 0,
+            accepted_tokens: 0,
+            loop_events,
+            loop_event_header,
+        });
+    }
+
     let (prefill_res, t_prefill_ms) = {
         let mut model = active.model.lock().unwrap_or_else(|p| p.into_inner());
         if model.supports_gpu_stream() {

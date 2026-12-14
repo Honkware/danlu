@@ -164,6 +164,19 @@ impl From<athanor_verify::VerifyError> for LifecycleError {
     }
 }
 
+struct PendingBatchDecode {
+    slot: u32,
+    token: u32,
+    reply: std::sync::mpsc::SyncSender<Result<u32, String>>,
+}
+
+#[derive(Default)]
+struct BatchQueueState {
+    pending: Vec<PendingBatchDecode>,
+    waiting_prefills: usize,
+    running: bool,
+}
+
 pub struct ActiveModel {
     pub id: String,
     pub target: ModelTarget,
@@ -177,8 +190,11 @@ pub struct ActiveModel {
     pub chat_template: ResolvedChatTemplate,
     pub thinking_tags: ThinkingTags,
     pub max_slots: usize,
+    pub supports_batch_decode: bool,
     slot_pool: Mutex<Vec<u32>>,
     slot_cv: Condvar,
+    batch_queue: Mutex<BatchQueueState>,
+    batch_cv: Condvar,
 }
 
 fn read_template_files(base_dir: Option<&Path>) -> (Option<String>, Option<String>) {
@@ -245,6 +261,7 @@ impl ActiveModel {
             None,
         );
         let max_slots = loaded.max_slots().clamp(1, 32);
+        let supports_batch_decode = loaded.supports_batch_decode();
         let free_slots: Vec<u32> = (0..max_slots as u32).rev().collect();
         let (draft_id, draft_model) = match draft_loaded {
             Some((d_id, d_model)) => (Some(d_id), Some(Mutex::new(d_model))),
@@ -263,8 +280,11 @@ impl ActiveModel {
             chat_template,
             thinking_tags,
             max_slots,
+            supports_batch_decode,
             slot_pool: Mutex::new(free_slots),
             slot_cv: Condvar::new(),
+            batch_queue: Mutex::new(BatchQueueState::default()),
+            batch_cv: Condvar::new(),
         })
     }
 
@@ -291,6 +311,105 @@ impl ActiveModel {
         let mut guard = self.slot_pool.lock().unwrap_or_else(|p| p.into_inner());
         guard.push(slot);
         self.slot_cv.notify_one();
+    }
+
+    /// Runs a prefill turn cooperatively with `submit_batch_decode_greedy` so newly arriving
+    /// requests never starve behind an active decode loop and immediately join the next batch.
+    pub fn run_prefill_turn<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut LoadedModel) -> Result<T, String>,
+    {
+        let mut q = self.batch_queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.waiting_prefills += 1;
+        while q.running {
+            q = self.batch_cv.wait(q).unwrap_or_else(|p| p.into_inner());
+        }
+        q.waiting_prefills -= 1;
+        q.running = true;
+        drop(q);
+
+        let res = {
+            let mut model = self.model.lock().unwrap_or_else(|p| p.into_inner());
+            f(&mut model)
+        };
+
+        let mut q = self.batch_queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.running = false;
+        self.batch_cv.notify_all();
+        res
+    }
+
+    /// Cooperative leader-follower batch decode for greedy steps across concurrent slots.
+    /// Executes with zero wait delay for `B=1` and coalesces up to 8 ready slots per GPU step.
+    pub fn submit_batch_decode_greedy(&self, slot: u32, token: u32) -> Result<u32, String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut q = self.batch_queue.lock().unwrap_or_else(|p| p.into_inner());
+        q.pending.push(PendingBatchDecode {
+            slot,
+            token,
+            reply: tx,
+        });
+        self.batch_cv.notify_all();
+        loop {
+            if let Ok(res) = rx.try_recv() {
+                return res;
+            }
+            if !q.running && q.waiting_prefills == 0 && !q.pending.is_empty() {
+                let target_batch = self.slot_counts().0.clamp(1, 8);
+                if target_batch > 1 && q.pending.len() < target_batch {
+                    let deadline = Instant::now() + Duration::from_micros(250);
+                    while !q.running
+                        && q.waiting_prefills == 0
+                        && q.pending.len() < target_batch
+                    {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (next_q, timeout) = self
+                            .batch_cv
+                            .wait_timeout(q, rem)
+                            .unwrap_or_else(|p| p.into_inner());
+                        q = next_q;
+                        if timeout.timed_out() {
+                            break;
+                        }
+                    }
+                    if q.running || q.waiting_prefills > 0 || q.pending.is_empty() {
+                        continue;
+                    }
+                }
+                q.running = true;
+                let take = q.pending.len().min(8);
+                let batch: Vec<PendingBatchDecode> = q.pending.drain(..take).collect();
+                drop(q);
+
+                let pairs: Vec<(u32, u32)> = batch.iter().map(|p| (p.slot, p.token)).collect();
+                let batch_res = {
+                    let mut model = self.model.lock().unwrap_or_else(|p| p.into_inner());
+                    model.decode_batch_greedy(&pairs)
+                };
+                match batch_res {
+                    Ok(toks) => {
+                        for (item, tok) in batch.into_iter().zip(toks.into_iter()) {
+                            let _ = item.reply.send(Ok(tok)); // ignore: receiver may have dropped
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        for item in batch {
+                            let _ = item.reply.send(Err(msg.clone())); // ignore: receiver may have dropped
+                        }
+                    }
+                }
+
+                q = self.batch_queue.lock().unwrap_or_else(|p| p.into_inner());
+                q.running = false;
+                self.batch_cv.notify_all();
+            } else {
+                q = self.batch_cv.wait(q).unwrap_or_else(|p| p.into_inner());
+            }
+        }
     }
 }
 

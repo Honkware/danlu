@@ -237,8 +237,12 @@ pub struct UnifiedKernels {
     pub post_norm_residual_pre_norm_bf16: CudaFunction,
     pub qk_norm_rope_paged_kv_append: CudaFunction,
     pub qk_norm_rope_paged_kv_append_k8v4: CudaFunction,
+    pub qk_norm_rope_paged_kv_append_batch: CudaFunction,
+    pub qk_norm_rope_paged_kv_append_batch_k8v4: CudaFunction,
     pub paged_gqa_flash_decode_direct: CudaFunction,
     pub paged_gqa_flash_decode_direct_k8v4: CudaFunction,
+    pub paged_gqa_flash_decode_direct_batch: CudaFunction,
+    pub paged_gqa_flash_decode_direct_batch_k8v4: CudaFunction,
     pub paged_gqa_flash_decode_splitk: CudaFunction,
     pub paged_gqa_flash_decode_splitk_k8v4: CudaFunction,
     pub paged_gqa_flash_decode_merge: CudaFunction,
@@ -286,6 +290,8 @@ pub struct UnifiedKernels {
     pub exl3_wht128_cols_svh_bf16: CudaFunction,
     pub gemv_exl3_4bit_t1_bf16: CudaFunction,
     pub gemv_exl3_4bit_batch_bf16: CudaFunction,
+    pub exl3_4bit_splitk_part_f32: CudaFunction,
+    pub exl3_splitk_wht128_svh_bf16: CudaFunction,
 }
 
 impl UnifiedKernels {
@@ -406,9 +412,17 @@ impl UnifiedKernels {
             post_norm_residual_pre_norm_bf16: m_tr.function("post_norm_residual_pre_norm_bf16")?,
             qk_norm_rope_paged_kv_append: m_tr.function("qk_norm_rope_paged_kv_append")?,
             qk_norm_rope_paged_kv_append_k8v4: m_tr.function("qk_norm_rope_paged_kv_append_k8v4")?,
+            qk_norm_rope_paged_kv_append_batch: m_tr
+                .function("qk_norm_rope_paged_kv_append_batch")?,
+            qk_norm_rope_paged_kv_append_batch_k8v4: m_tr
+                .function("qk_norm_rope_paged_kv_append_batch_k8v4")?,
             paged_gqa_flash_decode_direct: m_tr.function("paged_gqa_flash_decode_direct")?,
             paged_gqa_flash_decode_direct_k8v4: m_tr
                 .function("paged_gqa_flash_decode_direct_k8v4")?,
+            paged_gqa_flash_decode_direct_batch: m_tr
+                .function("paged_gqa_flash_decode_direct_batch")?,
+            paged_gqa_flash_decode_direct_batch_k8v4: m_tr
+                .function("paged_gqa_flash_decode_direct_batch_k8v4")?,
             paged_gqa_flash_decode_splitk: m_tr.function("paged_gqa_flash_decode_splitk")?,
             paged_gqa_flash_decode_splitk_k8v4: m_tr
                 .function("paged_gqa_flash_decode_splitk_k8v4")?,
@@ -458,6 +472,8 @@ impl UnifiedKernels {
             exl3_wht128_cols_svh_bf16,
             gemv_exl3_4bit_t1_bf16,
             gemv_exl3_4bit_batch_bf16: m_exl3.function("gemv_exl3_4bit_batch_bf16")?,
+            exl3_4bit_splitk_part_f32: m_exl3.function("exl3_4bit_splitk_part_f32")?,
+            exl3_splitk_wht128_svh_bf16: m_exl3.function("exl3_splitk_wht128_svh_bf16")?,
             _modules: vec![m_lin, m_moe, m_df, m_tr, m_gguf, m_exl3],
         })
     }

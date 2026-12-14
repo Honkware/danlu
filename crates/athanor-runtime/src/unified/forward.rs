@@ -74,6 +74,10 @@ pub struct UnifiedScratch {
     pub lm_topk_out_scores: CudaBuffer,
     pub lm_topk_out_ids: CudaBuffer,
     pub lm_logits_dev: CudaBuffer,
+    pub exl3_splitk_part: CudaBuffer,
+    pub batch_slots_dev: CudaBuffer,
+    pub batch_pos_dev: CudaBuffer,
+    pub batch_seq_lens_dev: CudaBuffer,
     pub total_vram_bytes: usize,
 }
 
@@ -164,6 +168,11 @@ impl UnifiedScratch {
         let lm_topk_out_scores = ctx.alloc(UNIFIED_MAX_GPU_TOPK * 4)?;
         let lm_topk_out_ids = ctx.alloc(UNIFIED_MAX_GPU_TOPK * 4)?;
         let lm_logits_dev = ctx.alloc(vocab * 4)?;
+        let max_exl3_rows = hidden.max(max_q_dim).max(max_kv_dim).max(max_inter);
+        let exl3_splitk_part = ctx.alloc((8 * max_exl3_rows * 4).max(4))?;
+        let batch_slots_dev = ctx.alloc(32 * 4)?;
+        let batch_pos_dev = ctx.alloc(32 * 4)?;
+        let batch_seq_lens_dev = ctx.alloc(32 * 4)?;
 
         x_res.memset_zero_async(x_res.bytes, stream)?;
         x_norm.memset_zero_async(x_norm.bytes, stream)?;
@@ -208,7 +217,11 @@ impl UnifiedScratch {
             + lm_topk_part_ids.bytes
             + lm_topk_out_scores.bytes
             + lm_topk_out_ids.bytes
-            + lm_logits_dev.bytes;
+            + lm_logits_dev.bytes
+            + exl3_splitk_part.bytes
+            + batch_slots_dev.bytes
+            + batch_pos_dev.bytes
+            + batch_seq_lens_dev.bytes;
 
         Ok(Self {
             max_t_chunk,
@@ -253,6 +266,10 @@ impl UnifiedScratch {
             lm_topk_out_scores,
             lm_topk_out_ids,
             lm_logits_dev,
+            exl3_splitk_part,
+            batch_slots_dev,
+            batch_pos_dev,
+            batch_seq_lens_dev,
             total_vram_bytes,
         })
     }
@@ -273,6 +290,7 @@ fn launch_linear(
     mat: &QuantLinear,
     x: u64,
     out: u64,
+    exl3_splitk_part_ptr: u64,
     t_count: usize,
     epi: LinearEpilogue,
     pdl: bool,
@@ -661,6 +679,60 @@ fn launch_linear(
             let mut n_u = *rows;
             let mut c_u = *cols;
             let mut cb_u = *cb_id;
+            let row_blocks = n_u.div_ceil(128);
+            let k_tiles = c_u / 128;
+            if t_count == 1
+                && exl3_splitk_part_ptr != 0
+                && n_u.is_multiple_of(128)
+                && c_u.is_multiple_of(128)
+                && row_blocks < 64
+                && k_tiles >= 2
+            {
+                let mut k_splits = (128u32 / row_blocks.max(1)).clamp(2, 8).min(k_tiles);
+                let mut part_p = exl3_splitk_part_ptr;
+                let mut part_params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(tp).cast(),
+                    std::ptr::addr_of_mut!(suhp).cast(),
+                    std::ptr::addr_of_mut!(part_p).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                    std::ptr::addr_of_mut!(cb_u).cast(),
+                    std::ptr::addr_of_mut!(k_splits).cast(),
+                ];
+                // SAFETY: exl3_4bit_splitk_part_f32 uses 2560 B static SMEM across (rows/128, k_splits, t_u), 128 threads/CTA.
+                unsafe {
+                    kernels.exl3_4bit_splitk_part_f32.launch(
+                        (row_blocks, k_splits, t_u),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut part_params,
+                    )?;
+                }
+                let mut red_params = [
+                    std::ptr::addr_of_mut!(part_p).cast(),
+                    std::ptr::addr_of_mut!(svhp).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(k_splits).cast(),
+                ];
+                // SAFETY: exl3_splitk_wht128_svh_bf16 reduces k_splits partials across (rows/128, t_u, 1), 32 threads/CTA.
+                unsafe {
+                    kernels.exl3_splitk_wht128_svh_bf16.launch(
+                        (row_blocks, t_u, 1),
+                        (32, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut red_params,
+                    )?;
+                }
+                return Ok(());
+            }
             let mut params = [
                 std::ptr::addr_of_mut!(xp).cast(),
                 std::ptr::addr_of_mut!(tp).cast(),
@@ -675,7 +747,7 @@ fn launch_linear(
             // SAFETY: gemv_exl3_4bit_batch_bf16 uses 2560 B static SMEM across (rows/128, t_u, 1), 128 threads/CTA.
             unsafe {
                 kernels.gemv_exl3_4bit_batch_bf16.launch(
-                    (n_u.div_ceil(128), t_u, 1),
+                    (row_blocks, t_u, 1),
                     (128, 1, 1),
                     0,
                     stream,
@@ -1180,6 +1252,7 @@ fn launch_moe_ffn(
         &moe.router_w,
         x_p,
         rl_p,
+        0,
         t_count,
         LinearEpilogue::StoreF32,
         pdl,
@@ -1728,6 +1801,7 @@ fn launch_moe_ffn(
             shared_dn,
             scratch.shared_h.dev_ptr(),
             sy_p,
+            scratch.exl3_splitk_part.dev_ptr(),
             t_count,
             LinearEpilogue::StoreBf16,
             pdl,
@@ -1943,6 +2017,7 @@ impl UnifiedEngine {
         seq_len_ptr: u64,
         seq_len_imm: u32,
         decode_splitk: bool,
+        batch_slots: Option<(u64, u64, u64, u32)>,
     ) -> Result<(), RuntimeError> {
         let t_u = t_count as u32;
         let h_u = cfg.hidden_size;
@@ -2050,12 +2125,14 @@ impl UnifiedEngine {
                 )?
             };
             if !fused_qkv {
+                let exl3_sk = scratch.exl3_splitk_part.dev_ptr();
                 launch_linear(
                     stream,
                     kernels,
                     &lw.q_proj,
                     xnorm_p,
                     q_p,
+                    exl3_sk,
                     t_count,
                     LinearEpilogue::StoreBf16,
                     pdl,
@@ -2066,6 +2143,7 @@ impl UnifiedEngine {
                     &lw.k_proj,
                     xnorm_p,
                     k_p,
+                    exl3_sk,
                     t_count,
                     LinearEpilogue::StoreBf16,
                     pdl,
@@ -2077,6 +2155,7 @@ impl UnifiedEngine {
                         vp,
                         xnorm_p,
                         v_p,
+                        exl3_sk,
                         t_count,
                         LinearEpilogue::StoreBf16,
                         pdl,
@@ -2098,7 +2177,11 @@ impl UnifiedEngine {
             } else {
                 None
             };
-            let mut pt_p = page_table_ptr;
+            let mut pt_p = if batch_slots.is_some() {
+                kv_pool.page_table_dev.dev_ptr()
+            } else {
+                page_table_ptr
+            };
             let mut pp_mut = pos_ptr;
             let mut pi_mut = pos_imm;
             let mut nh_mut = n_heads;
@@ -2106,7 +2189,85 @@ impl UnifiedEngine {
             let mut hd_mut = hdim;
             let mut rd_mut = rotary_dim;
 
-            if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
+            if let Some((mut bs_p, mut bp_p, _, mut mpps_u)) = batch_slots {
+                if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
+                    let mut qk_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(k_p).cast(),
+                        std::ptr::addr_of_mut!(v_p).cast(),
+                        std::ptr::addr_of_mut!(qb_p).cast(),
+                        std::ptr::addr_of_mut!(kb_p).cast(),
+                        std::ptr::addr_of_mut!(vb_p).cast(),
+                        std::ptr::addr_of_mut!(qn_p).cast(),
+                        std::ptr::addr_of_mut!(kn_p).cast(),
+                        std::ptr::addr_of_mut!(inv_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(ks_p).cast(),
+                        std::ptr::addr_of_mut!(vs_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(bs_p).cast(),
+                        std::ptr::addr_of_mut!(bp_p).cast(),
+                        std::ptr::addr_of_mut!(mpps_u).cast(),
+                        std::ptr::addr_of_mut!(t_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(rd_mut).cast(),
+                        std::ptr::addr_of_mut!(eps_mut).cast(),
+                        std::ptr::addr_of_mut!(add1_mut).cast(),
+                        std::ptr::addr_of_mut!(flags_u).cast(),
+                    ];
+                    // SAFETY: qk_norm_rope_paged_kv_append_batch_k8v4 appends multi-slot K8/V4-Hadamard KV + scales.
+                    unsafe {
+                        kernels.qk_norm_rope_paged_kv_append_batch_k8v4.launch(
+                            (n_heads + 2 * n_kv, t_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut qk_params,
+                        )?;
+                    }
+                } else {
+                    let mut qk_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(k_p).cast(),
+                        std::ptr::addr_of_mut!(v_p).cast(),
+                        std::ptr::addr_of_mut!(qb_p).cast(),
+                        std::ptr::addr_of_mut!(kb_p).cast(),
+                        std::ptr::addr_of_mut!(vb_p).cast(),
+                        std::ptr::addr_of_mut!(qn_p).cast(),
+                        std::ptr::addr_of_mut!(kn_p).cast(),
+                        std::ptr::addr_of_mut!(inv_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(bs_p).cast(),
+                        std::ptr::addr_of_mut!(bp_p).cast(),
+                        std::ptr::addr_of_mut!(mpps_u).cast(),
+                        std::ptr::addr_of_mut!(t_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(rd_mut).cast(),
+                        std::ptr::addr_of_mut!(eps_mut).cast(),
+                        std::ptr::addr_of_mut!(add1_mut).cast(),
+                        std::ptr::addr_of_mut!(flags_u).cast(),
+                    ];
+                    // SAFETY: qk_norm_rope_paged_kv_append_batch appends multi-slot BF16 KV pages.
+                    unsafe {
+                        kernels.qk_norm_rope_paged_kv_append_batch.launch(
+                            (n_heads + 2 * n_kv, t_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut qk_params,
+                        )?;
+                    }
+                }
+            } else if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
                 let mut qk_params = [
                     std::ptr::addr_of_mut!(q_p).cast(),
                     std::ptr::addr_of_mut!(k_p).cast(),
@@ -2186,7 +2347,69 @@ impl UnifiedEngine {
             let mut win_mut = spec.sliding_window.unwrap_or(0);
             let mut scale_mut = cfg.attn_scale(l);
             let mut cap_mut = softcap;
-            if t_count > 1 {
+            if let Some((mut bs_p, _, mut bsl_p, mut mpps_u)) = batch_slots {
+                if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
+                    let mut dec_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(ks_p).cast(),
+                        std::ptr::addr_of_mut!(vs_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(bs_p).cast(),
+                        std::ptr::addr_of_mut!(bsl_p).cast(),
+                        std::ptr::addr_of_mut!(mpps_u).cast(),
+                        std::ptr::addr_of_mut!(t_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_direct_batch_k8v4 decodes B slots concurrently in one launch.
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_direct_batch_k8v4.launch(
+                            (n_heads, t_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut dec_params,
+                        )?;
+                    }
+                } else {
+                    let mut dec_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(bs_p).cast(),
+                        std::ptr::addr_of_mut!(bsl_p).cast(),
+                        std::ptr::addr_of_mut!(mpps_u).cast(),
+                        std::ptr::addr_of_mut!(t_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_direct_batch decodes B slots concurrently in one launch.
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_direct_batch.launch(
+                            (n_heads, t_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut dec_params,
+                        )?;
+                    }
+                }
+            } else if t_count > 1 {
                 let mut sp_mut = pos_imm;
                 let use_sage2pp = kernels.supports_fp8_mma && hdim == 128 && t_count >= 16;
                 if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
@@ -2453,6 +2676,7 @@ impl UnifiedEngine {
                 &lw.o_proj,
                 aout_p,
                 bout_p,
+                scratch.exl3_splitk_part.dev_ptr(),
                 t_count,
                 LinearEpilogue::StoreBf16,
                 pdl,
@@ -2520,6 +2744,7 @@ impl UnifiedEngine {
                         down,
                         ffnh_p,
                         bout_p,
+                        scratch.exl3_splitk_part.dev_ptr(),
                         t_count,
                         LinearEpilogue::StoreBf16,
                         pdl,
@@ -2644,6 +2869,7 @@ impl UnifiedEngine {
                     self.scratch.ctrl_dev.slice_ptr(8),
                     0,
                     kv_gt_128,
+                    None,
                 )?;
                 let exec = self.stream.end_capture_instantiate()?;
                 e.insert(exec);
@@ -2668,6 +2894,7 @@ impl UnifiedEngine {
                 0,
                 end_len as u32,
                 end_len > 128,
+                None,
             )?;
         }
 
@@ -3015,6 +3242,7 @@ impl UnifiedEngine {
                 self.scratch.ctrl_dev.slice_ptr(8),
                 0,
                 kv_gt_128,
+                None,
             )?;
             Self::record_lm_head_topk_row(
                 &self.stream,
@@ -3277,6 +3505,7 @@ impl UnifiedEngine {
                 self.scratch.ctrl_dev.slice_ptr(8),
                 0,
                 kv_gt_128,
+                None,
             )?;
             Self::record_full_argmax_rows(
                 &self.stream,
@@ -3385,6 +3614,7 @@ impl UnifiedEngine {
         slot: usize,
         tokens: &[u32],
     ) -> Result<(u32, Vec<f32>), RuntimeError> {
+        self.ctx.make_current()?;
         let last_row = self.run_prefill_sequence(slot, tokens)?;
         let vocab = self.config.vocab_size as usize;
         let mut logits = vec![0.0f32; vocab];
@@ -3407,6 +3637,7 @@ impl UnifiedEngine {
         token: u32,
         out_logits: &mut [f32],
     ) -> Result<u32, RuntimeError> {
+        self.ctx.make_current()?;
         let start_pos = self.kv_mgr.slot_seq_len(slot)?;
         let last_row = self.run_hidden_forward_chunk(slot, &[token], start_pos)?;
         self.read_logits_row(last_row, out_logits)?;
@@ -3424,6 +3655,7 @@ impl UnifiedEngine {
     }
 
     pub fn decode_step_greedy(&mut self, slot: usize, token: u32) -> Result<u32, RuntimeError> {
+        self.ctx.make_current()?;
         let start_pos = self.kv_mgr.slot_seq_len(slot)?;
         if self.opts.use_graphs && self.can_use_full_argmax_kernel(1) {
             return self.run_greedy_decode_graph_step(slot, token, start_pos);
@@ -3432,12 +3664,96 @@ impl UnifiedEngine {
         self.greedy_argmax_row(last_row)
     }
 
+    pub fn decode_batch_greedy(&mut self, batch: &[(usize, u32)]) -> Result<Vec<u32>, RuntimeError> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ctx.make_current()?;
+        if batch.len() == 1 {
+            let (slot, tok) = batch[0];
+            return Ok(vec![self.decode_step_greedy(slot, tok)?]);
+        }
+
+        let max_chunk = self.scratch.max_t_chunk.min(32);
+        let mut results = Vec::with_capacity(batch.len());
+        let mut toks_host = Vec::with_capacity(max_chunk);
+        let mut slots_host = Vec::with_capacity(max_chunk);
+        let mut pos_host = Vec::with_capacity(max_chunk);
+        let mut seq_lens_host = Vec::with_capacity(max_chunk);
+
+        for chunk in batch.chunks(max_chunk) {
+            let b = chunk.len();
+            toks_host.clear();
+            slots_host.clear();
+            pos_host.clear();
+            seq_lens_host.clear();
+
+            for &(slot, tok) in chunk {
+                let pos = self.kv_mgr.slot_seq_len(slot)?;
+                let end_len = pos + 1;
+                let grew = self.kv_mgr.advance_seq_len(slot, end_len)?;
+                if grew || pos == 0 {
+                    let pages = self.kv_mgr.slot_pages(slot)?;
+                    self.kv_pool
+                        .sync_slot_page_table(slot, pages, &self.stream)?;
+                }
+                toks_host.push(tok);
+                slots_host.push(slot as u32);
+                pos_host.push(pos as u32);
+                seq_lens_host.push(end_len as u32);
+            }
+
+            self.scratch.tok_dev.htod_async(&toks_host, &self.stream)?;
+            self.scratch
+                .batch_slots_dev
+                .htod_async(&slots_host, &self.stream)?;
+            self.scratch
+                .batch_pos_dev
+                .htod_async(&pos_host, &self.stream)?;
+            self.scratch
+                .batch_seq_lens_dev
+                .htod_async(&seq_lens_host, &self.stream)?;
+
+            Self::record_forward_chunk(
+                &self.ctx,
+                &self.stream,
+                &self.kernels,
+                &self.weights,
+                &self.kv_pool,
+                &self.scratch,
+                &self.config,
+                &self.opts,
+                0,
+                b,
+                self.scratch.tok_dev.dev_ptr(),
+                0,
+                0,
+                0,
+                0,
+                false,
+                Some((
+                    self.scratch.batch_slots_dev.dev_ptr(),
+                    self.scratch.batch_pos_dev.dev_ptr(),
+                    self.scratch.batch_seq_lens_dev.dev_ptr(),
+                    self.kv_pool.max_pages_per_slot as u32,
+                )),
+            )?;
+
+            let mut out_chunk = vec![0u32; b];
+            self.greedy_argmax_rows_into(0, &mut out_chunk)?;
+            results.extend_from_slice(&out_chunk);
+        }
+
+        Ok(results)
+    }
+
     pub fn prefill_greedy(&mut self, slot: usize, tokens: &[u32]) -> Result<u32, RuntimeError> {
         if tokens.is_empty() {
             return Err(RuntimeError::InvalidArgument(
                 "prefill_greedy requires non-empty tokens".into(),
             ));
         }
+        self.ctx.make_current()?;
         let last_row = self.run_prefill_sequence(slot, tokens)?;
         self.greedy_argmax_row(last_row)
     }
@@ -3446,6 +3762,7 @@ impl UnifiedEngine {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
+        self.ctx.make_current()?;
         self.kv_mgr.reset_slot(0)?;
         let hidden = self.config.hidden_size as usize;
         let chunk_cap = self.scratch.max_t_chunk;
@@ -3525,6 +3842,7 @@ impl UnifiedEngine {
                 "generate_stream requires non-empty prompt".into(),
             ));
         }
+        self.ctx.make_current()?;
 
         let t0 = Instant::now();
         let vocab = self.config.vocab_size as usize;
