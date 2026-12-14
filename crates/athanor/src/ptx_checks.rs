@@ -1568,6 +1568,171 @@ fn cell_linear_nvfp4() -> Result<(), String> {
         return Err("nvfp4 swiglu mma cosine below 0.999".into());
     }
 
+    // Verify T_CHUNK=32 prefill NVFP4 kernels (bf16 + swiglu) on T=37 (full 32-token tile + 5-token tail)
+    // across multi-K_SLICE (cols=1024) with an outlier > 512.
+    {
+        let t32_n = 37usize;
+        let rows32 = 32usize;
+        let cols32 = 1024usize;
+        let mut x32 = make_bf16_vec(t32_n * cols32, 911, 0.25);
+        x32[0] = f32_to_bf16_bits(1200.0);
+        x32[33 * cols32 + 19] = f32_to_bf16_bits(-900.0);
+        let w32 = make_bf16_vec(rows32 * cols32, 912, 0.2);
+        let x32_dev = upload_slice(&ctx, &stream, &x32).map_err(|e| e.to_string())?;
+        let y32_dev = alloc_dev_bytes(&ctx, &stream, t32_n * rows32 * 2)?;
+        let q32 = quantize_bf16_matrix_gpu(
+            &ctx,
+            &stream,
+            &kernels,
+            &mut scratch,
+            &w32,
+            rows32,
+            cols32,
+            DenseQuantMode::Nvfp4NoHad,
+        )
+        .map_err(|e| e.to_string())?;
+        let QuantLinear::Nvfp4 {
+            packed,
+            scales,
+            scale2,
+            ..
+        } = &q32
+        else {
+            return Err("expected Nvfp4 for t32 parity".into());
+        };
+        let mut xp = x32_dev.dev_ptr();
+        let mut wp = packed.dev_ptr();
+        let mut sp = scales.dev_ptr();
+        let mut s2p = scale2.dev_ptr();
+        let mut yp = y32_dev.dev_ptr();
+        let mut aux_z = 0u64;
+        let mut xs_z = 0u64;
+        let mut t_u = t32_n as u32;
+        let mut n_u = rows32 as u32;
+        let mut c_u = cols32 as u32;
+        let mut had_u = 0u32;
+        let mut params = [
+            addr_of_mut!(xp).cast(),
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(sp).cast(),
+            addr_of_mut!(s2p).cast(),
+            addr_of_mut!(yp).cast(),
+            addr_of_mut!(aux_z).cast(),
+            addr_of_mut!(xs_z).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(n_u).cast(),
+            addr_of_mut!(c_u).cast(),
+            addr_of_mut!(had_u).cast(),
+        ];
+        // SAFETY: linear_nvfp4_t32_bf16 buffers match [37, 1024] x [32, 1024]^T contract.
+        unsafe {
+            kernels
+                .linear_nvfp4_t32_bf16
+                .launch(
+                    (n_u.div_ceil(16), t_u.div_ceil(32), 1),
+                    (256, 1, 1),
+                    0,
+                    &stream,
+                    false,
+                    &mut params,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let mut h_y32 = vec![0u16; t32_n * rows32];
+        let mut h_pk = vec![0u8; rows32 * (cols32 / 2)];
+        let mut h_sc = vec![0u8; rows32 * (cols32 / 16)];
+        let mut h_s2 = [0.0f32; 1];
+        y32_dev.dtoh_async(&mut h_y32, &stream).map_err(|e| e.to_string())?;
+        packed.dtoh_async(&mut h_pk, &stream).map_err(|e| e.to_string())?;
+        scales.dtoh_async(&mut h_sc, &stream).map_err(|e| e.to_string())?;
+        scale2.dtoh_async(&mut h_s2, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        let mut w_row = vec![0.0f32; cols32];
+        let mut ref_v = Vec::with_capacity(t32_n * rows32);
+        let mut gpu_v = Vec::with_capacity(t32_n * rows32);
+        for r in 0..rows32 {
+            dequant_nvfp4_row_f32(
+                &h_pk[r * (cols32 / 2)..(r + 1) * (cols32 / 2)],
+                &h_sc[r * (cols32 / 16)..(r + 1) * (cols32 / 16)],
+                h_s2[0],
+                cols32,
+                &mut w_row,
+            );
+            for t in 0..t32_n {
+                let mut acc = 0.0f64;
+                for c in 0..cols32 {
+                    acc += (w_row[c] as f64) * (bf16_bits_to_f32(x32[t * cols32 + c]) as f64);
+                }
+                let got = bf16_bits_to_f32(h_y32[t * rows32 + r]) as f64;
+                ref_v.push(acc);
+                gpu_v.push(got);
+            }
+        }
+        let cos32 = cosine_f64(&gpu_v, &ref_v);
+        if cos32 < 0.999 {
+            return Err(format!("linear_nvfp4_t32_bf16 cosine {cos32:.6} < 0.999"));
+        }
+
+        // Also test linear_nvfp4_t32_swiglu on T=37 with concatenated gate+up weights.
+        let mut pk_cat = Vec::with_capacity(h_pk.len() * 2);
+        pk_cat.extend_from_slice(&h_pk);
+        pk_cat.extend_from_slice(&h_pk);
+        let mut sc_cat = Vec::with_capacity(h_sc.len() * 2);
+        sc_cat.extend_from_slice(&h_sc);
+        sc_cat.extend_from_slice(&h_sc);
+        let s2_cat = [h_s2[0], h_s2[0]];
+        let pk_dev = upload_slice(&ctx, &stream, &pk_cat).map_err(|e| e.to_string())?;
+        let sc_dev = upload_slice(&ctx, &stream, &sc_cat).map_err(|e| e.to_string())?;
+        let s2_dev = upload_slice(&ctx, &stream, &s2_cat).map_err(|e| e.to_string())?;
+        let mut wp2 = pk_dev.dev_ptr();
+        let mut sp2 = sc_dev.dev_ptr();
+        let mut s2p2 = s2_dev.dev_ptr();
+        let mut sw_params = [
+            addr_of_mut!(xp).cast(),
+            addr_of_mut!(wp2).cast(),
+            addr_of_mut!(sp2).cast(),
+            addr_of_mut!(s2p2).cast(),
+            addr_of_mut!(yp).cast(),
+            addr_of_mut!(aux_z).cast(),
+            addr_of_mut!(xs_z).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(n_u).cast(),
+            addr_of_mut!(c_u).cast(),
+            addr_of_mut!(had_u).cast(),
+        ];
+        // SAFETY: linear_nvfp4_t32_swiglu buffers match [37, 1024] x [2*32, 1024]^T contract.
+        unsafe {
+            kernels
+                .linear_nvfp4_t32_swiglu
+                .launch(
+                    (n_u.div_ceil(16), t_u.div_ceil(32), 1),
+                    (256, 1, 1),
+                    0,
+                    &stream,
+                    false,
+                    &mut sw_params,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        y32_dev.dtoh_async(&mut h_y32, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+        let mut sw_ref = Vec::with_capacity(t32_n * rows32);
+        let mut sw_gpu = Vec::with_capacity(t32_n * rows32);
+        for (idx, &dot_val) in ref_v.iter().enumerate() {
+            let r = idx / t32_n;
+            let t = idx % t32_n;
+            let expected = (dot_val / (1.0 + (-dot_val).exp())) * dot_val;
+            let got = bf16_bits_to_f32(h_y32[t * rows32 + r]) as f64;
+            sw_ref.push(expected);
+            sw_gpu.push(got);
+        }
+        let cos_sw32 = cosine_f64(&sw_gpu, &sw_ref);
+        if cos_sw32 < 0.999 {
+            return Err(format!("linear_nvfp4_t32_swiglu cosine {cos_sw32:.6} < 0.999"));
+        }
+    }
+
     // Qwen3-scale NVFP4 stress (cols=3072 > 2048 overflow SMEM, multi-K_SLICE, outliers > 512).
     {
         let rows_q = 64usize;

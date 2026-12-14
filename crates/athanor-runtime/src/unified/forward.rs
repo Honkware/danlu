@@ -495,6 +495,45 @@ fn launch_linear(
                 return Ok(());
             }
 
+            if t_count >= 16
+                && matches!(
+                    epi,
+                    LinearEpilogue::StoreBf16 | LinearEpilogue::SwiGluPair | LinearEpilogue::GeGluPair
+                )
+            {
+                let func = match epi {
+                    LinearEpilogue::StoreBf16 => &kernels.linear_nvfp4_t32_bf16,
+                    LinearEpilogue::SwiGluPair => &kernels.linear_nvfp4_t32_swiglu,
+                    _ => &kernels.linear_nvfp4_t32_geglu,
+                };
+                let mut t_reg = t_u;
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(s2p).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                    std::ptr::addr_of_mut!(had_u).cast(),
+                ];
+                // SAFETY: linear_nvfp4_t32_* uses 33408 B static SMEM, grid (ceil(n/16), ceil(t/32), 1), 256 threads/CTA.
+                unsafe {
+                    func.launch(
+                        (n_u.div_ceil(16), t_u.div_ceil(32), 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+                return Ok(());
+            }
+
             if t_count > 1
                 && epi == LinearEpilogue::StoreBf16
                 && n_u >= 2048
@@ -552,7 +591,7 @@ fn launch_linear_kway_nvfp4_unified(
     t_count: usize,
     pdl: bool,
 ) -> Result<bool, RuntimeError> {
-    if projs.is_empty() || projs.len() > 4 {
+    if projs.is_empty() || projs.len() > 4 || t_count >= 16 {
         return Ok(false);
     }
     let mut wp = [0u64; 4];
@@ -907,6 +946,38 @@ fn launch_gated_pair(
                         (n_u.div_ceil(4), 1, 1),
                         (128, 1, 1),
                         gemv_smem,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+                return Ok(());
+            }
+            if t_count >= 16 {
+                let func = match epi {
+                    LinearEpilogue::GeGluPair => &kernels.linear_nvfp4_t32_geglu,
+                    _ => &kernels.linear_nvfp4_t32_swiglu,
+                };
+                let mut t_reg = t_u;
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(s2p).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                    std::ptr::addr_of_mut!(had_u).cast(),
+                ];
+                // SAFETY: linear_nvfp4_t32_{swiglu,geglu} computes 16 pairs/CTA across 32-token chunks.
+                unsafe {
+                    func.launch(
+                        (n_u.div_ceil(16), t_u.div_ceil(32), 1),
+                        (256, 1, 1),
+                        0,
                         stream,
                         pdl,
                         &mut params,
