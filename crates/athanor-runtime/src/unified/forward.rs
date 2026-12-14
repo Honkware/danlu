@@ -3519,7 +3519,7 @@ impl UnifiedEngine {
                     && is_greedy
                     && !need_full
                     && !schema_active
-                    && guard.is_none()
+                    && matches!(guard_action, None | Some(GuardAction::Continue))
                     && self.can_use_full_argmax_kernel(1)
                 {
                     let remaining = max_new_tokens - generated.len();
@@ -3549,7 +3549,27 @@ impl UnifiedEngine {
                             if matched {
                                 accepted += 1;
                             }
-                            if !cont || is_eos_stop || generated.len() >= max_new_tokens {
+                            let mut guard_stop = false;
+                            if let Some(g) = guard.as_deref_mut() {
+                                let piece = decode_guard_piece(
+                                    t_tok,
+                                    tokenizer,
+                                    &mut utf8_tail,
+                                    &mut utf8_len,
+                                    &mut piece_scratch,
+                                );
+                                match g.observe_token(t_tok, piece, false) {
+                                    GuardAction::StopRepetition => {
+                                        repetition_stopped = true;
+                                        guard_stop = true;
+                                    }
+                                    GuardAction::Continue => {}
+                                    GuardAction::ForceToken(_) | GuardAction::BiasToken { .. } => {
+                                        break;
+                                    }
+                                }
+                            }
+                            if !cont || is_eos_stop || guard_stop || generated.len() >= max_new_tokens {
                                 stopped = true;
                                 break;
                             }
@@ -3557,7 +3577,14 @@ impl UnifiedEngine {
                                 break;
                             }
                         }
-                        if !stopped && accepted == draft.len() && generated.len() < max_new_tokens {
+                        if !stopped
+                            && accepted == draft.len()
+                            && generated.len() < max_new_tokens
+                            && matches!(
+                                guard.as_deref().map(LoopGuard::next_action),
+                                None | Some(GuardAction::Continue)
+                            )
+                        {
                             let bonus = targets[draft.len()];
                             let is_eos_stop = stop_on_eos
                                 && (self.config.eos_token_ids.contains(&bonus)
@@ -3568,6 +3595,21 @@ impl UnifiedEngine {
                                 history.push(bonus);
                             }
                             let cont = on_token(bonus);
+                            if let Some(g) = guard.as_deref_mut() {
+                                let piece = decode_guard_piece(
+                                    bonus,
+                                    tokenizer,
+                                    &mut utf8_tail,
+                                    &mut utf8_len,
+                                    &mut piece_scratch,
+                                );
+                                if g.observe_token(bonus, piece, false)
+                                    == GuardAction::StopRepetition
+                                {
+                                    repetition_stopped = true;
+                                    stopped = true;
+                                }
+                            }
                             if !cont || is_eos_stop {
                                 stopped = true;
                             }
