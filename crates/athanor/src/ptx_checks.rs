@@ -388,6 +388,137 @@ fn cell_linear_fp8() -> Result<(), String> {
         }
     }
 
+    // Verify T_CHUNK=32 FP8-F16 MMA prefill kernels (bf16 + swiglu) on T=37 (32-token tile + 5-token tail)
+    // across multi-K_SLICE (cols=1024) with large activation outliers (> 512).
+    {
+        let t32_n = 37usize;
+        let rows32 = 64usize;
+        let cols32 = 1024usize;
+        let mut x32 = make_bf16_vec(t32_n * cols32, 931, 0.25);
+        x32[0] = f32_to_bf16_bits(1200.0);
+        x32[33 * cols32 + 19] = f32_to_bf16_bits(-900.0);
+        let w32 = make_bf16_vec(rows32 * cols32, 932, 0.2);
+        let x32_dev = upload_slice(&ctx, &stream, &x32).map_err(|e| e.to_string())?;
+        let y32_dev = alloc_dev_bytes(&ctx, &stream, t32_n * rows32 * 2)?;
+        let q32 = quantize_bf16_matrix_gpu(
+            &ctx,
+            &stream,
+            &kernels,
+            &mut scratch,
+            &w32,
+            rows32,
+            cols32,
+            DenseQuantMode::Fp8,
+        )
+        .map_err(|e| e.to_string())?;
+        let QuantLinear::Fp8 { w, scales, .. } = &q32 else {
+            return Err("expected Fp8 for t32 parity".into());
+        };
+        let mut xp = x32_dev.dev_ptr();
+        let mut wp = w.dev_ptr();
+        let mut sp = scales.dev_ptr();
+        let mut yp = y32_dev.dev_ptr();
+        let mut aux_z = 0u64;
+        let mut xs_z = 0u64;
+        let mut t_u = t32_n as u32;
+        let mut n_u = rows32 as u32;
+        let mut c_u = cols32 as u32;
+        let mut params = [
+            addr_of_mut!(xp).cast(),
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(sp).cast(),
+            addr_of_mut!(yp).cast(),
+            addr_of_mut!(aux_z).cast(),
+            addr_of_mut!(xs_z).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(n_u).cast(),
+            addr_of_mut!(c_u).cast(),
+        ];
+        // SAFETY: linear_fp8_t32_bf16 buffers match [37, 1024] x [64, 1024]^T contract.
+        unsafe {
+            kernels
+                .linear_fp8_t32_bf16
+                .launch(
+                    (n_u.div_ceil(64), t_u.div_ceil(32), 1),
+                    (128, 1, 1),
+                    0,
+                    &stream,
+                    false,
+                    &mut params,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let mut h_y32 = vec![0u16; t32_n * rows32];
+        y32_dev.dtoh_async(&mut h_y32, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        let mut ref_v = Vec::with_capacity(t32_n * rows32);
+        let mut gpu_v = Vec::with_capacity(t32_n * rows32);
+        for t in 0..t32_n {
+            for r in 0..rows32 {
+                let mut acc = 0.0f64;
+                for c in 0..cols32 {
+                    acc += (bf16_bits_to_f32(w32[r * cols32 + c]) as f64)
+                        * (bf16_bits_to_f32(x32[t * cols32 + c]) as f64);
+                }
+                ref_v.push(acc);
+                gpu_v.push(bf16_bits_to_f32(h_y32[t * rows32 + r]) as f64);
+            }
+        }
+        let cos32 = cosine_f64(&gpu_v, &ref_v);
+        if !(cos32 >= 0.998) {
+            return Err(format!("linear_fp8_t32_bf16 cosine {cos32:.6} < 0.998"));
+        }
+
+        // Also test linear_fp8_t32_swiglu on T=37 with concatenated gate+up weights (inter=32).
+        let inter32 = rows32 / 2;
+        let y_sw32_dev = alloc_dev_bytes(&ctx, &stream, t32_n * inter32 * 2)?;
+        let mut y_swp = y_sw32_dev.dev_ptr();
+        let mut inter_u = inter32 as u32;
+        let mut sw_params = [
+            addr_of_mut!(xp).cast(),
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(sp).cast(),
+            addr_of_mut!(y_swp).cast(),
+            addr_of_mut!(aux_z).cast(),
+            addr_of_mut!(xs_z).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(inter_u).cast(),
+            addr_of_mut!(c_u).cast(),
+        ];
+        // SAFETY: linear_fp8_t32_swiglu buffers match [37, 1024] x [2*32, 1024]^T contract.
+        unsafe {
+            kernels
+                .linear_fp8_t32_swiglu
+                .launch(
+                    (inter_u.div_ceil(64), t_u.div_ceil(32), 1),
+                    (128, 1, 1),
+                    0,
+                    &stream,
+                    false,
+                    &mut sw_params,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let mut h_sw32 = vec![0u16; t32_n * inter32];
+        y_sw32_dev.dtoh_async(&mut h_sw32, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+        let mut sw_ref = Vec::with_capacity(t32_n * inter32);
+        let mut sw_gpu = Vec::with_capacity(t32_n * inter32);
+        for t in 0..t32_n {
+            for r in 0..inter32 {
+                let g = ref_v[t * rows32 + r];
+                let u = ref_v[t * rows32 + inter32 + r];
+                sw_ref.push((g / (1.0 + (-g).exp())) * u);
+                sw_gpu.push(bf16_bits_to_f32(h_sw32[t * inter32 + r]) as f64);
+            }
+        }
+        let cos_sw32 = cosine_f64(&sw_gpu, &sw_ref);
+        if !(cos_sw32 >= 0.998) {
+            return Err(format!("linear_fp8_t32_swiglu cosine {cos_sw32:.6} < 0.998"));
+        }
+    }
+
     Ok(())
 }
 

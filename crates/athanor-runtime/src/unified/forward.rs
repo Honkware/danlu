@@ -402,6 +402,43 @@ fn launch_linear(
                 return Ok(());
             }
 
+            if t_count >= 16
+                && matches!(
+                    epi,
+                    LinearEpilogue::StoreBf16 | LinearEpilogue::SwiGluPair | LinearEpilogue::GeGluPair
+                )
+            {
+                let func = match epi {
+                    LinearEpilogue::StoreBf16 => &kernels.linear_fp8_t32_bf16,
+                    LinearEpilogue::SwiGluPair => &kernels.linear_fp8_t32_swiglu,
+                    _ => &kernels.linear_fp8_t32_geglu,
+                };
+                let mut t_reg = t_u;
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                ];
+                // SAFETY: linear_fp8_t32_* uses 8832 B static SMEM across (ceil(n/64), ceil(t/32), 1), 128 threads/CTA.
+                unsafe {
+                    func.launch(
+                        (n_u.div_ceil(64), t_u.div_ceil(32), 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+                return Ok(());
+            }
+
             let func = match epi {
                 LinearEpilogue::StoreBf16 => &kernels.linear_fp8_bf16,
                 LinearEpilogue::StoreF32 => &kernels.linear_fp8_f32,
@@ -872,6 +909,36 @@ fn launch_gated_pair(
                         (n_u.div_ceil(4), 1, 1),
                         (128, 1, 1),
                         c_u * 4,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+                return Ok(());
+            }
+            if t_count >= 16 {
+                let func = match epi {
+                    LinearEpilogue::GeGluPair => &kernels.linear_fp8_t32_geglu,
+                    _ => &kernels.linear_fp8_t32_swiglu,
+                };
+                let mut t_reg = t_u;
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                ];
+                // SAFETY: linear_fp8_t32_{swiglu,geglu} computes 64 pairs/CTA across 32-token chunks.
+                unsafe {
+                    func.launch(
+                        (n_u.div_ceil(64), t_u.div_ceil(32), 1),
+                        (128, 1, 1),
+                        0,
                         stream,
                         pdl,
                         &mut params,
