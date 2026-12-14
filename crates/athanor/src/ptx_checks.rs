@@ -1629,8 +1629,8 @@ fn cell_linear_nvfp4() -> Result<(), String> {
             kernels
                 .linear_nvfp4_t32_bf16
                 .launch(
-                    (n_u.div_ceil(16), t_u.div_ceil(32), 1),
-                    (256, 1, 1),
+                    (n_u.div_ceil(64), t_u.div_ceil(32), 1),
+                    (128, 1, 1),
                     0,
                     &stream,
                     false,
@@ -1706,8 +1706,8 @@ fn cell_linear_nvfp4() -> Result<(), String> {
             kernels
                 .linear_nvfp4_t32_swiglu
                 .launch(
-                    (n_u.div_ceil(16), t_u.div_ceil(32), 1),
-                    (256, 1, 1),
+                    (n_u.div_ceil(64), t_u.div_ceil(32), 1),
+                    (128, 1, 1),
                     0,
                     &stream,
                     false,

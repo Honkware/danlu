@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-const UNIFIED_DENSE_T_CHUNK: usize = 64;
+const UNIFIED_DENSE_T_CHUNK: usize = 128;
 const UNIFIED_MOE_T_CHUNK: usize = 16;
 const UNIFIED_KV_SPLITS: usize = 16;
 const UNIFIED_MAX_TOPK_PARTS: usize = 256;
@@ -520,11 +520,11 @@ fn launch_linear(
                     std::ptr::addr_of_mut!(c_u).cast(),
                     std::ptr::addr_of_mut!(had_u).cast(),
                 ];
-                // SAFETY: linear_nvfp4_t32_* uses 33408 B static SMEM, grid (ceil(n/16), ceil(t/32), 1), 256 threads/CTA.
+                // SAFETY: linear_nvfp4_t32_* uses 33408 B static SMEM, grid (ceil(n/64), ceil(t/32), 1), 128 threads/CTA.
                 unsafe {
                     func.launch(
-                        (n_u.div_ceil(16), t_u.div_ceil(32), 1),
-                        (256, 1, 1),
+                        (n_u.div_ceil(64), t_u.div_ceil(32), 1),
+                        (128, 1, 1),
                         0,
                         stream,
                         pdl,
@@ -972,11 +972,11 @@ fn launch_gated_pair(
                     std::ptr::addr_of_mut!(c_u).cast(),
                     std::ptr::addr_of_mut!(had_u).cast(),
                 ];
-                // SAFETY: linear_nvfp4_t32_{swiglu,geglu} computes 16 pairs/CTA across 32-token chunks.
+                // SAFETY: linear_nvfp4_t32_{swiglu,geglu} computes 64 pairs/CTA across 32-token chunks.
                 unsafe {
                     func.launch(
-                        (n_u.div_ceil(16), t_u.div_ceil(32), 1),
-                        (256, 1, 1),
+                        (n_u.div_ceil(64), t_u.div_ceil(32), 1),
+                        (128, 1, 1),
                         0,
                         stream,
                         pdl,
