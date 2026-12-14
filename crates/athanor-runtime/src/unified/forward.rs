@@ -5,13 +5,14 @@ use crate::sampling::{
     SamplingParams, TopKAdjustedOutcome, sample_logits, sample_logits_with_bias,
     sample_topk_candidates, sample_topk_candidates_with_adjustments,
 };
+use crate::suffix_spec::SuffixDrafter;
 use crate::unified::kv_cache::{GpuPagedKvPool, SlotPageTable, UNIFIED_KV_PAGE_TOKENS};
 use crate::unified::weights::{
     UnifiedExperts, UnifiedFfnWeights, UnifiedGatedPair, UnifiedMoeWeights, UnifiedWeights,
     load_unified_weights,
 };
 use crate::unified::{UnifiedKernels, UnifiedOptions, resolve_auto_quant};
-use athanor_ir::model::{ActivationKind, ModelConfig};
+use athanor_ir::model::{ActivationKind, LayerKind, ModelConfig};
 use athanor_quant::ptx::LinearEpilogue;
 use athanor_quant::{
     CudaBuffer, CudaDriverContext, CudaGraphExec, CudaPinnedBuf, CudaStream, PtxTarget,
@@ -3480,10 +3481,17 @@ impl UnifiedEngine {
         let mut utf8_tail = [0u8; 8];
         let mut utf8_len = 0usize;
         let mut piece_scratch = [0u8; 64];
+        let mut suffix_drafter = SuffixDrafter::new(prompt_ids, 6);
+        let suffix_spec_eligible = !self
+            .config
+            .layer_kinds
+            .iter()
+            .any(|k| matches!(k, LayerKind::GatedDeltaNet { .. }));
 
         if max_new_tokens > 0 && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             let mut row_idx = last_row;
-            for step in 0..max_new_tokens {
+            while generated.len() < max_new_tokens {
+                let step = generated.len();
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     break;
                 }
@@ -3504,6 +3512,74 @@ impl UnifiedEngine {
                 let is_greedy = !sampling.temperature.is_finite()
                     || sampling.temperature <= 0.0
                     || sampling.top_k == 1;
+
+                // Model-free lossless SuffixDecoding fast path: verifies K+1 tokens in 1 forward pass.
+                if step > 0
+                    && suffix_spec_eligible
+                    && is_greedy
+                    && !need_full
+                    && !schema_active
+                    && guard.is_none()
+                    && self.can_use_full_argmax_kernel(1)
+                {
+                    let remaining = max_new_tokens - generated.len();
+                    let draft = suffix_drafter.propose(remaining.saturating_sub(1).min(6));
+                    if draft.len() >= 2 {
+                        let prev_tok =
+                            *generated.last().expect("step > 0 implies generated non-empty");
+                        let pos_before = self.kv_mgr.slot_seq_len(slot)?;
+                        let mut verify_batch = Vec::with_capacity(draft.len() + 1);
+                        verify_batch.push(prev_tok);
+                        verify_batch.extend_from_slice(&draft);
+                        let targets = self.verify_tokens_greedy(slot, &verify_batch)?;
+                        let mut accepted = 0usize;
+                        let mut stopped = false;
+                        for (i, &d_tok) in draft.iter().enumerate() {
+                            let t_tok = targets[i];
+                            let matched = t_tok == d_tok;
+                            let is_eos_stop = stop_on_eos
+                                && (self.config.eos_token_ids.contains(&t_tok)
+                                    || tokenizer.is_some_and(|t| t.eos_id() == Some(t_tok)));
+                            generated.push(t_tok);
+                            suffix_drafter.push(t_tok);
+                            if track_history {
+                                history.push(t_tok);
+                            }
+                            let cont = on_token(t_tok);
+                            if matched {
+                                accepted += 1;
+                            }
+                            if !cont || is_eos_stop || generated.len() >= max_new_tokens {
+                                stopped = true;
+                                break;
+                            }
+                            if !matched {
+                                break;
+                            }
+                        }
+                        if !stopped && accepted == draft.len() && generated.len() < max_new_tokens {
+                            let bonus = targets[draft.len()];
+                            let is_eos_stop = stop_on_eos
+                                && (self.config.eos_token_ids.contains(&bonus)
+                                    || tokenizer.is_some_and(|t| t.eos_id() == Some(bonus)));
+                            generated.push(bonus);
+                            suffix_drafter.push(bonus);
+                            if track_history {
+                                history.push(bonus);
+                            }
+                            let cont = on_token(bonus);
+                            if !cont || is_eos_stop {
+                                stopped = true;
+                            }
+                        }
+                        self.rewind_slot(slot, pos_before + 1 + accepted)?;
+                        suffix_drafter.record_outcome(draft.len(), accepted);
+                        if stopped {
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 let base_graph_ok = step > 0
                     && !schema_active
                     && matches!(
@@ -3612,6 +3688,7 @@ impl UnifiedEngine {
                     && (self.config.eos_token_ids.contains(&tok)
                         || tokenizer.is_some_and(|t| t.eos_id() == Some(tok)));
                 generated.push(tok);
+                suffix_drafter.push(tok);
                 if track_history {
                     history.push(tok);
                 }

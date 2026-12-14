@@ -9,6 +9,7 @@ pub mod prefix_cache;
 pub mod qwen4;
 pub mod sampling;
 pub mod speculative;
+pub mod suffix_spec;
 pub mod trace;
 pub mod unified;
 
