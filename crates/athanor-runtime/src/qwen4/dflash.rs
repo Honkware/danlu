@@ -124,7 +124,7 @@ impl DFlash2Module {
         mask_input_tokens.htod_async(&init_mask, stream)?;
         stream.sync()?;
 
-        let max_ingest = 16usize.max(block_size);
+        let max_ingest = crate::qwen4::QWEN4_PREFILL_T_MAX.max(block_size);
         let conv_proj_rows = 2 * 2 * (hidden_size / group_size);
         let n_slots = block_size - 1;
         let n_parts_mult = if n_slots <= 4 { 4 } else { 2 };

@@ -1,21 +1,31 @@
 use super::builder::{PtxKernel, PtxModule, PtxReg, PtxTarget, PtxType};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoeNvfp4Mode {
+    T1,
+    Dedup,
+    Csr,
+}
+
 pub fn build_moe_module(target: PtxTarget) -> String {
     let mut m = PtxModule::new(target);
 
     m.add_kernel("moe_route_and_shared_gate", emit_moe_route_and_shared_gate);
     m.add_kernel("moe_compact_unique", emit_moe_compact_unique);
+    m.add_kernel("moe_build_csr", emit_moe_build_csr);
     m.add_kernel("moe_reduce_route_compact_t8", emit_moe_reduce_route_compact_t8);
-    m.add_kernel("moe_up_swiglu_nvfp4_t1", |k| emit_moe_up_nvfp4_mma_body(k, false, false));
-    m.add_kernel("moe_up_swiglu_nvfp4_dedup", |k| emit_moe_up_nvfp4_mma_body(k, true, false));
-    m.add_kernel("moe_up_act_nvfp4_t1", |k| emit_moe_up_nvfp4_mma_body(k, false, true));
-    m.add_kernel("moe_up_act_nvfp4_dedup", |k| emit_moe_up_nvfp4_mma_body(k, true, true));
+    m.add_kernel("moe_up_swiglu_nvfp4_t1", |k| emit_moe_up_nvfp4_mma_body(k, MoeNvfp4Mode::T1, false));
+    m.add_kernel("moe_up_swiglu_nvfp4_dedup", |k| emit_moe_up_nvfp4_mma_body(k, MoeNvfp4Mode::Dedup, false));
+    m.add_kernel("moe_up_swiglu_nvfp4_csr", |k| emit_moe_up_nvfp4_mma_body(k, MoeNvfp4Mode::Csr, false));
+    m.add_kernel("moe_up_act_nvfp4_t1", |k| emit_moe_up_nvfp4_mma_body(k, MoeNvfp4Mode::T1, true));
+    m.add_kernel("moe_up_act_nvfp4_dedup", |k| emit_moe_up_nvfp4_mma_body(k, MoeNvfp4Mode::Dedup, true));
     m.add_kernel("moe_up_act_bf16_t1", |k| emit_moe_up_act_t1_dense(k, false));
     m.add_kernel("moe_up_act_bf16_dedup", |k| emit_moe_up_act_dedup_dense(k, false));
     m.add_kernel("moe_up_act_fp8_t1", |k| emit_moe_up_act_t1_dense(k, true));
     m.add_kernel("moe_up_act_fp8_dedup", |k| emit_moe_up_act_dedup_dense(k, true));
-    m.add_kernel("moe_down_combine_nvfp4_t1", |k| emit_moe_down_nvfp4_mma_body(k, false));
-    m.add_kernel("moe_down_combine_nvfp4_dedup", |k| emit_moe_down_nvfp4_mma_body(k, true));
+    m.add_kernel("moe_down_combine_nvfp4_t1", |k| emit_moe_down_nvfp4_mma_body(k, MoeNvfp4Mode::T1));
+    m.add_kernel("moe_down_combine_nvfp4_dedup", |k| emit_moe_down_nvfp4_mma_body(k, MoeNvfp4Mode::Dedup));
+    m.add_kernel("moe_down_combine_nvfp4_csr", |k| emit_moe_down_nvfp4_mma_body(k, MoeNvfp4Mode::Csr));
     m.add_kernel("moe_down_combine_bf16_t1", |k| emit_moe_down_combine_t1_dense(k, false));
     m.add_kernel("moe_down_combine_bf16_dedup", |k| emit_moe_down_combine_dedup_dense(k, false));
     m.add_kernel("moe_down_combine_fp8_t1", |k| emit_moe_down_combine_t1_dense(k, true));
@@ -417,6 +427,150 @@ fn emit_moe_compact_unique(k: &mut PtxKernel) {
     let final_cnt = k.reg(PtxType::U32);
     k.emit(format!("@{p_t0} ld.shared.u32 {final_cnt}, [{cnt_smem}];"));
     k.emit(format!("@{p_t0} st.global.u32 [{out_uniq_count}], {final_cnt};"));
+    k.pdl_launch_dependents();
+    k.ret();
+}
+
+/// Builds expert-grouped CSR arrays `(offsets[num_experts+1], toks[T*K], weights[T*K], kslots[T*K])`
+/// for arbitrary prefill batch size `t_count` and `num_experts <= 256`.
+/// Grid: `(1, 1, 1)`, Block: `256`, Static SMEM: `3088 B`.
+fn emit_moe_build_csr(k: &mut PtxKernel) {
+    let topk_ids = k.param_u64("topk_ids");
+    let topk_weights = k.param_u64("topk_weights");
+    let out_offsets = k.param_u64("out_offsets");
+    let out_toks = k.param_u64("out_toks");
+    let out_weights = k.param_u64("out_weights");
+    let out_kslots = k.param_u64("out_kslots");
+    let t_count = k.param_u32("t_count");
+    let top_k = k.param_u32("top_k");
+    let num_experts = k.param_u32("num_experts");
+
+    k.set_maxntid(256);
+    // SMEM: counts[256] (1024 B) + offsets[257] (1028 B) + cur_pos[256] (1024 B) = 3076 B.
+    let smem = k.static_smem_u32(3088);
+    let off_smem = k.reg(PtxType::U32);
+    let cur_smem = k.reg(PtxType::U32);
+    k.emit(format!("add.u32 {off_smem}, {smem}, 1024;"));
+    k.emit(format!("add.u32 {cur_smem}, {smem}, 2056;"));
+
+    let tid = k.tid_x();
+    let p_t0 = k.reg(PtxType::Pred);
+    let p_e = k.reg(PtxType::Pred);
+    k.emit(format!("setp.eq.u32 {p_t0}, {tid}, 0;"));
+    k.emit(format!("setp.lt.u32 {p_e}, {tid}, {num_experts};"));
+
+    let cp = k.reg(PtxType::U32);
+    k.emit(format!("mad.lo.u32 {cp}, {tid}, 4, {smem};"));
+    k.emit(format!("@{p_e} st.shared.u32 [{cp}], 0;"));
+    k.bar_sync();
+
+    k.pdl_wait();
+    let tot = k.reg(PtxType::U32);
+    k.emit(format!("mul.lo.u32 {tot}, {t_count}, {top_k};"));
+
+    let idx = k.reg(PtxType::U32);
+    k.emit(format!("mov.u32 {idx}, {tid};"));
+    let l_cnt = k.label("csr_cnt");
+    let l_cnt_end = k.label("csr_cnt_end");
+    k.emit_label(&l_cnt);
+    let p_i = k.reg(PtxType::Pred);
+    k.emit(format!("setp.ge.u32 {p_i}, {idx}, {tot};"));
+    k.bra_if(p_i, &l_cnt_end);
+    {
+        let ip = k.addr_add_u32_elem(topk_ids, idx, 4);
+        let eid = k.reg(PtxType::U32);
+        k.emit(format!("ld.global.nc.u32 {eid}, [{ip}];"));
+        let ecp = k.reg(PtxType::U32);
+        let sink = k.reg(PtxType::U32);
+        k.emit(format!("mad.lo.u32 {ecp}, {eid}, 4, {smem};"));
+        k.emit(format!("atom.shared.add.u32 {sink}, [{ecp}], 1;"));
+        k.emit(format!("add.u32 {idx}, {idx}, 256;"));
+        k.bra(&l_cnt);
+    }
+    k.emit_label(&l_cnt_end);
+    k.bar_sync();
+
+    // Thread 0 computes exclusive prefix sum over [0..num_experts].
+    let l_after_scan = k.label("csr_after_scan");
+    k.bra_if_not(p_t0, &l_after_scan);
+    {
+        let e = k.reg(PtxType::U32);
+        let acc = k.reg(PtxType::U32);
+        k.emit(format!("mov.u32 {e}, 0;"));
+        k.emit(format!("mov.u32 {acc}, 0;"));
+        let l_sc = k.label("csr_sc");
+        let l_sc_end = k.label("csr_sc_end");
+        k.emit_label(&l_sc);
+        let p_sc = k.reg(PtxType::Pred);
+        k.emit(format!("setp.ge.u32 {p_sc}, {e}, {num_experts};"));
+        k.bra_if(p_sc, &l_sc_end);
+        {
+            let e_cp = k.reg(PtxType::U32);
+            let e_op = k.reg(PtxType::U32);
+            let e_cur = k.reg(PtxType::U32);
+            let cv = k.reg(PtxType::U32);
+            k.emit(format!("mad.lo.u32 {e_cp}, {e}, 4, {smem};"));
+            k.emit(format!("mad.lo.u32 {e_op}, {e}, 4, {off_smem};"));
+            k.emit(format!("mad.lo.u32 {e_cur}, {e}, 4, {cur_smem};"));
+            k.emit(format!("ld.shared.u32 {cv}, [{e_cp}];"));
+            k.emit(format!("st.shared.u32 [{e_op}], {acc};"));
+            k.emit(format!("st.shared.u32 [{e_cur}], {acc};"));
+            k.emit(format!("add.u32 {acc}, {acc}, {cv};"));
+            k.emit(format!("add.u32 {e}, {e}, 1;"));
+            k.bra(&l_sc);
+        }
+        k.emit_label(&l_sc_end);
+        let last_op = k.addr_add_u32_elem(out_offsets, num_experts, 4);
+        k.emit(format!("st.global.u32 [{last_op}], {acc};"));
+    }
+    k.emit_label(&l_after_scan);
+    k.bar_sync();
+
+    let l_skip_off = k.label("csr_sk_off");
+    k.bra_if_not(p_e, &l_skip_off);
+    {
+        let sop = k.reg(PtxType::U32);
+        let ov = k.reg(PtxType::U32);
+        k.emit(format!("mad.lo.u32 {sop}, {tid}, 4, {off_smem};"));
+        k.emit(format!("ld.shared.u32 {ov}, [{sop}];"));
+        let gop = k.addr_add_u32_elem(out_offsets, tid, 4);
+        k.emit(format!("st.global.u32 [{gop}], {ov};"));
+    }
+    k.emit_label(&l_skip_off);
+
+    k.emit(format!("mov.u32 {idx}, {tid};"));
+    let l_sc2 = k.label("csr_scat");
+    let l_sc2_end = k.label("csr_scat_end");
+    k.emit_label(&l_sc2);
+    let p_i2 = k.reg(PtxType::Pred);
+    k.emit(format!("setp.ge.u32 {p_i2}, {idx}, {tot};"));
+    k.bra_if(p_i2, &l_sc2_end);
+    {
+        let ip = k.addr_add_u32_elem(topk_ids, idx, 4);
+        let wp = k.addr_add_u32_elem(topk_weights, idx, 4);
+        let eid = k.reg(PtxType::U32);
+        let ew = k.reg(PtxType::F32);
+        k.emit(format!("ld.global.nc.u32 {eid}, [{ip}];"));
+        k.emit(format!("ld.global.nc.f32 {ew}, [{wp}];"));
+        let t_idx = k.reg(PtxType::U32);
+        let k_sl = k.reg(PtxType::U32);
+        k.emit(format!("div.u32 {t_idx}, {idx}, {top_k};"));
+        k.emit(format!("rem.u32 {k_sl}, {idx}, {top_k};"));
+        let e_cur = k.reg(PtxType::U32);
+        let slot = k.reg(PtxType::U32);
+        k.emit(format!("mad.lo.u32 {e_cur}, {eid}, 4, {cur_smem};"));
+        k.emit(format!("atom.shared.add.u32 {slot}, [{e_cur}], 1;"));
+        let tp = k.addr_add_u32_elem(out_toks, slot, 4);
+        let gwp = k.addr_add_u32_elem(out_weights, slot, 4);
+        let gkp = k.addr_add_u32_elem(out_kslots, slot, 4);
+        k.emit(format!("st.global.u32 [{tp}], {t_idx};"));
+        k.emit(format!("st.global.f32 [{gwp}], {ew};"));
+        k.emit(format!("st.global.u32 [{gkp}], {k_sl};"));
+        k.emit(format!("add.u32 {idx}, {idx}, 256;"));
+        k.bra(&l_sc2);
+    }
+    k.emit_label(&l_sc2_end);
+
     k.pdl_launch_dependents();
     k.ret();
 }
@@ -1110,22 +1264,28 @@ fn emit_moe_nvfp4_128k_pass(
 
 /// Deduplicated Tensor Core MMA (`m16n8k16_f16_f32`) MoE gate_up + activation in NVFP4.
 /// Grid: `(ceil(inter_dim / 16), max_unique, 1)`, Block: `256`, Static SMEM: `16576 B`.
-fn emit_moe_up_nvfp4_mma_body(k: &mut PtxKernel, dedup: bool, with_act_kind: bool) {
+fn emit_moe_up_nvfp4_mma_body(k: &mut PtxKernel, mode: MoeNvfp4Mode, with_act_kind: bool) {
     const T_STRIDE: u32 = 16;
     const T_CHUNK: usize = 8;
     const K_SLICE: usize = 1024;
     const K_SMEM_STRIDE: usize = 1032;
 
     let x = k.param_u64("x");
-    let ids_ptr = k.param_u64(if dedup { "uniq_ids" } else { "topk_ids" });
-    let tok_mask_p = if dedup { Some(k.param_u64("tok_mask")) } else { None };
-    let uniq_count_p = if dedup { Some(k.param_u64("uniq_count_ptr")) } else { None };
+    let ids_ptr = match mode {
+        MoeNvfp4Mode::T1 => Some(k.param_u64("topk_ids")),
+        MoeNvfp4Mode::Dedup => Some(k.param_u64("uniq_ids")),
+        MoeNvfp4Mode::Csr => None,
+    };
+    let csr_offsets_p = (mode == MoeNvfp4Mode::Csr).then(|| k.param_u64("csr_offsets"));
+    let csr_toks_p = (mode == MoeNvfp4Mode::Csr).then(|| k.param_u64("csr_toks"));
+    let tok_mask_p = (mode == MoeNvfp4Mode::Dedup).then(|| k.param_u64("tok_mask"));
+    let uniq_count_p = (mode == MoeNvfp4Mode::Dedup).then(|| k.param_u64("uniq_count_ptr"));
     let gate_up_packed = k.param_u64("gate_up_packed");
     let gate_up_scales = k.param_u64("gate_up_scales");
     let gate_scale2 = k.param_u64("gate_scale2");
     let up_scale2 = k.param_u64("up_scale2");
     let out_h = k.param_u64("out_h");
-    let t_count_p = if dedup { Some(k.param_u32("t_count")) } else { None };
+    let t_count_p = (mode == MoeNvfp4Mode::Dedup).then(|| k.param_u32("t_count"));
     let h_dim = k.param_u32("h_dim");
     let inter_dim = k.param_u32("inter_dim");
     let act_kind = with_act_kind.then(|| k.param_u32("act_kind"));
@@ -1150,41 +1310,62 @@ fn emit_moe_up_nvfp4_mma_body(k: &mut PtxKernel, dedup: bool, with_act_kind: boo
 
     let eid = k.reg(PtxType::U32);
     let rem_mask = k.reg(PtxType::U32);
-    if dedup {
-        let ucnt_ptr = uniq_count_p.expect("uniq_count_ptr required");
-        let mask_ptr = tok_mask_p.expect("tok_mask required");
-        let t_count = t_count_p.expect("t_count required");
-        let uniq_cnt = k.reg(PtxType::U32);
-        k.emit(format!("ld.global.nc.u32 {uniq_cnt}, [{ucnt_ptr}];"));
-        let p_u = k.reg(PtxType::Pred);
-        k.emit(format!("setp.ge.u32 {p_u}, {cid_y}, {uniq_cnt};"));
-        k.bra_if(p_u, &l_done);
+    let cur_s = k.reg(PtxType::U32);
+    let end_s = k.reg(PtxType::U32);
+    match mode {
+        MoeNvfp4Mode::Dedup => {
+            let ucnt_ptr = uniq_count_p.expect("uniq_count_ptr required");
+            let mask_ptr = tok_mask_p.expect("tok_mask required");
+            let t_count = t_count_p.expect("t_count required");
+            let idp = ids_ptr.expect("ids_ptr required");
+            let uniq_cnt = k.reg(PtxType::U32);
+            k.emit(format!("ld.global.nc.u32 {uniq_cnt}, [{ucnt_ptr}];"));
+            let p_u = k.reg(PtxType::Pred);
+            k.emit(format!("setp.ge.u32 {p_u}, {cid_y}, {uniq_cnt};"));
+            k.bra_if(p_u, &l_done);
 
-        let ep = k.addr_add_u32_elem(ids_ptr, cid_y, 4);
-        let mp = k.addr_add_u32_elem(mask_ptr, cid_y, 4);
-        let raw_mask = k.reg(PtxType::U32);
-        k.emit(format!("ld.global.nc.u32 {eid}, [{ep}];"));
-        k.emit(format!("ld.global.nc.u32 {raw_mask}, [{mp}];"));
+            let ep = k.addr_add_u32_elem(idp, cid_y, 4);
+            let mp = k.addr_add_u32_elem(mask_ptr, cid_y, 4);
+            let raw_mask = k.reg(PtxType::U32);
+            k.emit(format!("ld.global.nc.u32 {eid}, [{ep}];"));
+            k.emit(format!("ld.global.nc.u32 {raw_mask}, [{mp}];"));
 
-        let p_tc_lt32 = k.reg(PtxType::Pred);
-        let tc_one = k.reg(PtxType::U32);
-        let tc_shl = k.reg(PtxType::U32);
-        let tc_valid = k.reg(PtxType::U32);
-        let m_masked = k.reg(PtxType::U32);
-        k.emit(format!("setp.lt.u32 {p_tc_lt32}, {t_count}, 32;"));
-        k.emit(format!("mov.u32 {tc_one}, 1;"));
-        k.emit(format!("shl.b32 {tc_shl}, {tc_one}, {t_count};"));
-        k.emit(format!("sub.u32 {tc_valid}, {tc_shl}, 1;"));
-        k.emit(format!("and.b32 {m_masked}, {raw_mask}, {tc_valid};"));
-        k.emit(format!("selp.u32 {rem_mask}, {m_masked}, {raw_mask}, {p_tc_lt32};"));
+            let p_tc_lt32 = k.reg(PtxType::Pred);
+            let tc_one = k.reg(PtxType::U32);
+            let tc_shl = k.reg(PtxType::U32);
+            let tc_valid = k.reg(PtxType::U32);
+            let m_masked = k.reg(PtxType::U32);
+            k.emit(format!("setp.lt.u32 {p_tc_lt32}, {t_count}, 32;"));
+            k.emit(format!("mov.u32 {tc_one}, 1;"));
+            k.emit(format!("shl.b32 {tc_shl}, {tc_one}, {t_count};"));
+            k.emit(format!("sub.u32 {tc_valid}, {tc_shl}, 1;"));
+            k.emit(format!("and.b32 {m_masked}, {raw_mask}, {tc_valid};"));
+            k.emit(format!("selp.u32 {rem_mask}, {m_masked}, {raw_mask}, {p_tc_lt32};"));
 
-        let p_rem0 = k.reg(PtxType::Pred);
-        k.emit(format!("setp.eq.u32 {p_rem0}, {rem_mask}, 0;"));
-        k.bra_if(p_rem0, &l_done);
-    } else {
-        let ep = k.addr_add_u32_elem(ids_ptr, cid_y, 4);
-        k.emit(format!("ld.global.nc.u32 {eid}, [{ep}];"));
-        k.emit(format!("mov.u32 {rem_mask}, 0;"));
+            let p_rem0 = k.reg(PtxType::Pred);
+            k.emit(format!("setp.eq.u32 {p_rem0}, {rem_mask}, 0;"));
+            k.bra_if(p_rem0, &l_done);
+        }
+        MoeNvfp4Mode::Csr => {
+            let off_ptr = csr_offsets_p.expect("csr_offsets required");
+            k.emit(format!("mov.u32 {eid}, {cid_y};"));
+            let op0 = k.addr_add_u32_elem(off_ptr, cid_y, 4);
+            let cid_y1 = k.reg(PtxType::U32);
+            k.emit(format!("add.u32 {cid_y1}, {cid_y}, 1;"));
+            let op1 = k.addr_add_u32_elem(off_ptr, cid_y1, 4);
+            k.emit(format!("ld.global.nc.u32 {cur_s}, [{op0}];"));
+            k.emit(format!("ld.global.nc.u32 {end_s}, [{op1}];"));
+            let p_empty = k.reg(PtxType::Pred);
+            k.emit(format!("setp.ge.u32 {p_empty}, {cur_s}, {end_s};"));
+            k.bra_if(p_empty, &l_done);
+            k.emit(format!("mov.u32 {rem_mask}, 0;"));
+        }
+        MoeNvfp4Mode::T1 => {
+            let idp = ids_ptr.expect("ids_ptr required");
+            let ep = k.addr_add_u32_elem(idp, cid_y, 4);
+            k.emit(format!("ld.global.nc.u32 {eid}, [{ep}];"));
+            k.emit(format!("mov.u32 {rem_mask}, 0;"));
+        }
     }
 
     let two_inter = k.reg(PtxType::U32);
@@ -1289,34 +1470,62 @@ fn emit_moe_up_nvfp4_mma_body(k: &mut PtxKernel, dedup: bool, with_act_kind: boo
     k.emit_label(&l_pass);
 
     let n_act = k.reg(PtxType::U32);
-    if dedup {
-        let p_rem_end = k.reg(PtxType::Pred);
-        k.emit(format!("setp.eq.u32 {p_rem_end}, {rem_mask}, 0;"));
-        k.bra_if(p_rem_end, &l_done);
-        let pass_pop = k.reg(PtxType::U32);
-        k.emit(format!("popc.b32 {pass_pop}, {rem_mask};"));
-        k.emit(format!("min.u32 {n_act}, {pass_pop}, {T_CHUNK};"));
-        for lt in 0..T_CHUNK as u32 {
-            let p_has = k.reg(PtxType::Pred);
-            k.emit(format!("setp.ne.u32 {p_has}, {rem_mask}, 0;"));
-            let rev = k.reg(PtxType::U32);
-            let bit_i = k.reg(PtxType::U32);
-            k.emit(format!("brev.b32 {rev}, {rem_mask};"));
-            k.emit(format!("clz.b32 {bit_i}, {rev};"));
-            let p_wgt = k.reg(PtxType::Pred);
-            k.emit(format!("and.pred {p_wgt}, {p_tid0}, {p_has};"));
-            let ap = k.reg(PtxType::U32);
-            k.emit(format!("add.u32 {ap}, {smem}, {};", lt * 4));
-            k.emit(format!("@{p_wgt} st.shared.u32 [{ap}], {bit_i};"));
-            let rm1 = k.reg(PtxType::U32);
-            let cleared = k.reg(PtxType::U32);
-            k.emit(format!("sub.u32 {rm1}, {rem_mask}, 1;"));
-            k.emit(format!("and.b32 {cleared}, {rem_mask}, {rm1};"));
-            k.emit(format!("selp.u32 {rem_mask}, {cleared}, {rem_mask}, {p_has};"));
+    match mode {
+        MoeNvfp4Mode::Dedup => {
+            let p_rem_end = k.reg(PtxType::Pred);
+            k.emit(format!("setp.eq.u32 {p_rem_end}, {rem_mask}, 0;"));
+            k.bra_if(p_rem_end, &l_done);
+            let pass_pop = k.reg(PtxType::U32);
+            k.emit(format!("popc.b32 {pass_pop}, {rem_mask};"));
+            k.emit(format!("min.u32 {n_act}, {pass_pop}, {T_CHUNK};"));
+            for lt in 0..T_CHUNK as u32 {
+                let p_has = k.reg(PtxType::Pred);
+                k.emit(format!("setp.ne.u32 {p_has}, {rem_mask}, 0;"));
+                let rev = k.reg(PtxType::U32);
+                let bit_i = k.reg(PtxType::U32);
+                k.emit(format!("brev.b32 {rev}, {rem_mask};"));
+                k.emit(format!("clz.b32 {bit_i}, {rev};"));
+                let p_wgt = k.reg(PtxType::Pred);
+                k.emit(format!("and.pred {p_wgt}, {p_tid0}, {p_has};"));
+                let ap = k.reg(PtxType::U32);
+                k.emit(format!("add.u32 {ap}, {smem}, {};", lt * 4));
+                k.emit(format!("@{p_wgt} st.shared.u32 [{ap}], {bit_i};"));
+                let rm1 = k.reg(PtxType::U32);
+                let cleared = k.reg(PtxType::U32);
+                k.emit(format!("sub.u32 {rm1}, {rem_mask}, 1;"));
+                k.emit(format!("and.b32 {cleared}, {rem_mask}, {rm1};"));
+                k.emit(format!("selp.u32 {rem_mask}, {cleared}, {rem_mask}, {p_has};"));
+            }
+            k.bar_sync();
         }
-        k.bar_sync();
-    } else {
-        k.emit(format!("mov.u32 {n_act}, 1;"));
+        MoeNvfp4Mode::Csr => {
+            let tok_ptr = csr_toks_p.expect("csr_toks required");
+            let p_rem_end = k.reg(PtxType::Pred);
+            k.emit(format!("setp.ge.u32 {p_rem_end}, {cur_s}, {end_s};"));
+            k.bra_if(p_rem_end, &l_done);
+            let rem_s = k.reg(PtxType::U32);
+            k.emit(format!("sub.u32 {rem_s}, {end_s}, {cur_s};"));
+            k.emit(format!("min.u32 {n_act}, {rem_s}, {T_CHUNK};"));
+            let p_ld = k.reg(PtxType::Pred);
+            k.emit(format!("setp.lt.u32 {p_ld}, {tid}, {n_act};"));
+            let l_sk_ld = k.label("csr_up_ld");
+            k.bra_if_not(p_ld, &l_sk_ld);
+            {
+                let sl = k.reg(PtxType::U32);
+                k.emit(format!("add.u32 {sl}, {cur_s}, {tid};"));
+                let tp = k.addr_add_u32_elem(tok_ptr, sl, 4);
+                let tv = k.reg(PtxType::U32);
+                let ap = k.reg(PtxType::U32);
+                k.emit(format!("ld.global.nc.u32 {tv}, [{tp}];"));
+                k.emit(format!("mad.lo.u32 {ap}, {tid}, 4, {smem};"));
+                k.emit(format!("st.shared.u32 [{ap}], {tv};"));
+            }
+            k.emit_label(&l_sk_ld);
+            k.bar_sync();
+        }
+        MoeNvfp4Mode::T1 => {
+            k.emit(format!("mov.u32 {n_act}, 1;"));
+        }
     }
 
     let p_gid_t = k.reg(PtxType::Pred);
@@ -1347,7 +1556,7 @@ fn emit_moe_up_nvfp4_mma_body(k: &mut PtxKernel, dedup: bool, with_act_kind: boo
     k.bra_if_not(p_stage, &l_lt_end);
     {
         let gt = k.reg(PtxType::U32);
-        if dedup {
+        if mode != MoeNvfp4Mode::T1 {
             let gtp = k.reg(PtxType::U32);
             k.emit(format!("mad.lo.u32 {gtp}, {wid}, 4, {smem};"));
             k.emit(format!("ld.shared.u32 {gt}, [{gtp}];"));
@@ -1609,28 +1818,47 @@ fn emit_moe_up_nvfp4_mma_body(k: &mut PtxKernel, dedup: bool, with_act_kind: boo
         let bf = k.f32_to_bf16(sw);
 
         let o_el = k.reg(PtxType::U32);
-        if dedup {
-            let gt_out = k.reg(PtxType::U32);
-            let gt_ap = k.reg(PtxType::U32);
-            let o_row = k.reg(PtxType::U32);
-            k.emit(format!("mad.lo.u32 {gt_ap}, {t_loc}, 4, {smem};"));
-            k.emit(format!("ld.shared.u32 {gt_out}, [{gt_ap}];"));
-            k.emit(format!("mad.lo.u32 {o_row}, {cid_y}, {T_STRIDE}, {gt_out};"));
-            k.emit(format!("mad.lo.u32 {o_el}, {o_row}, {inter_dim}, {row_out};"));
-        } else {
-            k.emit(format!("mad.lo.u32 {o_el}, {cid_y}, {inter_dim}, {row_out};"));
+        match mode {
+            MoeNvfp4Mode::Dedup => {
+                let gt_out = k.reg(PtxType::U32);
+                let gt_ap = k.reg(PtxType::U32);
+                let o_row = k.reg(PtxType::U32);
+                k.emit(format!("mad.lo.u32 {gt_ap}, {t_loc}, 4, {smem};"));
+                k.emit(format!("ld.shared.u32 {gt_out}, [{gt_ap}];"));
+                k.emit(format!("mad.lo.u32 {o_row}, {cid_y}, {T_STRIDE}, {gt_out};"));
+                k.emit(format!("mad.lo.u32 {o_el}, {o_row}, {inter_dim}, {row_out};"));
+            }
+            MoeNvfp4Mode::Csr => {
+                let o_row = k.reg(PtxType::U32);
+                k.emit(format!("add.u32 {o_row}, {cur_s}, {t_loc};"));
+                k.emit(format!("mad.lo.u32 {o_el}, {o_row}, {inter_dim}, {row_out};"));
+            }
+            MoeNvfp4Mode::T1 => {
+                k.emit(format!("mad.lo.u32 {o_el}, {cid_y}, {inter_dim}, {row_out};"));
+            }
         }
         let op = k.addr_add_u32_elem(out_h, o_el, 2);
         k.emit(format!("st.global.b16 [{op}], {bf};"));
     }
     k.emit_label(&l_skip_ep);
 
-    if dedup {
-        let p_more = k.reg(PtxType::Pred);
-        k.emit(format!("setp.eq.u32 {p_more}, {rem_mask}, 0;"));
-        k.bra_if(p_more, &l_done);
-        k.bar_sync();
-        k.bra(&l_pass);
+    match mode {
+        MoeNvfp4Mode::Dedup => {
+            let p_more = k.reg(PtxType::Pred);
+            k.emit(format!("setp.eq.u32 {p_more}, {rem_mask}, 0;"));
+            k.bra_if(p_more, &l_done);
+            k.bar_sync();
+            k.bra(&l_pass);
+        }
+        MoeNvfp4Mode::Csr => {
+            k.emit(format!("add.u32 {cur_s}, {cur_s}, {n_act};"));
+            let p_more = k.reg(PtxType::Pred);
+            k.emit(format!("setp.ge.u32 {p_more}, {cur_s}, {end_s};"));
+            k.bra_if(p_more, &l_done);
+            k.bar_sync();
+            k.bra(&l_pass);
+        }
+        MoeNvfp4Mode::T1 => {}
     }
 
     k.emit_label(&l_done);
@@ -1640,26 +1868,40 @@ fn emit_moe_up_nvfp4_mma_body(k: &mut PtxKernel, dedup: bool, with_act_kind: boo
 
 /// Unified Tensor Core MMA (`m16n8k16_f16_f32`) MoE `down_proj` + route scale in NVFP4.
 /// Grid: `(ceil(h_dim / 32), top_k or max_unique, 1)`, Block: `256` (2 row-groups x 4 Split-K warps), Static SMEM: `8384 B`.
-fn emit_moe_down_nvfp4_mma_body(k: &mut PtxKernel, dedup: bool) {
+fn emit_moe_down_nvfp4_mma_body(k: &mut PtxKernel, mode: MoeNvfp4Mode) {
     const T_STRIDE: u32 = 16;
     const T_CHUNK: usize = 8;
     const K_SLICE: usize = 512;
     const K_SMEM_STRIDE: usize = 520;
 
     let moe_h = k.param_u64("moe_h");
-    let ids_ptr = k.param_u64(if dedup { "uniq_ids" } else { "topk_ids" });
-    let tok_mask_p = if dedup { Some(k.param_u64("tok_mask")) } else { None };
-    let weights_ptr = k.param_u64(if dedup { "tok_weights" } else { "topk_weights" });
-    let tok_kslots_p = if dedup { Some(k.param_u64("tok_kslots")) } else { None };
-    let uniq_count_p = if dedup { Some(k.param_u64("uniq_count_ptr")) } else { None };
+    let ids_ptr = match mode {
+        MoeNvfp4Mode::T1 => Some(k.param_u64("topk_ids")),
+        MoeNvfp4Mode::Dedup => Some(k.param_u64("uniq_ids")),
+        MoeNvfp4Mode::Csr => None,
+    };
+    let csr_offsets_p = (mode == MoeNvfp4Mode::Csr).then(|| k.param_u64("csr_offsets"));
+    let csr_toks_p = (mode == MoeNvfp4Mode::Csr).then(|| k.param_u64("csr_toks"));
+    let tok_mask_p = (mode == MoeNvfp4Mode::Dedup).then(|| k.param_u64("tok_mask"));
+    let weights_ptr = k.param_u64(match mode {
+        MoeNvfp4Mode::T1 => "topk_weights",
+        MoeNvfp4Mode::Dedup => "tok_weights",
+        MoeNvfp4Mode::Csr => "csr_weights",
+    });
+    let tok_kslots_p = match mode {
+        MoeNvfp4Mode::T1 => None,
+        MoeNvfp4Mode::Dedup => Some(k.param_u64("tok_kslots")),
+        MoeNvfp4Mode::Csr => Some(k.param_u64("csr_kslots")),
+    };
+    let uniq_count_p = (mode == MoeNvfp4Mode::Dedup).then(|| k.param_u64("uniq_count_ptr"));
     let down_packed = k.param_u64("down_packed");
     let down_scales = k.param_u64("down_scales");
     let down_scale2 = k.param_u64("down_scale2");
     let y_accum = k.param_u64("y_accum");
-    let t_count_p = if dedup { Some(k.param_u32("t_count")) } else { None };
+    let t_count_p = (mode == MoeNvfp4Mode::Dedup).then(|| k.param_u32("t_count"));
     let h_dim = k.param_u32("h_dim");
     let inter_dim = k.param_u32("inter_dim");
-    let top_k_p = if dedup { Some(k.param_u32("top_k")) } else { None };
+    let top_k_p = (mode != MoeNvfp4Mode::T1).then(|| k.param_u32("top_k"));
 
     k.set_maxntid(256);
     // SMEM: 32 B act_gt[0..8] + 32 B x_scale[0..8] + 8 * 520 * 2 = 8,320 B X_f16[8][520].
@@ -1685,50 +1927,67 @@ fn emit_moe_down_nvfp4_mma_body(k: &mut PtxKernel, dedup: bool) {
 
     let eid = k.reg(PtxType::U32);
     let rem_mask = k.reg(PtxType::U32);
-    let route_w_t1 = if dedup {
-        None
-    } else {
-        Some(k.reg(PtxType::F32))
-    };
+    let cur_s = k.reg(PtxType::U32);
+    let end_s = k.reg(PtxType::U32);
+    let route_w_t1 = (mode == MoeNvfp4Mode::T1).then(|| k.reg(PtxType::F32));
 
-    if dedup {
-        let ucnt_ptr = uniq_count_p.expect("uniq_count_ptr required");
-        let mask_ptr = tok_mask_p.expect("tok_mask required");
-        let t_count = t_count_p.expect("t_count required");
-        let uniq_cnt = k.reg(PtxType::U32);
-        k.emit(format!("ld.global.nc.u32 {uniq_cnt}, [{ucnt_ptr}];"));
-        let p_u = k.reg(PtxType::Pred);
-        k.emit(format!("setp.ge.u32 {p_u}, {cid_y}, {uniq_cnt};"));
-        k.bra_if(p_u, &l_done);
+    match mode {
+        MoeNvfp4Mode::Dedup => {
+            let ucnt_ptr = uniq_count_p.expect("uniq_count_ptr required");
+            let mask_ptr = tok_mask_p.expect("tok_mask required");
+            let t_count = t_count_p.expect("t_count required");
+            let idp = ids_ptr.expect("ids_ptr required");
+            let uniq_cnt = k.reg(PtxType::U32);
+            k.emit(format!("ld.global.nc.u32 {uniq_cnt}, [{ucnt_ptr}];"));
+            let p_u = k.reg(PtxType::Pred);
+            k.emit(format!("setp.ge.u32 {p_u}, {cid_y}, {uniq_cnt};"));
+            k.bra_if(p_u, &l_done);
 
-        let ep = k.addr_add_u32_elem(ids_ptr, cid_y, 4);
-        let mp = k.addr_add_u32_elem(mask_ptr, cid_y, 4);
-        let raw_mask = k.reg(PtxType::U32);
-        k.emit(format!("ld.global.nc.u32 {eid}, [{ep}];"));
-        k.emit(format!("ld.global.nc.u32 {raw_mask}, [{mp}];"));
+            let ep = k.addr_add_u32_elem(idp, cid_y, 4);
+            let mp = k.addr_add_u32_elem(mask_ptr, cid_y, 4);
+            let raw_mask = k.reg(PtxType::U32);
+            k.emit(format!("ld.global.nc.u32 {eid}, [{ep}];"));
+            k.emit(format!("ld.global.nc.u32 {raw_mask}, [{mp}];"));
 
-        let p_tc_lt32 = k.reg(PtxType::Pred);
-        let tc_one = k.reg(PtxType::U32);
-        let tc_shl = k.reg(PtxType::U32);
-        let tc_valid = k.reg(PtxType::U32);
-        let m_masked = k.reg(PtxType::U32);
-        k.emit(format!("setp.lt.u32 {p_tc_lt32}, {t_count}, 32;"));
-        k.emit(format!("mov.u32 {tc_one}, 1;"));
-        k.emit(format!("shl.b32 {tc_shl}, {tc_one}, {t_count};"));
-        k.emit(format!("sub.u32 {tc_valid}, {tc_shl}, 1;"));
-        k.emit(format!("and.b32 {m_masked}, {raw_mask}, {tc_valid};"));
-        k.emit(format!("selp.u32 {rem_mask}, {m_masked}, {raw_mask}, {p_tc_lt32};"));
+            let p_tc_lt32 = k.reg(PtxType::Pred);
+            let tc_one = k.reg(PtxType::U32);
+            let tc_shl = k.reg(PtxType::U32);
+            let tc_valid = k.reg(PtxType::U32);
+            let m_masked = k.reg(PtxType::U32);
+            k.emit(format!("setp.lt.u32 {p_tc_lt32}, {t_count}, 32;"));
+            k.emit(format!("mov.u32 {tc_one}, 1;"));
+            k.emit(format!("shl.b32 {tc_shl}, {tc_one}, {t_count};"));
+            k.emit(format!("sub.u32 {tc_valid}, {tc_shl}, 1;"));
+            k.emit(format!("and.b32 {m_masked}, {raw_mask}, {tc_valid};"));
+            k.emit(format!("selp.u32 {rem_mask}, {m_masked}, {raw_mask}, {p_tc_lt32};"));
 
-        let p_rem0 = k.reg(PtxType::Pred);
-        k.emit(format!("setp.eq.u32 {p_rem0}, {rem_mask}, 0;"));
-        k.bra_if(p_rem0, &l_done);
-    } else {
-        let ep = k.addr_add_u32_elem(ids_ptr, cid_y, 4);
-        let wp_g = k.addr_add_u32_elem(weights_ptr, cid_y, 4);
-        let rw = route_w_t1.expect("route_w_t1 required");
-        k.emit(format!("ld.global.nc.u32 {eid}, [{ep}];"));
-        k.emit(format!("ld.global.nc.f32 {rw}, [{wp_g}];"));
-        k.emit(format!("mov.u32 {rem_mask}, 0;"));
+            let p_rem0 = k.reg(PtxType::Pred);
+            k.emit(format!("setp.eq.u32 {p_rem0}, {rem_mask}, 0;"));
+            k.bra_if(p_rem0, &l_done);
+        }
+        MoeNvfp4Mode::Csr => {
+            let off_ptr = csr_offsets_p.expect("csr_offsets required");
+            k.emit(format!("mov.u32 {eid}, {cid_y};"));
+            let op0 = k.addr_add_u32_elem(off_ptr, cid_y, 4);
+            let cid_y1 = k.reg(PtxType::U32);
+            k.emit(format!("add.u32 {cid_y1}, {cid_y}, 1;"));
+            let op1 = k.addr_add_u32_elem(off_ptr, cid_y1, 4);
+            k.emit(format!("ld.global.nc.u32 {cur_s}, [{op0}];"));
+            k.emit(format!("ld.global.nc.u32 {end_s}, [{op1}];"));
+            let p_empty = k.reg(PtxType::Pred);
+            k.emit(format!("setp.ge.u32 {p_empty}, {cur_s}, {end_s};"));
+            k.bra_if(p_empty, &l_done);
+            k.emit(format!("mov.u32 {rem_mask}, 0;"));
+        }
+        MoeNvfp4Mode::T1 => {
+            let idp = ids_ptr.expect("ids_ptr required");
+            let ep = k.addr_add_u32_elem(idp, cid_y, 4);
+            let wp_g = k.addr_add_u32_elem(weights_ptr, cid_y, 4);
+            let rw = route_w_t1.expect("route_w_t1 required");
+            k.emit(format!("ld.global.nc.u32 {eid}, [{ep}];"));
+            k.emit(format!("ld.global.nc.f32 {rw}, [{wp_g}];"));
+            k.emit(format!("mov.u32 {rem_mask}, 0;"));
+        }
     }
 
     let half_cols = k.reg(PtxType::U32);
@@ -1823,34 +2082,45 @@ fn emit_moe_down_nvfp4_mma_body(k: &mut PtxKernel, dedup: bool) {
     k.emit_label(&l_pass);
 
     let n_act = k.reg(PtxType::U32);
-    if dedup {
-        let p_rem_end = k.reg(PtxType::Pred);
-        k.emit(format!("setp.eq.u32 {p_rem_end}, {rem_mask}, 0;"));
-        k.bra_if(p_rem_end, &l_done);
-        let pass_pop = k.reg(PtxType::U32);
-        k.emit(format!("popc.b32 {pass_pop}, {rem_mask};"));
-        k.emit(format!("min.u32 {n_act}, {pass_pop}, {T_CHUNK};"));
-        for lt in 0..T_CHUNK as u32 {
-            let p_has = k.reg(PtxType::Pred);
-            k.emit(format!("setp.ne.u32 {p_has}, {rem_mask}, 0;"));
-            let rev = k.reg(PtxType::U32);
-            let bit_i = k.reg(PtxType::U32);
-            k.emit(format!("brev.b32 {rev}, {rem_mask};"));
-            k.emit(format!("clz.b32 {bit_i}, {rev};"));
-            let p_wgt = k.reg(PtxType::Pred);
-            k.emit(format!("and.pred {p_wgt}, {p_tid0}, {p_has};"));
-            let ap = k.reg(PtxType::U32);
-            k.emit(format!("add.u32 {ap}, {smem}, {};", lt * 4));
-            k.emit(format!("@{p_wgt} st.shared.u32 [{ap}], {bit_i};"));
-            let rm1 = k.reg(PtxType::U32);
-            let cleared = k.reg(PtxType::U32);
-            k.emit(format!("sub.u32 {rm1}, {rem_mask}, 1;"));
-            k.emit(format!("and.b32 {cleared}, {rem_mask}, {rm1};"));
-            k.emit(format!("selp.u32 {rem_mask}, {cleared}, {rem_mask}, {p_has};"));
+    match mode {
+        MoeNvfp4Mode::Dedup => {
+            let p_rem_end = k.reg(PtxType::Pred);
+            k.emit(format!("setp.eq.u32 {p_rem_end}, {rem_mask}, 0;"));
+            k.bra_if(p_rem_end, &l_done);
+            let pass_pop = k.reg(PtxType::U32);
+            k.emit(format!("popc.b32 {pass_pop}, {rem_mask};"));
+            k.emit(format!("min.u32 {n_act}, {pass_pop}, {T_CHUNK};"));
+            for lt in 0..T_CHUNK as u32 {
+                let p_has = k.reg(PtxType::Pred);
+                k.emit(format!("setp.ne.u32 {p_has}, {rem_mask}, 0;"));
+                let rev = k.reg(PtxType::U32);
+                let bit_i = k.reg(PtxType::U32);
+                k.emit(format!("brev.b32 {rev}, {rem_mask};"));
+                k.emit(format!("clz.b32 {bit_i}, {rev};"));
+                let p_wgt = k.reg(PtxType::Pred);
+                k.emit(format!("and.pred {p_wgt}, {p_tid0}, {p_has};"));
+                let ap = k.reg(PtxType::U32);
+                k.emit(format!("add.u32 {ap}, {smem}, {};", lt * 4));
+                k.emit(format!("@{p_wgt} st.shared.u32 [{ap}], {bit_i};"));
+                let rm1 = k.reg(PtxType::U32);
+                let cleared = k.reg(PtxType::U32);
+                k.emit(format!("sub.u32 {rm1}, {rem_mask}, 1;"));
+                k.emit(format!("and.b32 {cleared}, {rem_mask}, {rm1};"));
+                k.emit(format!("selp.u32 {rem_mask}, {cleared}, {rem_mask}, {p_has};"));
+            }
+            k.bar_sync();
         }
-        k.bar_sync();
-    } else {
-        k.emit(format!("mov.u32 {n_act}, 1;"));
+        MoeNvfp4Mode::Csr => {
+            let p_rem_end = k.reg(PtxType::Pred);
+            k.emit(format!("setp.ge.u32 {p_rem_end}, {cur_s}, {end_s};"));
+            k.bra_if(p_rem_end, &l_done);
+            let rem_s = k.reg(PtxType::U32);
+            k.emit(format!("sub.u32 {rem_s}, {end_s}, {cur_s};"));
+            k.emit(format!("min.u32 {n_act}, {rem_s}, {T_CHUNK};"));
+        }
+        MoeNvfp4Mode::T1 => {
+            k.emit(format!("mov.u32 {n_act}, 1;"));
+        }
     }
 
     let p_gid_t = k.reg(PtxType::Pred);
@@ -1879,14 +2149,20 @@ fn emit_moe_down_nvfp4_mma_body(k: &mut PtxKernel, dedup: bool) {
     k.bra_if_not(p_stage, &l_lt_end);
     {
         let h_row = k.reg(PtxType::U32);
-        if dedup {
-            let gtp = k.reg(PtxType::U32);
-            let gt = k.reg(PtxType::U32);
-            k.emit(format!("mad.lo.u32 {gtp}, {wid}, 4, {smem};"));
-            k.emit(format!("ld.shared.u32 {gt}, [{gtp}];"));
-            k.emit(format!("mad.lo.u32 {h_row}, {cid_y}, {T_STRIDE}, {gt};"));
-        } else {
-            k.emit(format!("mov.u32 {h_row}, {cid_y};"));
+        match mode {
+            MoeNvfp4Mode::Dedup => {
+                let gtp = k.reg(PtxType::U32);
+                let gt = k.reg(PtxType::U32);
+                k.emit(format!("mad.lo.u32 {gtp}, {wid}, 4, {smem};"));
+                k.emit(format!("ld.shared.u32 {gt}, [{gtp}];"));
+                k.emit(format!("mad.lo.u32 {h_row}, {cid_y}, {T_STRIDE}, {gt};"));
+            }
+            MoeNvfp4Mode::Csr => {
+                k.emit(format!("add.u32 {h_row}, {cur_s}, {wid};"));
+            }
+            MoeNvfp4Mode::T1 => {
+                k.emit(format!("mov.u32 {h_row}, {cid_y};"));
+            }
         }
         let gk = k.reg(PtxType::U32);
         let gk_end = k.reg(PtxType::U32);
@@ -2087,52 +2363,92 @@ fn emit_moe_down_nvfp4_mma_body(k: &mut PtxKernel, dedup: bool) {
         k.emit(format!("add.f32 {s23}, {}, {};", vs[2], vs[3]));
         k.emit(format!("add.f32 {dot_d}, {s01}, {s23};"));
 
-        if dedup {
-            let t_count = t_count_p.expect("t_count required");
-            let top_k = top_k_p.expect("top_k required");
-            let kslots_ptr = tok_kslots_p.expect("tok_kslots required");
-            let gt_ap = k.reg(PtxType::U32);
-            let gt_out = k.reg(PtxType::U32);
-            k.emit(format!("mad.lo.u32 {gt_ap}, {t_loc}, 4, {smem};"));
-            k.emit(format!("ld.shared.u32 {gt_out}, [{gt_ap}];"));
-            let w_idx = k.reg(PtxType::U32);
-            k.emit(format!("mad.lo.u32 {w_idx}, {cid_y}, {t_count}, {gt_out};"));
-            let wp = k.addr_add_u32_elem(weights_ptr, w_idx, 4);
-            let kp = k.addr_add_u32_elem(kslots_ptr, w_idx, 4);
-            let rw = k.reg(PtxType::F32);
-            let k_sl = k.reg(PtxType::U32);
-            k.emit(format!("ld.global.nc.f32 {rw}, [{wp}];"));
-            k.emit(format!("ld.global.nc.u32 {k_sl}, [{kp}];"));
-            let tot_mul = k.reg(PtxType::F32);
-            let tot = k.reg(PtxType::F32);
-            k.emit(format!("mul.f32 {tot_mul}, {sc2}, {rw};"));
-            k.emit(format!("mul.f32 {tot}, {dot_d}, {tot_mul};"));
-            let y_slot = k.reg(PtxType::U32);
-            let y_idx = k.reg(PtxType::U32);
-            k.emit(format!("mad.lo.u32 {y_slot}, {gt_out}, {top_k}, {k_sl};"));
-            k.emit(format!("mad.lo.u32 {y_idx}, {y_slot}, {h_dim}, {row_out};"));
-            let yp = k.addr_add_u32_elem(y_accum, y_idx, 4);
-            k.emit(format!("st.global.f32 [{yp}], {tot};"));
-        } else {
-            let rw = route_w_t1.expect("route_w_t1 required");
-            let tot_mul = k.reg(PtxType::F32);
-            let tot = k.reg(PtxType::F32);
-            k.emit(format!("mul.f32 {tot_mul}, {sc2}, {rw};"));
-            k.emit(format!("mul.f32 {tot}, {dot_d}, {tot_mul};"));
-            let y_idx = k.reg(PtxType::U32);
-            k.emit(format!("mad.lo.u32 {y_idx}, {cid_y}, {h_dim}, {row_out};"));
-            let yp = k.addr_add_u32_elem(y_accum, y_idx, 4);
-            k.emit(format!("st.global.f32 [{yp}], {tot};"));
+        match mode {
+            MoeNvfp4Mode::Dedup => {
+                let t_count = t_count_p.expect("t_count required");
+                let top_k = top_k_p.expect("top_k required");
+                let kslots_ptr = tok_kslots_p.expect("tok_kslots required");
+                let gt_ap = k.reg(PtxType::U32);
+                let gt_out = k.reg(PtxType::U32);
+                k.emit(format!("mad.lo.u32 {gt_ap}, {t_loc}, 4, {smem};"));
+                k.emit(format!("ld.shared.u32 {gt_out}, [{gt_ap}];"));
+                let w_idx = k.reg(PtxType::U32);
+                k.emit(format!("mad.lo.u32 {w_idx}, {cid_y}, {t_count}, {gt_out};"));
+                let wp = k.addr_add_u32_elem(weights_ptr, w_idx, 4);
+                let kp = k.addr_add_u32_elem(kslots_ptr, w_idx, 4);
+                let rw = k.reg(PtxType::F32);
+                let k_sl = k.reg(PtxType::U32);
+                k.emit(format!("ld.global.nc.f32 {rw}, [{wp}];"));
+                k.emit(format!("ld.global.nc.u32 {k_sl}, [{kp}];"));
+                let tot_mul = k.reg(PtxType::F32);
+                let tot = k.reg(PtxType::F32);
+                k.emit(format!("mul.f32 {tot_mul}, {sc2}, {rw};"));
+                k.emit(format!("mul.f32 {tot}, {dot_d}, {tot_mul};"));
+                let y_slot = k.reg(PtxType::U32);
+                let y_idx = k.reg(PtxType::U32);
+                k.emit(format!("mad.lo.u32 {y_slot}, {gt_out}, {top_k}, {k_sl};"));
+                k.emit(format!("mad.lo.u32 {y_idx}, {y_slot}, {h_dim}, {row_out};"));
+                let yp = k.addr_add_u32_elem(y_accum, y_idx, 4);
+                k.emit(format!("st.global.f32 [{yp}], {tot};"));
+            }
+            MoeNvfp4Mode::Csr => {
+                let top_k = top_k_p.expect("top_k required");
+                let kslots_ptr = tok_kslots_p.expect("csr_kslots required");
+                let toks_ptr = csr_toks_p.expect("csr_toks required");
+                let slot = k.reg(PtxType::U32);
+                k.emit(format!("add.u32 {slot}, {cur_s}, {t_loc};"));
+                let tp = k.addr_add_u32_elem(toks_ptr, slot, 4);
+                let wp = k.addr_add_u32_elem(weights_ptr, slot, 4);
+                let kp = k.addr_add_u32_elem(kslots_ptr, slot, 4);
+                let gt_out = k.reg(PtxType::U32);
+                let rw = k.reg(PtxType::F32);
+                let k_sl = k.reg(PtxType::U32);
+                k.emit(format!("ld.global.nc.u32 {gt_out}, [{tp}];"));
+                k.emit(format!("ld.global.nc.f32 {rw}, [{wp}];"));
+                k.emit(format!("ld.global.nc.u32 {k_sl}, [{kp}];"));
+                let tot_mul = k.reg(PtxType::F32);
+                let tot = k.reg(PtxType::F32);
+                k.emit(format!("mul.f32 {tot_mul}, {sc2}, {rw};"));
+                k.emit(format!("mul.f32 {tot}, {dot_d}, {tot_mul};"));
+                let y_slot = k.reg(PtxType::U32);
+                let y_idx = k.reg(PtxType::U32);
+                k.emit(format!("mad.lo.u32 {y_slot}, {gt_out}, {top_k}, {k_sl};"));
+                k.emit(format!("mad.lo.u32 {y_idx}, {y_slot}, {h_dim}, {row_out};"));
+                let yp = k.addr_add_u32_elem(y_accum, y_idx, 4);
+                k.emit(format!("st.global.f32 [{yp}], {tot};"));
+            }
+            MoeNvfp4Mode::T1 => {
+                let rw = route_w_t1.expect("route_w_t1 required");
+                let tot_mul = k.reg(PtxType::F32);
+                let tot = k.reg(PtxType::F32);
+                k.emit(format!("mul.f32 {tot_mul}, {sc2}, {rw};"));
+                k.emit(format!("mul.f32 {tot}, {dot_d}, {tot_mul};"));
+                let y_idx = k.reg(PtxType::U32);
+                k.emit(format!("mad.lo.u32 {y_idx}, {cid_y}, {h_dim}, {row_out};"));
+                let yp = k.addr_add_u32_elem(y_accum, y_idx, 4);
+                k.emit(format!("st.global.f32 [{yp}], {tot};"));
+            }
         }
     }
     k.emit_label(&l_skip_st);
 
-    if dedup {
-        let p_more = k.reg(PtxType::Pred);
-        k.emit(format!("setp.eq.u32 {p_more}, {rem_mask}, 0;"));
-        k.bra_if(p_more, &l_done);
-        k.bar_sync();
-        k.bra(&l_pass);
+    match mode {
+        MoeNvfp4Mode::Dedup => {
+            let p_more = k.reg(PtxType::Pred);
+            k.emit(format!("setp.eq.u32 {p_more}, {rem_mask}, 0;"));
+            k.bra_if(p_more, &l_done);
+            k.bar_sync();
+            k.bra(&l_pass);
+        }
+        MoeNvfp4Mode::Csr => {
+            k.emit(format!("add.u32 {cur_s}, {cur_s}, {n_act};"));
+            let p_more = k.reg(PtxType::Pred);
+            k.emit(format!("setp.ge.u32 {p_more}, {cur_s}, {end_s};"));
+            k.bra_if(p_more, &l_done);
+            k.bar_sync();
+            k.bra(&l_pass);
+        }
+        MoeNvfp4Mode::T1 => {}
     }
 
     k.emit_label(&l_done);

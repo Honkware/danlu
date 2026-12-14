@@ -24,6 +24,7 @@ pub use weights::{
 };
 
 pub const QWEN4_T_MAX: usize = 16;
+pub const QWEN4_PREFILL_T_MAX: usize = 128;
 pub const QWEN4_HC_STREAMS: usize = 4;
 pub const QWEN4_DEFAULT_HOT_VOCAB: usize = 4096;
 pub const QWEN4_DEFAULT_CONES: usize = 512;
@@ -331,7 +332,7 @@ pub struct Qwen4Engine {
 }
 
 impl Qwen4Engine {
-    pub fn open(model_dir: impl AsRef<Path>, opts: Qwen4Options) -> Result<Self, RuntimeError> {
+    pub fn open(model_dir: impl AsRef<Path>, mut opts: Qwen4Options) -> Result<Self, RuntimeError> {
         let dir = model_dir.as_ref();
         let cfg_path = dir.join("config.json");
         let cfg_raw = std::fs::read_to_string(&cfg_path)?;
@@ -342,6 +343,12 @@ impl Qwen4Engine {
 
         let ctx = CudaDriverContext::open(opts.device_ordinal)?;
         ctx.make_current()?;
+        if opts.lm_head_quant == DenseQuantMode::Bf16
+            && ctx.info.total_vram_bytes <= (26usize << 30)
+            && dims.vocab_size >= 150_000
+        {
+            opts.lm_head_quant = DenseQuantMode::Nvfp4;
+        }
         let target = PtxTarget::from_device(&ctx.info);
         let stream = ctx.new_stream()?;
 

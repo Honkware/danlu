@@ -5,9 +5,9 @@ use crate::sampling::{
 };
 use crate::qwen4::weights::{AttnBranchWeights, QuantLinear, QuantSwiGlu, Qwen4Kernels, Qwen4Weights};
 use crate::qwen4::{
-    CapturedRoundGraph, LmHeadMode, QWEN4_GPU_TOPK, QWEN4_MAX_TOPK_PARTS, QWEN4_QSA_SPLITS,
-    QWEN4_T_MAX, Qwen4Dims, Qwen4Engine, Qwen4Options, Qwen4Profile, Qwen4RunStats,
-    Qwen4SamplingParams, SpecMode,
+    CapturedRoundGraph, LmHeadMode, QWEN4_GPU_TOPK, QWEN4_MAX_TOPK_PARTS, QWEN4_PREFILL_T_MAX,
+    QWEN4_QSA_SPLITS, QWEN4_T_MAX, Qwen4Dims, Qwen4Engine, Qwen4Options, Qwen4Profile,
+    Qwen4RunStats, Qwen4SamplingParams, SpecMode,
 };
 use athanor_quant::ple::{NgramHistory, PLE_TOKEN_BYTES};
 use athanor_quant::ptx::LinearEpilogue;
@@ -99,6 +99,10 @@ pub struct Qwen4State {
     pub tok_weights: CudaBuffer,
     pub tok_kslots: CudaBuffer,
     pub uniq_count: CudaBuffer,
+    pub csr_offsets: CudaBuffer,
+    pub csr_toks: CudaBuffer,
+    pub csr_weights: CudaBuffer,
+    pub csr_kslots: CudaBuffer,
     pub moe_h: CudaBuffer,
     pub shared_h: CudaBuffer,
     pub shared_y: CudaBuffer,
@@ -214,8 +218,10 @@ impl Qwen4State {
         }
 
         let max_unique = QWEN4_T_MAX * dims.top_k;
-        let split_elems = QWEN4_T_MAX * dims.num_heads * QWEN4_QSA_SPLITS;
-        let ple_pinned = ctx.alloc_pinned(QWEN4_T_MAX * PLE_TOKEN_BYTES)?;
+        let pre_t = QWEN4_PREFILL_T_MAX;
+        let max_csr_slots = pre_t * dims.top_k;
+        let split_elems = pre_t * dims.num_heads * QWEN4_QSA_SPLITS;
+        let ple_pinned = ctx.alloc_pinned(pre_t * PLE_TOKEN_BYTES)?;
         let scb_pinned = ctx.alloc_pinned(64 * 4)?;
         let tok_in_pinned = ctx.alloc_pinned(4)?;
         let topk_scores_pinned = ctx.alloc_pinned(QWEN4_GPU_TOPK * 4)?;
@@ -237,66 +243,72 @@ impl Qwen4State {
             gdn_tr_kd_stride,
             gdn_tr_conv_stride,
             ple_conv_state: ctx.alloc(9 * sh_dim * 2)?,
-            ple_fp8_dev: ctx.alloc(QWEN4_T_MAX * PLE_TOKEN_BYTES)?,
-            ple_bf16_dev: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 2)?,
-            ple_k_dev: ctx.alloc(QWEN4_T_MAX * sh_dim * 2)?,
-            ple_v_dev: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 2)?,
-            ple_u_dev: ctx.alloc(QWEN4_T_MAX * sh_dim * 2)?,
-            ple_c_dev: ctx.alloc(QWEN4_T_MAX * sh_dim * 2)?,
+            ple_fp8_dev: ctx.alloc(pre_t * PLE_TOKEN_BYTES)?,
+            ple_bf16_dev: ctx.alloc(pre_t * dims.hidden_size * 2)?,
+            ple_k_dev: ctx.alloc(pre_t * sh_dim * 2)?,
+            ple_v_dev: ctx.alloc(pre_t * dims.hidden_size * 2)?,
+            ple_u_dev: ctx.alloc(pre_t * sh_dim * 2)?,
+            ple_c_dev: ctx.alloc(pre_t * sh_dim * 2)?,
             qsa_kv_k,
             qsa_kv_v,
             qsa_kv_scale_k,
             qsa_kv_scale_v,
             qsa_raw_ik,
             qsa_pooled_k,
-            qsa_scores: ctx.alloc(QWEN4_T_MAX * max_blocks * 4)?,
-            qsa_sel_blocks: ctx.alloc(QWEN4_T_MAX * 512 * 4)?,
-            qsa_sel_counts: ctx.alloc(QWEN4_T_MAX * 4)?,
+            qsa_scores: ctx.alloc(pre_t * max_blocks * 4)?,
+            qsa_sel_blocks: ctx.alloc(pre_t * 512 * 4)?,
+            qsa_sel_counts: ctx.alloc(pre_t * 4)?,
             qsa_splitk_o: ctx.alloc(split_elems * dims.head_dim * 4)?,
             qsa_splitk_m: ctx.alloc(split_elems * 4)?,
             qsa_splitk_l: ctx.alloc(split_elems * 4)?,
             max_blocks,
-            tok_ids_dev: ctx.alloc(QWEN4_T_MAX * 4)?,
-            r: ctx.alloc(QWEN4_T_MAX * sh_dim * 2)?,
-            xn: ctx.alloc(QWEN4_T_MAX * sh_dim * 2)?,
-            gr_r: ctx.alloc(QWEN4_T_MAX * dims.hc_lowrank * 2)?,
-            gr_inj: ctx.alloc(QWEN4_T_MAX * dims.hc_count * 4)?,
+            tok_ids_dev: ctx.alloc(pre_t * 4)?,
+            r: ctx.alloc(pre_t * sh_dim * 2)?,
+            xn: ctx.alloc(pre_t * sh_dim * 2)?,
+            gr_r: ctx.alloc(pre_t * dims.hc_lowrank * 2)?,
+            gr_inj: ctx.alloc(pre_t * dims.hc_count * 4)?,
             gr_down_part: ctx.alloc(
                 QWEN4_T_MAX * (dims.hc_lowrank + dims.hc_count) * sh_dim.div_ceil(256) * 4,
             )?,
             lin_splitk_part: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 16 * 4)?,
-            x: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 2)?,
-            qkv: ctx.alloc(QWEN4_T_MAX * dims.gdn_d_tot * 2)?,
-            z: ctx.alloc(QWEN4_T_MAX * dims.gdn_v_heads * dims.gdn_head_dim * 2)?,
-            g_a: ctx.alloc(QWEN4_T_MAX * dims.gdn_v_heads * 2)?,
-            g_b: ctx.alloc(QWEN4_T_MAX * dims.gdn_v_heads * 2)?,
-            g_out: ctx.alloc(QWEN4_T_MAX * dims.gdn_v_heads * 4)?,
-            beta_out: ctx.alloc(QWEN4_T_MAX * dims.gdn_v_heads * 4)?,
-            gdn_y: ctx.alloc(QWEN4_T_MAX * dims.gdn_v_heads * dims.gdn_head_dim * 2)?,
-            q_gate: ctx.alloc(QWEN4_T_MAX * dims.num_heads * dims.head_dim * 2 * 2)?,
-            k_in: ctx.alloc(QWEN4_T_MAX * dims.num_kv_heads * dims.head_dim * 2)?,
-            v_in: ctx.alloc(QWEN4_T_MAX * dims.num_kv_heads * dims.head_dim * 2)?,
+            x: ctx.alloc(pre_t * dims.hidden_size * 2)?,
+            qkv: ctx.alloc(pre_t * dims.gdn_d_tot * 2)?,
+            z: ctx.alloc(pre_t * dims.gdn_v_heads * dims.gdn_head_dim * 2)?,
+            g_a: ctx.alloc(pre_t * dims.gdn_v_heads * 2)?,
+            g_b: ctx.alloc(pre_t * dims.gdn_v_heads * 2)?,
+            g_out: ctx.alloc(pre_t * dims.gdn_v_heads * 4)?,
+            beta_out: ctx.alloc(pre_t * dims.gdn_v_heads * 4)?,
+            gdn_y: ctx.alloc(pre_t * dims.gdn_v_heads * dims.gdn_head_dim * 2)?,
+            q_gate: ctx.alloc(pre_t * dims.num_heads * dims.head_dim * 2 * 2)?,
+            k_in: ctx.alloc(pre_t * dims.num_kv_heads * dims.head_dim * 2)?,
+            v_in: ctx.alloc(pre_t * dims.num_kv_heads * dims.head_dim * 2)?,
             iqk: ctx.alloc(
-                QWEN4_T_MAX * (dims.idx_q_heads + dims.idx_kv_heads) * dims.idx_head_dim * 2,
+                pre_t * (dims.idx_q_heads + dims.idx_kv_heads) * dims.idx_head_dim * 2,
             )?,
-            q_rot: ctx.alloc(QWEN4_T_MAX * dims.num_heads * dims.head_dim * 2)?,
-            gate_buf: ctx.alloc(QWEN4_T_MAX * dims.num_heads * dims.head_dim * 2)?,
-            iq_rot: ctx.alloc(QWEN4_T_MAX * dims.idx_q_heads * dims.idx_head_dim * 2)?,
-            qsa_y: ctx.alloc(QWEN4_T_MAX * dims.num_heads * dims.head_dim * 2)?,
-            router_logits: ctx.alloc(QWEN4_T_MAX * dims.num_experts * 4)?,
-            topk_ids: ctx.alloc(QWEN4_T_MAX * dims.top_k * 4)?,
-            topk_weights: ctx.alloc(QWEN4_T_MAX * dims.top_k * 4)?,
-            shared_scale: ctx.alloc(QWEN4_T_MAX * 4)?,
+            q_rot: ctx.alloc(pre_t * dims.num_heads * dims.head_dim * 2)?,
+            gate_buf: ctx.alloc(pre_t * dims.num_heads * dims.head_dim * 2)?,
+            iq_rot: ctx.alloc(pre_t * dims.idx_q_heads * dims.idx_head_dim * 2)?,
+            qsa_y: ctx.alloc(pre_t * dims.num_heads * dims.head_dim * 2)?,
+            router_logits: ctx.alloc(pre_t * dims.num_experts * 4)?,
+            topk_ids: ctx.alloc(pre_t * dims.top_k * 4)?,
+            topk_weights: ctx.alloc(pre_t * dims.top_k * 4)?,
+            shared_scale: ctx.alloc(pre_t * 4)?,
             uniq_ids: ctx.alloc(max_unique * 4)?,
             tok_mask: ctx.alloc(max_unique * 4)?,
             tok_weights: ctx.alloc(max_unique * QWEN4_T_MAX * 4)?,
             tok_kslots: ctx.alloc(max_unique * QWEN4_T_MAX * 4)?,
             uniq_count: ctx.alloc(4)?,
-            moe_h: ctx.alloc(max_unique * QWEN4_T_MAX * dims.moe_inter * 2)?,
-            shared_h: ctx.alloc(QWEN4_T_MAX * dims.shared_inter * 2)?,
-            shared_y: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 2)?,
-            y_accum: ctx.alloc(QWEN4_T_MAX * dims.top_k * dims.hidden_size * 4)?,
-            final_h: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 2)?,
+            csr_offsets: ctx.alloc((dims.num_experts + 1) * 4)?,
+            csr_toks: ctx.alloc(max_csr_slots * 4)?,
+            csr_weights: ctx.alloc(max_csr_slots * 4)?,
+            csr_kslots: ctx.alloc(max_csr_slots * 4)?,
+            moe_h: ctx.alloc(
+                (max_unique * QWEN4_T_MAX).max(max_csr_slots) * dims.moe_inter * 2,
+            )?,
+            shared_h: ctx.alloc(pre_t * dims.shared_inter * 2)?,
+            shared_y: ctx.alloc(pre_t * dims.hidden_size * 2)?,
+            y_accum: ctx.alloc(pre_t * dims.top_k * dims.hidden_size * 4)?,
+            final_h: ctx.alloc(pre_t * dims.hidden_size * 2)?,
             h_norm: ctx.alloc(QWEN4_T_MAX * 4)?,
             h_sketch: ctx.alloc(QWEN4_T_MAX * 16 * 4)?,
             best_packed: ctx.alloc(QWEN4_T_MAX * 8)?,
@@ -312,8 +324,8 @@ impl Qwen4State {
             scb_accept: ctx.alloc(4)?,
             scb_next_tok: ctx.alloc(4)?,
             scb_pos: ctx.alloc(4)?,
-            tap_buf: ctx.alloc(QWEN4_T_MAX * 5 * dims.hidden_size * 2)?,
-            tmp_tap: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 2)?,
+            tap_buf: ctx.alloc(pre_t * 5 * dims.hidden_size * 2)?,
+            tmp_tap: ctx.alloc(pre_t * dims.hidden_size * 2)?,
             ple_pinned,
             scb_pinned,
             tok_in_pinned,
@@ -391,6 +403,10 @@ impl Qwen4State {
             + self.tok_weights.bytes
             + self.tok_kslots.bytes
             + self.uniq_count.bytes
+            + self.csr_offsets.bytes
+            + self.csr_toks.bytes
+            + self.csr_weights.bytes
+            + self.csr_kslots.bytes
             + self.moe_h.bytes
             + self.shared_h.bytes
             + self.shared_y.bytes
@@ -525,8 +541,6 @@ pub(crate) fn launch_linear(
                 }
             };
             let mut t_reg = t_u;
-            let gx = n_u.div_ceil(16);
-            let gy = t_u.div_ceil(8);
             let mut params = [
                 std::ptr::addr_of_mut!(xp).cast(),
                 std::ptr::addr_of_mut!(wp).cast(),
@@ -538,6 +552,29 @@ pub(crate) fn launch_linear(
                 std::ptr::addr_of_mut!(n_u).cast(),
                 std::ptr::addr_of_mut!(c_u).cast(),
             ];
+            if t_count >= 16
+                && matches!(epi, LinearEpilogue::StoreBf16 | LinearEpilogue::SwiGluPair)
+            {
+                let t32_fn = if epi == LinearEpilogue::StoreBf16 {
+                    &kernels.linear_fp8_t32_bf16
+                } else {
+                    &kernels.linear_fp8_t32_swiglu
+                };
+                // SAFETY: linear_fp8_t32_* uses 8832 B static SMEM across (ceil(n/64), ceil(t/32), 1), 128 threads/CTA.
+                unsafe {
+                    t32_fn.launch(
+                        (n_u.div_ceil(64), t_u.div_ceil(32), 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+                return Ok(());
+            }
+            let gx = n_u.div_ceil(16);
+            let gy = t_u.div_ceil(8);
             // SAFETY: linear_fp8_* uses static 16544 B SMEM (8 warps, K=1024) and 16-row MMA grid (ceil(n/16), ceil(t/8)).
             unsafe {
                 func.launch((gx, gy, 1), (256, 1, 1), 0, stream, pdl, &mut params)?;
@@ -574,8 +611,6 @@ pub(crate) fn launch_linear(
                 }
             };
             let mut t_reg = t_u;
-            let gx = n_u.div_ceil(16);
-            let gy = t_u.div_ceil(8);
             let mut params = [
                 std::ptr::addr_of_mut!(xp).cast(),
                 std::ptr::addr_of_mut!(wp).cast(),
@@ -589,6 +624,29 @@ pub(crate) fn launch_linear(
                 std::ptr::addr_of_mut!(c_u).cast(),
                 std::ptr::addr_of_mut!(had_u).cast(),
             ];
+            if t_count >= 16
+                && matches!(epi, LinearEpilogue::StoreBf16 | LinearEpilogue::SwiGluPair)
+            {
+                let t32_fn = if epi == LinearEpilogue::StoreBf16 {
+                    &kernels.linear_nvfp4_t32_bf16
+                } else {
+                    &kernels.linear_nvfp4_t32_swiglu
+                };
+                // SAFETY: linear_nvfp4_t32_* uses 33408 B static SMEM, grid (ceil(n/64), ceil(t/32), 1), 128 threads/CTA.
+                unsafe {
+                    t32_fn.launch(
+                        (n_u.div_ceil(64), t_u.div_ceil(32), 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+                return Ok(());
+            }
+            let gx = n_u.div_ceil(16);
+            let gy = t_u.div_ceil(8);
             // SAFETY: linear_nvfp4_* uses static 16576 B SMEM and 16-row MMA grid (ceil(n/16), ceil(t/8)) for all t_count.
             unsafe {
                 func.launch((gx, gy, 1), (256, 1, 1), 0, stream, pdl, &mut params)?;
@@ -780,7 +838,7 @@ pub(crate) fn launch_linear_kway_nvfp4(
     t_count: usize,
     pdl: bool,
 ) -> Result<bool, RuntimeError> {
-    if projs.is_empty() || projs.len() > 4 {
+    if projs.is_empty() || projs.len() > 4 || t_count >= 16 {
         return Ok(false);
     }
     let mut wp = [0u64; 4];
@@ -912,6 +970,9 @@ pub(crate) fn launch_linear_2way_fp8(
     t_count: usize,
     pdl: bool,
 ) -> Result<bool, RuntimeError> {
+    if t_count >= 16 {
+        return Ok(false);
+    }
     let (
         QuantLinear::Fp8 {
             w: w0,
@@ -1022,16 +1083,30 @@ pub(crate) fn launch_swiglu(
                 std::ptr::addr_of_mut!(n_u).cast(),
                 std::ptr::addr_of_mut!(c_u).cast(),
             ];
-            // SAFETY: linear_fp8_swiglu writes out[t_u, inter] with static 16544 B SMEM and 256 threads/CTA.
-            unsafe {
-                kernels.linear_fp8_swiglu.launch(
-                    (n_u.div_ceil(16), t_u.div_ceil(8), 1),
-                    (256, 1, 1),
-                    0,
-                    stream,
-                    pdl,
-                    &mut params,
-                )?;
+            if t_count >= 16 {
+                // SAFETY: linear_fp8_t32_swiglu writes out[t_u, inter] with static 8832 B SMEM, 128 threads/CTA.
+                unsafe {
+                    kernels.linear_fp8_t32_swiglu.launch(
+                        (n_u.div_ceil(64), t_u.div_ceil(32), 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+            } else {
+                // SAFETY: linear_fp8_swiglu writes out[t_u, inter] with static 16544 B SMEM and 256 threads/CTA.
+                unsafe {
+                    kernels.linear_fp8_swiglu.launch(
+                        (n_u.div_ceil(16), t_u.div_ceil(8), 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
             }
         }
         QuantSwiGlu::Nvfp4 {
@@ -1066,16 +1141,30 @@ pub(crate) fn launch_swiglu(
                 std::ptr::addr_of_mut!(c_u).cast(),
                 std::ptr::addr_of_mut!(had_u).cast(),
             ];
-            // SAFETY: linear_nvfp4_swiglu uses 16576 B static SMEM and writes out[t_u, inter] with 16 pairs/CTA.
-            unsafe {
-                kernels.linear_nvfp4_swiglu.launch(
-                    (n_u.div_ceil(16), t_u.div_ceil(8), 1),
-                    (256, 1, 1),
-                    0,
-                    stream,
-                    pdl,
-                    &mut params,
-                )?;
+            if t_count >= 16 {
+                // SAFETY: linear_nvfp4_t32_swiglu uses 33408 B static SMEM, grid (ceil(inter/64), ceil(t/32), 1), 128 threads/CTA.
+                unsafe {
+                    kernels.linear_nvfp4_t32_swiglu.launch(
+                        (n_u.div_ceil(64), t_u.div_ceil(32), 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+            } else {
+                // SAFETY: linear_nvfp4_swiglu uses 16576 B static SMEM and writes out[t_u, inter] with 16 pairs/CTA.
+                unsafe {
+                    kernels.linear_nvfp4_swiglu.launch(
+                        (n_u.div_ceil(16), t_u.div_ceil(8), 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
             }
         }
     }
@@ -2777,6 +2866,81 @@ impl Qwen4Engine {
                     &mut dn_params,
                 )?;
             }
+        } else if t_count > QWEN4_T_MAX {
+            let mut off_p = state.csr_offsets.dev_ptr();
+            let mut ctok_p = state.csr_toks.dev_ptr();
+            let mut cw_p = state.csr_weights.dev_ptr();
+            let mut cks_p = state.csr_kslots.dev_ptr();
+            let mut csr_params = [
+                std::ptr::addr_of_mut!(tids_p).cast(),
+                std::ptr::addr_of_mut!(tw_p).cast(),
+                std::ptr::addr_of_mut!(off_p).cast(),
+                std::ptr::addr_of_mut!(ctok_p).cast(),
+                std::ptr::addr_of_mut!(cw_p).cast(),
+                std::ptr::addr_of_mut!(cks_p).cast(),
+                std::ptr::addr_of_mut!(t_u).cast(),
+                std::ptr::addr_of_mut!(tk_u).cast(),
+                std::ptr::addr_of_mut!(ne_u).cast(),
+            ];
+            // SAFETY: moe_build_csr groups [t_u, top_k] into CSR buffers sized for QWEN4_PREFILL_T_MAX * top_k.
+            unsafe {
+                kernels.moe_build_csr.launch(
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    pdl,
+                    &mut csr_params,
+                )?;
+            }
+            let mut up_params = [
+                std::ptr::addr_of_mut!(x_p).cast(),
+                std::ptr::addr_of_mut!(off_p).cast(),
+                std::ptr::addr_of_mut!(ctok_p).cast(),
+                std::ptr::addr_of_mut!(gup_p).cast(),
+                std::ptr::addr_of_mut!(gus_p).cast(),
+                std::ptr::addr_of_mut!(gs2_p).cast(),
+                std::ptr::addr_of_mut!(us2_p).cast(),
+                std::ptr::addr_of_mut!(moeh_p).cast(),
+                std::ptr::addr_of_mut!(h_u).cast(),
+                std::ptr::addr_of_mut!(inter_u).cast(),
+            ];
+            // SAFETY: moe_up_swiglu_nvfp4_csr iterates expert CSR ranges in 8-token MMA waves.
+            unsafe {
+                kernels.moe_up_swiglu_nvfp4_csr.launch(
+                    (inter_u.div_ceil(16), ne_u, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    pdl,
+                    &mut up_params,
+                )?;
+            }
+            let mut dn_params = [
+                std::ptr::addr_of_mut!(moeh_p).cast(),
+                std::ptr::addr_of_mut!(off_p).cast(),
+                std::ptr::addr_of_mut!(ctok_p).cast(),
+                std::ptr::addr_of_mut!(cw_p).cast(),
+                std::ptr::addr_of_mut!(cks_p).cast(),
+                std::ptr::addr_of_mut!(dnp_p).cast(),
+                std::ptr::addr_of_mut!(dns_p).cast(),
+                std::ptr::addr_of_mut!(ds2_p).cast(),
+                std::ptr::addr_of_mut!(yacc_p).cast(),
+                std::ptr::addr_of_mut!(h_u).cast(),
+                std::ptr::addr_of_mut!(inter_u).cast(),
+                std::ptr::addr_of_mut!(tk_u).cast(),
+            ];
+            // SAFETY: moe_down_combine_nvfp4_csr scatters weighted expert outputs into y_accum[t, k, h].
+            unsafe {
+                kernels.moe_down_combine_nvfp4_csr.launch(
+                    (h_u.div_ceil(32), ne_u, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    pdl,
+                    &mut dn_params,
+                )?;
+            }
         } else {
             if !used_fused_router {
                 let mut cmp_params = [
@@ -3451,10 +3615,9 @@ impl Qwen4Engine {
             ));
         }
 
-        let mut last_pred = 0u32;
-        let total_chunks = prompt_ids.len().div_ceil(QWEN4_T_MAX);
-        for (chunk_idx, chunk) in prompt_ids.chunks(QWEN4_T_MAX).enumerate() {
-            let is_last_chunk = chunk_idx + 1 == total_chunks;
+        let last_pred;
+        let bulk_end = prompt_ids.len().saturating_sub(1);
+        for chunk in prompt_ids[..bulk_end].chunks(QWEN4_PREFILL_T_MAX) {
             self.gather_ple_to_pinned(chunk, true)?;
             if self.ple_store.is_some() {
                 // SAFETY: ple_pinned holds at least chunk.len() * PLE_TOKEN_BYTES bytes.
@@ -3483,7 +3646,7 @@ impl Qwen4Engine {
                 self.seq_pos as u32,
                 0,
                 false,
-                is_last_chunk,
+                false,
                 None,
             )?;
             if let Some(ref df) = self.dflash
@@ -3499,14 +3662,59 @@ impl Qwen4Engine {
                     pdl,
                 )?;
             }
-            if is_last_chunk {
-                let mut out_args = vec![0u32; chunk.len()];
-                self.state.target_argmax.dtoh_async(&mut out_args, &self.stream)?;
-                self.stream.sync()?;
-                last_pred = out_args[chunk.len() - 1];
-            } else {
-                self.stream.sync()?;
+            self.stream.sync()?;
+            self.seq_pos += chunk.len();
+        }
+        {
+            let chunk = &prompt_ids[bulk_end..];
+            self.gather_ple_to_pinned(chunk, true)?;
+            if self.ple_store.is_some() {
+                // SAFETY: ple_pinned holds at least chunk.len() * PLE_TOKEN_BYTES bytes.
+                unsafe {
+                    self.stream.htod_ptr_async(
+                        self.state.ple_fp8_dev.dev_ptr(),
+                        self.state.ple_pinned.as_ptr(),
+                        chunk.len() * PLE_TOKEN_BYTES,
+                    )?;
+                }
             }
+            self.state.tok_ids_dev.htod_async(chunk, &self.stream)?;
+            let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+            Self::record_forward_batch(
+                &self.ctx,
+                &self.stream,
+                &self.kernels,
+                &self.weights,
+                &self.state,
+                self.dflash.as_ref(),
+                self.ple_store.as_ref(),
+                &self.dims,
+                &self.opts,
+                chunk.len(),
+                true,
+                self.seq_pos as u32,
+                0,
+                false,
+                true,
+                None,
+            )?;
+            if let Some(ref df) = self.dflash
+                && self.opts.spec_mode != SpecMode::Off
+            {
+                df.ingest_context_taps(
+                    &self.stream,
+                    &self.kernels,
+                    self.state.tap_buf.dev_ptr(),
+                    chunk.len(),
+                    0,
+                    self.seq_pos as u32,
+                    pdl,
+                )?;
+            }
+            let mut out_args = [0u32; 1];
+            self.state.target_argmax.dtoh_async(&mut out_args, &self.stream)?;
+            self.stream.sync()?;
+            last_pred = out_args[0];
             self.seq_pos += chunk.len();
         }
 
@@ -4634,6 +4842,8 @@ impl Qwen4Engine {
             let t_dec = Instant::now();
             let mut cur_draft_buf: Vec<u32> = Vec::new();
             let mut has_draft = false;
+            let mut suffix = crate::suffix_spec::SuffixDrafter::new(prompt_ids, 7);
+            suffix.push(next_tok);
 
             while keep_going && generated.len() < max_new_tokens {
                 if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -4655,6 +4865,124 @@ impl Qwen4Engine {
                         ),
                     }
                 };
+
+                if !use_spec && self.dflash.is_none() && self.opts.spec_mode != SpecMode::Off && rem >= 3 {
+                    let sc = suffix.propose(rem.min(7));
+                    if sc.len() >= 2 {
+                        let bs = 1 + sc.len();
+                        let mut block = Vec::with_capacity(bs);
+                        block.push(next_tok);
+                        block.extend_from_slice(&sc);
+                        self.gather_ple_to_pinned(&block, false)?;
+                        if self.ple_store.is_some() {
+                            // SAFETY: ple_pinned holds [bs, PLE_TOKEN_BYTES] gathered on host.
+                            unsafe {
+                                self.stream.htod_ptr_async(
+                                    self.state.ple_fp8_dev.dev_ptr(),
+                                    self.state.ple_pinned.as_ptr(),
+                                    bs * PLE_TOKEN_BYTES,
+                                )?;
+                            }
+                        }
+                        self.state.tok_ids_dev.htod_async(&block, &self.stream)?;
+                        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+                        Self::record_forward_batch(
+                            &self.ctx,
+                            &self.stream,
+                            &self.kernels,
+                            &self.weights,
+                            &self.state,
+                            None,
+                            self.ple_store.as_ref(),
+                            &self.dims,
+                            &self.opts,
+                            bs,
+                            false,
+                            0,
+                            self.state.scb_pos.dev_ptr(),
+                            false,
+                            true,
+                            prof.as_mut(),
+                        )?;
+                        Self::launch_verify_greedy_and_roll(
+                            &self.stream,
+                            &self.kernels,
+                            &self.state,
+                            self.state.target_argmax.dev_ptr(),
+                            bs as u32,
+                        )?;
+                        Self::launch_commit_gdn_and_ple(
+                            &self.stream,
+                            &self.kernels,
+                            &self.state,
+                            &self.dims,
+                            self.opts.gdn_state.is_fp16(),
+                            pdl,
+                        )?;
+                        // SAFETY: scb_pinned holds 256 bytes; offsets 0, 4, 12..12+bs*4 match verify outputs.
+                        unsafe {
+                            let base = self.state.scb_pinned.as_mut_slice().as_mut_ptr();
+                            self.stream
+                                .dtoh_ptr_async(base.cast(), self.state.scb_accept.dev_ptr(), 4)?;
+                            self.stream.dtoh_ptr_async(
+                                base.add(4).cast(),
+                                self.state.scb_next_tok.dev_ptr(),
+                                4,
+                            )?;
+                            self.stream.dtoh_ptr_async(
+                                base.add(12).cast(),
+                                self.state.emitted_tokens.dev_ptr(),
+                                bs * 4,
+                            )?;
+                        }
+                        self.stream.sync()?;
+                        let scb_bytes = self.state.scb_pinned.as_slice();
+                        let rd_u32 = |off: usize| -> u32 {
+                            u32::from_le_bytes([
+                                scb_bytes[off],
+                                scb_bytes[off + 1],
+                                scb_bytes[off + 2],
+                                scb_bytes[off + 3],
+                            ])
+                        };
+                        let acc = (rd_u32(0) as usize).clamp(1, bs);
+                        next_tok = rd_u32(4);
+                        self.scb_next_tok_cached = Some(next_tok);
+                        let consumed_ple: Vec<i32> =
+                            block[..acc].iter().map(|&v| v as i32).collect();
+                        self.state.ple_history = self
+                            .state
+                            .ple_history
+                            .advance(&consumed_ple, eos as i32);
+                        let mut committed = Vec::with_capacity(acc);
+                        for j in 0..acc {
+                            committed.push(rd_u32(12 + j * 4));
+                        }
+                        suffix.record_outcome(bs - 1, acc - 1);
+                        self.seq_pos += acc;
+                        acc_rounds += 1;
+                        acc_tokens += acc;
+                        drafted_tokens += bs - 1;
+                        if let Some(ref mut p) = prof {
+                            p.steps += 1;
+                            p.accepted_tokens += acc;
+                            p.drafted_tokens += bs - 1;
+                        }
+                        for tok in committed {
+                            generated.push(tok);
+                            suffix.push(tok);
+                            if !on_token(tok)
+                                || generated.len() >= max_new_tokens
+                                || (stop_on_eos && tok == eos)
+                            {
+                                next_tok = tok;
+                                keep_going = false;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
 
                 if !use_spec {
                     self.gather_ple_to_pinned(&[next_tok], true)?;
@@ -4709,6 +5037,7 @@ impl Qwen4Engine {
                     self.scb_next_tok_cached = Some(next_tok);
                     self.seq_pos += 1;
                     generated.push(next_tok);
+                    suffix.push(next_tok);
                     acc_rounds += 1;
                     acc_tokens += 1;
                     has_draft = false;
@@ -4721,6 +5050,17 @@ impl Qwen4Engine {
                     }
                 } else {
                     let block_size = self.dflash.as_ref().expect("dflash").block_size;
+                    let mut used_suffix_override = false;
+                    let sc = suffix.propose(block_size - 1);
+                    if sc.len() == block_size - 1 {
+                        cur_draft_buf.resize(block_size, 0);
+                        cur_draft_buf[0] = next_tok;
+                        cur_draft_buf[1..block_size].copy_from_slice(&sc);
+                        let df = self.dflash.as_ref().expect("dflash");
+                        df.draft_tokens.htod_async(&cur_draft_buf, &self.stream)?;
+                        used_suffix_override = true;
+                        has_draft = true;
+                    }
                     if !has_draft {
                         let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
                         let df = self.dflash.as_ref().expect("dflash");
@@ -4827,8 +5167,12 @@ impl Qwen4Engine {
                         p.drafted_tokens += block_size - 1;
                     }
 
+                    if used_suffix_override {
+                        suffix.record_outcome(block_size - 1, acc - 1);
+                    }
                     for tok in committed {
                         generated.push(tok);
+                        suffix.push(tok);
                         if !on_token(tok)
                             || generated.len() >= max_new_tokens
                             || (stop_on_eos && tok == eos)
