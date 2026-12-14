@@ -1097,9 +1097,9 @@ fn upload_experts(
                 Ok(())
             };
 
-            for (e, (g, u, d)) in triples.into_iter().enumerate() {
+            for (e, (g, u, d)) in triples.iter().enumerate() {
                 launch_q(
-                    &g,
+                    g,
                     inter,
                     hidden,
                     gate_up_packed.slice_ptr(e * gu_w_exp),
@@ -1108,7 +1108,7 @@ fn upload_experts(
                     scratch,
                 )?;
                 launch_q(
-                    &u,
+                    u,
                     inter,
                     hidden,
                     gate_up_packed.slice_ptr(e * gu_w_exp + half_gu_w),
@@ -1117,7 +1117,7 @@ fn upload_experts(
                     scratch,
                 )?;
                 launch_q(
-                    &d,
+                    d,
                     hidden,
                     inter,
                     down_packed.slice_ptr(e * dn_w_exp),
@@ -1125,8 +1125,9 @@ fn upload_experts(
                     down_scale2.slice_ptr(e * 4),
                     scratch,
                 )?;
-                stream.sync()?;
             }
+            stream.sync()?;
+            drop(triples);
 
             Ok(UnifiedExperts::Nvfp4 {
                 gate_up_packed,
@@ -1208,6 +1209,7 @@ pub fn load_unified_weights(
         }
         _ => None,
     };
+    scratch.shrink(ctx, (hidden * inter.max(hidden)).max(65536))?;
 
     let mut total_vram_bytes = embed_bf16.bytes + final_norm.bytes + lm_head.byte_len();
     let mut layers = Vec::with_capacity(cfg.num_layers as usize);
