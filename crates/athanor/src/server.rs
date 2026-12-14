@@ -27,7 +27,7 @@ use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -1873,6 +1873,150 @@ fn format_openai_tool_calls(calls: &[crate::tool_stream::ParsedToolCall]) -> Vec
         .collect()
 }
 
+#[derive(Serialize)]
+struct OpenAiChatChunk<'a, D: Serialize> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [OpenAiChatChoice<D>; 1],
+}
+
+#[derive(Serialize)]
+struct OpenAiChatChoice<D: Serialize> {
+    index: usize,
+    delta: D,
+    finish_reason: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct OpenAiTextDelta<'a> {
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct OpenAiReasoningDelta<'a> {
+    reasoning_content: &'a str,
+}
+
+#[derive(Serialize)]
+struct OpenAiToolCallStartDelta<'a> {
+    tool_calls: [OpenAiToolCallStartItem<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct OpenAiToolCallStartItem<'a> {
+    index: usize,
+    id: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: OpenAiToolCallStartFn<'a>,
+}
+
+#[derive(Serialize)]
+struct OpenAiToolCallStartFn<'a> {
+    name: &'a str,
+    arguments: &'static str,
+}
+
+#[derive(Serialize)]
+struct OpenAiToolCallArgsDelta<'a> {
+    tool_calls: [OpenAiToolCallArgsItem<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct OpenAiToolCallArgsItem<'a> {
+    index: usize,
+    function: OpenAiToolCallArgsFn<'a>,
+}
+
+#[derive(Serialize)]
+struct OpenAiToolCallArgsFn<'a> {
+    arguments: &'a str,
+}
+
+#[derive(Serialize)]
+struct OpenAiCompletionChunk<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [OpenAiCompletionChoice<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct OpenAiCompletionChoice<'a> {
+    text: &'a str,
+    index: usize,
+    finish_reason: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct AnthropicContentBlockDelta<D: Serialize> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    index: usize,
+    delta: D,
+}
+
+#[derive(Serialize)]
+struct AnthropicThinkingDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    thinking: &'a str,
+}
+
+#[derive(Serialize)]
+struct AnthropicTextDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct AnthropicInputJsonDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    partial_json: &'a str,
+}
+
+#[derive(Serialize)]
+struct ResponsesReasoningDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    response_id: &'a str,
+    delta: &'a str,
+}
+
+#[derive(Serialize)]
+struct ResponsesOutputTextDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    item_id: &'a str,
+    output_index: usize,
+    content_index: usize,
+    delta: &'a str,
+}
+
+#[derive(Serialize)]
+struct ResponsesFnArgsDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    item_id: &'a str,
+    output_index: usize,
+    delta: &'a str,
+}
+
+fn send_sse_json<T: Serialize>(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    payload: &T,
+) -> bool {
+    match Event::default().json_data(payload) {
+        Ok(ev) => tx.blocking_send(Ok(ev)).is_ok(),
+        Err(_) => false,
+    }
+}
+
 fn push_openai_tool_events(
     events: Vec<ToolStreamEvent>,
     chat_id: &str,
@@ -1881,40 +2025,87 @@ fn push_openai_tool_events(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
 ) -> bool {
     for ev in events {
-        let delta = match ev {
-            ToolStreamEvent::TextDelta(t) => json!({ "content": t }),
-            ToolStreamEvent::ReasoningDelta(r) => json!({ "reasoning_content": r }),
-            ToolStreamEvent::ToolCallStart { index, id, name } => json!({
-                "tool_calls": [{
-                    "index": index,
-                    "id": id,
-                    "type": "function",
-                    "function": { "name": name, "arguments": "" }
-                }]
-            }),
-            ToolStreamEvent::ToolArgumentsDelta { index, delta } => json!({
-                "tool_calls": [{
-                    "index": index,
-                    "function": { "arguments": delta }
-                }]
-            }),
+        let sent = match ev {
+            ToolStreamEvent::TextDelta(ref t) => send_sse_json(
+                tx,
+                &OpenAiChatChunk {
+                    id: chat_id,
+                    object: "chat.completion.chunk",
+                    created,
+                    model: model_name,
+                    choices: [OpenAiChatChoice {
+                        index: 0,
+                        delta: OpenAiTextDelta { content: t },
+                        finish_reason: None,
+                    }],
+                },
+            ),
+            ToolStreamEvent::ReasoningDelta(ref r) => send_sse_json(
+                tx,
+                &OpenAiChatChunk {
+                    id: chat_id,
+                    object: "chat.completion.chunk",
+                    created,
+                    model: model_name,
+                    choices: [OpenAiChatChoice {
+                        index: 0,
+                        delta: OpenAiReasoningDelta {
+                            reasoning_content: r,
+                        },
+                        finish_reason: None,
+                    }],
+                },
+            ),
+            ToolStreamEvent::ToolCallStart {
+                index,
+                ref id,
+                ref name,
+            } => send_sse_json(
+                tx,
+                &OpenAiChatChunk {
+                    id: chat_id,
+                    object: "chat.completion.chunk",
+                    created,
+                    model: model_name,
+                    choices: [OpenAiChatChoice {
+                        index: 0,
+                        delta: OpenAiToolCallStartDelta {
+                            tool_calls: [OpenAiToolCallStartItem {
+                                index,
+                                id,
+                                kind: "function",
+                                function: OpenAiToolCallStartFn {
+                                    name,
+                                    arguments: "",
+                                },
+                            }],
+                        },
+                        finish_reason: None,
+                    }],
+                },
+            ),
+            ToolStreamEvent::ToolArgumentsDelta { index, ref delta } => send_sse_json(
+                tx,
+                &OpenAiChatChunk {
+                    id: chat_id,
+                    object: "chat.completion.chunk",
+                    created,
+                    model: model_name,
+                    choices: [OpenAiChatChoice {
+                        index: 0,
+                        delta: OpenAiToolCallArgsDelta {
+                            tool_calls: [OpenAiToolCallArgsItem {
+                                index,
+                                function: OpenAiToolCallArgsFn { arguments: delta },
+                            }],
+                        },
+                        finish_reason: None,
+                    }],
+                },
+            ),
             ToolStreamEvent::ToolCallEnd { .. } => continue,
         };
-        let payload = json!({
-            "id": chat_id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model_name,
-            "choices": [{
-                "index": 0,
-                "delta": delta,
-                "finish_reason": null,
-            }]
-        });
-        if tx
-            .blocking_send(Ok(Event::default().data(payload.to_string())))
-            .is_err()
-        {
+        if !sent {
             return false;
         }
     }
@@ -2097,10 +2288,7 @@ async fn openai_chat_completions(
                     "finish_reason": null,
                 }]
             });
-            if tx
-                .blocking_send(Ok(Event::default().data(role_chunk.to_string())))
-                .is_err()
-            {
+            if !send_sse_json(&tx, &role_chunk) {
                 return;
             }
 
@@ -2162,7 +2350,7 @@ async fn openai_chat_completions(
                     "finish_reason": finish_reason,
                 }]
             });
-            let _ = tx.blocking_send(Ok(Event::default().data(done_chunk.to_string()))); // ignore: client disconnect on close.
+            let _ = send_sse_json(&tx, &done_chunk); // ignore: client disconnect on close.
             if include_usage && let Some((p_toks, c_toks)) = usage_pair {
                 let usage_chunk = json!({
                     "id": chat_c,
@@ -2176,7 +2364,7 @@ async fn openai_chat_completions(
                         "total_tokens": p_toks + c_toks,
                     }
                 });
-                let _ = tx.blocking_send(Ok(Event::default().data(usage_chunk.to_string()))); // ignore: client disconnect on usage chunk.
+                let _ = send_sse_json(&tx, &usage_chunk); // ignore: client disconnect on usage chunk.
             }
             let _ = tx.blocking_send(Ok(Event::default().data("[DONE]"))); // ignore: client disconnect on [DONE].
         });
@@ -2391,15 +2579,20 @@ async fn openai_completions(
                 cancel: None,
             };
             let res = run_generation_sync(&active_c, &cfg, |piece| {
-                let payload = json!({
-                    "id": id_c,
-                    "object": "text_completion",
-                    "created": created,
-                    "model": model_c,
-                    "choices": [{ "text": piece, "index": 0, "finish_reason": null }]
-                });
-                tx.blocking_send(Ok(Event::default().data(payload.to_string())))
-                    .is_ok()
+                send_sse_json(
+                    &tx,
+                    &OpenAiCompletionChunk {
+                        id: &id_c,
+                        object: "text_completion",
+                        created,
+                        model: &model_c,
+                        choices: [OpenAiCompletionChoice {
+                            text: piece,
+                            index: 0,
+                            finish_reason: None,
+                        }],
+                    },
+                )
             });
             let (finish_reason, usage_pair) = match &res {
                 Ok(out) => {
@@ -2418,14 +2611,18 @@ async fn openai_completions(
                     ("stop", None)
                 }
             };
-            let done_payload = json!({
-                "id": id_c,
-                "object": "text_completion",
-                "created": created,
-                "model": model_c,
-                "choices": [{ "text": "", "index": 0, "finish_reason": finish_reason }]
-            });
-            let _ = tx.blocking_send(Ok(Event::default().data(done_payload.to_string()))); // ignore: client disconnect on close.
+            let done_payload = OpenAiCompletionChunk {
+                id: &id_c,
+                object: "text_completion",
+                created,
+                model: &model_c,
+                choices: [OpenAiCompletionChoice {
+                    text: "",
+                    index: 0,
+                    finish_reason: Some(finish_reason),
+                }],
+            };
+            let _ = send_sse_json(&tx, &done_payload); // ignore: client disconnect on close.
             if include_usage && let Some((p_toks, c_toks)) = usage_pair {
                 let usage_payload = json!({
                     "id": id_c,
@@ -2439,7 +2636,7 @@ async fn openai_completions(
                         "total_tokens": p_toks + c_toks,
                     }
                 });
-                let _ = tx.blocking_send(Ok(Event::default().data(usage_payload.to_string()))); // ignore: client disconnect on usage chunk.
+                let _ = send_sse_json(&tx, &usage_payload); // ignore: client disconnect on usage chunk.
             }
             let _ = tx.blocking_send(Ok(Event::default().data("[DONE]"))); // ignore: client disconnect on [DONE].
         });
@@ -2548,15 +2745,15 @@ async fn anthropic_count_tokens(
     (StatusCode::OK, Json(json!({ "input_tokens": count }))).into_response()
 }
 
-fn send_anthropic_event(
+fn send_anthropic_event<T: Serialize>(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     event_name: &str,
-    payload: Value,
+    payload: T,
 ) -> bool {
-    tx.blocking_send(Ok(Event::default()
-        .event(event_name)
-        .data(payload.to_string())))
-        .is_ok()
+    match Event::default().event(event_name).json_data(payload) {
+        Ok(ev) => tx.blocking_send(Ok(ev)).is_ok(),
+        Err(_) => false,
+    }
 }
 
 async fn anthropic_messages(
@@ -2764,12 +2961,18 @@ async fn anthropic_messages(
                                 }
                                 block_kind = BlockKind::Thinking;
                             }
-                            let delta_ev = json!({
-                                "type": "content_block_delta",
-                                "index": block_index,
-                                "delta": { "type": "thinking_delta", "thinking": r }
-                            });
-                            if !send_anthropic_event(&tx, "content_block_delta", delta_ev) {
+                            if !send_anthropic_event(
+                                &tx,
+                                "content_block_delta",
+                                AnthropicContentBlockDelta {
+                                    kind: "content_block_delta",
+                                    index: block_index,
+                                    delta: AnthropicThinkingDelta {
+                                        kind: "thinking_delta",
+                                        thinking: &r,
+                                    },
+                                },
+                            ) {
                                 return false;
                             }
                         }
@@ -2788,12 +2991,18 @@ async fn anthropic_messages(
                                 }
                                 block_kind = BlockKind::Text;
                             }
-                            let delta_ev = json!({
-                                "type": "content_block_delta",
-                                "index": block_index,
-                                "delta": { "type": "text_delta", "text": t }
-                            });
-                            if !send_anthropic_event(&tx, "content_block_delta", delta_ev) {
+                            if !send_anthropic_event(
+                                &tx,
+                                "content_block_delta",
+                                AnthropicContentBlockDelta {
+                                    kind: "content_block_delta",
+                                    index: block_index,
+                                    delta: AnthropicTextDelta {
+                                        kind: "text_delta",
+                                        text: &t,
+                                    },
+                                },
+                            ) {
                                 return false;
                             }
                         }
@@ -2817,12 +3026,18 @@ async fn anthropic_messages(
                             block_kind = BlockKind::Tool;
                         }
                         ToolStreamEvent::ToolArgumentsDelta { delta, .. } => {
-                            let delta_ev = json!({
-                                "type": "content_block_delta",
-                                "index": block_index,
-                                "delta": { "type": "input_json_delta", "partial_json": delta }
-                            });
-                            if !send_anthropic_event(&tx, "content_block_delta", delta_ev) {
+                            if !send_anthropic_event(
+                                &tx,
+                                "content_block_delta",
+                                AnthropicContentBlockDelta {
+                                    kind: "content_block_delta",
+                                    index: block_index,
+                                    delta: AnthropicInputJsonDelta {
+                                        kind: "input_json_delta",
+                                        partial_json: &delta,
+                                    },
+                                },
+                            ) {
                                 return false;
                             }
                         }
@@ -4094,18 +4309,22 @@ async fn http_responses_create(
             let mut text_output_index = 0usize;
             let mut next_output_index = 0usize;
             let mut active_call_idx: Option<(usize, String, String, String)> = None;
+            let msg_item_id = format!("msg_{id_c}");
 
             let mut emit_evs = |evs: Vec<ToolStreamEvent>| -> bool {
                 for ev in evs {
                     match ev {
                         ToolStreamEvent::ReasoningDelta(r) => {
                             reasoning.push_str(&r);
-                            let ev_json = json!({
-                                "type": "response.reasoning_summary_text.delta",
-                                "response_id": id_c,
-                                "delta": r,
-                            });
-                            if !send_anthropic_event(&tx, "response.reasoning_summary_text.delta", ev_json) {
+                            if !send_anthropic_event(
+                                &tx,
+                                "response.reasoning_summary_text.delta",
+                                ResponsesReasoningDelta {
+                                    kind: "response.reasoning_summary_text.delta",
+                                    response_id: &id_c,
+                                    delta: &r,
+                                },
+                            ) {
                                 return false;
                             }
                         }
@@ -4114,7 +4333,6 @@ async fn http_responses_create(
                                 text_output_index = next_output_index;
                                 next_output_index += 1;
                                 text_item_open = true;
-                                let msg_item_id = format!("msg_{id_c}");
                                 if !send_anthropic_event(
                                     &tx,
                                     "response.output_item.added",
@@ -4147,17 +4365,16 @@ async fn http_responses_create(
                                 }
                             }
                             text.push_str(&t);
-                            let msg_item_id = format!("msg_{id_c}");
                             if !send_anthropic_event(
                                 &tx,
                                 "response.output_text.delta",
-                                json!({
-                                    "type": "response.output_text.delta",
-                                    "item_id": msg_item_id,
-                                    "output_index": text_output_index,
-                                    "content_index": 0,
-                                    "delta": t,
-                                }),
+                                ResponsesOutputTextDelta {
+                                    kind: "response.output_text.delta",
+                                    item_id: &msg_item_id,
+                                    output_index: text_output_index,
+                                    content_index: 0,
+                                    delta: &t,
+                                },
                             ) {
                                 return false;
                             }
@@ -4191,12 +4408,12 @@ async fn http_responses_create(
                                 if !send_anthropic_event(
                                     &tx,
                                     "response.function_call_arguments.delta",
-                                    json!({
-                                        "type": "response.function_call_arguments.delta",
-                                        "item_id": fc_item_id,
-                                        "output_index": out_idx,
-                                        "delta": delta,
-                                    }),
+                                    ResponsesFnArgsDelta {
+                                        kind: "response.function_call_arguments.delta",
+                                        item_id: fc_item_id,
+                                        output_index: out_idx,
+                                        delta: &delta,
+                                    },
                                 ) {
                                     return false;
                                 }

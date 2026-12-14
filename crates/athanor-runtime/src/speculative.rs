@@ -6,6 +6,7 @@ use crate::sampling::{
 };
 use athanor_quant::Tokenizer;
 use athanor_sched::spec::SplitMix64;
+use athanor_sched::voi::BayesianVoiArbiter;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -503,7 +504,7 @@ where
     }
 
     let draft_slot = 0u32;
-    let k_step = draft_k.clamp(1, 16);
+    let max_draft_tokens = draft_k.clamp(1, 16);
     let max_ctx = (target.config().max_seq_len as usize).min(draft.config().max_seq_len as usize);
     if prompt_ids.len() >= max_ctx {
         return Err(RuntimeError::InvalidArgument(format!(
@@ -538,6 +539,8 @@ where
     let mut repetition_stopped = false;
     let mut utf8 = StackUtf8::new();
     let mut piece_buf = [0u8; 64];
+    let mut voi_arbiter = BayesianVoiArbiter::default();
+    let mut voi_rounds = 0usize;
 
     let decode_start = Instant::now();
 
@@ -636,7 +639,13 @@ where
             continue;
         }
 
-        let block_k = k_step.min(remaining_gen - 1).min(remaining_ctx - 1);
+        let max_block = max_draft_tokens.min(remaining_gen - 1).min(remaining_ctx - 1);
+        let block_k = if voi_rounds == 0 {
+            max_block.min(4).max(1)
+        } else {
+            voi_arbiter.recommended_draft_k(1, max_block)
+        };
+        let t_draft = Instant::now();
         let mut draft_tokens = Vec::with_capacity(block_k);
         let mut draft_probs: Vec<Vec<f32>> = Vec::with_capacity(block_k);
         let mut draft_history = if sampling.has_token_penalties() || sampling.has_dry() {
@@ -675,9 +684,13 @@ where
                 cur_draft_logits = draft.decode_step(draft_slot, d_tok)?.logits;
             }
         }
+        let mut draft_time_ms = t_draft.elapsed().as_secs_f64() * 1000.0;
+        let mut draft_calls = block_k.saturating_sub(1);
         drafted_tokens_total += draft_tokens.len();
 
+        let t_verify = Instant::now();
         let verified_rows = target.verify_tokens_with_logits(slot, &draft_tokens)?;
+        let verify_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
         let mut target_logit_refs: Vec<&[f32]> = Vec::with_capacity(verified_rows.len() + 1);
         target_logit_refs.push(&cur_target_logits);
         for row in &verified_rows {
@@ -795,6 +808,7 @@ where
             cur_target_logits = target.decode_step(slot, bonus_tok)?.logits;
         }
 
+        let t_draft_resync = Instant::now();
         if commit_count <= block_k {
             let draft_keep = committed_len + commit_count - 1;
             if draft.sequence_len(draft_slot)? > draft_keep {
@@ -802,11 +816,19 @@ where
             }
             let last_tok = accepted[commit_count - 1];
             cur_draft_logits = draft.decode_step(draft_slot, last_tok)?.logits;
+            draft_calls += 1;
         } else {
             let tail_toks = [draft_tokens[block_k - 1], accepted[block_k]];
             let mut rows = draft.verify_tokens_with_logits(draft_slot, &tail_toks)?;
             cur_draft_logits = rows.pop().expect("two tail rows returned");
+            draft_calls += 2;
         }
+        draft_time_ms += t_draft_resync.elapsed().as_secs_f64() * 1000.0;
+        let per_draft_ms = (draft_calls > 0 && draft_time_ms > 0.0)
+            .then(|| draft_time_ms / (draft_calls as f64));
+        voi_arbiter.observe_dflash_round(block_k, matching_draft);
+        voi_arbiter.update_step_cost(block_k + 1, verify_ms, per_draft_ms);
+        voi_rounds += 1;
     }
 
     target.reset_sequence(slot)?;
