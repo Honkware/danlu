@@ -456,7 +456,7 @@ fn launch_linear(
             let mut n_u = *rows;
             let mut c_u = *cols;
             let mut had_u = *use_hadamard;
-            let gemv_smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
+            let gemv_smem = 16 + c_u * 2;
             if t_count == 1 && gemv_smem <= 49152 {
                 let func = match epi {
                     LinearEpilogue::StoreBf16 => &kernels.gemv_nvfp4_t1_bf16,
@@ -577,7 +577,7 @@ fn launch_linear_kway_nvfp4_unified(
         total_rows += *rows;
     }
     let mut c_u = cols_ref.unwrap_or(0);
-    let gemv_smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
+    let gemv_smem = 16 + c_u * 2;
     let use_t1_gemv = t_count == 1 && gemv_smem <= 65536;
     let mut acc_cta = 0u32;
     let rows_per_cta = if use_t1_gemv {
@@ -875,7 +875,7 @@ fn launch_gated_pair(
             let mut n_u = *inter;
             let mut c_u = *cols;
             let mut had_u = *use_hadamard;
-            let gemv_smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
+            let gemv_smem = 16 + c_u * 2;
             if t_count == 1 && gemv_smem <= 49152 {
                 let func = match epi {
                     LinearEpilogue::GeGluPair => &kernels.gemv_nvfp4_t1_geglu,

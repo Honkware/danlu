@@ -462,7 +462,7 @@ fn cell_linear_nvfp4() -> Result<(), String> {
                 .launch(
                     (n_u.div_ceil(8), 1, 1),
                     (128, 1, 1),
-                    16 + c_u * 2 + c_u.saturating_sub(2048) * 4,
+                    16 + c_u * 2,
                     &stream,
                     false,
                     &mut p_t1,
@@ -672,7 +672,7 @@ fn cell_linear_nvfp4() -> Result<(), String> {
                     .launch(
                         (sn.div_ceil(8), 1, 1),
                         (128, 1, 1),
-                        16 + c_u * 2 + c_u.saturating_sub(2048) * 4,
+                        16 + c_u * 2,
                         &stream,
                         false,
                         &mut p1,
@@ -757,7 +757,7 @@ fn cell_linear_nvfp4() -> Result<(), String> {
                 .launch(
                     (a1, 1, 1),
                     (128, 1, 1),
-                    16 + c_u * 2 + c_u.saturating_sub(2048) * 4,
+                    16 + c_u * 2,
                     &stream,
                     false,
                     &mut p_4w1,
@@ -1618,7 +1618,7 @@ fn cell_linear_nvfp4() -> Result<(), String> {
             let mut c_u = cols_q as u32;
             let mut t_u = t_q as u32;
             let mut had_u = had;
-            let smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
+            let smem = 16 + c_u * 2;
 
             let mut p1 = [
                 addr_of_mut!(xp).cast(),
@@ -7142,7 +7142,7 @@ fn cell_transformer_parity() -> Result<(), String> {
                     let mut sp = s_dev.dev_ptr();
                     let mut s2p = s2_dev.dev_ptr();
                     let mut had_u = use_hadamard;
-                    let gemv_smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
+                    let gemv_smem = 16 + c_u * 2;
                     let mut p1 = [
                         addr_of_mut!(xp).cast(),
                         addr_of_mut!(wp).cast(),
