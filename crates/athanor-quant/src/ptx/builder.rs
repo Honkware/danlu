@@ -25,8 +25,8 @@ impl PtxTarget {
     pub const fn version_str(self) -> &'static str {
         match self {
             Self::Sm80 => "8.0",
-            Self::Sm89 => "8.1",
-            Self::Sm90a => "8.5",
+            Self::Sm89 => "8.7",
+            Self::Sm90a => "8.7",
             Self::Sm120a => "8.7",
         }
     }
@@ -216,6 +216,10 @@ impl PtxKernel {
             maxntid: None,
             body: String::with_capacity(4096),
         }
+    }
+
+    pub fn target(&self) -> PtxTarget {
+        self.target
     }
 
     pub fn set_maxntid(&mut self, threads: u32) {
@@ -1337,6 +1341,33 @@ impl PtxKernel {
             b[0], b[1],
             c[0], c[1], c[2], c[3],
         ));
+    }
+
+    pub fn f32_pair_to_e4m3x2_b16(&mut self, lo: PtxReg, hi: PtxReg) -> PtxReg {
+        let dst = self.reg(PtxType::B16);
+        self.emit(format!("cvt.rn.satfinite.e4m3x2.f32 {dst}, {hi}, {lo};"));
+        dst
+    }
+
+    pub fn f16x2_to_e4m3x2_b16(&mut self, h2: PtxReg) -> PtxReg {
+        let dst = self.reg(PtxType::B16);
+        self.emit(format!("cvt.rn.satfinite.e4m3x2.f16x2 {dst}, {h2};"));
+        dst
+    }
+
+    pub fn halfwarp_reduce_max_f32(&mut self, mut acc: PtxReg) -> PtxReg {
+        let tmp_a = self.reg(PtxType::B32);
+        let tmp_b = self.reg(PtxType::B32);
+        let other = self.reg(PtxType::F32);
+        for offset in [8u32, 4, 2, 1] {
+            self.emit(format!("mov.b32 {tmp_a}, {acc};"));
+            self.emit(format!("shfl.sync.bfly.b32 {tmp_b}, {tmp_a}, {offset}, 31, -1;"));
+            self.emit(format!("mov.b32 {other}, {tmp_b};"));
+            let next = self.reg(PtxType::F32);
+            self.emit(format!("max.f32 {next}, {acc}, {other};"));
+            acc = next;
+        }
+        acc
     }
 
     pub fn warp_reduce_max_f32(&mut self, mut acc: PtxReg) -> PtxReg {
