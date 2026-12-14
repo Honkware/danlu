@@ -2717,9 +2717,24 @@ impl UnifiedEngine {
         Ok((scores, ids))
     }
 
-    fn can_use_full_argmax_kernel(&self) -> bool {
+    fn can_use_full_argmax_kernel(&self, count: usize) -> bool {
         let h_u = self.config.hidden_size;
-        h_u <= 3072 && h_u.is_multiple_of(32)
+        if !h_u.is_multiple_of(32) || count == 0 {
+            return false;
+        }
+        let t_u = count as u32;
+        let smem = match &self.weights.lm_head {
+            QuantLinear::Bf16 { .. } => {
+                if t_u == 1 {
+                    h_u.saturating_mul(2)
+                } else {
+                    h_u.saturating_mul(16)
+                }
+            }
+            QuantLinear::Fp8 { .. } => h_u.saturating_mul(16),
+            QuantLinear::Nvfp4 { .. } => t_u.min(8).saturating_mul(h_u).saturating_mul(2),
+        };
+        smem <= 49_152
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2948,7 +2963,7 @@ impl UnifiedEngine {
             )));
         }
         let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
-        if self.can_use_full_argmax_kernel() {
+        if self.can_use_full_argmax_kernel(count) {
             Self::record_full_argmax_rows(
                 &self.stream,
                 &self.kernels,
@@ -3050,7 +3065,7 @@ impl UnifiedEngine {
 
     pub fn decode_step_greedy(&mut self, slot: usize, token: u32) -> Result<u32, RuntimeError> {
         let start_pos = self.kv_mgr.slot_seq_len(slot)?;
-        if self.opts.use_graphs && self.can_use_full_argmax_kernel() {
+        if self.opts.use_graphs && self.can_use_full_argmax_kernel(1) {
             return self.run_greedy_decode_graph_step(slot, token, start_pos);
         }
         let last_row = self.run_hidden_forward_chunk(slot, &[token], start_pos)?;
@@ -3324,7 +3339,7 @@ impl UnifiedEngine {
                     )
                     && self.opts.use_graphs;
                 let can_fused_greedy_graph =
-                    base_graph_ok && is_greedy && self.can_use_full_argmax_kernel();
+                    base_graph_ok && is_greedy && self.can_use_full_argmax_kernel(1);
                 let can_fused_topk_graph = base_graph_ok
                     && !is_greedy
                     && sampling.top_k > 1
