@@ -2572,7 +2572,10 @@ impl UnifiedEngine {
         let mut t_u = count as u32;
         let mut v_u = cfg.vocab_size;
         let mut h_u_mut = h_u;
-        let full_smem = 8 * h_u * 2;
+        let full_smem = match &weights.lm_head {
+            QuantLinear::Bf16 { .. } | QuantLinear::Fp8 { .. } => 8 * h_u * 2,
+            QuantLinear::Nvfp4 { .. } => t_u.min(8) * h_u * 2,
+        };
         let full_ctas = (sm_count * 2).clamp(32, 512);
         let grid_y = t_u.div_ceil(8);
 
