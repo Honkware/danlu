@@ -452,10 +452,38 @@ fn emit_gemv_bf16_t1_bf16(k: &mut PtxKernel) {
     let lane = k.lane_id(tid);
     let cid = k.ctaid_x();
 
-    // Load X into dynamic shared memory as f32.
+    // Vectorized load of X into dynamic shared memory as f32 (8 BF16s per thread when cols % 8 == 0).
+    let c_rem7 = k.reg(PtxType::U32);
+    let p_c8 = k.reg(PtxType::Pred);
+    let l_lx_scalar = k.label("lx_sc");
+    let l_lx_end = k.label("lx_end");
+    k.emit(format!("and.b32 {c_rem7}, {cols}, 7;"));
+    k.emit(format!("setp.eq.u32 {p_c8}, {c_rem7}, 0;"));
+    k.bra_if_not(p_c8, &l_lx_scalar);
+    {
+        let c8 = k.reg(PtxType::U32);
+        k.emit(format!("shl.b32 {c8}, {tid}, 3;"));
+        let l_v = k.label("lx_v");
+        let p_v = k.reg(PtxType::Pred);
+        k.emit_label(&l_v);
+        k.emit(format!("setp.ge.u32 {p_v}, {c8}, {cols};"));
+        k.bra_if(p_v, &l_lx_end);
+        let xp = k.addr_add_u32_elem(x, c8, 2);
+        let raw = k.ld_global_nc_v4_b32(xp);
+        let (f0, f1) = k.bf16x2_to_f32_pair(raw[0]);
+        let (f2, f3) = k.bf16x2_to_f32_pair(raw[1]);
+        let (f4, f5) = k.bf16x2_to_f32_pair(raw[2]);
+        let (f6, f7) = k.bf16x2_to_f32_pair(raw[3]);
+        let s_off = k.reg(PtxType::U32);
+        k.emit(format!("mad.lo.u32 {s_off}, {c8}, 4, {smem};"));
+        k.emit(format!("st.shared.v4.f32 [{s_off}], {{{f0}, {f1}, {f2}, {f3}}};"));
+        k.emit(format!("st.shared.v4.f32 [{s_off}+16], {{{f4}, {f5}, {f6}, {f7}}};"));
+        k.emit(format!("add.u32 {c8}, {c8}, 1024;"));
+        k.bra(&l_v);
+    }
+    k.emit_label(&l_lx_scalar);
     let c = k.reg(PtxType::U32);
     let l_lx = k.label("lx");
-    let l_lx_end = k.label("lx_end");
     let p_lx = k.reg(PtxType::Pred);
     k.emit(format!("mov.u32 {c}, {tid};"));
     k.emit_label(&l_lx);
@@ -527,6 +555,27 @@ fn emit_gemv_bf16_t1_bf16(k: &mut PtxKernel) {
 
     let wp0 = k.addr_add_u32_elem(ptr0, k_idx, 2);
     let wp1 = k.addr_add_u32_elem(ptr1, k_idx, 2);
+    let p_both = k.reg(PtxType::Pred);
+    k.emit(format!("and.pred {p_both}, {p_r0}, {p_r1};"));
+    let l_tail = k.label("bf16_tail");
+    let l_rdone = k.label("bf16_rdone");
+    k.bra_if_not(p_both, &l_tail);
+    {
+        let v0 = k.ld_global_nc_v4_stream(wp0, pol);
+        let v1 = k.ld_global_nc_v4_stream(wp1, pol);
+        for (j, xv) in xs.chunks(2).enumerate() {
+            let (f0, f1) = k.bf16x2_to_f32_pair(v0[j]);
+            k.emit(format!("fma.rn.f32 {acc0}, {f0}, {}, {acc0};", xv[0]));
+            k.emit(format!("fma.rn.f32 {acc0}, {f1}, {}, {acc0};", xv[1]));
+        }
+        for (j, xv) in xs.chunks(2).enumerate() {
+            let (f0, f1) = k.bf16x2_to_f32_pair(v1[j]);
+            k.emit(format!("fma.rn.f32 {acc1}, {f0}, {}, {acc1};", xv[0]));
+            k.emit(format!("fma.rn.f32 {acc1}, {f1}, {}, {acc1};", xv[1]));
+        }
+        k.bra(&l_rdone);
+    }
+    k.emit_label(&l_tail);
     let l_skip0 = k.label("skip0");
     k.bra_if_not(p_r0, &l_skip0);
     let v0 = k.ld_global_nc_v4_stream(wp0, pol);
@@ -546,6 +595,7 @@ fn emit_gemv_bf16_t1_bf16(k: &mut PtxKernel) {
         k.emit(format!("fma.rn.f32 {acc1}, {f1}, {}, {acc1};", xv[1]));
     }
     k.emit_label(&l_skip1);
+    k.emit_label(&l_rdone);
 
     k.emit(format!("add.u32 {k_idx}, {k_idx}, 256;"));
     k.bra(&l_k);
