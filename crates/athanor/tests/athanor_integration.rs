@@ -2111,6 +2111,89 @@ async fn openai_stream_options_usage_and_anthropic_multiturn_tool_history() {
         Some("end_turn" | "max_tokens" | "tool_use")
     ));
 
+    // 3. HTTP POST /v1/responses (forced function_call) + GET /v1/responses/{id} + chained SSE function_call_output.
+    let resp_tool = json!({
+        "type": "function",
+        "name": "ping",
+        "parameters": {
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"],
+            "additionalProperties": false
+        }
+    });
+    let r1: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "synthetic-dense",
+            "instructions": "Be brief.",
+            "reasoning": { "effort": "low" },
+            "input": "ping now",
+            "tools": [resp_tool],
+            "tool_choice": { "type": "function", "name": "ping" },
+            "max_output_tokens": 128,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["object"], "response", "r1={r1}");
+    let r1_id = r1["id"].as_str().expect("r1 id");
+    let fc = r1["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .expect("expected function_call output item");
+    assert_eq!(fc["name"], "ping");
+    let call_id = fc["call_id"].as_str().expect("call_id");
+    let fc_args: Value = serde_json::from_str(fc["arguments"].as_str().unwrap()).unwrap();
+    assert!(fc_args["ok"].is_boolean());
+
+    let fetched: Value = client
+        .get(format!("{base}/v1/responses/{r1_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched["id"], r1_id);
+
+    let missing = client
+        .get(format!("{base}/v1/responses/resp_does_not_exist"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let r2_sse = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "synthetic-dense",
+            "previous_response_id": r1_id,
+            "stream": true,
+            "max_output_tokens": 8,
+            "temperature": 0.0,
+            "input": [{
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": "pong"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(r2_sse.contains("event: response.created"), "r2_sse={r2_sse}");
+    assert!(r2_sse.contains("event: response.in_progress"), "r2_sse={r2_sse}");
+    assert!(r2_sse.contains("event: response.completed"), "r2_sse={r2_sse}");
+
     srv_handle.abort();
 }
 
