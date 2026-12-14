@@ -2018,6 +2018,7 @@ impl UnifiedEngine {
             let mut cap_mut = softcap;
             if t_count > 1 {
                 let mut sp_mut = pos_imm;
+                let use_sage2pp = kernels.supports_fp8_mma && hdim == 128 && t_count >= 16;
                 if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
                     let mut pf_params = [
                         std::ptr::addr_of_mut!(q_p).cast(),
@@ -2036,16 +2037,30 @@ impl UnifiedEngine {
                         std::ptr::addr_of_mut!(scale_mut).cast(),
                         std::ptr::addr_of_mut!(cap_mut).cast(),
                     ];
-                    // SAFETY: paged_gqa_prefill_causal_k8v4 reads K8/V4-Hadamard paged KV [0..=pos] for causal prefill.
-                    unsafe {
-                        kernels.paged_gqa_prefill_causal_k8v4.launch(
-                            (n_heads, t_u, 1),
-                            (128, 1, 1),
-                            0,
-                            stream,
-                            pdl,
-                            &mut pf_params,
-                        )?;
+                    if use_sage2pp {
+                        // SAFETY: sage2pp_prefill_causal_k8v4 tiles 64 Q rows x 32 KV rows with INT8 QK^T + FP8-F16 PV.
+                        unsafe {
+                            kernels.sage2pp_prefill_causal_k8v4.launch(
+                                (n_heads, t_u.div_ceil(64), 1),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                pdl,
+                                &mut pf_params,
+                            )?;
+                        }
+                    } else {
+                        // SAFETY: paged_gqa_prefill_causal_k8v4 reads K8/V4-Hadamard paged KV [0..=pos] for causal prefill.
+                        unsafe {
+                            kernels.paged_gqa_prefill_causal_k8v4.launch(
+                                (n_heads, t_u, 1),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                pdl,
+                                &mut pf_params,
+                            )?;
+                        }
                     }
                 } else {
                     let mut pf_params = [
@@ -2063,16 +2078,30 @@ impl UnifiedEngine {
                         std::ptr::addr_of_mut!(scale_mut).cast(),
                         std::ptr::addr_of_mut!(cap_mut).cast(),
                     ];
-                    // SAFETY: paged_gqa_prefill_causal reads paged KV pool [0..=pos] for each causal prefill token.
-                    unsafe {
-                        kernels.paged_gqa_prefill_causal.launch(
-                            (n_heads, t_u, 1),
-                            (128, 1, 1),
-                            0,
-                            stream,
-                            pdl,
-                            &mut pf_params,
-                        )?;
+                    if use_sage2pp {
+                        // SAFETY: sage2pp_prefill_causal tiles 64 Q rows x 32 KV rows with INT8 QK^T + FP8-F16 PV.
+                        unsafe {
+                            kernels.sage2pp_prefill_causal.launch(
+                                (n_heads, t_u.div_ceil(64), 1),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                pdl,
+                                &mut pf_params,
+                            )?;
+                        }
+                    } else {
+                        // SAFETY: paged_gqa_prefill_causal reads paged KV pool [0..=pos] for each causal prefill token.
+                        unsafe {
+                            kernels.paged_gqa_prefill_causal.launch(
+                                (n_heads, t_u, 1),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                pdl,
+                                &mut pf_params,
+                            )?;
+                        }
                     }
                 }
             } else if !decode_splitk || spec.sliding_window.is_some_and(|w| w <= 128) {

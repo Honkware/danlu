@@ -7601,6 +7601,90 @@ fn cell_transformer_parity() -> Result<(), String> {
                 ));
             }
         }
+
+        if kernels.supports_fp8_mma {
+            let out_s2pp_bf16_dev = alloc_dev_bytes(&ctx, &stream, pf_t * nh * hd * 2)?;
+            let out_s2pp_k8v4_dev = alloc_dev_bytes(&ctx, &stream, pf_t * nh * hd * 2)?;
+            let mut os2_bf16_p = out_s2pp_bf16_dev.dev_ptr();
+            let mut os2_k8v4_p = out_s2pp_k8v4_dev.dev_ptr();
+            let mut p_s2_bf16 = [
+                addr_of_mut!(qpf_bf16_p).cast(),
+                addr_of_mut!(kpb_p).cast(),
+                addr_of_mut!(vpb_p).cast(),
+                addr_of_mut!(pt_p).cast(),
+                addr_of_mut!(os2_bf16_p).cast(),
+                addr_of_mut!(pf_s_u).cast(),
+                addr_of_mut!(pf_t_u).cast(),
+                addr_of_mut!(nh_u).cast(),
+                addr_of_mut!(nkv_u).cast(),
+                addr_of_mut!(hd_u).cast(),
+                addr_of_mut!(win_u).cast(),
+                addr_of_mut!(sc_u).cast(),
+                addr_of_mut!(cap_u).cast(),
+            ];
+            let mut p_s2_k8v4 = [
+                addr_of_mut!(qpf_k8v4_p).cast(),
+                addr_of_mut!(kpk_p).cast(),
+                addr_of_mut!(vpk_p).cast(),
+                addr_of_mut!(ks_p).cast(),
+                addr_of_mut!(vs_p).cast(),
+                addr_of_mut!(pt_p).cast(),
+                addr_of_mut!(os2_k8v4_p).cast(),
+                addr_of_mut!(pf_s_u).cast(),
+                addr_of_mut!(pf_t_u).cast(),
+                addr_of_mut!(nh_u).cast(),
+                addr_of_mut!(nkv_u).cast(),
+                addr_of_mut!(hd_u).cast(),
+                addr_of_mut!(win_u).cast(),
+                addr_of_mut!(sc_u).cast(),
+                addr_of_mut!(cap_u).cast(),
+            ];
+            // SAFETY: sage2pp_prefill_causal[_k8v4] parameter tuples match paged_gqa_prefill_causal[_k8v4].
+            unsafe {
+                kernels
+                    .sage2pp_prefill_causal
+                    .launch(
+                        (nh_u, pf_t_u.div_ceil(64), 1),
+                        (128, 1, 1),
+                        0,
+                        &stream,
+                        false,
+                        &mut p_s2_bf16,
+                    )
+                    .map_err(|e| e.to_string())?;
+                kernels
+                    .sage2pp_prefill_causal_k8v4
+                    .launch(
+                        (nh_u, pf_t_u.div_ceil(64), 1),
+                        (128, 1, 1),
+                        0,
+                        &stream,
+                        false,
+                        &mut p_s2_k8v4,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            let mut os2_bf16_h = vec![0u16; pf_t * nh * hd];
+            let mut os2_k8v4_h = vec![0u16; pf_t * nh * hd];
+            out_s2pp_bf16_dev
+                .dtoh_async(&mut os2_bf16_h, &stream)
+                .map_err(|e| e.to_string())?;
+            out_s2pp_k8v4_dev
+                .dtoh_async(&mut os2_k8v4_h, &stream)
+                .map_err(|e| e.to_string())?;
+            stream.sync().map_err(|e| e.to_string())?;
+
+            let cos_s2_bf16 = cosine_f64(&to_f64(&os2_bf16_h), &opf_ref);
+            let cos_s2_k8v4 = cosine_f64(&to_f64(&os2_k8v4_h), &opf_ref);
+            if !(cos_s2_bf16 >= 0.99) {
+                return Err(format!("sage2pp_prefill_causal cosine {cos_s2_bf16:.5} < 0.99"));
+            }
+            if !(cos_s2_k8v4 >= 0.99) {
+                return Err(format!(
+                    "sage2pp_prefill_causal_k8v4 cosine {cos_s2_k8v4:.5} < 0.99"
+                ));
+            }
+        }
     }
 
     // 6. logit_softcap_f32.

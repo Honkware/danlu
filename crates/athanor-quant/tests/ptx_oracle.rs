@@ -188,6 +188,8 @@ const EXPECTED_TRANSFORMER_KERNELS: &[&str] = &[
     "paged_gqa_flash_decode_merge_k8v4",
     "paged_gqa_prefill_causal",
     "paged_gqa_prefill_causal_k8v4",
+    "sage2pp_prefill_causal",
+    "sage2pp_prefill_causal_k8v4",
     "logit_softcap_f32",
 ];
 
