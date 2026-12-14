@@ -562,7 +562,7 @@ impl Qwen4Weights {
 }
 
 pub struct GpuQuantScratch {
-    bf16_stage: CudaBuffer,
+    pub(crate) bf16_stage: CudaBuffer,
     amax_dev: CudaBuffer,
     max_elems: usize,
 }

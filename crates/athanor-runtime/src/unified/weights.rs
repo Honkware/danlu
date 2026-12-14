@@ -1023,102 +1023,119 @@ fn upload_experts(
             let dn_w_exp = hidden * (inter / 2);
             let dn_s_exp = hidden * (inter / 16);
 
-            let mut stg_gu_w = vec![0u8; ne * gu_w_exp];
-            let mut stg_gu_s = vec![0u8; ne * gu_s_exp];
-            let mut stg_dn_w = vec![0u8; ne * dn_w_exp];
-            let mut stg_dn_s = vec![0u8; ne * dn_s_exp];
-            let mut stg_gs2 = vec![0.0f32; ne];
-            let mut stg_us2 = vec![0.0f32; ne];
-            let mut stg_ds2 = vec![0.0f32; ne];
+            let bf16_amax = |slice: &[u16]| -> f32 {
+                let mut best: u16 = 0;
+                for &bits in slice {
+                    let ab = bits & 0x7fff;
+                    if ab < 0x7f80 && ab > best {
+                        best = ab;
+                    }
+                }
+                bf16::from_bits(best).to_f32()
+            };
+
+            let mut stg_gs2 = Vec::with_capacity(ne);
+            let mut stg_us2 = Vec::with_capacity(ne);
+            let mut stg_ds2 = Vec::with_capacity(ne);
+            for (g, u, d) in &triples {
+                stg_gs2.push((bf16_amax(g) / (6.0f32 * 448.0f32)).max(1e-8f32));
+                stg_us2.push((bf16_amax(u) / (6.0f32 * 448.0f32)).max(1e-8f32));
+                stg_ds2.push((bf16_amax(d) / (6.0f32 * 448.0f32)).max(1e-8f32));
+            }
+
+            let gate_up_packed = ctx.alloc(ne * gu_w_exp)?;
+            let gate_up_scales = ctx.alloc(ne * gu_s_exp)?;
+            let gate_scale2 = upload_slice(ctx, stream, &stg_gs2)?;
+            let up_scale2 = upload_slice(ctx, stream, &stg_us2)?;
+            let down_packed = ctx.alloc(ne * dn_w_exp)?;
+            let down_scales = ctx.alloc(ne * dn_s_exp)?;
+            let down_scale2 = upload_slice(ctx, stream, &stg_ds2)?;
+
+            let gu_elems = inter * hidden;
+            let dn_elems = hidden * inter;
+            scratch.ensure_capacity(ctx, gu_elems.max(dn_elems))?;
+
+            let launch_q = |src: &[u16],
+                            rows: usize,
+                            cols: usize,
+                            dst_p_in: u64,
+                            dst_s_in: u64,
+                            s2_p_in: u64,
+                            scratch: &mut GpuQuantScratch|
+             -> Result<(), RuntimeError> {
+                scratch.bf16_stage.htod_async(src, stream)?;
+                let mut src_p = scratch.bf16_stage.dev_ptr();
+                let mut dst_p = dst_p_in;
+                let mut dst_s = dst_s_in;
+                let mut s2_p = s2_p_in;
+                let mut r_u = rows as u32;
+                let mut c_u = cols as u32;
+                let mut had_u = 0u32;
+                let mut perm_u = 0u32;
+                let q_gx = ((rows * cols) as u32).div_ceil(16 * 128);
+                let mut q_params = [
+                    std::ptr::addr_of_mut!(src_p).cast(),
+                    std::ptr::addr_of_mut!(dst_p).cast(),
+                    std::ptr::addr_of_mut!(dst_s).cast(),
+                    std::ptr::addr_of_mut!(s2_p).cast(),
+                    std::ptr::addr_of_mut!(r_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                    std::ptr::addr_of_mut!(had_u).cast(),
+                    std::ptr::addr_of_mut!(perm_u).cast(),
+                ];
+                // SAFETY: pre-allocated layer buffers and scratch match quantize_bf16_to_nvfp4 signature.
+                unsafe {
+                    kernels.quantize_bf16_to_nvfp4.launch(
+                        (q_gx, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut q_params,
+                    )?;
+                }
+                Ok(())
+            };
 
             for (e, (g, u, d)) in triples.into_iter().enumerate() {
-                let QuantLinear::Nvfp4 {
-                    packed: gp,
-                    scales: gs,
-                    scale2: gs2,
-                    ..
-                } = quantize_bf16_matrix_fns(
-                    ctx,
-                    stream,
-                    &kernels.reduce_absmax_bf16,
-                    &kernels.quantize_bf16_to_fp8,
-                    &kernels.quantize_bf16_to_nvfp4,
-                    scratch,
+                launch_q(
                     &g,
                     inter,
                     hidden,
-                    DenseQuantMode::Nvfp4NoHad,
-                )?
-                else {
-                    unreachable!();
-                };
-                let QuantLinear::Nvfp4 {
-                    packed: up,
-                    scales: us,
-                    scale2: us2,
-                    ..
-                } = quantize_bf16_matrix_fns(
-                    ctx,
-                    stream,
-                    &kernels.reduce_absmax_bf16,
-                    &kernels.quantize_bf16_to_fp8,
-                    &kernels.quantize_bf16_to_nvfp4,
+                    gate_up_packed.slice_ptr(e * gu_w_exp),
+                    gate_up_scales.slice_ptr(e * gu_s_exp),
+                    gate_scale2.slice_ptr(e * 4),
                     scratch,
+                )?;
+                launch_q(
                     &u,
                     inter,
                     hidden,
-                    DenseQuantMode::Nvfp4NoHad,
-                )?
-                else {
-                    unreachable!();
-                };
-                let QuantLinear::Nvfp4 {
-                    packed: dp,
-                    scales: ds,
-                    scale2: ds2,
-                    ..
-                } = quantize_bf16_matrix_fns(
-                    ctx,
-                    stream,
-                    &kernels.reduce_absmax_bf16,
-                    &kernels.quantize_bf16_to_fp8,
-                    &kernels.quantize_bf16_to_nvfp4,
+                    gate_up_packed.slice_ptr(e * gu_w_exp + half_gu_w),
+                    gate_up_scales.slice_ptr(e * gu_s_exp + half_gu_s),
+                    up_scale2.slice_ptr(e * 4),
                     scratch,
+                )?;
+                launch_q(
                     &d,
                     hidden,
                     inter,
-                    DenseQuantMode::Nvfp4NoHad,
-                )?
-                else {
-                    unreachable!();
-                };
-
-                gp.dtoh_async(&mut stg_gu_w[e * gu_w_exp..e * gu_w_exp + half_gu_w], stream)?;
-                up.dtoh_async(
-                    &mut stg_gu_w[e * gu_w_exp + half_gu_w..(e + 1) * gu_w_exp],
-                    stream,
+                    down_packed.slice_ptr(e * dn_w_exp),
+                    down_scales.slice_ptr(e * dn_s_exp),
+                    down_scale2.slice_ptr(e * 4),
+                    scratch,
                 )?;
-                gs.dtoh_async(&mut stg_gu_s[e * gu_s_exp..e * gu_s_exp + half_gu_s], stream)?;
-                us.dtoh_async(
-                    &mut stg_gu_s[e * gu_s_exp + half_gu_s..(e + 1) * gu_s_exp],
-                    stream,
-                )?;
-                dp.dtoh_async(&mut stg_dn_w[e * dn_w_exp..(e + 1) * dn_w_exp], stream)?;
-                ds.dtoh_async(&mut stg_dn_s[e * dn_s_exp..(e + 1) * dn_s_exp], stream)?;
-                gs2.dtoh_async(&mut stg_gs2[e..e + 1], stream)?;
-                us2.dtoh_async(&mut stg_us2[e..e + 1], stream)?;
-                ds2.dtoh_async(&mut stg_ds2[e..e + 1], stream)?;
                 stream.sync()?;
             }
 
             Ok(UnifiedExperts::Nvfp4 {
-                gate_up_packed: upload_slice(ctx, stream, &stg_gu_w)?,
-                gate_up_scales: upload_slice(ctx, stream, &stg_gu_s)?,
-                gate_scale2: upload_slice(ctx, stream, &stg_gs2)?,
-                up_scale2: upload_slice(ctx, stream, &stg_us2)?,
-                down_packed: upload_slice(ctx, stream, &stg_dn_w)?,
-                down_scales: upload_slice(ctx, stream, &stg_dn_s)?,
-                down_scale2: upload_slice(ctx, stream, &stg_ds2)?,
+                gate_up_packed,
+                gate_up_scales,
+                gate_scale2,
+                up_scale2,
+                down_packed,
+                down_scales,
+                down_scale2,
             })
         }
     }

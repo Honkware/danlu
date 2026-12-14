@@ -2795,14 +2795,13 @@ impl UnifiedEngine {
         }
         let t_u = count as u32;
         let smem = match &self.weights.lm_head {
-            QuantLinear::Bf16 { .. } => {
+            QuantLinear::Bf16 { .. } | QuantLinear::Fp8 { .. } => {
                 if t_u == 1 {
                     h_u.saturating_mul(2)
                 } else {
                     h_u.saturating_mul(16)
                 }
             }
-            QuantLinear::Fp8 { .. } => h_u.saturating_mul(16),
             QuantLinear::Nvfp4 { .. } => t_u.min(8).saturating_mul(h_u).saturating_mul(2),
         };
         smem <= 49_152
@@ -2829,14 +2828,13 @@ impl UnifiedEngine {
         let mut v_u = cfg.vocab_size;
         let mut h_u_mut = h_u;
         let full_smem = match &weights.lm_head {
-            QuantLinear::Bf16 { .. } => {
+            QuantLinear::Bf16 { .. } | QuantLinear::Fp8 { .. } => {
                 if t_u == 1 {
                     h_u * 2
                 } else {
                     8 * h_u * 2
                 }
             }
-            QuantLinear::Fp8 { .. } => 8 * h_u * 2,
             QuantLinear::Nvfp4 { .. } => t_u.min(8) * h_u * 2,
         };
         let full_ctas = (sm_count * 2).clamp(32, 512);
