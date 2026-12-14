@@ -142,6 +142,12 @@ pub struct LoopGuardConfig {
     pub ramp_steps: usize,
     pub ramp_base_bias: f64,
     pub thinking_budget: Option<usize>,
+    pub thinking_novelty_enabled: bool,
+    pub thinking_novelty_min_tokens: usize,
+    pub thinking_novelty_window: usize,
+    pub thinking_novelty_bias_threshold: f64,
+    pub thinking_novelty_force_threshold: f64,
+    pub thinking_novelty_sustain_steps: usize,
 }
 
 impl Default for LoopGuardConfig {
@@ -158,6 +164,12 @@ impl Default for LoopGuardConfig {
             ramp_steps: 6,
             ramp_base_bias: 2.0,
             thinking_budget: None,
+            thinking_novelty_enabled: true,
+            thinking_novelty_min_tokens: 64,
+            thinking_novelty_window: 64,
+            thinking_novelty_bias_threshold: 0.42,
+            thinking_novelty_force_threshold: 0.30,
+            thinking_novelty_sustain_steps: 8,
         }
     }
 }
@@ -187,6 +199,35 @@ pub enum GuardAction {
     StopRepetition,
 }
 
+const MAX_REWIND_DEPTH: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RewindBufPush {
+    None,
+    Thinking,
+    Output,
+}
+
+#[derive(Clone, Debug)]
+struct RewindEntry {
+    in_thinking: bool,
+    thinking_tokens: usize,
+    thinking_steps_since_check: usize,
+    output_steps_since_check: usize,
+    close_ramp_step: Option<usize>,
+    stopped: bool,
+    events_len: usize,
+    next_action: GuardAction,
+    low_novelty_streak: usize,
+    collapsed_novelty_streak: usize,
+    pushed_to: RewindBufPush,
+    forced_queue: VecDeque<u32>,
+    tag_token_tail: Vec<u32>,
+    tag_text_tail: String,
+    saved_thinking_buf: Option<Vec<u32>>,
+    saved_output_buf: Option<Vec<u32>>,
+}
+
 pub struct LoopGuard {
     cfg: LoopGuardConfig,
     tags: ThinkingTags,
@@ -203,6 +244,37 @@ pub struct LoopGuard {
     stopped: bool,
     events: Vec<LoopEvent>,
     next_action: GuardAction,
+    low_novelty_streak: usize,
+    collapsed_novelty_streak: usize,
+    rewind_log: VecDeque<RewindEntry>,
+}
+
+// Rolling bigram novelty ratio (unique_bigrams / window_bigrams) over the last `window` tokens.
+fn rolling_bigram_novelty(tokens: &[u32], window: usize) -> Option<f64> {
+    if window < 2 || tokens.len() < window {
+        return None;
+    }
+    let slice = &tokens[tokens.len() - window..];
+    let n_bigrams = window - 1;
+    let mut stack_buf = [0u64; 256];
+    let mut heap_buf = Vec::new();
+    let bigrams: &mut [u64] = if n_bigrams <= stack_buf.len() {
+        &mut stack_buf[..n_bigrams]
+    } else {
+        heap_buf.resize(n_bigrams, 0);
+        &mut heap_buf
+    };
+    for i in 0..n_bigrams {
+        bigrams[i] = ((slice[i] as u64) << 32) | (slice[i + 1] as u64);
+    }
+    bigrams.sort_unstable();
+    let mut unique = 1usize;
+    for i in 1..n_bigrams {
+        if bigrams[i] != bigrams[i - 1] {
+            unique += 1;
+        }
+    }
+    Some(unique as f64 / n_bigrams as f64)
 }
 
 // Reversed Z-algorithm detects any suffix period p in [min_pattern, max_pattern] repeating >= min_count times in O(W).
@@ -276,6 +348,9 @@ impl LoopGuard {
             stopped: false,
             events: Vec::new(),
             next_action: GuardAction::Continue,
+            low_novelty_streak: 0,
+            collapsed_novelty_streak: 0,
+            rewind_log: VecDeque::new(),
         };
         if guard.cfg.enabled && guard.in_thinking && guard.cfg.thinking_budget == Some(0) {
             guard.record_event(LoopEvent::ThinkingBudgetReached);
@@ -306,6 +381,108 @@ impl LoopGuard {
 
     pub fn in_thinking(&self) -> bool {
         self.in_thinking
+    }
+
+    pub fn thinking_novelty(&self) -> Option<f64> {
+        if !self.in_thinking {
+            return None;
+        }
+        let window = self.cfg.thinking_novelty_window.max(2);
+        rolling_bigram_novelty(&self.thinking_buf, window)
+    }
+
+    pub fn rewind(&mut self, steps: usize) {
+        if steps == 0 {
+            return;
+        }
+        let mut remaining = steps;
+        while remaining > 0 {
+            if let Some(entry) = self.rewind_log.pop_back() {
+                self.in_thinking = entry.in_thinking;
+                self.thinking_tokens = entry.thinking_tokens;
+                self.thinking_steps_since_check = entry.thinking_steps_since_check;
+                self.output_steps_since_check = entry.output_steps_since_check;
+                self.close_ramp_step = entry.close_ramp_step;
+                self.stopped = entry.stopped;
+                self.events.truncate(entry.events_len);
+                self.next_action = entry.next_action;
+                self.low_novelty_streak = entry.low_novelty_streak;
+                self.collapsed_novelty_streak = entry.collapsed_novelty_streak;
+                self.forced_queue = entry.forced_queue;
+                self.tag_token_tail = entry.tag_token_tail;
+                self.tag_text_tail = entry.tag_text_tail;
+                if let Some(buf) = entry.saved_thinking_buf {
+                    self.thinking_buf = buf;
+                } else if entry.pushed_to == RewindBufPush::Thinking {
+                    self.thinking_buf.pop();
+                }
+                if let Some(buf) = entry.saved_output_buf {
+                    self.output_buf = buf;
+                } else if entry.pushed_to == RewindBufPush::Output {
+                    self.output_buf.pop();
+                }
+                remaining -= 1;
+            } else {
+                if self.in_thinking {
+                    let drop_n = remaining.min(self.thinking_buf.len());
+                    self.thinking_buf.truncate(self.thinking_buf.len() - drop_n);
+                    self.thinking_tokens = self.thinking_tokens.saturating_sub(remaining);
+                    self.low_novelty_streak = 0;
+                    self.collapsed_novelty_streak = 0;
+                    self.close_ramp_step = None;
+                    self.forced_queue.clear();
+                    self.next_action = GuardAction::Continue;
+                } else {
+                    let drop_n = remaining.min(self.output_buf.len());
+                    self.output_buf.truncate(self.output_buf.len() - drop_n);
+                    if !self.stopped {
+                        self.next_action = GuardAction::Continue;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    fn snapshot_rewind_entry(&self) -> RewindEntry {
+        RewindEntry {
+            in_thinking: self.in_thinking,
+            thinking_tokens: self.thinking_tokens,
+            thinking_steps_since_check: self.thinking_steps_since_check,
+            output_steps_since_check: self.output_steps_since_check,
+            close_ramp_step: self.close_ramp_step,
+            stopped: self.stopped,
+            events_len: self.events.len(),
+            next_action: self.next_action,
+            low_novelty_streak: self.low_novelty_streak,
+            collapsed_novelty_streak: self.collapsed_novelty_streak,
+            pushed_to: RewindBufPush::None,
+            forced_queue: self.forced_queue.clone(),
+            tag_token_tail: self.tag_token_tail.clone(),
+            tag_text_tail: self.tag_text_tail.clone(),
+            saved_thinking_buf: None,
+            saved_output_buf: None,
+        }
+    }
+
+    fn force_close_immediately(&mut self) {
+        if self.tags.close_tokens.len() == 1 {
+            let close_tok = self.tags.close_tokens[0];
+            self.close_ramp_step = Some(self.cfg.ramp_steps);
+            self.next_action = GuardAction::ForceToken(close_tok);
+        } else if self.tags.close_tokens.len() > 1 {
+            if self.forced_queue.is_empty() {
+                self.forced_queue.extend(self.tags.close_tokens.iter().copied());
+            }
+            self.next_action = self
+                .forced_queue
+                .front()
+                .copied()
+                .map_or(GuardAction::StopRepetition, GuardAction::ForceToken);
+        } else {
+            self.stopped = true;
+            self.next_action = GuardAction::StopRepetition;
+        }
     }
 
     fn record_event(&mut self, ev: LoopEvent) {
@@ -385,6 +562,22 @@ impl LoopGuard {
         decoded_piece: &str,
         is_forced_schema: bool,
     ) -> GuardAction {
+        let mut entry = self.snapshot_rewind_entry();
+        let action = self.observe_token_inner(token, decoded_piece, is_forced_schema, &mut entry);
+        if self.rewind_log.len() >= MAX_REWIND_DEPTH {
+            self.rewind_log.pop_front();
+        }
+        self.rewind_log.push_back(entry);
+        action
+    }
+
+    fn observe_token_inner(
+        &mut self,
+        token: u32,
+        decoded_piece: &str,
+        is_forced_schema: bool,
+        entry: &mut RewindEntry,
+    ) -> GuardAction {
         self.push_tag_tail(token, decoded_piece);
 
         if self.in_thinking {
@@ -400,9 +593,14 @@ impl LoopGuard {
             if closed_by_tok || closed_by_text {
                 self.in_thinking = false;
                 self.close_ramp_step = None;
+                self.low_novelty_streak = 0;
+                self.collapsed_novelty_streak = 0;
                 self.forced_queue.clear();
                 self.tag_token_tail.clear();
                 self.tag_text_tail.clear();
+                if !self.output_buf.is_empty() {
+                    entry.saved_output_buf = Some(self.output_buf.clone());
+                }
                 self.output_buf.clear();
                 self.output_steps_since_check = 0;
                 self.next_action = GuardAction::Continue;
@@ -417,9 +615,14 @@ impl LoopGuard {
             if opened_by_tok || opened_by_text {
                 self.in_thinking = true;
                 self.thinking_tokens = 0;
+                if !self.thinking_buf.is_empty() {
+                    entry.saved_thinking_buf = Some(self.thinking_buf.clone());
+                }
                 self.thinking_buf.clear();
                 self.thinking_steps_since_check = 0;
                 self.close_ramp_step = None;
+                self.low_novelty_streak = 0;
+                self.collapsed_novelty_streak = 0;
                 self.forced_queue.clear();
                 self.tag_token_tail.clear();
                 self.tag_text_tail.clear();
@@ -478,12 +681,19 @@ impl LoopGuard {
                 .max(1)
                 .saturating_mul(self.cfg.thinking_cycle_min_count.max(2))
                 .saturating_mul(2)
+                .max(self.cfg.thinking_novelty_window.saturating_mul(2))
                 .max(256);
+            if self.thinking_buf.len() >= cap {
+                entry.saved_thinking_buf = Some(self.thinking_buf.clone());
+            }
             self.thinking_buf.push(token);
             if self.thinking_buf.len() > cap {
                 let keep = cap / 2;
                 let drain = self.thinking_buf.len() - keep;
                 self.thinking_buf.drain(..drain);
+            }
+            if entry.saved_thinking_buf.is_none() {
+                entry.pushed_to = RewindBufPush::Thinking;
             }
 
             if self
@@ -515,6 +725,72 @@ impl LoopGuard {
                         return self.next_action;
                     }
                 }
+
+                if self.cfg.thinking_novelty_enabled {
+                    let window = self.cfg.thinking_novelty_window.max(2);
+                    let min_tokens = self.cfg.thinking_novelty_min_tokens.max(window);
+                    if self.thinking_tokens >= min_tokens {
+                        if let Some(novelty) = rolling_bigram_novelty(&self.thinking_buf, window) {
+                            let bias_thresh = self.cfg.thinking_novelty_bias_threshold;
+                            let force_thresh =
+                                self.cfg.thinking_novelty_force_threshold.min(bias_thresh);
+                            let sustain = self.cfg.thinking_novelty_sustain_steps.max(1);
+
+                            if novelty < bias_thresh {
+                                self.low_novelty_streak += 1;
+                                if novelty < force_thresh {
+                                    self.collapsed_novelty_streak += 1;
+                                } else {
+                                    self.collapsed_novelty_streak = 0;
+                                }
+                            } else {
+                                self.low_novelty_streak = 0;
+                                self.collapsed_novelty_streak = 0;
+                            }
+
+                            let force_steps = sustain.saturating_add(self.cfg.ramp_steps);
+                            if self.collapsed_novelty_streak >= force_steps {
+                                self.record_event(LoopEvent::ThinkingLoopBroken);
+                                self.force_close_immediately();
+                                return self.next_action;
+                            }
+
+                            if self.low_novelty_streak >= sustain {
+                                self.record_event(LoopEvent::ThinkingLoopBroken);
+                                if self.tags.close_tokens.len() == 1 {
+                                    if self.cfg.ramp_steps == 0 {
+                                        self.force_close_immediately();
+                                    } else {
+                                        let close_tok = self.tags.close_tokens[0];
+                                        let ramp_idx = self.low_novelty_streak - sustain;
+                                        let base = if self.cfg.ramp_base_bias.is_finite()
+                                            && self.cfg.ramp_base_bias > 0.0
+                                        {
+                                            self.cfg.ramp_base_bias
+                                        } else {
+                                            2.0
+                                        };
+                                        let span = (bias_thresh - force_thresh).max(0.05);
+                                        let deficit =
+                                            ((bias_thresh - novelty) / span).clamp(0.0, 1.0);
+                                        let bias = (base
+                                            * (1.0 + 0.25 * deficit)
+                                            * 1.5_f64.powi(ramp_idx.min(12) as i32))
+                                        .min(64.0);
+                                        self.next_action = GuardAction::BiasToken {
+                                            token: close_tok,
+                                            bias,
+                                        };
+                                    }
+                                    return self.next_action;
+                                } else if self.low_novelty_streak >= force_steps {
+                                    self.force_close_immediately();
+                                    return self.next_action;
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             self.next_action = GuardAction::Continue;
@@ -533,11 +809,17 @@ impl LoopGuard {
             .saturating_mul(self.cfg.output_cycle_min_count.max(2))
             .saturating_mul(2)
             .max(256);
+        if self.output_buf.len() >= cap {
+            entry.saved_output_buf = Some(self.output_buf.clone());
+        }
         self.output_buf.push(token);
         if self.output_buf.len() > cap {
             let keep = cap / 2;
             let drain = self.output_buf.len() - keep;
             self.output_buf.drain(..drain);
+        }
+        if entry.saved_output_buf.is_none() {
+            entry.pushed_to = RewindBufPush::Output;
         }
 
         self.output_steps_since_check += 1;
@@ -851,5 +1133,220 @@ mod tests {
             free_guard.primary_event_header(),
             Some("repetition_detected")
         );
+    }
+
+    #[test]
+    fn test_rolling_bigram_novelty_oracle() {
+        assert_eq!(rolling_bigram_novelty(&[1, 2, 3], 4), None);
+        assert_eq!(rolling_bigram_novelty(&[1, 2, 3], 1), None);
+
+        let all_same = vec![7u32; 64];
+        let nov_same = rolling_bigram_novelty(&all_same, 64).unwrap();
+        assert!((nov_same - (1.0 / 63.0)).abs() < 1e-12);
+
+        let all_distinct: Vec<u32> = (0..64u32).collect();
+        let nov_distinct = rolling_bigram_novelty(&all_distinct, 64).unwrap();
+        assert!((nov_distinct - 1.0).abs() < 1e-12);
+
+        // Heap fallback for window > 256.
+        let large_distinct: Vec<u32> = (0..300u32).collect();
+        let nov_large = rolling_bigram_novelty(&large_distinct, 300).unwrap();
+        assert!((nov_large - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_productive_math_code_thinking_stays_high_novelty() {
+        let tok = make_tag_tokenizer(true, false, false);
+        let tags = detect_thinking_tags(&tok, None, None, None);
+        let mut guard = LoopGuard::new(LoopGuardConfig::default(), tags, true);
+
+        // Simulate 20 math/code statements (140 tokens) with heavy identifier/operator reuse.
+        const LET: u32 = 10;
+        const X: u32 = 11;
+        const EQ: u32 = 12;
+        const PLUS: u32 = 13;
+        const SEMI: u32 = 14;
+
+        let mut step = 0usize;
+        for s in 0..20u32 {
+            let stmt = [LET, X, EQ, 100 + s, PLUS, 200 + s, SEMI];
+            for t in stmt {
+                let act = guard.observe_token(t, "x", false);
+                assert_eq!(
+                    act,
+                    GuardAction::Continue,
+                    "productive math/code token should never be penalized at step {step}"
+                );
+                step += 1;
+                if step >= 64 {
+                    let nov = guard.thinking_novelty().unwrap();
+                    assert!(
+                        nov >= 0.50,
+                        "productive code novelty should stay >= 0.50, got {nov:.3} at step {step}"
+                    );
+                }
+            }
+        }
+        assert!(guard.in_thinking());
+        assert!(guard.events().is_empty());
+    }
+
+    #[test]
+    fn test_circular_thinking_novelty_decay_ramps_and_forces_close() {
+        let tok = make_tag_tokenizer(true, false, false);
+        let tags = detect_thinking_tags(&tok, None, None, None);
+        let close_id = tags.close_tokens[0];
+        let mut guard = LoopGuard::new(LoopGuardConfig::default(), tags, true);
+
+        // Warm-up: 64 distinct productive tokens.
+        for t in 1000..1064u32 {
+            assert_eq!(guard.observe_token(t, "a", false), GuardAction::Continue);
+        }
+        assert!((guard.thinking_novelty().unwrap() - 1.0).abs() < 1e-12);
+
+        // Phase 1: Thue-Morse schedule of two 11-token self-doubt variants.
+        // Cube-free so exact tail cycle detector (min_count=4) does not fire,
+        // while rolling bigram novelty decays to 21/63 = 0.333 (between 0.30 and 0.42).
+        let var_a = [10u32, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+        let var_b = [10u32, 21, 22, 23, 24, 25, 26, 27, 28, 29, 20];
+        let mut biases = Vec::new();
+        for chunk in 0..10u32 {
+            let pat = if chunk.count_ones() % 2 == 0 {
+                &var_a
+            } else {
+                &var_b
+            };
+            for &t in pat {
+                match guard.observe_token(t, "w", false) {
+                    GuardAction::Continue => {}
+                    GuardAction::BiasToken { token, bias } => {
+                        assert_eq!(token, close_id);
+                        biases.push(bias);
+                    }
+                    other => panic!("expected Continue or BiasToken in soft decay phase, got {other:?}"),
+                }
+            }
+        }
+        assert!(
+            biases.len() >= 4,
+            "expected progressive BiasToken ramp, got only {} biased steps",
+            biases.len()
+        );
+        for w in biases.windows(2) {
+            assert!(
+                w[1] >= w[0],
+                "novelty close bias should ramp monotonically: {} -> {}",
+                w[0],
+                w[1]
+            );
+        }
+        assert!(biases.last().unwrap() > biases.first().unwrap());
+        assert_eq!(guard.events(), &[LoopEvent::ThinkingLoopBroken]);
+
+        // Phase 2: Collapse novelty below 0.30 using tighter cube-free 6-token variants (11/63 = 0.175).
+        let var_c = [30u32, 31, 32, 33, 34, 35];
+        let var_d = [30u32, 36, 37, 38, 39, 35];
+        let mut forced = false;
+        'collapse: for chunk in 0..20u32 {
+            let pat = if chunk.count_ones() % 2 == 0 {
+                &var_c
+            } else {
+                &var_d
+            };
+            for &t in pat {
+                if guard.observe_token(t, "c", false) == GuardAction::ForceToken(close_id) {
+                    forced = true;
+                    break 'collapse;
+                }
+            }
+        }
+        assert!(forced, "collapsed novelty must escalate to ForceToken(close_id)");
+        assert_eq!(guard.next_action(), GuardAction::ForceToken(close_id));
+
+        // Observing close_id exits thinking cleanly so the model writes the answer.
+        assert_eq!(guard.observe_token(close_id, "", false), GuardAction::Continue);
+        assert!(!guard.in_thinking());
+        assert_eq!(guard.thinking_novelty(), None);
+        assert_eq!(guard.next_action(), GuardAction::Continue);
+    }
+
+    #[test]
+    fn test_novelty_recovery_clears_soft_bias() {
+        let tok = make_tag_tokenizer(true, false, false);
+        let tags = detect_thinking_tags(&tok, None, None, None);
+        let close_id = tags.close_tokens[0];
+        let mut guard = LoopGuard::new(LoopGuardConfig::default(), tags, true);
+
+        for t in 1000..1064u32 {
+            assert_eq!(guard.observe_token(t, "a", false), GuardAction::Continue);
+        }
+
+        let var_a = [10u32, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+        let var_b = [10u32, 21, 22, 23, 24, 25, 26, 27, 28, 29, 20];
+        let mut saw_bias = false;
+        'decay: for chunk in 0..10u32 {
+            let pat = if chunk.count_ones() % 2 == 0 {
+                &var_a
+            } else {
+                &var_b
+            };
+            for &t in pat {
+                if let GuardAction::BiasToken { token, .. } = guard.observe_token(t, "w", false) {
+                    assert_eq!(token, close_id);
+                    saw_bias = true;
+                    break 'decay;
+                }
+            }
+        }
+        assert!(saw_bias, "expected soft BiasToken before recovery");
+
+        // Feed fresh productive tokens so rolling novelty recovers above threshold.
+        for t in 2000..2064u32 {
+            let _ = guard.observe_token(t, "r", false); // ignore: checking final recovered state below
+        }
+        assert!(guard.in_thinking());
+        assert!(guard.thinking_novelty().unwrap() >= 0.90);
+        assert_eq!(guard.next_action(), GuardAction::Continue);
+    }
+
+    #[test]
+    fn test_rewind_restores_novelty_window_and_state() {
+        let tok = make_tag_tokenizer(true, false, false);
+        let tags = detect_thinking_tags(&tok, None, None, None);
+        let close_id = tags.close_tokens[0];
+        let mut guard = LoopGuard::new(LoopGuardConfig::default(), tags.clone(), true);
+        let mut reference = LoopGuard::new(LoopGuardConfig::default(), tags, true);
+
+        // Advance both guards through 80 productive tokens.
+        for t in 1000..1080u32 {
+            assert_eq!(guard.observe_token(t, "p", false), GuardAction::Continue);
+            assert_eq!(reference.observe_token(t, "p", false), GuardAction::Continue);
+        }
+        let saved_novelty = guard.thinking_novelty();
+        assert_eq!(saved_novelty, reference.thinking_novelty());
+
+        // Speculatively feed 20 low-novelty tokens plus a </think> close token (21 steps).
+        let mut spec_steps = 0usize;
+        for i in 0..20usize {
+            let _ = guard.observe_token(10 + (i % 3) as u32, "s", false); // ignore: speculative tokens rolled back below
+            spec_steps += 1;
+        }
+        let _ = guard.observe_token(close_id, "", false); // ignore: speculative close rolled back below
+        spec_steps += 1;
+        assert!(!guard.in_thinking());
+
+        // Rewind all 21 speculative tokens and verify exact state parity with reference.
+        guard.rewind(spec_steps);
+        assert!(guard.in_thinking());
+        assert_eq!(guard.thinking_novelty(), saved_novelty);
+        assert_eq!(guard.next_action(), GuardAction::Continue);
+        assert!(guard.events().is_empty());
+
+        for t in 2000..2032u32 {
+            let act_g = guard.observe_token(t, "q", false);
+            let act_r = reference.observe_token(t, "q", false);
+            assert_eq!(act_g, act_r);
+            assert_eq!(guard.thinking_novelty(), reference.thinking_novelty());
+        }
     }
 }
