@@ -173,10 +173,15 @@ const EXPECTED_TRANSFORMER_KERNELS: &[&str] = &[
     "residual_add_rmsnorm_bf16",
     "post_norm_residual_pre_norm_bf16",
     "qk_norm_rope_paged_kv_append",
+    "qk_norm_rope_paged_kv_append_k8v4",
     "paged_gqa_flash_decode_direct",
+    "paged_gqa_flash_decode_direct_k8v4",
     "paged_gqa_flash_decode_splitk",
+    "paged_gqa_flash_decode_splitk_k8v4",
     "paged_gqa_flash_decode_merge",
+    "paged_gqa_flash_decode_merge_k8v4",
     "paged_gqa_prefill_causal",
+    "paged_gqa_prefill_causal_k8v4",
     "logit_softcap_f32",
 ];
 

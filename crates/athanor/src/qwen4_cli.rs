@@ -73,12 +73,22 @@ pub enum CliKvCache {
     #[default]
     Int8,
     Bf16,
+    K8v4,
+}
+
+impl CliKvCache {
+    pub const fn to_unified(self) -> athanor_runtime::UnifiedKvCacheMode {
+        match self {
+            Self::K8v4 => athanor_runtime::UnifiedKvCacheMode::K8V4Hadamard,
+            Self::Int8 | Self::Bf16 => athanor_runtime::UnifiedKvCacheMode::Bf16,
+        }
+    }
 }
 
 impl From<CliKvCache> for KvCacheMode {
     fn from(v: CliKvCache) -> Self {
         match v {
-            CliKvCache::Int8 => Self::Int8,
+            CliKvCache::Int8 | CliKvCache::K8v4 => Self::Int8,
             CliKvCache::Bf16 => Self::Bf16,
         }
     }

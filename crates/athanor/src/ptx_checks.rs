@@ -6960,6 +6960,353 @@ fn cell_transformer_parity() -> Result<(), String> {
         }
     }
 
+    // 5b. K8/V4-Hadamard paged KV append + decode (direct + splitk/merge) + causal prefill parity vs BF16 (head_dim=128).
+    {
+        let nh = 4usize;
+        let nkv = 2usize;
+        let hd = 128usize;
+        let rdim = 128usize;
+        let seq_len = 200usize;
+        let win = 40u32;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let softcap = 25.0f32;
+        let num_splits = 4usize;
+        let pf_start = 196usize;
+        let pf_t = 4usize;
+        let page_table = [3u32, 1u32, 0u32, 2u32];
+        let total_pages = 4usize;
+        let kv_rows = total_pages * nkv * 64;
+        let eps = 1e-5f32;
+
+        let q_orig = make_bf16_vec(seq_len * nh * hd, 7551, 0.55);
+        let k_orig = make_bf16_vec(seq_len * nkv * hd, 7552, 0.55);
+        let v_orig = make_bf16_vec(seq_len * nkv * hd, 7553, 0.55);
+        let qn = make_f32_vec(hd, 7554, 0.25);
+        let kn = make_f32_vec(hd, 7555, 0.25);
+        let inv_f: Vec<f32> = (0..(rdim / 2))
+            .map(|i| 10_000.0f32.powf(-((2 * i) as f32) / (hd as f32)))
+            .collect();
+
+        let q_bf16_dev = upload_slice(&ctx, &stream, &q_orig).map_err(|e| e.to_string())?;
+        let q_k8v4_dev = upload_slice(&ctx, &stream, &q_orig).map_err(|e| e.to_string())?;
+        let k_dev = upload_slice(&ctx, &stream, &k_orig).map_err(|e| e.to_string())?;
+        let v_dev = upload_slice(&ctx, &stream, &v_orig).map_err(|e| e.to_string())?;
+        let qn_dev = upload_slice(&ctx, &stream, &qn).map_err(|e| e.to_string())?;
+        let kn_dev = upload_slice(&ctx, &stream, &kn).map_err(|e| e.to_string())?;
+        let inv_dev = upload_slice(&ctx, &stream, &inv_f).map_err(|e| e.to_string())?;
+        let pt_dev = upload_slice(&ctx, &stream, &page_table).map_err(|e| e.to_string())?;
+
+        let kp_bf16_dev = alloc_dev_bytes(&ctx, &stream, kv_rows * hd * 2)?;
+        let vp_bf16_dev = alloc_dev_bytes(&ctx, &stream, kv_rows * hd * 2)?;
+        let kp_k8v4_dev = alloc_dev_bytes(&ctx, &stream, kv_rows * 128)?;
+        let vp_k8v4_dev = alloc_dev_bytes(&ctx, &stream, kv_rows * 64)?;
+        let ks_dev = alloc_dev_bytes(&ctx, &stream, kv_rows * 4)?;
+        let vs_dev = alloc_dev_bytes(&ctx, &stream, kv_rows * 4)?;
+
+        let out_dir_bf16_dev = alloc_dev_bytes(&ctx, &stream, nh * hd * 2)?;
+        let out_pf_bf16_dev = alloc_dev_bytes(&ctx, &stream, pf_t * nh * hd * 2)?;
+        let out_dir_k8v4_dev = alloc_dev_bytes(&ctx, &stream, nh * hd * 2)?;
+        let out_sk_k8v4_dev = alloc_dev_bytes(&ctx, &stream, nh * hd * 2)?;
+        let out_pf_k8v4_dev = alloc_dev_bytes(&ctx, &stream, pf_t * nh * hd * 2)?;
+        let po_dev = alloc_dev_bytes(&ctx, &stream, num_splits * nh * hd * 4)?;
+        let pm_dev = alloc_dev_bytes(&ctx, &stream, num_splits * nh * 4)?;
+        let pl_dev = alloc_dev_bytes(&ctx, &stream, num_splits * nh * 4)?;
+
+        let mut qb_p = q_bf16_dev.dev_ptr();
+        let mut qk_p = q_k8v4_dev.dev_ptr();
+        let mut k_p = k_dev.dev_ptr();
+        let mut v_p = v_dev.dev_ptr();
+        let mut zero_p = 0u64;
+        let mut qn_p = qn_dev.dev_ptr();
+        let mut kn_p = kn_dev.dev_ptr();
+        let mut inv_p = inv_dev.dev_ptr();
+        let mut kpb_p = kp_bf16_dev.dev_ptr();
+        let mut vpb_p = vp_bf16_dev.dev_ptr();
+        let mut kpk_p = kp_k8v4_dev.dev_ptr();
+        let mut vpk_p = vp_k8v4_dev.dev_ptr();
+        let mut ks_p = ks_dev.dev_ptr();
+        let mut vs_p = vs_dev.dev_ptr();
+        let mut pt_p = pt_dev.dev_ptr();
+        let mut pos_ptr = 0u64;
+        let mut pos_imm = 0u32;
+        let mut sl_u = seq_len as u32;
+        let mut nh_u = nh as u32;
+        let mut nkv_u = nkv as u32;
+        let mut hd_u = hd as u32;
+        let mut rd_u = rdim as u32;
+        let mut eps_u = eps;
+        let mut a1_u = 0.0f32;
+        let mut flags_u = 1u32; // NeoX RoPE
+
+        let mut p_app_bf16 = [
+            addr_of_mut!(qb_p).cast(),
+            addr_of_mut!(k_p).cast(),
+            addr_of_mut!(v_p).cast(),
+            addr_of_mut!(zero_p).cast(),
+            addr_of_mut!(zero_p).cast(),
+            addr_of_mut!(zero_p).cast(),
+            addr_of_mut!(qn_p).cast(),
+            addr_of_mut!(kn_p).cast(),
+            addr_of_mut!(inv_p).cast(),
+            addr_of_mut!(kpb_p).cast(),
+            addr_of_mut!(vpb_p).cast(),
+            addr_of_mut!(pt_p).cast(),
+            addr_of_mut!(pos_ptr).cast(),
+            addr_of_mut!(pos_imm).cast(),
+            addr_of_mut!(sl_u).cast(),
+            addr_of_mut!(nh_u).cast(),
+            addr_of_mut!(nkv_u).cast(),
+            addr_of_mut!(hd_u).cast(),
+            addr_of_mut!(rd_u).cast(),
+            addr_of_mut!(eps_u).cast(),
+            addr_of_mut!(a1_u).cast(),
+            addr_of_mut!(flags_u).cast(),
+        ];
+        let mut p_app_k8v4 = [
+            addr_of_mut!(qk_p).cast(),
+            addr_of_mut!(k_p).cast(),
+            addr_of_mut!(v_p).cast(),
+            addr_of_mut!(zero_p).cast(),
+            addr_of_mut!(zero_p).cast(),
+            addr_of_mut!(zero_p).cast(),
+            addr_of_mut!(qn_p).cast(),
+            addr_of_mut!(kn_p).cast(),
+            addr_of_mut!(inv_p).cast(),
+            addr_of_mut!(kpk_p).cast(),
+            addr_of_mut!(vpk_p).cast(),
+            addr_of_mut!(ks_p).cast(),
+            addr_of_mut!(vs_p).cast(),
+            addr_of_mut!(pt_p).cast(),
+            addr_of_mut!(pos_ptr).cast(),
+            addr_of_mut!(pos_imm).cast(),
+            addr_of_mut!(sl_u).cast(),
+            addr_of_mut!(nh_u).cast(),
+            addr_of_mut!(nkv_u).cast(),
+            addr_of_mut!(hd_u).cast(),
+            addr_of_mut!(rd_u).cast(),
+            addr_of_mut!(eps_u).cast(),
+            addr_of_mut!(a1_u).cast(),
+            addr_of_mut!(flags_u).cast(),
+        ];
+        // SAFETY: Both append kernels write within allocated [seq_len, nh/nkv, 128] and 4-page KV pools.
+        unsafe {
+            kernels
+                .qk_norm_rope_paged_kv_append
+                .launch(
+                    ((nh + 2 * nkv) as u32, sl_u, 1),
+                    (128, 1, 1),
+                    0,
+                    &stream,
+                    false,
+                    &mut p_app_bf16,
+                )
+                .map_err(|e| e.to_string())?;
+            kernels
+                .qk_norm_rope_paged_kv_append_k8v4
+                .launch(
+                    ((nh + 2 * nkv) as u32, sl_u, 1),
+                    (128, 1, 1),
+                    0,
+                    &stream,
+                    false,
+                    &mut p_app_k8v4,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut qd_bf16_p = q_bf16_dev.slice_ptr((seq_len - 1) * nh * hd * 2);
+        let mut qpf_bf16_p = q_bf16_dev.slice_ptr(pf_start * nh * hd * 2);
+        let mut qd_k8v4_p = q_k8v4_dev.slice_ptr((seq_len - 1) * nh * hd * 2);
+        let mut qpf_k8v4_p = q_k8v4_dev.slice_ptr(pf_start * nh * hd * 2);
+        let mut od_bf16_p = out_dir_bf16_dev.dev_ptr();
+        let mut opf_bf16_p = out_pf_bf16_dev.dev_ptr();
+        let mut od_k8v4_p = out_dir_k8v4_dev.dev_ptr();
+        let mut osk_k8v4_p = out_sk_k8v4_dev.dev_ptr();
+        let mut opf_k8v4_p = out_pf_k8v4_dev.dev_ptr();
+        let mut po_p = po_dev.dev_ptr();
+        let mut pm_p = pm_dev.dev_ptr();
+        let mut pl_p = pl_dev.dev_ptr();
+        let mut slp = 0u64;
+        let mut pf_s_u = pf_start as u32;
+        let mut pf_t_u = pf_t as u32;
+        let mut win_u = win;
+        let mut ns_u = num_splits as u32;
+        let mut sc_u = scale;
+        let mut cap_u = softcap;
+
+        let mut p_dir_bf16 = [
+            addr_of_mut!(qd_bf16_p).cast(),
+            addr_of_mut!(kpb_p).cast(),
+            addr_of_mut!(vpb_p).cast(),
+            addr_of_mut!(pt_p).cast(),
+            addr_of_mut!(od_bf16_p).cast(),
+            addr_of_mut!(slp).cast(),
+            addr_of_mut!(sl_u).cast(),
+            addr_of_mut!(nh_u).cast(),
+            addr_of_mut!(nkv_u).cast(),
+            addr_of_mut!(hd_u).cast(),
+            addr_of_mut!(win_u).cast(),
+            addr_of_mut!(sc_u).cast(),
+            addr_of_mut!(cap_u).cast(),
+        ];
+        let mut p_pf_bf16 = [
+            addr_of_mut!(qpf_bf16_p).cast(),
+            addr_of_mut!(kpb_p).cast(),
+            addr_of_mut!(vpb_p).cast(),
+            addr_of_mut!(pt_p).cast(),
+            addr_of_mut!(opf_bf16_p).cast(),
+            addr_of_mut!(pf_s_u).cast(),
+            addr_of_mut!(pf_t_u).cast(),
+            addr_of_mut!(nh_u).cast(),
+            addr_of_mut!(nkv_u).cast(),
+            addr_of_mut!(hd_u).cast(),
+            addr_of_mut!(win_u).cast(),
+            addr_of_mut!(sc_u).cast(),
+            addr_of_mut!(cap_u).cast(),
+        ];
+        let mut p_dir_k8v4 = [
+            addr_of_mut!(qd_k8v4_p).cast(),
+            addr_of_mut!(kpk_p).cast(),
+            addr_of_mut!(vpk_p).cast(),
+            addr_of_mut!(ks_p).cast(),
+            addr_of_mut!(vs_p).cast(),
+            addr_of_mut!(pt_p).cast(),
+            addr_of_mut!(od_k8v4_p).cast(),
+            addr_of_mut!(slp).cast(),
+            addr_of_mut!(sl_u).cast(),
+            addr_of_mut!(nh_u).cast(),
+            addr_of_mut!(nkv_u).cast(),
+            addr_of_mut!(hd_u).cast(),
+            addr_of_mut!(win_u).cast(),
+            addr_of_mut!(sc_u).cast(),
+            addr_of_mut!(cap_u).cast(),
+        ];
+        let mut p_sk_k8v4 = [
+            addr_of_mut!(qd_k8v4_p).cast(),
+            addr_of_mut!(kpk_p).cast(),
+            addr_of_mut!(vpk_p).cast(),
+            addr_of_mut!(ks_p).cast(),
+            addr_of_mut!(vs_p).cast(),
+            addr_of_mut!(pt_p).cast(),
+            addr_of_mut!(po_p).cast(),
+            addr_of_mut!(pm_p).cast(),
+            addr_of_mut!(pl_p).cast(),
+            addr_of_mut!(slp).cast(),
+            addr_of_mut!(sl_u).cast(),
+            addr_of_mut!(nh_u).cast(),
+            addr_of_mut!(nkv_u).cast(),
+            addr_of_mut!(hd_u).cast(),
+            addr_of_mut!(win_u).cast(),
+            addr_of_mut!(ns_u).cast(),
+            addr_of_mut!(sc_u).cast(),
+            addr_of_mut!(cap_u).cast(),
+        ];
+        let mut p_mg_k8v4 = [
+            addr_of_mut!(po_p).cast(),
+            addr_of_mut!(pm_p).cast(),
+            addr_of_mut!(pl_p).cast(),
+            addr_of_mut!(osk_k8v4_p).cast(),
+            addr_of_mut!(nh_u).cast(),
+            addr_of_mut!(hd_u).cast(),
+            addr_of_mut!(ns_u).cast(),
+        ];
+        let mut p_pf_k8v4 = [
+            addr_of_mut!(qpf_k8v4_p).cast(),
+            addr_of_mut!(kpk_p).cast(),
+            addr_of_mut!(vpk_p).cast(),
+            addr_of_mut!(ks_p).cast(),
+            addr_of_mut!(vs_p).cast(),
+            addr_of_mut!(pt_p).cast(),
+            addr_of_mut!(opf_k8v4_p).cast(),
+            addr_of_mut!(pf_s_u).cast(),
+            addr_of_mut!(pf_t_u).cast(),
+            addr_of_mut!(nh_u).cast(),
+            addr_of_mut!(nkv_u).cast(),
+            addr_of_mut!(hd_u).cast(),
+            addr_of_mut!(win_u).cast(),
+            addr_of_mut!(sc_u).cast(),
+            addr_of_mut!(cap_u).cast(),
+        ];
+        // SAFETY: BF16 reference and K8V4 paged GQA kernels match exact parameter layouts and buffer extents.
+        unsafe {
+            kernels
+                .paged_gqa_flash_decode_direct
+                .launch((nh_u, 1, 1), (128, 1, 1), 0, &stream, false, &mut p_dir_bf16)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .paged_gqa_prefill_causal
+                .launch((nh_u, pf_t_u, 1), (128, 1, 1), 0, &stream, false, &mut p_pf_bf16)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .paged_gqa_flash_decode_direct_k8v4
+                .launch((nh_u, 1, 1), (128, 1, 1), 0, &stream, false, &mut p_dir_k8v4)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .paged_gqa_flash_decode_splitk_k8v4
+                .launch((nh_u, ns_u, 1), (128, 1, 1), 0, &stream, false, &mut p_sk_k8v4)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .paged_gqa_flash_decode_merge_k8v4
+                .launch((nh_u, 1, 1), (128, 1, 1), 0, &stream, false, &mut p_mg_k8v4)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .paged_gqa_prefill_causal_k8v4
+                .launch((nh_u, pf_t_u, 1), (128, 1, 1), 0, &stream, false, &mut p_pf_k8v4)
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut q_bf16_h = vec![0u16; seq_len * nh * hd];
+        let mut q_k8v4_h = vec![0u16; seq_len * nh * hd];
+        let mut od_bf16_h = vec![0u16; nh * hd];
+        let mut opf_bf16_h = vec![0u16; pf_t * nh * hd];
+        let mut od_k8v4_h = vec![0u16; nh * hd];
+        let mut osk_k8v4_h = vec![0u16; nh * hd];
+        let mut opf_k8v4_h = vec![0u16; pf_t * nh * hd];
+        q_bf16_dev.dtoh_async(&mut q_bf16_h, &stream).map_err(|e| e.to_string())?;
+        q_k8v4_dev.dtoh_async(&mut q_k8v4_h, &stream).map_err(|e| e.to_string())?;
+        out_dir_bf16_dev.dtoh_async(&mut od_bf16_h, &stream).map_err(|e| e.to_string())?;
+        out_pf_bf16_dev.dtoh_async(&mut opf_bf16_h, &stream).map_err(|e| e.to_string())?;
+        out_dir_k8v4_dev.dtoh_async(&mut od_k8v4_h, &stream).map_err(|e| e.to_string())?;
+        out_sk_k8v4_dev.dtoh_async(&mut osk_k8v4_h, &stream).map_err(|e| e.to_string())?;
+        out_pf_k8v4_dev.dtoh_async(&mut opf_k8v4_h, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        if q_bf16_h != q_k8v4_h {
+            return Err("qk_norm_rope_paged_kv_append_k8v4 Q output diverged from BF16".into());
+        }
+
+        let to_f64 = |v: &[u16]| -> Vec<f64> {
+            v.iter().map(|&b| bf16_bits_to_f32(b) as f64).collect()
+        };
+        let od_ref = to_f64(&od_bf16_h);
+        let opf_ref = to_f64(&opf_bf16_h);
+        let od_k8v4 = to_f64(&od_k8v4_h);
+        let osk_k8v4 = to_f64(&osk_k8v4_h);
+        let opf_k8v4 = to_f64(&opf_k8v4_h);
+
+        let cos_dir = cosine_f64(&od_k8v4, &od_ref);
+        let cos_sk = cosine_f64(&osk_k8v4, &od_ref);
+        let cos_pf = cosine_f64(&opf_k8v4, &opf_ref);
+        if !(cos_dir >= 0.99) {
+            return Err(format!("k8v4 decode_direct cosine {cos_dir:.5} < 0.99"));
+        }
+        if !(cos_sk >= 0.99) {
+            return Err(format!("k8v4 decode_splitk+merge cosine {cos_sk:.5} < 0.99"));
+        }
+        if !(cos_pf >= 0.99) {
+            return Err(format!("k8v4 prefill_causal cosine {cos_pf:.5} < 0.99"));
+        }
+        for i in 0..od_k8v4.len() {
+            let diff = (od_k8v4[i] - osk_k8v4[i]).abs();
+            if diff > 2e-2 {
+                return Err(format!(
+                    "k8v4 decode direct vs splitk+merge mismatch at {i}: {} vs {}",
+                    od_k8v4[i], osk_k8v4[i]
+                ));
+            }
+        }
+    }
+
     // 6. logit_softcap_f32.
     {
         let n = 515usize;
@@ -7534,6 +7881,7 @@ fn check_unified_engine_parity() -> Result<(), String> {
             quant: quant_pref,
             use_graphs: true,
             use_pdl: true,
+            ..UnifiedOptions::default()
         };
         let mut eng = UnifiedEngine::open_from_source(&gguf, cfg.clone(), opts)
             .map_err(|e| format!("unified parity {quant_pref:?} open failed: {e}"))?;

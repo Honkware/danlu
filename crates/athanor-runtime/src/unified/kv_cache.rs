@@ -1,4 +1,5 @@
 use crate::engine::RuntimeError;
+use crate::unified::UnifiedKvCacheMode;
 use athanor_ir::model::{LayerKind, ModelConfig};
 use athanor_quant::{CudaBuffer, CudaDriverContext, CudaStream, QuantError};
 use athanor_sched::radix::{
@@ -301,11 +302,14 @@ impl SlotPageTable {
 pub struct GpuPagedKvLayer {
     pub k_pool: CudaBuffer,
     pub v_pool: CudaBuffer,
+    pub k_scales: Option<CudaBuffer>,
+    pub v_scales: Option<CudaBuffer>,
 }
 
 /// Heterogeneous per-KV-layer GPU paged KV cache pool + device page tables.
 pub struct GpuPagedKvPool {
     pub layers: Vec<GpuPagedKvLayer>,
+    pub kv_mode: UnifiedKvCacheMode,
     pub page_table_dev: CudaBuffer,
     pub pos_dev: CudaBuffer,
     pub seq_len_dev: CudaBuffer,
@@ -321,7 +325,9 @@ impl GpuPagedKvPool {
         total_pages: usize,
         max_slots: usize,
         max_pages_per_slot: usize,
+        kv_mode: UnifiedKvCacheMode,
     ) -> Result<Self, QuantError> {
+        let effective_mode = kv_mode.resolve_for_config(cfg);
         let mut layers = Vec::with_capacity(cfg.kv_layer_count());
         let mut total_vram_bytes = 0usize;
 
@@ -330,17 +336,40 @@ impl GpuPagedKvPool {
                 continue;
             }
             let spec = cfg.layer_attn_spec(l);
-            let pool_bytes = total_pages
-                * (spec.num_kv_heads as usize)
-                * UNIFIED_KV_PAGE_TOKENS
-                * (spec.head_dim as usize)
-                * 2;
-            let k_pool = ctx.alloc(pool_bytes)?;
-            let v_pool = ctx.alloc(pool_bytes)?;
-            k_pool.memset_zero_async(pool_bytes, stream)?;
-            v_pool.memset_zero_async(pool_bytes, stream)?;
-            total_vram_bytes += pool_bytes * 2;
-            layers.push(GpuPagedKvLayer { k_pool, v_pool });
+            let rows = total_pages * (spec.num_kv_heads as usize) * UNIFIED_KV_PAGE_TOKENS;
+            if effective_mode == UnifiedKvCacheMode::K8V4Hadamard {
+                let k_bytes = rows * 128;
+                let v_bytes = rows * 64;
+                let scale_bytes = rows * 4;
+                let k_pool = ctx.alloc(k_bytes)?;
+                let v_pool = ctx.alloc(v_bytes)?;
+                let k_scales = ctx.alloc(scale_bytes)?;
+                let v_scales = ctx.alloc(scale_bytes)?;
+                k_pool.memset_zero_async(k_bytes, stream)?;
+                v_pool.memset_zero_async(v_bytes, stream)?;
+                k_scales.memset_zero_async(scale_bytes, stream)?;
+                v_scales.memset_zero_async(scale_bytes, stream)?;
+                total_vram_bytes += k_bytes + v_bytes + scale_bytes * 2;
+                layers.push(GpuPagedKvLayer {
+                    k_pool,
+                    v_pool,
+                    k_scales: Some(k_scales),
+                    v_scales: Some(v_scales),
+                });
+            } else {
+                let pool_bytes = rows * (spec.head_dim as usize) * 2;
+                let k_pool = ctx.alloc(pool_bytes)?;
+                let v_pool = ctx.alloc(pool_bytes)?;
+                k_pool.memset_zero_async(pool_bytes, stream)?;
+                v_pool.memset_zero_async(pool_bytes, stream)?;
+                total_vram_bytes += pool_bytes * 2;
+                layers.push(GpuPagedKvLayer {
+                    k_pool,
+                    v_pool,
+                    k_scales: None,
+                    v_scales: None,
+                });
+            }
         }
 
         let pt_bytes = (max_slots * max_pages_per_slot * 4).max(4);
@@ -355,12 +384,17 @@ impl GpuPagedKvPool {
 
         Ok(Self {
             layers,
+            kv_mode: effective_mode,
             page_table_dev,
             pos_dev,
             seq_len_dev,
             max_pages_per_slot,
             total_vram_bytes,
         })
+    }
+
+    pub fn is_k8v4(&self) -> bool {
+        self.kv_mode == UnifiedKvCacheMode::K8V4Hadamard
     }
 
     pub fn sync_slot_page_table(
@@ -385,6 +419,14 @@ impl GpuPagedKvPool {
     pub fn layer_kv_ptrs(&self, kv_layer: usize) -> (u64, u64) {
         let lay = &self.layers[kv_layer];
         (lay.k_pool.dev_ptr(), lay.v_pool.dev_ptr())
+    }
+
+    pub fn layer_kv_scale_ptrs(&self, kv_layer: usize) -> Option<(u64, u64)> {
+        let lay = &self.layers[kv_layer];
+        match (&lay.k_scales, &lay.v_scales) {
+            (Some(ks), Some(vs)) => Some((ks.dev_ptr(), vs.dev_ptr())),
+            _ => None,
+        }
     }
 }
 

@@ -26,4 +26,4 @@ pub use qwen4::{
 pub use sampling::SamplingParams;
 pub use speculative::{SpeculativeRunStats, generate_speculative_stream};
 pub use trace::TraceRecorder;
-pub use unified::{UnifiedEngine, UnifiedOptions, UnifiedQuantPref};
+pub use unified::{UnifiedEngine, UnifiedKvCacheMode, UnifiedOptions, UnifiedQuantPref};

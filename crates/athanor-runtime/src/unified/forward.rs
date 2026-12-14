@@ -1504,6 +1504,7 @@ impl UnifiedEngine {
             total_pages,
             max_slots,
             max_pages_per_slot,
+            opts.kv_cache,
         )?;
         let scratch = UnifiedScratch::allocate(&ctx, &stream, &cfg)?;
         let sm_count = ctx.info.sm_count.max(1) as u32;
@@ -1776,6 +1777,11 @@ impl UnifiedEngine {
             let (kp_raw, vp_raw) = kv_pool.layer_kv_ptrs(lw.kv_layer_idx);
             let mut kp_p = kp_raw;
             let mut vp_p = vp_raw;
+            let k8v4_scales = if kv_pool.is_k8v4() {
+                kv_pool.layer_kv_scale_ptrs(lw.kv_layer_idx)
+            } else {
+                None
+            };
             let mut pt_p = page_table_ptr;
             let mut pp_mut = pos_ptr;
             let mut pi_mut = pos_imm;
@@ -1784,40 +1790,80 @@ impl UnifiedEngine {
             let mut hd_mut = hdim;
             let mut rd_mut = rotary_dim;
 
-            let mut qk_params = [
-                std::ptr::addr_of_mut!(q_p).cast(),
-                std::ptr::addr_of_mut!(k_p).cast(),
-                std::ptr::addr_of_mut!(v_p).cast(),
-                std::ptr::addr_of_mut!(qb_p).cast(),
-                std::ptr::addr_of_mut!(kb_p).cast(),
-                std::ptr::addr_of_mut!(vb_p).cast(),
-                std::ptr::addr_of_mut!(qn_p).cast(),
-                std::ptr::addr_of_mut!(kn_p).cast(),
-                std::ptr::addr_of_mut!(inv_p).cast(),
-                std::ptr::addr_of_mut!(kp_p).cast(),
-                std::ptr::addr_of_mut!(vp_p).cast(),
-                std::ptr::addr_of_mut!(pt_p).cast(),
-                std::ptr::addr_of_mut!(pp_mut).cast(),
-                std::ptr::addr_of_mut!(pi_mut).cast(),
-                std::ptr::addr_of_mut!(t_mut).cast(),
-                std::ptr::addr_of_mut!(nh_mut).cast(),
-                std::ptr::addr_of_mut!(nkv_mut).cast(),
-                std::ptr::addr_of_mut!(hd_mut).cast(),
-                std::ptr::addr_of_mut!(rd_mut).cast(),
-                std::ptr::addr_of_mut!(eps_mut).cast(),
-                std::ptr::addr_of_mut!(add1_mut).cast(),
-                std::ptr::addr_of_mut!(flags_u).cast(),
-            ];
-            // SAFETY: qk_norm_rope_paged_kv_append updates q_buf in-place and appends K/V to paged pool.
-            unsafe {
-                kernels.qk_norm_rope_paged_kv_append.launch(
-                    (n_heads + 2 * n_kv, t_u, 1),
-                    (128, 1, 1),
-                    0,
-                    stream,
-                    pdl,
-                    &mut qk_params,
-                )?;
+            if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
+                let mut qk_params = [
+                    std::ptr::addr_of_mut!(q_p).cast(),
+                    std::ptr::addr_of_mut!(k_p).cast(),
+                    std::ptr::addr_of_mut!(v_p).cast(),
+                    std::ptr::addr_of_mut!(qb_p).cast(),
+                    std::ptr::addr_of_mut!(kb_p).cast(),
+                    std::ptr::addr_of_mut!(vb_p).cast(),
+                    std::ptr::addr_of_mut!(qn_p).cast(),
+                    std::ptr::addr_of_mut!(kn_p).cast(),
+                    std::ptr::addr_of_mut!(inv_p).cast(),
+                    std::ptr::addr_of_mut!(kp_p).cast(),
+                    std::ptr::addr_of_mut!(vp_p).cast(),
+                    std::ptr::addr_of_mut!(ks_p).cast(),
+                    std::ptr::addr_of_mut!(vs_p).cast(),
+                    std::ptr::addr_of_mut!(pt_p).cast(),
+                    std::ptr::addr_of_mut!(pp_mut).cast(),
+                    std::ptr::addr_of_mut!(pi_mut).cast(),
+                    std::ptr::addr_of_mut!(t_mut).cast(),
+                    std::ptr::addr_of_mut!(nh_mut).cast(),
+                    std::ptr::addr_of_mut!(nkv_mut).cast(),
+                    std::ptr::addr_of_mut!(hd_mut).cast(),
+                    std::ptr::addr_of_mut!(rd_mut).cast(),
+                    std::ptr::addr_of_mut!(eps_mut).cast(),
+                    std::ptr::addr_of_mut!(add1_mut).cast(),
+                    std::ptr::addr_of_mut!(flags_u).cast(),
+                ];
+                // SAFETY: qk_norm_rope_paged_kv_append_k8v4 updates q_buf in-place and appends K8/V4-Hadamard KV + scales.
+                unsafe {
+                    kernels.qk_norm_rope_paged_kv_append_k8v4.launch(
+                        (n_heads + 2 * n_kv, t_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut qk_params,
+                    )?;
+                }
+            } else {
+                let mut qk_params = [
+                    std::ptr::addr_of_mut!(q_p).cast(),
+                    std::ptr::addr_of_mut!(k_p).cast(),
+                    std::ptr::addr_of_mut!(v_p).cast(),
+                    std::ptr::addr_of_mut!(qb_p).cast(),
+                    std::ptr::addr_of_mut!(kb_p).cast(),
+                    std::ptr::addr_of_mut!(vb_p).cast(),
+                    std::ptr::addr_of_mut!(qn_p).cast(),
+                    std::ptr::addr_of_mut!(kn_p).cast(),
+                    std::ptr::addr_of_mut!(inv_p).cast(),
+                    std::ptr::addr_of_mut!(kp_p).cast(),
+                    std::ptr::addr_of_mut!(vp_p).cast(),
+                    std::ptr::addr_of_mut!(pt_p).cast(),
+                    std::ptr::addr_of_mut!(pp_mut).cast(),
+                    std::ptr::addr_of_mut!(pi_mut).cast(),
+                    std::ptr::addr_of_mut!(t_mut).cast(),
+                    std::ptr::addr_of_mut!(nh_mut).cast(),
+                    std::ptr::addr_of_mut!(nkv_mut).cast(),
+                    std::ptr::addr_of_mut!(hd_mut).cast(),
+                    std::ptr::addr_of_mut!(rd_mut).cast(),
+                    std::ptr::addr_of_mut!(eps_mut).cast(),
+                    std::ptr::addr_of_mut!(add1_mut).cast(),
+                    std::ptr::addr_of_mut!(flags_u).cast(),
+                ];
+                // SAFETY: qk_norm_rope_paged_kv_append updates q_buf in-place and appends K/V to paged pool.
+                unsafe {
+                    kernels.qk_norm_rope_paged_kv_append.launch(
+                        (n_heads + 2 * n_kv, t_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut qk_params,
+                    )?;
+                }
             }
 
             let mut aout_p = scratch.attn_out.dev_ptr();
@@ -1826,60 +1872,122 @@ impl UnifiedEngine {
             let mut cap_mut = softcap;
             if t_count > 1 {
                 let mut sp_mut = pos_imm;
-                let mut pf_params = [
-                    std::ptr::addr_of_mut!(q_p).cast(),
-                    std::ptr::addr_of_mut!(kp_p).cast(),
-                    std::ptr::addr_of_mut!(vp_p).cast(),
-                    std::ptr::addr_of_mut!(pt_p).cast(),
-                    std::ptr::addr_of_mut!(aout_p).cast(),
-                    std::ptr::addr_of_mut!(sp_mut).cast(),
-                    std::ptr::addr_of_mut!(t_mut).cast(),
-                    std::ptr::addr_of_mut!(nh_mut).cast(),
-                    std::ptr::addr_of_mut!(nkv_mut).cast(),
-                    std::ptr::addr_of_mut!(hd_mut).cast(),
-                    std::ptr::addr_of_mut!(win_mut).cast(),
-                    std::ptr::addr_of_mut!(scale_mut).cast(),
-                    std::ptr::addr_of_mut!(cap_mut).cast(),
-                ];
-                // SAFETY: paged_gqa_prefill_causal reads paged KV pool [0..=pos] for each causal prefill token.
-                unsafe {
-                    kernels.paged_gqa_prefill_causal.launch(
-                        (n_heads, t_u, 1),
-                        (128, 1, 1),
-                        0,
-                        stream,
-                        pdl,
-                        &mut pf_params,
-                    )?;
+                if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
+                    let mut pf_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(ks_p).cast(),
+                        std::ptr::addr_of_mut!(vs_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(sp_mut).cast(),
+                        std::ptr::addr_of_mut!(t_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_prefill_causal_k8v4 reads K8/V4-Hadamard paged KV [0..=pos] for causal prefill.
+                    unsafe {
+                        kernels.paged_gqa_prefill_causal_k8v4.launch(
+                            (n_heads, t_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut pf_params,
+                        )?;
+                    }
+                } else {
+                    let mut pf_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(sp_mut).cast(),
+                        std::ptr::addr_of_mut!(t_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_prefill_causal reads paged KV pool [0..=pos] for each causal prefill token.
+                    unsafe {
+                        kernels.paged_gqa_prefill_causal.launch(
+                            (n_heads, t_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut pf_params,
+                        )?;
+                    }
                 }
             } else if !decode_splitk || spec.sliding_window.is_some_and(|w| w <= 128) {
                 let mut slp_mut = seq_len_ptr;
                 let mut sli_mut = seq_len_imm;
-                let mut dec_params = [
-                    std::ptr::addr_of_mut!(q_p).cast(),
-                    std::ptr::addr_of_mut!(kp_p).cast(),
-                    std::ptr::addr_of_mut!(vp_p).cast(),
-                    std::ptr::addr_of_mut!(pt_p).cast(),
-                    std::ptr::addr_of_mut!(aout_p).cast(),
-                    std::ptr::addr_of_mut!(slp_mut).cast(),
-                    std::ptr::addr_of_mut!(sli_mut).cast(),
-                    std::ptr::addr_of_mut!(nh_mut).cast(),
-                    std::ptr::addr_of_mut!(nkv_mut).cast(),
-                    std::ptr::addr_of_mut!(hd_mut).cast(),
-                    std::ptr::addr_of_mut!(win_mut).cast(),
-                    std::ptr::addr_of_mut!(scale_mut).cast(),
-                    std::ptr::addr_of_mut!(cap_mut).cast(),
-                ];
-                // SAFETY: paged_gqa_flash_decode_direct reduces context with online softmax per head.
-                unsafe {
-                    kernels.paged_gqa_flash_decode_direct.launch(
-                        (n_heads, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        stream,
-                        pdl,
-                        &mut dec_params,
-                    )?;
+                if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
+                    let mut dec_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(ks_p).cast(),
+                        std::ptr::addr_of_mut!(vs_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(slp_mut).cast(),
+                        std::ptr::addr_of_mut!(sli_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_direct_k8v4 reduces K8/V4-Hadamard KV context with online softmax per head.
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_direct_k8v4.launch(
+                            (n_heads, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut dec_params,
+                        )?;
+                    }
+                } else {
+                    let mut dec_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(slp_mut).cast(),
+                        std::ptr::addr_of_mut!(sli_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_direct reduces context with online softmax per head.
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_direct.launch(
+                            (n_heads, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut dec_params,
+                        )?;
+                    }
                 }
             } else {
                 let mut po_p = scratch.splitk_o.dev_ptr();
@@ -1888,54 +1996,108 @@ impl UnifiedEngine {
                 let mut slp_mut = seq_len_ptr;
                 let mut sli_mut = seq_len_imm;
                 let mut ns_mut = UNIFIED_KV_SPLITS as u32;
-                let mut sk_params = [
-                    std::ptr::addr_of_mut!(q_p).cast(),
-                    std::ptr::addr_of_mut!(kp_p).cast(),
-                    std::ptr::addr_of_mut!(vp_p).cast(),
-                    std::ptr::addr_of_mut!(pt_p).cast(),
-                    std::ptr::addr_of_mut!(po_p).cast(),
-                    std::ptr::addr_of_mut!(pm_p).cast(),
-                    std::ptr::addr_of_mut!(pl_p).cast(),
-                    std::ptr::addr_of_mut!(slp_mut).cast(),
-                    std::ptr::addr_of_mut!(sli_mut).cast(),
-                    std::ptr::addr_of_mut!(nh_mut).cast(),
-                    std::ptr::addr_of_mut!(nkv_mut).cast(),
-                    std::ptr::addr_of_mut!(hd_mut).cast(),
-                    std::ptr::addr_of_mut!(win_mut).cast(),
-                    std::ptr::addr_of_mut!(ns_mut).cast(),
-                    std::ptr::addr_of_mut!(scale_mut).cast(),
-                    std::ptr::addr_of_mut!(cap_mut).cast(),
-                ];
-                // SAFETY: paged_gqa_flash_decode_splitk writes partial accumulators across num_splits CTAs/head.
-                unsafe {
-                    kernels.paged_gqa_flash_decode_splitk.launch(
-                        (n_heads, UNIFIED_KV_SPLITS as u32, 1),
-                        (128, 1, 1),
-                        0,
-                        stream,
-                        pdl,
-                        &mut sk_params,
-                    )?;
-                }
-                let mut mg_params = [
-                    std::ptr::addr_of_mut!(po_p).cast(),
-                    std::ptr::addr_of_mut!(pm_p).cast(),
-                    std::ptr::addr_of_mut!(pl_p).cast(),
-                    std::ptr::addr_of_mut!(aout_p).cast(),
-                    std::ptr::addr_of_mut!(nh_mut).cast(),
-                    std::ptr::addr_of_mut!(hd_mut).cast(),
-                    std::ptr::addr_of_mut!(ns_mut).cast(),
-                ];
-                // SAFETY: paged_gqa_flash_decode_merge reduces splitk partitions into attn_out[n_heads, hdim].
-                unsafe {
-                    kernels.paged_gqa_flash_decode_merge.launch(
-                        (n_heads, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        stream,
-                        pdl,
-                        &mut mg_params,
-                    )?;
+                if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
+                    let mut sk_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(ks_p).cast(),
+                        std::ptr::addr_of_mut!(vs_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(po_p).cast(),
+                        std::ptr::addr_of_mut!(pm_p).cast(),
+                        std::ptr::addr_of_mut!(pl_p).cast(),
+                        std::ptr::addr_of_mut!(slp_mut).cast(),
+                        std::ptr::addr_of_mut!(sli_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(ns_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_splitk_k8v4 writes Hadamard-domain partial accumulators across num_splits CTAs/head.
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_splitk_k8v4.launch(
+                            (n_heads, UNIFIED_KV_SPLITS as u32, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut sk_params,
+                        )?;
+                    }
+                    let mut mg_params = [
+                        std::ptr::addr_of_mut!(po_p).cast(),
+                        std::ptr::addr_of_mut!(pm_p).cast(),
+                        std::ptr::addr_of_mut!(pl_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(ns_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_merge_k8v4 merges splitk partitions and applies inverse H_128 once before BF16 store.
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_merge_k8v4.launch(
+                            (n_heads, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut mg_params,
+                        )?;
+                    }
+                } else {
+                    let mut sk_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(po_p).cast(),
+                        std::ptr::addr_of_mut!(pm_p).cast(),
+                        std::ptr::addr_of_mut!(pl_p).cast(),
+                        std::ptr::addr_of_mut!(slp_mut).cast(),
+                        std::ptr::addr_of_mut!(sli_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(ns_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_splitk writes partial accumulators across num_splits CTAs/head.
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_splitk.launch(
+                            (n_heads, UNIFIED_KV_SPLITS as u32, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut sk_params,
+                        )?;
+                    }
+                    let mut mg_params = [
+                        std::ptr::addr_of_mut!(po_p).cast(),
+                        std::ptr::addr_of_mut!(pm_p).cast(),
+                        std::ptr::addr_of_mut!(pl_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(ns_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_merge reduces splitk partitions into attn_out[n_heads, hdim].
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_merge.launch(
+                            (n_heads, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut mg_params,
+                        )?;
+                    }
                 }
             }
 

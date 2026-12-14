@@ -722,6 +722,7 @@ pub fn run_once(
         quant: quant.to_pref(),
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
+        ..UnifiedOptions::default()
     };
     let active = load_active_for_cli(
         model_spec,
@@ -872,6 +873,7 @@ pub fn chat_cmd(
         quant: quant.to_pref(),
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
+        ..UnifiedOptions::default()
     };
     let active = load_active_for_cli(
         model_spec,
@@ -1239,6 +1241,7 @@ pub fn bench_cmd(
         quant: quant.to_pref(),
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
+        ..UnifiedOptions::default()
     };
 
     let t_load = Instant::now();
@@ -1470,6 +1473,7 @@ pub fn parity_cmd(
         quant: quant.to_pref(),
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
+        ..UnifiedOptions::default()
     };
 
     if compare_cpu_gpu {
