@@ -344,12 +344,34 @@ impl Qwen4Engine {
 
         let ctx = CudaDriverContext::open(opts.device_ordinal)?;
         ctx.make_current()?;
-        if opts.lm_head_quant == DenseQuantMode::Bf16
-            && ctx.info.total_vram_bytes <= (26usize << 30)
-            && dims.vocab_size >= 150_000
-        {
-            opts.lm_head_quant = DenseQuantMode::Nvfp4;
-        }
+        let (free_vram, total_vram) = ctx
+            .mem_free_total()
+            .unwrap_or((ctx.info.total_vram_bytes, ctx.info.total_vram_bytes));
+        let embed_bf16_bytes = (dims.vocab_size as u64) * (dims.hidden_size as u64) * 2;
+        let lm_nvfp4_bytes = ((dims.vocab_size as u64) * (dims.hidden_size as u64) * 9) / 16;
+        let has_dflash = opts.dflash_dir.is_some();
+        let placement = crate::placement::VramPlacementPlan::solve(
+            &crate::placement::VramPlacementRequest {
+                free_vram_bytes: free_vram as u64,
+                total_vram_bytes: total_vram as u64,
+                is_wddm_or_wsl2: crate::placement::detect_wddm_or_wsl2(),
+                base_weights_bytes: crate::placement::estimate_qwen4_body_bytes(
+                    dims.num_layers,
+                    dims.hidden_size,
+                    dims.num_experts,
+                    dims.moe_inter,
+                    dims.shared_inter,
+                ),
+                embed_bf16_bytes,
+                lm_head_bf16_bytes: embed_bf16_bytes,
+                lm_head_nvfp4_bytes: lm_nvfp4_bytes,
+                dflash_body_bytes: if has_dflash { 260 << 20 } else { 0 },
+                dflash_codebook_bytes: if has_dflash { 243 << 20 } else { 0 },
+                kv_and_state_bytes: 900 << 20,
+                requested_lm_head_quant: opts.lm_head_quant,
+            },
+        );
+        opts.lm_head_quant = placement.lm_head_quant;
         let target = PtxTarget::from_device(&ctx.info);
         let stream = ctx.new_stream()?;
 

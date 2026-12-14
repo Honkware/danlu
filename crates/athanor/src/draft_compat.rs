@@ -429,10 +429,27 @@ pub fn validate_draft_compatibility(
                 }
             }
 
-            let host_map_codebooks = hw
-                .cards
-                .first()
-                .is_some_and(|c| c.total_vram_bytes <= (26u64 << 30));
+            let host_map_codebooks = hw.cards.first().is_some_and(|c| {
+                let df_cfg = raw.get("dflash_config").unwrap_or(&raw);
+                let sel_rank = df_cfg["selector_rank"].as_u64().unwrap_or(256);
+                let codebook_bytes = 2 * (target.cfg.vocab_size as u64) * sel_rank * 2;
+                athanor_runtime::placement::VramPlacementPlan::solve(
+                    &athanor_runtime::placement::VramPlacementRequest {
+                        free_vram_bytes: c.free_vram_bytes,
+                        total_vram_bytes: c.total_vram_bytes,
+                        is_wddm_or_wsl2: athanor_runtime::placement::detect_wddm_or_wsl2(),
+                        base_weights_bytes: target_vram_bytes,
+                        embed_bf16_bytes: 0,
+                        lm_head_bf16_bytes: 0,
+                        lm_head_nvfp4_bytes: 0,
+                        dflash_body_bytes: 260 << 20,
+                        dflash_codebook_bytes: codebook_bytes,
+                        kv_and_state_bytes: target_plan.kv_pool_bytes,
+                        requested_lm_head_quant: athanor_runtime::DenseQuantMode::Nvfp4,
+                    },
+                )
+                .host_map_dflash_codebooks
+            });
             let (est_total, df_kv_bytes) = estimate_dflash_vram_bytes(
                 &raw,
                 &target.cfg,

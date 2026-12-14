@@ -212,6 +212,7 @@ const EXPECTED_EXL3_KERNELS: &[&str] = &[
     "exl3_wht128_rows_suh_bf16",
     "exl3_wht128_cols_svh_bf16",
     "gemv_exl3_4bit_t1_bf16",
+    "gemv_exl3_4bit_batch_bf16",
 ];
 
 struct PtxEntry<'a> {

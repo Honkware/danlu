@@ -15,7 +15,6 @@ use athanor_quant::{
     CudaBuffer, CudaDriverContext, CudaEvent, CudaPinnedBuf, CudaStream, HostPleStore, QuantError,
 };
 use athanor_sched::spec::SplitMix64;
-use athanor_sched::voi::SpecArbiterPlan;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -650,6 +649,51 @@ pub(crate) fn launch_linear(
             // SAFETY: linear_nvfp4_* uses static 16576 B SMEM and 16-row MMA grid (ceil(n/16), ceil(t/8)) for all t_count.
             unsafe {
                 func.launch((gx, gy, 1), (256, 1, 1), 0, stream, pdl, &mut params)?;
+            }
+        }
+        QuantLinear::Exl3 {
+            trellis,
+            suh,
+            svh,
+            rows,
+            cols,
+            cb_id,
+        } => {
+            if epi != LinearEpilogue::StoreBf16 {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "unsupported EXL3 linear epilogue {epi:?}"
+                )));
+            }
+            let mut xp = x;
+            let mut tp = trellis.dev_ptr();
+            let mut suhp = suh.dev_ptr();
+            let mut svhp = svh.dev_ptr();
+            let mut op = out;
+            let mut t_reg = t_u;
+            let mut n_u = *rows;
+            let mut c_u = *cols;
+            let mut cb_u = *cb_id;
+            let mut params = [
+                std::ptr::addr_of_mut!(xp).cast(),
+                std::ptr::addr_of_mut!(tp).cast(),
+                std::ptr::addr_of_mut!(suhp).cast(),
+                std::ptr::addr_of_mut!(svhp).cast(),
+                std::ptr::addr_of_mut!(op).cast(),
+                std::ptr::addr_of_mut!(t_reg).cast(),
+                std::ptr::addr_of_mut!(n_u).cast(),
+                std::ptr::addr_of_mut!(c_u).cast(),
+                std::ptr::addr_of_mut!(cb_u).cast(),
+            ];
+            // SAFETY: gemv_exl3_4bit_batch_bf16 uses 2560 B static SMEM across (rows/128, t_u, 1), 128 threads/CTA.
+            unsafe {
+                kernels.gemv_exl3_4bit_batch_bf16.launch(
+                    (n_u.div_ceil(128), t_u, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    false,
+                    &mut params,
+                )?;
             }
         }
     }
@@ -3616,7 +3660,7 @@ impl Qwen4Engine {
                     )?;
                 }
             }
-            (_, QuantLinear::Fp8 { .. }) => {
+            (_, QuantLinear::Fp8 { .. } | QuantLinear::Exl3 { .. }) => {
                 return Err(RuntimeError::InvalidArgument(
                     "lm_head must be bf16 or nvfp4".into(),
                 ));
@@ -3964,7 +4008,7 @@ impl Qwen4Engine {
                     )?;
                 }
             }
-            QuantLinear::Fp8 { .. } => {
+            QuantLinear::Fp8 { .. } | QuantLinear::Exl3 { .. } => {
                 return Err(RuntimeError::InvalidArgument(
                     "lm_head must be bf16 or nvfp4".into(),
                 ));
@@ -4441,7 +4485,7 @@ impl Qwen4Engine {
                     )?;
                 }
             }
-            QuantLinear::Fp8 { .. } => {
+            QuantLinear::Fp8 { .. } | QuantLinear::Exl3 { .. } => {
                 return Err(RuntimeError::InvalidArgument(
                     "lm_head must be bf16 or nvfp4".into(),
                 ));
@@ -4542,7 +4586,7 @@ impl Qwen4Engine {
                     )?;
                 }
             }
-            QuantLinear::Fp8 { .. } => {
+            QuantLinear::Fp8 { .. } | QuantLinear::Exl3 { .. } => {
                 return Err(RuntimeError::InvalidArgument(
                     "lm_head must be bf16 or nvfp4".into(),
                 ));
@@ -4935,10 +4979,10 @@ impl Qwen4Engine {
                     match self.opts.spec_mode {
                         SpecMode::Off => false,
                         SpecMode::DFlash2 => true,
-                        SpecMode::BayesianCascade => !matches!(
-                            self.arbiter.choose_pre_draft(0, 0, true),
-                            SpecArbiterPlan::PlainDecode
-                        ),
+                        SpecMode::BayesianCascade => {
+                            let df_bs = self.dflash.as_ref().map_or(1, |d| d.block_size);
+                            self.arbiter.choose_verify_block_size(&[1, df_bs]) > 1
+                        }
                     }
                 };
 
@@ -5314,6 +5358,7 @@ impl Qwen4Engine {
                     }
 
                     self.arbiter.observe_dflash_round(block_size - 1, acc - 1);
+                    self.arbiter.observe_round_positions(block_size - 1, acc - 1);
                     if !self.opts.profile {
                         self.arbiter.dflash_round_ms = 0.0;
                         self.arbiter.update_step_cost(block_size, round_ms, None);

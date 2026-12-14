@@ -828,7 +828,7 @@ impl DFlash2Module {
                     )?;
                 }
             }
-            QuantLinear::Fp8 { .. } => {
+            QuantLinear::Fp8 { .. } | QuantLinear::Exl3 { .. } => {
                 return Err(RuntimeError::InvalidArgument(
                     "dflash_top16_stage1 requires bf16 or nvfp4 lm_head".into(),
                 ));

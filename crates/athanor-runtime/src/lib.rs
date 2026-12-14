@@ -5,6 +5,7 @@ pub mod hybrid_state;
 pub mod loop_guard;
 pub mod moe_residency;
 pub mod overlap;
+pub mod placement;
 pub mod prefix_cache;
 pub mod qwen4;
 pub mod sampling;

@@ -143,6 +143,7 @@ pub struct Qwen4Kernels {
     pub dequant_exl3_mul1_tiles_bf16: CudaFunction,
     pub exl3_wht128_rows_suh_bf16: CudaFunction,
     pub exl3_wht128_cols_svh_bf16: CudaFunction,
+    pub gemv_exl3_4bit_batch_bf16: CudaFunction,
 }
 
 impl Qwen4Kernels {
@@ -328,6 +329,7 @@ impl Qwen4Kernels {
             dequant_exl3_mul1_tiles_bf16: m_exl3.function("dequant_exl3_mul1_tiles_bf16")?,
             exl3_wht128_rows_suh_bf16: m_exl3.function("exl3_wht128_rows_suh_bf16")?,
             exl3_wht128_cols_svh_bf16: m_exl3.function("exl3_wht128_cols_svh_bf16")?,
+            gemv_exl3_4bit_batch_bf16: m_exl3.function("gemv_exl3_4bit_batch_bf16")?,
             _modules: vec![m_lin, m_gr, m_gdn, m_qsa, m_moe, m_df, m_exl3],
         };
         Ok(out)
@@ -354,6 +356,14 @@ pub enum QuantLinear {
         cols: u32,
         use_hadamard: u32,
     },
+    Exl3 {
+        trellis: CudaBuffer,
+        suh: CudaBuffer,
+        svh: CudaBuffer,
+        rows: u32,
+        cols: u32,
+        cb_id: u32,
+    },
 }
 
 impl QuantLinear {
@@ -367,18 +377,27 @@ impl QuantLinear {
                 scale2,
                 ..
             } => packed.bytes + scales.bytes + scale2.bytes,
+            Self::Exl3 {
+                trellis, suh, svh, ..
+            } => trellis.bytes + suh.bytes + svh.bytes,
         }
     }
 
     pub fn rows(&self) -> u32 {
         match self {
-            Self::Bf16 { rows, .. } | Self::Fp8 { rows, .. } | Self::Nvfp4 { rows, .. } => *rows,
+            Self::Bf16 { rows, .. }
+            | Self::Fp8 { rows, .. }
+            | Self::Nvfp4 { rows, .. }
+            | Self::Exl3 { rows, .. } => *rows,
         }
     }
 
     pub fn cols(&self) -> u32 {
         match self {
-            Self::Bf16 { cols, .. } | Self::Fp8 { cols, .. } | Self::Nvfp4 { cols, .. } => *cols,
+            Self::Bf16 { cols, .. }
+            | Self::Fp8 { cols, .. }
+            | Self::Nvfp4 { cols, .. }
+            | Self::Exl3 { cols, .. } => *cols,
         }
     }
 }
@@ -550,6 +569,7 @@ impl Qwen4Weights {
             QuantLinear::Nvfp4 { cols, .. } => {
                 (eval_rows * ((*cols as usize) / 2 + (*cols as usize) / 16)) as u64
             }
+            QuantLinear::Exl3 { cols, .. } => (eval_rows * (*cols as usize) / 2) as u64,
         };
         for l in &self.layers {
             bytes += (l.attn_hc.down_w.byte_len() + l.attn_hc.up_perm.byte_len()) as u64;
@@ -2119,7 +2139,26 @@ fn load_dflash_if_present(
     )?;
     let pred_bf16 = tensor_u16_bf16(&ar, "candidate_selector.predecessor_codebook")?;
     let succ_bf16 = tensor_u16_bf16(&ar, "candidate_selector.successor_codebook")?;
-    let host_map_codebooks = ctx.info.total_vram_bytes <= (26usize << 30);
+    let (free_vram, total_vram) = ctx
+        .mem_free_total()
+        .unwrap_or((ctx.info.total_vram_bytes, ctx.info.total_vram_bytes));
+    let codebook_bytes = ((pred_bf16.len() + succ_bf16.len()) * 2) as u64;
+    let host_map_codebooks = crate::placement::VramPlacementPlan::solve(
+        &crate::placement::VramPlacementRequest {
+            free_vram_bytes: free_vram as u64,
+            total_vram_bytes: total_vram as u64,
+            is_wddm_or_wsl2: crate::placement::detect_wddm_or_wsl2(),
+            base_weights_bytes: 0,
+            embed_bf16_bytes: 0,
+            lm_head_bf16_bytes: 0,
+            lm_head_nvfp4_bytes: 0,
+            dflash_body_bytes: 260 << 20,
+            dflash_codebook_bytes: codebook_bytes,
+            kv_and_state_bytes: 900 << 20,
+            requested_lm_head_quant: opts.lm_head_quant,
+        },
+    )
+    .host_map_dflash_codebooks;
     let pred_codebook = if host_map_codebooks {
         ctx.alloc_mapped_host_bytes(bytemuck::cast_slice(&pred_bf16))
             .or_else(|_| upload_slice(ctx, stream, &pred_bf16))?

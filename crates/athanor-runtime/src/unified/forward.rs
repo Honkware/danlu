@@ -56,6 +56,10 @@ pub struct UnifiedScratch {
     pub tok_weights: CudaBuffer,
     pub tok_kslots: CudaBuffer,
     pub uniq_count: CudaBuffer,
+    pub csr_offsets: CudaBuffer,
+    pub csr_toks: CudaBuffer,
+    pub csr_weights: CudaBuffer,
+    pub csr_kslots: CudaBuffer,
     pub moe_h: CudaBuffer,
     pub shared_h: CudaBuffer,
     pub shared_y: CudaBuffer,
@@ -78,6 +82,7 @@ impl UnifiedScratch {
         ctx: &CudaDriverContext,
         stream: &CudaStream,
         cfg: &ModelConfig,
+        can_use_csr_moe: bool,
     ) -> Result<Self, QuantError> {
         let hidden = (cfg.hidden_size as usize).max(1);
         let vocab = (cfg.vocab_size as usize).max(1);
@@ -103,13 +108,15 @@ impl UnifiedScratch {
             ),
             None => (0, 0, 0, 0),
         };
-        let max_t_chunk = if cfg.moe.is_some() {
+        let max_t_chunk = if cfg.moe.is_some() && !can_use_csr_moe {
             UNIFIED_MOE_T_CHUNK
         } else {
             UNIFIED_DENSE_T_CHUNK
         };
         let max_inter = (cfg.intermediate_size as usize).max(moe_shared_inter).max(1);
-        let max_unique = (max_t_chunk * moe_tk).max(1);
+        let dedup_t = max_t_chunk.min(UNIFIED_MOE_T_CHUNK);
+        let max_unique = (dedup_t * moe_tk).max(1);
+        let max_csr_slots = (max_t_chunk * moe_tk).max(1);
 
         let tok_dev = ctx.alloc(max_t_chunk * 4)?;
         let ctrl_dev = ctx.alloc(16)?;
@@ -132,10 +139,16 @@ impl UnifiedScratch {
         let shared_scale = ctx.alloc((max_t_chunk * 4).max(4))?;
         let uniq_ids = ctx.alloc((max_unique * 4).max(4))?;
         let tok_mask = ctx.alloc((max_unique * 4).max(4))?;
-        let tok_weights = ctx.alloc((max_unique * max_t_chunk * 4).max(4))?;
-        let tok_kslots = ctx.alloc((max_unique * max_t_chunk * 4).max(4))?;
+        let tok_weights = ctx.alloc((max_unique * dedup_t * 4).max(4))?;
+        let tok_kslots = ctx.alloc((max_unique * dedup_t * 4).max(4))?;
         let uniq_count = ctx.alloc(4)?;
-        let moe_h = ctx.alloc((max_unique * max_t_chunk * moe_inter * 2).max(4))?;
+        let csr_offsets = ctx.alloc(((moe_ne + 1) * 4).max(4))?;
+        let csr_toks = ctx.alloc((max_csr_slots * 4).max(4))?;
+        let csr_weights = ctx.alloc((max_csr_slots * 4).max(4))?;
+        let csr_kslots = ctx.alloc((max_csr_slots * 4).max(4))?;
+        let moe_h = ctx.alloc(
+            ((max_unique * dedup_t).max(max_csr_slots) * moe_inter * 2).max(4),
+        )?;
         let shared_h = ctx.alloc((max_t_chunk * moe_shared_inter * 2).max(4))?;
         let shared_y = ctx.alloc(max_t_chunk * hidden * 2)?;
         let y_accum = ctx.alloc((max_t_chunk * moe_tk * hidden * 4).max(4))?;
@@ -178,6 +191,10 @@ impl UnifiedScratch {
             + tok_weights.bytes
             + tok_kslots.bytes
             + uniq_count.bytes
+            + csr_offsets.bytes
+            + csr_toks.bytes
+            + csr_weights.bytes
+            + csr_kslots.bytes
             + moe_h.bytes
             + shared_h.bytes
             + shared_y.bytes
@@ -218,6 +235,10 @@ impl UnifiedScratch {
             tok_weights,
             tok_kslots,
             uniq_count,
+            csr_offsets,
+            csr_toks,
+            csr_weights,
+            csr_kslots,
             moe_h,
             shared_h,
             shared_y,
@@ -613,6 +634,52 @@ fn launch_linear(
                     0,
                     stream,
                     pdl,
+                    &mut params,
+                )?;
+            }
+            Ok(())
+        }
+        QuantLinear::Exl3 {
+            trellis,
+            suh,
+            svh,
+            rows,
+            cols,
+            cb_id,
+        } => {
+            if epi != LinearEpilogue::StoreBf16 {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "unsupported EXL3 linear epilogue {epi:?}"
+                )));
+            }
+            let mut xp = x;
+            let mut tp = trellis.dev_ptr();
+            let mut suhp = suh.dev_ptr();
+            let mut svhp = svh.dev_ptr();
+            let mut op = out;
+            let mut t_reg = t_u;
+            let mut n_u = *rows;
+            let mut c_u = *cols;
+            let mut cb_u = *cb_id;
+            let mut params = [
+                std::ptr::addr_of_mut!(xp).cast(),
+                std::ptr::addr_of_mut!(tp).cast(),
+                std::ptr::addr_of_mut!(suhp).cast(),
+                std::ptr::addr_of_mut!(svhp).cast(),
+                std::ptr::addr_of_mut!(op).cast(),
+                std::ptr::addr_of_mut!(t_reg).cast(),
+                std::ptr::addr_of_mut!(n_u).cast(),
+                std::ptr::addr_of_mut!(c_u).cast(),
+                std::ptr::addr_of_mut!(cb_u).cast(),
+            ];
+            // SAFETY: gemv_exl3_4bit_batch_bf16 uses 2560 B static SMEM across (rows/128, t_u, 1), 128 threads/CTA.
+            unsafe {
+                kernels.gemv_exl3_4bit_batch_bf16.launch(
+                    (n_u.div_ceil(128), t_u, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    false,
                     &mut params,
                 )?;
             }
@@ -1323,6 +1390,102 @@ fn launch_moe_ffn(
                 }
             }
         }
+    } else if t_count > UNIFIED_MOE_T_CHUNK {
+        let UnifiedExperts::Nvfp4 {
+            gate_up_packed,
+            gate_up_scales,
+            gate_scale2,
+            up_scale2,
+            down_packed,
+            down_scales,
+            down_scale2,
+        } = &moe.experts
+        else {
+            return Err(RuntimeError::InvalidArgument(
+                "CSR MoE prefill requires NVFP4 experts".into(),
+            ));
+        };
+        let mut off_p = scratch.csr_offsets.dev_ptr();
+        let mut ctok_p = scratch.csr_toks.dev_ptr();
+        let mut cw_p = scratch.csr_weights.dev_ptr();
+        let mut cks_p = scratch.csr_kslots.dev_ptr();
+        let mut csr_params = [
+            std::ptr::addr_of_mut!(tids_p).cast(),
+            std::ptr::addr_of_mut!(tw_p).cast(),
+            std::ptr::addr_of_mut!(off_p).cast(),
+            std::ptr::addr_of_mut!(ctok_p).cast(),
+            std::ptr::addr_of_mut!(cw_p).cast(),
+            std::ptr::addr_of_mut!(cks_p).cast(),
+            std::ptr::addr_of_mut!(t_u_mut).cast(),
+            std::ptr::addr_of_mut!(tk_u_mut).cast(),
+            std::ptr::addr_of_mut!(ne_u_mut).cast(),
+        ];
+        // SAFETY: moe_build_csr groups [t_u, top_k] into CSR buffers sized for max_t_chunk * top_k.
+        unsafe {
+            kernels.moe_build_csr.launch(
+                (1, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                pdl,
+                &mut csr_params,
+            )?;
+        }
+        let mut gup_p = gate_up_packed.dev_ptr();
+        let mut gus_p = gate_up_scales.dev_ptr();
+        let mut gs2_p = gate_scale2.dev_ptr();
+        let mut us2_p = up_scale2.dev_ptr();
+        let mut up_params = [
+            std::ptr::addr_of_mut!(x_p).cast(),
+            std::ptr::addr_of_mut!(off_p).cast(),
+            std::ptr::addr_of_mut!(ctok_p).cast(),
+            std::ptr::addr_of_mut!(gup_p).cast(),
+            std::ptr::addr_of_mut!(gus_p).cast(),
+            std::ptr::addr_of_mut!(gs2_p).cast(),
+            std::ptr::addr_of_mut!(us2_p).cast(),
+            std::ptr::addr_of_mut!(moeh_p).cast(),
+            std::ptr::addr_of_mut!(h_u_mut).cast(),
+            std::ptr::addr_of_mut!(inter_u_mut).cast(),
+        ];
+        // SAFETY: moe_up_swiglu_nvfp4_csr iterates expert CSR ranges in 8-token MMA waves.
+        unsafe {
+            kernels.moe_up_swiglu_nvfp4_csr.launch(
+                (inter_u.div_ceil(16), ne_u, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                pdl,
+                &mut up_params,
+            )?;
+        }
+        let mut dnp_p = down_packed.dev_ptr();
+        let mut dns_p = down_scales.dev_ptr();
+        let mut ds2_p = down_scale2.dev_ptr();
+        let mut dn_params = [
+            std::ptr::addr_of_mut!(moeh_p).cast(),
+            std::ptr::addr_of_mut!(off_p).cast(),
+            std::ptr::addr_of_mut!(ctok_p).cast(),
+            std::ptr::addr_of_mut!(cw_p).cast(),
+            std::ptr::addr_of_mut!(cks_p).cast(),
+            std::ptr::addr_of_mut!(dnp_p).cast(),
+            std::ptr::addr_of_mut!(dns_p).cast(),
+            std::ptr::addr_of_mut!(ds2_p).cast(),
+            std::ptr::addr_of_mut!(yacc_p).cast(),
+            std::ptr::addr_of_mut!(h_u_mut).cast(),
+            std::ptr::addr_of_mut!(inter_u_mut).cast(),
+            std::ptr::addr_of_mut!(tk_u_mut).cast(),
+        ];
+        // SAFETY: moe_down_combine_nvfp4_csr scatters weighted expert outputs into y_accum[t, k, h].
+        unsafe {
+            kernels.moe_down_combine_nvfp4_csr.launch(
+                (h_u.div_ceil(32), ne_u, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                pdl,
+                &mut dn_params,
+            )?;
+        }
     } else {
         let mut uid_p = scratch.uniq_ids.dev_ptr();
         let mut tmask_p = scratch.tok_mask.dev_ptr();
@@ -1645,7 +1808,13 @@ impl UnifiedEngine {
             max_pages_per_slot,
             opts.kv_cache,
         )?;
-        let scratch = UnifiedScratch::allocate(&ctx, &stream, &cfg)?;
+        let can_use_csr_moe = cfg.moe.as_ref().is_some_and(|m| m.num_experts <= 256)
+            && cfg.activation == athanor_ir::model::ActivationKind::SiLu
+            && matches!(
+                weights.quant_mode,
+                crate::DenseQuantMode::Nvfp4 | crate::DenseQuantMode::Nvfp4NoHad
+            );
+        let scratch = UnifiedScratch::allocate(&ctx, &stream, &cfg, can_use_csr_moe)?;
         let sm_count = ctx.info.sm_count.max(1) as u32;
         if ctx.info.persisting_l2_max_bytes > 0 {
             let persist_cap = ctx.info.persisting_l2_max_bytes.min(48 * 1024 * 1024);
@@ -2589,6 +2758,11 @@ impl UnifiedEngine {
                     )?;
                 }
             }
+            QuantLinear::Exl3 { .. } => {
+                return Err(RuntimeError::InvalidArgument(
+                    "lm_head logits require bf16, fp8, or nvfp4".into(),
+                ));
+            }
         }
 
         if let Some(cap) = self.config.final_logit_softcapping
@@ -2726,6 +2900,11 @@ impl UnifiedEngine {
                         &mut params,
                     )?;
                 }
+            }
+            QuantLinear::Exl3 { .. } => {
+                return Err(RuntimeError::InvalidArgument(
+                    "lm_head topk requires bf16, fp8, or nvfp4".into(),
+                ));
             }
         }
 
@@ -2907,7 +3086,9 @@ impl UnifiedEngine {
                     h_u.saturating_mul(16)
                 }
             }
-            QuantLinear::Nvfp4 { .. } => t_u.min(8).saturating_mul(h_u).saturating_mul(2),
+            QuantLinear::Nvfp4 { .. } | QuantLinear::Exl3 { .. } => {
+                t_u.min(8).saturating_mul(h_u).saturating_mul(2)
+            }
         };
         smem <= 49_152
     }
@@ -2940,7 +3121,7 @@ impl UnifiedEngine {
                     8 * h_u * 2
                 }
             }
-            QuantLinear::Nvfp4 { .. } => t_u.min(8) * h_u * 2,
+            QuantLinear::Nvfp4 { .. } | QuantLinear::Exl3 { .. } => t_u.min(8) * h_u * 2,
         };
         let full_ctas = (sm_count * 2).clamp(32, 512);
         let grid_y = t_u.div_ceil(8);
@@ -3022,6 +3203,11 @@ impl UnifiedEngine {
                         &mut params,
                     )?;
                 }
+            }
+            QuantLinear::Exl3 { .. } => {
+                return Err(RuntimeError::InvalidArgument(
+                    "lm_head argmax requires bf16, fp8, or nvfp4".into(),
+                ));
             }
         }
 

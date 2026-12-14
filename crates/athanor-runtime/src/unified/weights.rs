@@ -821,13 +821,14 @@ fn stage_raw_exl3_to_bf16_gpu(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn upload_quant_linear(
+fn upload_quant_linear_inner(
     ctx: &CudaDriverContext,
     stream: &CudaStream,
     kernels: &UnifiedKernels,
     scratch: &mut GpuQuantScratch,
     mat: DecodedMatrix,
     mode: DenseQuantMode,
+    allow_native_exl3: bool,
 ) -> Result<QuantLinear, RuntimeError> {
     let rows = mat.rows();
     let cols = mat.cols();
@@ -853,6 +854,22 @@ fn upload_quant_linear(
         ..
     } = &mat
     {
+        if allow_native_exl3
+            && *k_bits == 4
+            && matches!(eff, DenseQuantMode::Nvfp4 | DenseQuantMode::Nvfp4NoHad)
+            && rows.is_multiple_of(128)
+            && cols.is_multiple_of(128)
+            && rows < 32768
+        {
+            return Ok(QuantLinear::Exl3 {
+                trellis: upload_slice(ctx, stream, trellis)?,
+                suh: upload_slice(ctx, stream, suh)?,
+                svh: upload_slice(ctx, stream, svh)?,
+                rows: rows as u32,
+                cols: cols as u32,
+                cb_id: *cb_id,
+            });
+        }
         stage_raw_exl3_to_bf16_gpu(
             ctx, stream, kernels, scratch, trellis, suh, svh, rows, cols, *k_bits, *cb_id,
         )?;
@@ -929,6 +946,18 @@ fn upload_quant_linear(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn upload_quant_linear(
+    ctx: &CudaDriverContext,
+    stream: &CudaStream,
+    kernels: &UnifiedKernels,
+    scratch: &mut GpuQuantScratch,
+    mat: DecodedMatrix,
+    mode: DenseQuantMode,
+) -> Result<QuantLinear, RuntimeError> {
+    upload_quant_linear_inner(ctx, stream, kernels, scratch, mat, mode, true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn upload_gated_pair(
     ctx: &CudaDriverContext,
     stream: &CudaStream,
@@ -982,8 +1011,8 @@ fn upload_gated_pair(
         || matches!(gate, DecodedMatrix::RawExl3 { .. })
         || matches!(up, DecodedMatrix::RawExl3 { .. })
     {
-        let gq = upload_quant_linear(ctx, stream, kernels, scratch, gate, eff)?;
-        let uq = upload_quant_linear(ctx, stream, kernels, scratch, up, eff)?;
+        let gq = upload_quant_linear_inner(ctx, stream, kernels, scratch, gate, eff, false)?;
+        let uq = upload_quant_linear_inner(ctx, stream, kernels, scratch, up, eff, false)?;
         return match (gq, uq) {
             (QuantLinear::Bf16 { w: gw, .. }, QuantLinear::Bf16 { w: uw, .. }) => {
                 let half = inter * cols * 2;
