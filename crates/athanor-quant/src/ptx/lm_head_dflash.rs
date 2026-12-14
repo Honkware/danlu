@@ -1234,13 +1234,8 @@ fn emit_lm_head_full_argmax_nvfp4(k: &mut PtxKernel) {
     let sp = k.addr_add_u32_elem(s_base, kblk, 1);
     let raw = k.ld_global_nc_v4_stream(wp, pol);
     let scu16 = k.reg(PtxType::U16);
-    let scu32 = k.reg(PtxType::U32);
-    let sc_hi = k.reg(PtxType::U32);
     k.emit(format!("ld.global.nc.u16 {scu16}, [{sp}];"));
-    k.emit(format!("cvt.u32.u16 {scu32}, {scu16};"));
-    k.emit(format!("shr.u32 {sc_hi}, {scu32}, 8;"));
-    let fs0 = k.e4m3_to_f32_exact(scu32);
-    let fs1 = k.e4m3_to_f32_exact(sc_hi);
+    let (fs0, fs1) = k.e4m3x2_u16_to_f32_pair(scu16);
     let mut w0 = [PtxReg { id: 0, ty: PtxType::B32 }; 8];
     let mut w1 = [PtxReg { id: 0, ty: PtxType::B32 }; 8];
     let p0 = k.e2m1x8_to_f16x2x4(raw[0]);

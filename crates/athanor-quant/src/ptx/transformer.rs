@@ -179,6 +179,94 @@ fn emit_rmsnorm_bf16(k: &mut PtxKernel) {
     k.emit(format!("add.u64 {x_row}, {x}, {row_off};"));
     k.emit(format!("add.u64 {o_row}, {out}, {row_off};"));
 
+    let p_has_w = k.reg(PtxType::Pred);
+    k.emit(format!("setp.ne.u64 {p_has_w}, {weight}, 0;"));
+
+    // Vectorized 1-pass register-cached fast path when h_dim % 8 == 0 && h_dim <= 2048.
+    let h_rem7 = k.reg(PtxType::U32);
+    let p_aligned = k.reg(PtxType::Pred);
+    let p_le2048 = k.reg(PtxType::Pred);
+    let p_fast = k.reg(PtxType::Pred);
+    let l_slow = k.label("rms_slow");
+    k.emit(format!("and.b32 {h_rem7}, {h_dim}, 7;"));
+    k.emit(format!("setp.eq.u32 {p_aligned}, {h_rem7}, 0;"));
+    k.emit(format!("setp.le.u32 {p_le2048}, {h_dim}, 2048;"));
+    k.emit(format!("and.pred {p_fast}, {p_aligned}, {p_le2048};"));
+    k.bra_if_not(p_fast, &l_slow);
+    {
+        let sq_v = k.reg(PtxType::F32);
+        k.emit(format!("mov.f32 {sq_v}, 0f00000000;"));
+        let d0 = k.reg(PtxType::U32);
+        let p_act = k.reg(PtxType::Pred);
+        k.emit(format!("shl.b32 {d0}, {tid}, 3;"));
+        k.emit(format!("setp.lt.u32 {p_act}, {d0}, {h_dim};"));
+        let mut x_vals = [PtxReg { id: 0, ty: PtxType::F32 }; 8];
+        for xv in &mut x_vals {
+            *xv = k.reg(PtxType::F32);
+            k.emit(format!("mov.f32 {xv}, 0f00000000;"));
+        }
+        let l_sk1 = k.label("rms_vsk1");
+        k.bra_if_not(p_act, &l_sk1);
+        {
+            let xp = k.addr_add_u32_elem(x_row, d0, 2);
+            let raw = k.ld_global_nc_v4_b32(xp);
+            for i in 0..4usize {
+                let (a, b) = k.bf16x2_to_f32_pair(raw[i]);
+                k.emit(format!("mov.f32 {}, {a};", x_vals[i * 2]));
+                k.emit(format!("mov.f32 {}, {b};", x_vals[i * 2 + 1]));
+                k.emit(format!("fma.rn.f32 {sq_v}, {a}, {a}, {sq_v};"));
+                k.emit(format!("fma.rn.f32 {sq_v}, {b}, {b}, {sq_v};"));
+            }
+        }
+        k.emit_label(&l_sk1);
+        let inv_v = emit_block256_rms_inv(k, smem, tid, sq_v, h_dim, eps);
+        k.bra_if_not(p_act, &l_done);
+        {
+            let mut w_vals = [PtxReg { id: 0, ty: PtxType::F32 }; 8];
+            for wv in &mut w_vals {
+                *wv = k.reg(PtxType::F32);
+                k.emit(format!("mov.f32 {wv}, 0f3f800000;"));
+            }
+            let l_now = k.label("rms_vnow");
+            k.bra_if_not(p_has_w, &l_now);
+            {
+                let wp0 = k.addr_add_u32_elem(weight, d0, 4);
+                let d4 = k.reg(PtxType::U32);
+                k.emit(format!("add.u32 {d4}, {d0}, 4;"));
+                let wp1 = k.addr_add_u32_elem(weight, d4, 4);
+                k.emit(format!(
+                    "ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{wp0}];",
+                    w_vals[0], w_vals[1], w_vals[2], w_vals[3]
+                ));
+                k.emit(format!(
+                    "ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{wp1}];",
+                    w_vals[4], w_vals[5], w_vals[6], w_vals[7]
+                ));
+                for wv in &w_vals {
+                    k.emit(format!("add.f32 {wv}, {wv}, {add_one};"));
+                }
+            }
+            k.emit_label(&l_now);
+            let mut o_packed = [PtxReg { id: 0, ty: PtxType::B32 }; 4];
+            for i in 0..4usize {
+                let y0 = k.reg(PtxType::F32);
+                let y1 = k.reg(PtxType::F32);
+                k.emit(format!("mul.f32 {y0}, {}, {inv_v};", x_vals[i * 2]));
+                k.emit(format!("mul.f32 {y1}, {}, {inv_v};", x_vals[i * 2 + 1]));
+                k.emit(format!("mul.f32 {y0}, {y0}, {};", w_vals[i * 2]));
+                k.emit(format!("mul.f32 {y1}, {y1}, {};", w_vals[i * 2 + 1]));
+                o_packed[i] = k.f32_pair_to_bf16x2(y0, y1);
+            }
+            let op = k.addr_add_u32_elem(o_row, d0, 2);
+            k.emit(format!(
+                "st.global.v4.b32 [{op}], {{{}, {}, {}, {}}};",
+                o_packed[0], o_packed[1], o_packed[2], o_packed[3]
+            ));
+        }
+        k.bra(&l_done);
+    }
+    k.emit_label(&l_slow);
+
     let sq = k.reg(PtxType::F32);
     k.emit(format!("mov.f32 {sq}, 0f00000000;"));
     let d = k.reg(PtxType::U32);
@@ -199,8 +287,6 @@ fn emit_rmsnorm_bf16(k: &mut PtxKernel) {
     k.emit_label(&l_p1e);
 
     let inv = emit_block256_rms_inv(k, smem, tid, sq, h_dim, eps);
-    let p_has_w = k.reg(PtxType::Pred);
-    k.emit(format!("setp.ne.u64 {p_has_w}, {weight}, 0;"));
 
     k.emit(format!("mov.u32 {d}, {tid};"));
     let l_p2 = k.label("rms_p2");

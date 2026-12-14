@@ -495,6 +495,14 @@ fn launch_linear(
                 return Ok(());
             }
 
+            if t_count > 1
+                && epi == LinearEpilogue::StoreBf16
+                && n_u >= 2048
+                && launch_linear_kway_nvfp4_unified(stream, kernels, &[(mat, out)], x, t_count, pdl)?
+            {
+                return Ok(());
+            }
+
             let func = match epi {
                 LinearEpilogue::StoreBf16 => &kernels.linear_nvfp4_bf16,
                 LinearEpilogue::StoreF32 => &kernels.linear_nvfp4_f32,
@@ -582,7 +590,7 @@ fn launch_linear_kway_nvfp4_unified(
     let mut acc_cta = 0u32;
     let rows_per_cta = if use_t1_gemv {
         8u32
-    } else if total_rows >= 4096 {
+    } else if total_rows >= 2048 {
         32u32
     } else {
         16u32
