@@ -1332,7 +1332,31 @@ fn upload_experts(
     }
 }
 
-/// Fast zero-CPU-dequant MoE expert loader for 3D GGUF `Q4_K` expert tensors
+/// Fast tight upper bound on `max(|w|)` directly from raw `Q4_K` 144-byte super-block headers
+/// without dequantizing nibbles or synchronizing the GPU per expert.
+fn q4k_raw_absmax_bound(raw: &[u8]) -> f32 {
+    let mut best = 0.0f32;
+    for chunk in raw.chunks_exact(144) {
+        let d = f16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f32().abs();
+        let dmin = f16::from_bits(u16::from_le_bytes([chunk[2], chunk[3]])).to_f32().abs();
+        if !d.is_finite() || !dmin.is_finite() {
+            continue;
+        }
+        let scales: [u8; 12] = chunk[4..16].try_into().unwrap_or([0u8; 12]);
+        let (sc, m) = athanor_quant::blocks::unpack_q4k_scales(&scales);
+        for j in 0..8 {
+            let hi = (d * (sc[j] as f32) * 15.0 - dmin * (m[j] as f32)).abs();
+            let lo = (dmin * (m[j] as f32)).abs();
+            let cand = hi.max(lo);
+            if cand > best {
+                best = cand;
+            }
+        }
+    }
+    best
+}
+
+/// Fast zero-CPU-dequant, sync-free MoE expert loader for 3D GGUF `Q4_K` expert tensors
 /// (`blk.{l}.ffn_{gate,up,down}_exps.weight`) directly into GPU NVFP4.
 #[allow(clippy::too_many_arguments)]
 fn try_upload_experts_raw_q4k(
@@ -1384,6 +1408,18 @@ fn try_upload_experts_raw_q4k(
         return Ok(None);
     }
 
+    let mut stg_gs2 = Vec::with_capacity(ne);
+    let mut stg_us2 = Vec::with_capacity(ne);
+    let mut stg_ds2 = Vec::with_capacity(ne);
+    for e in 0..ne {
+        let ga = q4k_raw_absmax_bound(&g_bytes[e * gu_raw_exp..(e + 1) * gu_raw_exp]);
+        let ua = q4k_raw_absmax_bound(&u_bytes[e * gu_raw_exp..(e + 1) * gu_raw_exp]);
+        let da = q4k_raw_absmax_bound(&d_bytes[e * dn_raw_exp..(e + 1) * dn_raw_exp]);
+        stg_gs2.push((ga / (6.0f32 * 448.0f32)).max(1e-8f32));
+        stg_us2.push((ua / (6.0f32 * 448.0f32)).max(1e-8f32));
+        stg_ds2.push((da / (6.0f32 * 448.0f32)).max(1e-8f32));
+    }
+
     let half_gu_w = inter * (hidden / 2);
     let half_gu_s = inter * (hidden / 16);
     let gu_w_exp = half_gu_w * 2;
@@ -1393,57 +1429,31 @@ fn try_upload_experts_raw_q4k(
 
     let gate_up_packed = ctx.alloc(ne * gu_w_exp)?;
     let gate_up_scales = ctx.alloc(ne * gu_s_exp)?;
-    let gate_scale2 = ctx.alloc(ne * 4)?;
-    let up_scale2 = ctx.alloc(ne * 4)?;
+    let gate_scale2 = upload_slice(ctx, stream, &stg_gs2)?;
+    let up_scale2 = upload_slice(ctx, stream, &stg_us2)?;
     let down_packed = ctx.alloc(ne * dn_w_exp)?;
     let down_scales = ctx.alloc(ne * dn_s_exp)?;
-    let down_scale2 = ctx.alloc(ne * 4)?;
+    let down_scale2 = upload_slice(ctx, stream, &stg_ds2)?;
 
-    let mut stg_gs2 = vec![0.0f32; ne];
-    let mut stg_us2 = vec![0.0f32; ne];
-    let mut stg_ds2 = vec![0.0f32; ne];
+    let gu_elems = inter * hidden;
+    let dn_elems = hidden * inter;
+    scratch.ensure_capacity(ctx, gu_elems.max(dn_elems))?;
+    scratch.ensure_raw_capacity(ctx, gu_raw_exp.max(dn_raw_exp))?;
 
-    let transcode_one = |raw: &[u8],
-                         rows: usize,
-                         cols: usize,
-                         dst_p_in: u64,
-                         dst_s_in: u64,
-                         s2_out: &mut f32,
-                         scratch: &mut GpuQuantScratch|
+    let transcode_async = |raw: &[u8],
+                           rows: usize,
+                           cols: usize,
+                           dst_p_in: u64,
+                           dst_s_in: u64,
+                           s2_p_in: u64,
+                           scratch: &mut GpuQuantScratch|
      -> Result<(), RuntimeError> {
         let n = rows * cols;
         stage_raw_q4k_to_bf16_gpu(ctx, stream, kernels, scratch, raw, n)?;
-        scratch.amax_dev.memset_zero_async(4, stream)?;
         let mut src_p = scratch.bf16_stage.dev_ptr();
-        let mut out_p = scratch.amax_dev.dev_ptr();
-        let mut n_u = n as u32;
-        let red_gx = (n_u.div_ceil(256)).clamp(1, 1024);
-        let mut red_params = [
-            std::ptr::addr_of_mut!(src_p).cast(),
-            std::ptr::addr_of_mut!(out_p).cast(),
-            std::ptr::addr_of_mut!(n_u).cast(),
-        ];
-        // SAFETY: reduce_absmax_bf16 reads bf16_stage[n] and writes amax_dev.
-        unsafe {
-            kernels.reduce_absmax_bf16.launch(
-                (red_gx, 1, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                false,
-                &mut red_params,
-            )?;
-        }
-        let mut amax = [0.0f32; 1];
-        scratch.amax_dev.dtoh_async(&mut amax, stream)?;
-        stream.sync()?;
-        let sc2 = (amax[0] / (6.0f32 * 448.0f32)).max(1e-8f32);
-        *s2_out = sc2;
-        scratch.amax_dev.htod_async(&[sc2], stream)?;
-
         let mut dst_p = dst_p_in;
         let mut dst_s = dst_s_in;
-        let mut s2_p = scratch.amax_dev.dev_ptr();
+        let mut s2_p = s2_p_in;
         let mut r_u = rows as u32;
         let mut c_u = cols as u32;
         let mut had_u = 0u32;
@@ -1474,37 +1484,34 @@ fn try_upload_experts_raw_q4k(
     };
 
     for e in 0..ne {
-        transcode_one(
+        transcode_async(
             &g_bytes[e * gu_raw_exp..(e + 1) * gu_raw_exp],
             inter,
             hidden,
             gate_up_packed.slice_ptr(e * gu_w_exp),
             gate_up_scales.slice_ptr(e * gu_s_exp),
-            &mut stg_gs2[e],
+            gate_scale2.slice_ptr(e * 4),
             scratch,
         )?;
-        transcode_one(
+        transcode_async(
             &u_bytes[e * gu_raw_exp..(e + 1) * gu_raw_exp],
             inter,
             hidden,
             gate_up_packed.slice_ptr(e * gu_w_exp + half_gu_w),
             gate_up_scales.slice_ptr(e * gu_s_exp + half_gu_s),
-            &mut stg_us2[e],
+            up_scale2.slice_ptr(e * 4),
             scratch,
         )?;
-        transcode_one(
+        transcode_async(
             &d_bytes[e * dn_raw_exp..(e + 1) * dn_raw_exp],
             hidden,
             inter,
             down_packed.slice_ptr(e * dn_w_exp),
             down_scales.slice_ptr(e * dn_s_exp),
-            &mut stg_ds2[e],
+            down_scale2.slice_ptr(e * 4),
             scratch,
         )?;
     }
-    gate_scale2.htod_async(&stg_gs2, stream)?;
-    up_scale2.htod_async(&stg_us2, stream)?;
-    down_scale2.htod_async(&stg_ds2, stream)?;
     stream.sync()?;
 
     Ok(Some(UnifiedExperts::Nvfp4 {
