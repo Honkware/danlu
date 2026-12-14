@@ -1229,75 +1229,104 @@ pub fn load_qwen4_and_dflash(
     };
 
     // Build HyperCone pruning bounds matched lazily row-by-row to quantized or BF16 LM head weights.
-    let mandatory_ids: Vec<u32> = (248044..=248077).collect();
-    let hot_ids = build_hot_vocab_ids(dims.vocab_size, opts.hot_vocab_size, &mandatory_ids);
-    let hc_idx = HyperConeIndex::build_from_bf16_rows(
-        dims.vocab_size,
-        dims.hidden_size,
-        &lm_bf16,
-        hot_ids,
-        opts.hypercone_count,
-    )?;
-    let hc_bounds = match &lm_head {
-        QuantLinear::Nvfp4 {
-            packed,
-            scales,
-            scale2,
-            ..
-        } => {
-            let mut h_p = vec![0u8; packed.bytes];
-            let mut h_s = vec![0u8; scales.bytes];
-            let mut h_s2 = [0.0f32; 1];
-            packed.dtoh_async(&mut h_p, stream)?;
-            scales.dtoh_async(&mut h_s, stream)?;
-            scale2.dtoh_async(&mut h_s2, stream)?;
-            stream.sync()?;
-            let rb = dims.hidden_size / 2;
-            let rs = dims.hidden_size / 16;
-            hc_idx.compute_bounds_from_f32_rows(|row, dst| {
-                let r = row as usize;
-                dequant_nvfp4_row_f32(
-                    &h_p[r * rb..(r + 1) * rb],
-                    &h_s[r * rs..(r + 1) * rs],
-                    h_s2[0],
-                    dims.hidden_size,
-                    dst,
-                );
-            })?
+    // Skip the expensive CPU k-means build entirely when running in full LM-head mode.
+    let hypercone = if opts.lm_head_mode == super::LmHeadMode::Full {
+        drop(lm_bf16);
+        stream.sync()?;
+        let body_scratch_elems = (dims.num_heads * dims.head_dim * 2 * dims.hidden_size)
+            .max(dims.hc_count * dims.hidden_size * dims.hidden_size)
+            .max(dims.moe_inter * dims.hidden_size)
+            .max(dims.shared_inter * 2 * dims.hidden_size)
+            .max(dims.gdn_d_tot * dims.hidden_size)
+            .max(65536);
+        scratch.shrink(ctx, body_scratch_elems)?;
+        HyperConeGpu {
+            rademacher_signs: upload_slice(ctx, stream, &[1.0f32; 16])?,
+            hot_ids: upload_slice(ctx, stream, &[0u32])?,
+            n_hot: 0,
+            n_clusters: 1,
+            cluster_size: 1,
+            centroids_bf16: upload_slice(ctx, stream, &vec![0u16; dims.hidden_size])?,
+            rad: upload_slice(ctx, stream, &[0.0f32])?,
+            inv_mu_norm: upload_slice(ctx, stream, &[1.0f32])?,
+            c_min: upload_slice(ctx, stream, &[0.0f32])?,
+            c_max: upload_slice(ctx, stream, &[0.0f32])?,
+            r_perp_max: upload_slice(ctx, stream, &[0.0f32])?,
+            cluster_starts: upload_slice(ctx, stream, &[0u32])?,
+            cluster_lens: upload_slice(ctx, stream, &[0u32])?,
+            sorted_ids: upload_slice(ctx, stream, &[0u32])?,
         }
-        _ => hc_idx.compute_bounds_cpu_bf16(&lm_bf16)?,
-    };
-    drop(lm_bf16);
-    stream.sync()?;
-    let body_scratch_elems = (dims.num_heads * dims.head_dim * 2 * dims.hidden_size)
-        .max(dims.hc_count * dims.hidden_size * dims.hidden_size)
-        .max(dims.moe_inter * dims.hidden_size)
-        .max(dims.shared_inter * 2 * dims.hidden_size)
-        .max(dims.gdn_d_tot * dims.hidden_size)
-        .max(65536);
-    scratch.shrink(ctx, body_scratch_elems)?;
+    } else {
+        let mandatory_ids: Vec<u32> = (248044..=248077).collect();
+        let hot_ids = build_hot_vocab_ids(dims.vocab_size, opts.hot_vocab_size, &mandatory_ids);
+        let hc_idx = HyperConeIndex::build_from_bf16_rows(
+            dims.vocab_size,
+            dims.hidden_size,
+            &lm_bf16,
+            hot_ids,
+            opts.hypercone_count,
+        )?;
+        let hc_bounds = match &lm_head {
+            QuantLinear::Nvfp4 {
+                packed,
+                scales,
+                scale2,
+                ..
+            } => {
+                let mut h_p = vec![0u8; packed.bytes];
+                let mut h_s = vec![0u8; scales.bytes];
+                let mut h_s2 = [0.0f32; 1];
+                packed.dtoh_async(&mut h_p, stream)?;
+                scales.dtoh_async(&mut h_s, stream)?;
+                scale2.dtoh_async(&mut h_s2, stream)?;
+                stream.sync()?;
+                let rb = dims.hidden_size / 2;
+                let rs = dims.hidden_size / 16;
+                hc_idx.compute_bounds_from_f32_rows(|row, dst| {
+                    let r = row as usize;
+                    dequant_nvfp4_row_f32(
+                        &h_p[r * rb..(r + 1) * rb],
+                        &h_s[r * rs..(r + 1) * rs],
+                        h_s2[0],
+                        dims.hidden_size,
+                        dst,
+                    );
+                })?
+            }
+            _ => hc_idx.compute_bounds_cpu_bf16(&lm_bf16)?,
+        };
+        drop(lm_bf16);
+        stream.sync()?;
+        let body_scratch_elems = (dims.num_heads * dims.head_dim * 2 * dims.hidden_size)
+            .max(dims.hc_count * dims.hidden_size * dims.hidden_size)
+            .max(dims.moe_inter * dims.hidden_size)
+            .max(dims.shared_inter * 2 * dims.hidden_size)
+            .max(dims.gdn_d_tot * dims.hidden_size)
+            .max(65536);
+        scratch.shrink(ctx, body_scratch_elems)?;
 
-    let centroids_bf16_vec: Vec<u16> = hc_bounds
-        .cone_centroids
-        .iter()
-        .map(|&v| bf16::from_f32(v).to_bits())
-        .collect();
-    let cluster_size = hc_idx.cone_counts.iter().copied().max().unwrap_or(1).max(1);
-    let hypercone = HyperConeGpu {
-        rademacher_signs: upload_slice(ctx, stream, &build_rademacher_signs(dims.hidden_size))?,
-        hot_ids: upload_slice(ctx, stream, &hc_idx.hot_ids)?,
-        n_hot: hc_idx.hot_ids.len() as u32,
-        n_clusters: hc_idx.num_cones as u32,
-        cluster_size,
-        centroids_bf16: upload_slice(ctx, stream, &centroids_bf16_vec)?,
-        rad: upload_slice(ctx, stream, &hc_bounds.r_ball)?,
-        inv_mu_norm: upload_slice(ctx, stream, &hc_bounds.inv_mu_norm)?,
-        c_min: upload_slice(ctx, stream, &hc_bounds.c_min)?,
-        c_max: upload_slice(ctx, stream, &hc_bounds.c_max)?,
-        r_perp_max: upload_slice(ctx, stream, &hc_bounds.r_perp_max)?,
-        cluster_starts: upload_slice(ctx, stream, &hc_idx.cone_starts)?,
-        cluster_lens: upload_slice(ctx, stream, &hc_idx.cone_counts)?,
-        sorted_ids: upload_slice(ctx, stream, &hc_idx.cone_cold_ids)?,
+        let centroids_bf16_vec: Vec<u16> = hc_bounds
+            .cone_centroids
+            .iter()
+            .map(|&v| bf16::from_f32(v).to_bits())
+            .collect();
+        let cluster_size = hc_idx.cone_counts.iter().copied().max().unwrap_or(1).max(1);
+        HyperConeGpu {
+            rademacher_signs: upload_slice(ctx, stream, &build_rademacher_signs(dims.hidden_size))?,
+            hot_ids: upload_slice(ctx, stream, &hc_idx.hot_ids)?,
+            n_hot: hc_idx.hot_ids.len() as u32,
+            n_clusters: hc_idx.num_cones as u32,
+            cluster_size,
+            centroids_bf16: upload_slice(ctx, stream, &centroids_bf16_vec)?,
+            rad: upload_slice(ctx, stream, &hc_bounds.r_ball)?,
+            inv_mu_norm: upload_slice(ctx, stream, &hc_bounds.inv_mu_norm)?,
+            c_min: upload_slice(ctx, stream, &hc_bounds.c_min)?,
+            c_max: upload_slice(ctx, stream, &hc_bounds.c_max)?,
+            r_perp_max: upload_slice(ctx, stream, &hc_bounds.r_perp_max)?,
+            cluster_starts: upload_slice(ctx, stream, &hc_idx.cone_starts)?,
+            cluster_lens: upload_slice(ctx, stream, &hc_idx.cone_counts)?,
+            sorted_ids: upload_slice(ctx, stream, &hc_idx.cone_cold_ids)?,
+        }
     };
 
     let final_mixer = load_gr_mixer(

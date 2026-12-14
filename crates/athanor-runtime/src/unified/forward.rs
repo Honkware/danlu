@@ -1579,6 +1579,14 @@ impl UnifiedEngine {
         )?;
         let scratch = UnifiedScratch::allocate(&ctx, &stream, &cfg)?;
         let sm_count = ctx.info.sm_count.max(1) as u32;
+        if ctx.info.persisting_l2_max_bytes > 0 {
+            let persist_cap = ctx.info.persisting_l2_max_bytes.min(48 * 1024 * 1024);
+            ctx.set_persisting_l2_cache_size(persist_cap)?;
+            let pin_bytes = scratch.x_res.bytes.min(persist_cap);
+            if pin_bytes > 0 {
+                stream.set_l2_persisting_window(scratch.x_res.dev_ptr(), pin_bytes, 1.0)?;
+            }
+        }
 
         Ok(Self {
             ctx,
