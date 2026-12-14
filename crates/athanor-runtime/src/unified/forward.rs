@@ -2,7 +2,8 @@ use crate::engine::RuntimeError;
 use crate::loop_guard::{GuardAction, LoopGuard};
 use crate::qwen4::{QuantLinear, Qwen4Profile, Qwen4RunStats};
 use crate::sampling::{
-    SamplingParams, sample_logits, sample_logits_with_bias, sample_topk_candidates,
+    SamplingParams, TopKAdjustedOutcome, sample_logits, sample_logits_with_bias,
+    sample_topk_candidates, sample_topk_candidates_with_adjustments,
 };
 use crate::unified::kv_cache::{GpuPagedKvPool, SlotPageTable, UNIFIED_KV_PAGE_TOKENS};
 use crate::unified::weights::{
@@ -13,8 +14,8 @@ use crate::unified::{UnifiedKernels, UnifiedOptions, resolve_auto_quant};
 use athanor_ir::model::{ActivationKind, ModelConfig};
 use athanor_quant::ptx::LinearEpilogue;
 use athanor_quant::{
-    CudaBuffer, CudaDriverContext, CudaGraphExec, CudaStream, PtxTarget, QuantError, TensorSource,
-    Tokenizer,
+    CudaBuffer, CudaDriverContext, CudaGraphExec, CudaPinnedBuf, CudaStream, PtxTarget,
+    QuantError, TensorSource, Tokenizer,
 };
 use athanor_sched::spec::SplitMix64;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
@@ -32,6 +33,11 @@ const UNIFIED_MAX_GPU_TOPK: usize = 128;
 pub struct UnifiedScratch {
     pub max_t_chunk: usize,
     pub tok_dev: CudaBuffer,
+    pub ctrl_dev: CudaBuffer,
+    pub ctrl_pinned: CudaPinnedBuf,
+    pub argmax_pinned: CudaPinnedBuf,
+    pub topk_scores_pinned: CudaPinnedBuf,
+    pub topk_ids_pinned: CudaPinnedBuf,
     pub x_res: CudaBuffer,
     pub x_norm: CudaBuffer,
     pub q_buf: CudaBuffer,
@@ -105,6 +111,11 @@ impl UnifiedScratch {
         let max_unique = (max_t_chunk * moe_tk).max(1);
 
         let tok_dev = ctx.alloc(max_t_chunk * 4)?;
+        let ctrl_dev = ctx.alloc(16)?;
+        let ctrl_pinned = ctx.alloc_pinned(16)?;
+        let argmax_pinned = ctx.alloc_pinned(4)?;
+        let topk_scores_pinned = ctx.alloc_pinned(UNIFIED_MAX_GPU_TOPK * 4)?;
+        let topk_ids_pinned = ctx.alloc_pinned(UNIFIED_MAX_GPU_TOPK * 4)?;
         let x_res = ctx.alloc(max_t_chunk * hidden * 2)?;
         let x_norm = ctx.alloc(max_t_chunk * hidden * 2)?;
         let q_buf = ctx.alloc(max_t_chunk * max_q_dim * 2)?;
@@ -148,6 +159,7 @@ impl UnifiedScratch {
         stream.sync()?;
 
         let total_vram_bytes = tok_dev.bytes
+            + ctrl_dev.bytes
             + x_res.bytes
             + x_norm.bytes
             + q_buf.bytes
@@ -183,6 +195,11 @@ impl UnifiedScratch {
         Ok(Self {
             max_t_chunk,
             tok_dev,
+            ctrl_dev,
+            ctrl_pinned,
+            argmax_pinned,
+            topk_scores_pinned,
+            topk_ids_pinned,
             x_res,
             x_norm,
             q_buf,
@@ -216,6 +233,14 @@ impl UnifiedScratch {
             lm_logits_dev,
             total_vram_bytes,
         })
+    }
+
+    #[inline]
+    fn write_ctrl_pinned(&mut self, token: u32, pos: u32, seq_len: u32) {
+        let buf = self.ctrl_pinned.as_mut_slice();
+        buf[0..4].copy_from_slice(&token.to_le_bytes());
+        buf[4..8].copy_from_slice(&pos.to_le_bytes());
+        buf[8..12].copy_from_slice(&seq_len.to_le_bytes());
     }
 }
 
@@ -1587,6 +1612,7 @@ impl UnifiedEngine {
         opts: &UnifiedOptions,
         slot: usize,
         t_count: usize,
+        tok_ptr: u64,
         pos_ptr: u64,
         pos_imm: u32,
         seq_len_ptr: u64,
@@ -1611,7 +1637,7 @@ impl UnifiedEngine {
             ActivationKind::GeLuTanh | ActivationKind::GeLu => LinearEpilogue::GeGluPair,
         };
 
-        let mut tok_p = scratch.tok_dev.dev_ptr();
+        let mut tok_p = tok_ptr;
         let mut emb_p = weights.embed_bf16.dev_ptr();
         let mut res_p = scratch.x_res.dev_ptr();
         let mut xnorm_p = scratch.x_norm.dev_ptr();
@@ -2069,19 +2095,23 @@ impl UnifiedEngine {
                 .sync_slot_page_table(slot, pages, &self.stream)?;
         }
 
-        self.scratch.tok_dev.htod_async(tokens, &self.stream)?;
-
         if t_count == 1 && self.opts.use_graphs {
             let kv_gt_128 = end_len > 128;
-            let pos_u = [start_pos as u32];
-            let sl_u = [end_len as u32];
-            self.kv_pool.pos_dev.htod_async(&pos_u, &self.stream)?;
-            self.kv_pool.seq_len_dev.htod_async(&sl_u, &self.stream)?;
+            self.scratch
+                .write_ctrl_pinned(tokens[0], start_pos as u32, end_len as u32);
 
             if let std::collections::hash_map::Entry::Vacant(e) =
                 self.decode_graphs.entry((slot, kv_gt_128))
             {
                 self.stream.begin_capture()?;
+                // SAFETY: ctrl_pinned and ctrl_dev hold 12 bytes of [token, pos, seq_len].
+                unsafe {
+                    self.stream.htod_ptr_async(
+                        self.scratch.ctrl_dev.dev_ptr(),
+                        self.scratch.ctrl_pinned.as_ptr(),
+                        12,
+                    )?;
+                }
                 Self::record_forward_chunk(
                     &self.ctx,
                     &self.stream,
@@ -2093,9 +2123,10 @@ impl UnifiedEngine {
                     &self.opts,
                     slot,
                     1,
-                    self.kv_pool.pos_dev.dev_ptr(),
+                    self.scratch.ctrl_dev.dev_ptr(),
+                    self.scratch.ctrl_dev.slice_ptr(4),
                     0,
-                    self.kv_pool.seq_len_dev.dev_ptr(),
+                    self.scratch.ctrl_dev.slice_ptr(8),
                     0,
                     kv_gt_128,
                 )?;
@@ -2104,6 +2135,7 @@ impl UnifiedEngine {
             }
             self.decode_graphs[&(slot, kv_gt_128)].launch(&self.stream)?;
         } else {
+            self.scratch.tok_dev.htod_async(tokens, &self.stream)?;
             Self::record_forward_chunk(
                 &self.ctx,
                 &self.stream,
@@ -2115,6 +2147,7 @@ impl UnifiedEngine {
                 &self.opts,
                 slot,
                 t_count,
+                self.scratch.tok_dev.dev_ptr(),
                 0,
                 start_pos as u32,
                 0,
@@ -2422,19 +2455,24 @@ impl UnifiedEngine {
             self.kv_pool
                 .sync_slot_page_table(slot, pages, &self.stream)?;
         }
-        self.scratch.tok_dev.htod_async(&[token], &self.stream)?;
         let kv_gt_128 = end_len > 128;
         let k_clamped = k_top.clamp(1, UNIFIED_MAX_GPU_TOPK);
-        let pos_u = [start_pos as u32];
-        let sl_u = [end_len as u32];
-        self.kv_pool.pos_dev.htod_async(&pos_u, &self.stream)?;
-        self.kv_pool.seq_len_dev.htod_async(&sl_u, &self.stream)?;
+        self.scratch
+            .write_ctrl_pinned(token, start_pos as u32, end_len as u32);
 
         let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
         if let std::collections::hash_map::Entry::Vacant(e) =
             self.topk_decode_graphs.entry((slot, kv_gt_128, k_clamped))
         {
             self.stream.begin_capture()?;
+            // SAFETY: ctrl_pinned and ctrl_dev hold 12 bytes of [token, pos, seq_len].
+            unsafe {
+                self.stream.htod_ptr_async(
+                    self.scratch.ctrl_dev.dev_ptr(),
+                    self.scratch.ctrl_pinned.as_ptr(),
+                    12,
+                )?;
+            }
             Self::record_forward_chunk(
                 &self.ctx,
                 &self.stream,
@@ -2446,9 +2484,10 @@ impl UnifiedEngine {
                 &self.opts,
                 slot,
                 1,
-                self.kv_pool.pos_dev.dev_ptr(),
+                self.scratch.ctrl_dev.dev_ptr(),
+                self.scratch.ctrl_dev.slice_ptr(4),
                 0,
-                self.kv_pool.seq_len_dev.dev_ptr(),
+                self.scratch.ctrl_dev.slice_ptr(8),
                 0,
                 kv_gt_128,
             )?;
@@ -2463,21 +2502,48 @@ impl UnifiedEngine {
                 k_clamped,
                 true,
             )?;
+            // SAFETY: topk_scores_pinned and topk_ids_pinned hold at least k_clamped * 4 bytes.
+            unsafe {
+                self.stream.dtoh_ptr_async(
+                    self.scratch
+                        .topk_scores_pinned
+                        .as_mut_slice()
+                        .as_mut_ptr()
+                        .cast(),
+                    self.scratch.lm_topk_out_scores.dev_ptr(),
+                    k_clamped * 4,
+                )?;
+                self.stream.dtoh_ptr_async(
+                    self.scratch
+                        .topk_ids_pinned
+                        .as_mut_slice()
+                        .as_mut_ptr()
+                        .cast(),
+                    self.scratch.lm_topk_out_ids.dev_ptr(),
+                    k_clamped * 4,
+                )?;
+            }
             let exec = self.stream.end_capture_instantiate()?;
             e.insert(exec);
         }
         self.topk_decode_graphs[&(slot, kv_gt_128, k_clamped)].launch(&self.stream)?;
-        let mut scores = vec![0.0f32; UNIFIED_MAX_GPU_TOPK];
-        let mut ids = vec![u32::MAX; UNIFIED_MAX_GPU_TOPK];
-        self.scratch
-            .lm_topk_out_scores
-            .dtoh_async(&mut scores, &self.stream)?;
-        self.scratch
-            .lm_topk_out_ids
-            .dtoh_async(&mut ids, &self.stream)?;
         self.stream.sync()?;
-        scores.truncate(k_clamped);
-        ids.truncate(k_clamped);
+        let scores: Vec<f32> = self
+            .scratch
+            .topk_scores_pinned
+            .as_slice()
+            .chunks_exact(4)
+            .take(k_clamped)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let ids: Vec<u32> = self
+            .scratch
+            .topk_ids_pinned
+            .as_slice()
+            .chunks_exact(4)
+            .take(k_clamped)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
         Ok((scores, ids))
     }
 
@@ -2622,18 +2688,23 @@ impl UnifiedEngine {
             self.kv_pool
                 .sync_slot_page_table(slot, pages, &self.stream)?;
         }
-        self.scratch.tok_dev.htod_async(&[token], &self.stream)?;
         let kv_gt_128 = end_len > 128;
-        let pos_u = [start_pos as u32];
-        let sl_u = [end_len as u32];
-        self.kv_pool.pos_dev.htod_async(&pos_u, &self.stream)?;
-        self.kv_pool.seq_len_dev.htod_async(&sl_u, &self.stream)?;
+        self.scratch
+            .write_ctrl_pinned(token, start_pos as u32, end_len as u32);
 
         let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
         if let std::collections::hash_map::Entry::Vacant(e) =
             self.greedy_decode_graphs.entry((slot, kv_gt_128))
         {
             self.stream.begin_capture()?;
+            // SAFETY: ctrl_pinned and ctrl_dev hold 12 bytes of [token, pos, seq_len].
+            unsafe {
+                self.stream.htod_ptr_async(
+                    self.scratch.ctrl_dev.dev_ptr(),
+                    self.scratch.ctrl_pinned.as_ptr(),
+                    12,
+                )?;
+            }
             Self::record_forward_chunk(
                 &self.ctx,
                 &self.stream,
@@ -2645,9 +2716,10 @@ impl UnifiedEngine {
                 &self.opts,
                 slot,
                 1,
-                self.kv_pool.pos_dev.dev_ptr(),
+                self.scratch.ctrl_dev.dev_ptr(),
+                self.scratch.ctrl_dev.slice_ptr(4),
                 0,
-                self.kv_pool.seq_len_dev.dev_ptr(),
+                self.scratch.ctrl_dev.slice_ptr(8),
                 0,
                 kv_gt_128,
             )?;
@@ -2662,14 +2734,25 @@ impl UnifiedEngine {
                 0,
                 1,
             )?;
+            // SAFETY: argmax_pinned holds 4 bytes for the single u32 argmax token ID.
+            unsafe {
+                self.stream.dtoh_ptr_async(
+                    self.scratch
+                        .argmax_pinned
+                        .as_mut_slice()
+                        .as_mut_ptr()
+                        .cast(),
+                    self.scratch.lm_argmax_out.dev_ptr(),
+                    4,
+                )?;
+            }
             let exec = self.stream.end_capture_instantiate()?;
             e.insert(exec);
         }
         self.greedy_decode_graphs[&(slot, kv_gt_128)].launch(&self.stream)?;
-        let mut out = [0u32; 1];
-        self.scratch.lm_argmax_out.dtoh_async(&mut out, &self.stream)?;
         self.stream.sync()?;
-        Ok(out[0])
+        let b = self.scratch.argmax_pinned.as_slice();
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     fn greedy_argmax_rows_into(&self, start_row: usize, out: &mut [u32]) -> Result<(), RuntimeError> {
@@ -3045,14 +3128,20 @@ impl UnifiedEngine {
                     && (!defer_schema_until_answer
                         || !guard.as_deref().is_some_and(LoopGuard::in_thinking));
 
-                let need_full = sampling.needs_full_logits(&history, None);
+                let active_bias = match guard_action {
+                    Some(GuardAction::BiasToken { token, bias }) => Some((token, bias)),
+                    _ => None,
+                };
+                let need_full = sampling.needs_full_logits(&history, active_bias);
                 let is_greedy = !sampling.temperature.is_finite()
                     || sampling.temperature <= 0.0
                     || sampling.top_k == 1;
                 let base_graph_ok = step > 0
                     && !schema_active
-                    && matches!(guard_action, None | Some(GuardAction::Continue))
-                    && !need_full
+                    && matches!(
+                        guard_action,
+                        None | Some(GuardAction::Continue | GuardAction::BiasToken { .. })
+                    )
                     && self.opts.use_graphs;
                 let can_fused_greedy_graph =
                     base_graph_ok && is_greedy && self.can_use_full_argmax_kernel();
@@ -3065,13 +3154,62 @@ impl UnifiedEngine {
                     let prev_tok = *generated.last().expect("step > 0 implies generated non-empty");
                     let start_pos = self.kv_mgr.slot_seq_len(slot)?;
                     let tok = self.run_greedy_decode_graph_step(slot, prev_tok, start_pos)?;
-                    Some((tok, false))
+                    if !need_full || sampling.greedy_argmax_unaffected(tok, &history, active_bias) {
+                        Some((tok, false))
+                    } else {
+                        if logits_buf.len() != vocab {
+                            logits_buf.resize(vocab, 0.0);
+                        }
+                        self.read_logits_row(0, &mut logits_buf)?;
+                        let fallback_tok = sample_logits_with_bias(
+                            &logits_buf,
+                            None,
+                            None,
+                            &history,
+                            sampling,
+                            active_bias,
+                            &mut rng,
+                        )
+                        .unwrap_or(tok);
+                        Some((fallback_tok, false))
+                    }
                 } else if can_fused_topk_graph {
                     let prev_tok = *generated.last().expect("step > 0 implies generated non-empty");
                     let start_pos = self.kv_mgr.slot_seq_len(slot)?;
                     let (scores, ids) =
                         self.run_topk_decode_graph_step(slot, prev_tok, start_pos, sampling.top_k)?;
-                    Some((sample_topk_candidates(&scores, &ids, sampling, &mut rng), false))
+                    if !need_full {
+                        Some((sample_topk_candidates(&scores, &ids, sampling, &mut rng), false))
+                    } else {
+                        match sample_topk_candidates_with_adjustments(
+                            &scores,
+                            &ids,
+                            vocab,
+                            &history,
+                            sampling,
+                            active_bias,
+                            &mut rng,
+                        ) {
+                            TopKAdjustedOutcome::Picked(tok) => Some((tok, false)),
+                            TopKAdjustedOutcome::NeedFullLogits => {
+                                if logits_buf.len() != vocab {
+                                    logits_buf.resize(vocab, 0.0);
+                                }
+                                self.read_logits_row(0, &mut logits_buf)?;
+                                let fallback_tok = sample_logits_with_bias(
+                                    &logits_buf,
+                                    None,
+                                    None,
+                                    &history,
+                                    sampling,
+                                    active_bias,
+                                    &mut rng,
+                                )
+                                .unwrap_or(0);
+                                Some((fallback_tok, false))
+                            }
+                        }
+                    }
                 } else {
                     if step > 0 {
                         let prev_tok =
