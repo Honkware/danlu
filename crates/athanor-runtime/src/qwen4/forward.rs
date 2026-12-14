@@ -220,7 +220,7 @@ impl Qwen4State {
         let max_unique = QWEN4_T_MAX * dims.top_k;
         let pre_t = QWEN4_PREFILL_T_MAX;
         let max_csr_slots = pre_t * dims.top_k;
-        let split_elems = pre_t * dims.num_heads * QWEN4_QSA_SPLITS;
+        let split_elems = QWEN4_T_MAX * dims.num_heads * QWEN4_QSA_SPLITS;
         let ple_pinned = ctx.alloc_pinned(pre_t * PLE_TOKEN_BYTES)?;
         let scb_pinned = ctx.alloc_pinned(64 * 4)?;
         let tok_in_pinned = ctx.alloc_pinned(QWEN4_T_MAX * 4)?;
@@ -1764,6 +1764,18 @@ impl Qwen4Engine {
                             &mut down_params,
                         )?;
                     }
+                } else if t_reg >= 16 {
+                    // SAFETY: gr_down_silu_inject_fp8_t32 uses static 13056 B SMEM and m16n8k16 MMA across T_CHUNK=32.
+                    unsafe {
+                        kernels.gr_down_silu_inject_fp8_t32.launch(
+                            (down_rows.div_ceil(16), t_reg.div_ceil(32), 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            false,
+                            &mut down_params,
+                        )?;
+                    }
                 } else {
                     // SAFETY: gr_down_silu_inject_fp8_batch streams FP8 weights once per T_CHUNK=8 tile across 8 warps/row.
                     unsafe {
@@ -1895,6 +1907,18 @@ impl Qwen4Engine {
                             (h_u.div_ceil(4), 1, 1),
                             (128, 1, 1),
                             up_smem,
+                            stream,
+                            false,
+                            &mut up_params,
+                        )?;
+                    }
+                } else if t_reg >= 16 {
+                    // SAFETY: gr_up_mix_reduce_fp8_t32 uses static 15872 B SMEM and m16n8k16 MMA across T_CHUNK=32.
+                    unsafe {
+                        kernels.gr_up_mix_reduce_fp8_t32.launch(
+                            (h_u.div_ceil(16), t_reg.div_ceil(32), 1),
+                            (128, 1, 1),
+                            0,
                             stream,
                             false,
                             &mut up_params,
@@ -2308,9 +2332,21 @@ impl Qwen4Engine {
             std::ptr::addr_of_mut!(no_fork).cast(),
             std::ptr::addr_of_mut!(no_rest).cast(),
         ];
-        // SAFETY: ChronoState-L2 Split-GDN-16 fused recurrence buffers match layer g_idx slice bounds.
-        unsafe {
-            rec_fn.launch((vh_u, 16, 1), (32, 1, 1), 0, stream, pdl, &mut rec_params)?;
+        if t_count >= 16 && write_in_place {
+            let chunk_fn = if opts.gdn_state.is_fp16() {
+                &kernels.gdn_prefill_chunk32_chronostate16
+            } else {
+                &kernels.gdn_prefill_chunk32_fp32
+            };
+            // SAFETY: Chunkwise WY-form GDN prefill matches exact 17-param fused recurrence contract.
+            unsafe {
+                chunk_fn.launch((vh_u, 8, 1), (128, 1, 1), 0, stream, pdl, &mut rec_params)?;
+            }
+        } else {
+            // SAFETY: ChronoState-L2 Split-GDN-16 fused recurrence buffers match layer g_idx slice bounds.
+            unsafe {
+                rec_fn.launch((vh_u, 16, 1), (32, 1, 1), 0, stream, pdl, &mut rec_params)?;
+            }
         }
 
         let mut nw_p = gdn.norm_w.dev_ptr();
@@ -2562,64 +2598,96 @@ impl Qwen4Engine {
             )?;
         }
 
-        let mut o_r = state.qsa_splitk_o.dev_ptr();
-        let mut m_r = state.qsa_splitk_m.dev_ptr();
-        let mut l_r = state.qsa_splitk_l.dev_ptr();
-        let mut splits_u = QWEN4_QSA_SPLITS as u32;
         let mut attn_sc = 1.0f32 / (dims.head_dim as f32).sqrt();
-        let mut sk_params = [
-            std::ptr::addr_of_mut!(qrot_r).cast(),
-            std::ptr::addr_of_mut!(kvk_r).cast(),
-            std::ptr::addr_of_mut!(kvv_r).cast(),
-            std::ptr::addr_of_mut!(kvsk_r).cast(),
-            std::ptr::addr_of_mut!(kvsv_r).cast(),
-            std::ptr::addr_of_mut!(sel_r).cast(),
-            std::ptr::addr_of_mut!(cnt_r).cast(),
-            std::ptr::addr_of_mut!(o_r).cast(),
-            std::ptr::addr_of_mut!(m_r).cast(),
-            std::ptr::addr_of_mut!(l_r).cast(),
-            std::ptr::addr_of_mut!(scb_p).cast(),
-            std::ptr::addr_of_mut!(t_u).cast(),
-            std::ptr::addr_of_mut!(spos_u).cast(),
-            std::ptr::addr_of_mut!(n_q_u).cast(),
-            std::ptr::addr_of_mut!(n_kv_u).cast(),
-            std::ptr::addr_of_mut!(splits_u).cast(),
-            std::ptr::addr_of_mut!(kv_i8_u).cast(),
-            std::ptr::addr_of_mut!(attn_sc).cast(),
-        ];
-        // SAFETY: Split-K buffers match [t_u, n_q_u, splits_u, 256] F32 contract.
-        unsafe {
-            kernels.qsa_attention_splitk.launch(
-                (splits_u, n_q_u, t_u),
-                (256, 1, 1),
-                0,
-                stream,
-                false,
-                &mut sk_params,
-            )?;
-        }
-
         let mut qsay_r = state.qsa_y.dev_ptr();
-        let mut merge_params = [
-            std::ptr::addr_of_mut!(o_r).cast(),
-            std::ptr::addr_of_mut!(m_r).cast(),
-            std::ptr::addr_of_mut!(l_r).cast(),
-            std::ptr::addr_of_mut!(gate_r).cast(),
-            std::ptr::addr_of_mut!(qsay_r).cast(),
-            std::ptr::addr_of_mut!(t_u).cast(),
-            std::ptr::addr_of_mut!(n_q_u).cast(),
-            std::ptr::addr_of_mut!(splits_u).cast(),
-        ];
-        // SAFETY: qsa_attention_merge_sigmoid writes gated BF16 output qsa_y[t_u, n_q_u, 256].
-        unsafe {
-            kernels.qsa_attention_merge_sigmoid.launch(
-                (n_q_u, t_u, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                false,
-                &mut merge_params,
-            )?;
+        if t_count > QWEN4_T_MAX {
+            let mut tiled_params = [
+                std::ptr::addr_of_mut!(qrot_r).cast(),
+                std::ptr::addr_of_mut!(kvk_r).cast(),
+                std::ptr::addr_of_mut!(kvv_r).cast(),
+                std::ptr::addr_of_mut!(kvsk_r).cast(),
+                std::ptr::addr_of_mut!(kvsv_r).cast(),
+                std::ptr::addr_of_mut!(sel_r).cast(),
+                std::ptr::addr_of_mut!(cnt_r).cast(),
+                std::ptr::addr_of_mut!(gate_r).cast(),
+                std::ptr::addr_of_mut!(qsay_r).cast(),
+                std::ptr::addr_of_mut!(scb_p).cast(),
+                std::ptr::addr_of_mut!(t_u).cast(),
+                std::ptr::addr_of_mut!(spos_u).cast(),
+                std::ptr::addr_of_mut!(n_q_u).cast(),
+                std::ptr::addr_of_mut!(n_kv_u).cast(),
+                std::ptr::addr_of_mut!(kv_i8_u).cast(),
+                std::ptr::addr_of_mut!(attn_sc).cast(),
+            ];
+            // SAFETY: qsa_attention_prefill_tiled uses 32768 B static SMEM, BQ=16xBK=16, fused sigmoid epilogue.
+            unsafe {
+                kernels.qsa_attention_prefill_tiled.launch(
+                    (n_q_u, t_u.div_ceil(16), 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    false,
+                    &mut tiled_params,
+                )?;
+            }
+        } else {
+            let mut o_r = state.qsa_splitk_o.dev_ptr();
+            let mut m_r = state.qsa_splitk_m.dev_ptr();
+            let mut l_r = state.qsa_splitk_l.dev_ptr();
+            let mut splits_u = QWEN4_QSA_SPLITS as u32;
+            let mut sk_params = [
+                std::ptr::addr_of_mut!(qrot_r).cast(),
+                std::ptr::addr_of_mut!(kvk_r).cast(),
+                std::ptr::addr_of_mut!(kvv_r).cast(),
+                std::ptr::addr_of_mut!(kvsk_r).cast(),
+                std::ptr::addr_of_mut!(kvsv_r).cast(),
+                std::ptr::addr_of_mut!(sel_r).cast(),
+                std::ptr::addr_of_mut!(cnt_r).cast(),
+                std::ptr::addr_of_mut!(o_r).cast(),
+                std::ptr::addr_of_mut!(m_r).cast(),
+                std::ptr::addr_of_mut!(l_r).cast(),
+                std::ptr::addr_of_mut!(scb_p).cast(),
+                std::ptr::addr_of_mut!(t_u).cast(),
+                std::ptr::addr_of_mut!(spos_u).cast(),
+                std::ptr::addr_of_mut!(n_q_u).cast(),
+                std::ptr::addr_of_mut!(n_kv_u).cast(),
+                std::ptr::addr_of_mut!(splits_u).cast(),
+                std::ptr::addr_of_mut!(kv_i8_u).cast(),
+                std::ptr::addr_of_mut!(attn_sc).cast(),
+            ];
+            // SAFETY: Split-K buffers match [t_u, n_q_u, splits_u, 256] F32 contract.
+            unsafe {
+                kernels.qsa_attention_splitk.launch(
+                    (splits_u, n_q_u, t_u),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    false,
+                    &mut sk_params,
+                )?;
+            }
+
+            let mut merge_params = [
+                std::ptr::addr_of_mut!(o_r).cast(),
+                std::ptr::addr_of_mut!(m_r).cast(),
+                std::ptr::addr_of_mut!(l_r).cast(),
+                std::ptr::addr_of_mut!(gate_r).cast(),
+                std::ptr::addr_of_mut!(qsay_r).cast(),
+                std::ptr::addr_of_mut!(t_u).cast(),
+                std::ptr::addr_of_mut!(n_q_u).cast(),
+                std::ptr::addr_of_mut!(splits_u).cast(),
+            ];
+            // SAFETY: qsa_attention_merge_sigmoid writes gated BF16 output qsa_y[t_u, n_q_u, 256].
+            unsafe {
+                kernels.qsa_attention_merge_sigmoid.launch(
+                    (n_q_u, t_u, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    false,
+                    &mut merge_params,
+                )?;
+            }
         }
 
         let r_p = state.r.dev_ptr();
@@ -4850,7 +4918,7 @@ impl Qwen4Engine {
             let t_dec = Instant::now();
             let mut cur_draft_buf: Vec<u32> = Vec::new();
             let mut has_draft = false;
-            let mut suffix = crate::suffix_spec::SuffixDrafter::new(prompt_ids, 7);
+            let mut suffix = crate::suffix_spec::SuffixDrafter::new(prompt_ids, 15);
             suffix.push(next_tok);
 
             while keep_going && generated.len() < max_new_tokens {
@@ -4875,7 +4943,7 @@ impl Qwen4Engine {
                 };
 
                 if !use_spec && self.dflash.is_none() && self.opts.spec_mode != SpecMode::Off && rem >= 3 {
-                    let sc = suffix.propose(rem.min(7));
+                    let sc = suffix.propose(rem.min(15));
                     if sc.len() >= 2 {
                         let bs = 1 + sc.len();
                         let mut block = Vec::with_capacity(bs);

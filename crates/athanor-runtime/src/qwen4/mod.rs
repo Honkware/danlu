@@ -133,7 +133,7 @@ impl Default for Qwen4Options {
             use_pdl: true,
             spec_mode: SpecMode::BayesianCascade,
             dflash_dir: None,
-            dflash_block_size: 4,
+            dflash_block_size: 8,
             dflash_tap_scale: 0.25,
             ple_host: true,
             ple_post_mlp: false,

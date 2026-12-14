@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 
-const MIN_SUFFIX_LEN: usize = 3;
-const MAX_SUFFIX_LEN: usize = 6;
+const MIN_SUFFIX_LEN: usize = 2;
+const MAX_SUFFIX_LEN: usize = 8;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -34,7 +34,7 @@ impl SuffixDrafter {
         let mut drafter = Self {
             tokens: Vec::with_capacity(prompt_ids.len() + 256),
             index: HashMap::with_capacity(prompt_ids.len().saturating_mul(2).max(64)),
-            max_draft: max_draft.clamp(1, 8),
+            max_draft: max_draft.clamp(1, 15),
             cooldown: 0,
             total_drafted: 0,
             total_accepted: 0,

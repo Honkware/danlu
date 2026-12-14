@@ -66,6 +66,7 @@ pub struct Qwen4Kernels {
     pub gr_down_splitk_reduce: CudaFunction,
     pub gr_down_silu_inject_fp8_t1: CudaFunction,
     pub gr_down_silu_inject_fp8_batch: CudaFunction,
+    pub gr_down_silu_inject_fp8_t32: CudaFunction,
     pub gr_up_mix_reduce: CudaFunction,
     pub gr_up_mix_reduce_t1: CudaFunction,
     pub gr_up_mix_reduce_batch: CudaFunction,
@@ -73,6 +74,7 @@ pub struct Qwen4Kernels {
     pub gr_up_mix_reduce_packed_batch: CudaFunction,
     pub gr_up_mix_reduce_fp8_t1: CudaFunction,
     pub gr_up_mix_reduce_fp8_batch: CudaFunction,
+    pub gr_up_mix_reduce_fp8_t32: CudaFunction,
     pub gr_residual_inject: CudaFunction,
     pub gr_collapse_streams: CudaFunction,
     pub ple_dequant_fp8: CudaFunction,
@@ -85,6 +87,8 @@ pub struct Qwen4Kernels {
     pub gdn_recurrent_fp32: CudaFunction,
     pub gdn_recurrent_chronostate16_fused: CudaFunction,
     pub gdn_recurrent_fp32_fused: CudaFunction,
+    pub gdn_prefill_chunk32_fp32: CudaFunction,
+    pub gdn_prefill_chunk32_chronostate16: CudaFunction,
     pub gdn_commit_all_layers: CudaFunction,
     pub gdn_out_norm_sigmoid: CudaFunction,
     pub qsa_qk_norm_rope_kv_append: CudaFunction,
@@ -92,6 +96,7 @@ pub struct Qwen4Kernels {
     pub qsa_indexer_top512: CudaFunction,
     pub qsa_attention_splitk: CudaFunction,
     pub qsa_attention_merge_sigmoid: CudaFunction,
+    pub qsa_attention_prefill_tiled: CudaFunction,
     pub moe_route_and_shared_gate: CudaFunction,
     pub moe_compact_unique: CudaFunction,
     pub moe_build_csr: CudaFunction,
@@ -246,6 +251,7 @@ impl Qwen4Kernels {
             gr_down_splitk_reduce: m_gr.function("gr_down_splitk_reduce")?,
             gr_down_silu_inject_fp8_t1: m_gr.function("gr_down_silu_inject_fp8_t1")?,
             gr_down_silu_inject_fp8_batch: m_gr.function("gr_down_silu_inject_fp8_batch")?,
+            gr_down_silu_inject_fp8_t32: m_gr.function("gr_down_silu_inject_fp8_t32")?,
             gr_up_mix_reduce: m_gr.function("gr_up_mix_reduce")?,
             gr_up_mix_reduce_t1: m_gr.function("gr_up_mix_reduce_t1")?,
             gr_up_mix_reduce_batch: m_gr.function("gr_up_mix_reduce_batch")?,
@@ -253,6 +259,7 @@ impl Qwen4Kernels {
             gr_up_mix_reduce_packed_batch: m_gr.function("gr_up_mix_reduce_packed_batch")?,
             gr_up_mix_reduce_fp8_t1: m_gr.function("gr_up_mix_reduce_fp8_t1")?,
             gr_up_mix_reduce_fp8_batch: m_gr.function("gr_up_mix_reduce_fp8_batch")?,
+            gr_up_mix_reduce_fp8_t32: m_gr.function("gr_up_mix_reduce_fp8_t32")?,
             gr_residual_inject: m_gr.function("gr_residual_inject")?,
             gr_collapse_streams: m_gr.function("gr_collapse_streams")?,
             ple_dequant_fp8: m_gr.function("ple_dequant_fp8")?,
@@ -265,6 +272,8 @@ impl Qwen4Kernels {
             gdn_recurrent_fp32,
             gdn_recurrent_chronostate16_fused,
             gdn_recurrent_fp32_fused,
+            gdn_prefill_chunk32_fp32: m_gdn.function("gdn_prefill_chunk32_fp32")?,
+            gdn_prefill_chunk32_chronostate16: m_gdn.function("gdn_prefill_chunk32_chronostate16")?,
             gdn_commit_all_layers: m_gdn.function("gdn_commit_all_layers")?,
             gdn_out_norm_sigmoid: m_gdn.function("gdn_out_norm_sigmoid")?,
             qsa_qk_norm_rope_kv_append: m_qsa.function("qsa_qk_norm_rope_kv_append")?,
@@ -272,6 +281,7 @@ impl Qwen4Kernels {
             qsa_indexer_top512: m_qsa.function("qsa_indexer_top512")?,
             qsa_attention_splitk: m_qsa.function("qsa_attention_splitk")?,
             qsa_attention_merge_sigmoid: m_qsa.function("qsa_attention_merge_sigmoid")?,
+            qsa_attention_prefill_tiled: m_qsa.function("qsa_attention_prefill_tiled")?,
             moe_route_and_shared_gate: m_moe.function("moe_route_and_shared_gate")?,
             moe_compact_unique: m_moe.function("moe_compact_unique")?,
             moe_build_csr: m_moe.function("moe_build_csr")?,
@@ -2107,16 +2117,23 @@ fn load_dflash_if_present(
         scratch,
         opts.draft_quant,
     )?;
-    let pred_codebook = upload_slice(
-        ctx,
-        stream,
-        &tensor_u16_bf16(&ar, "candidate_selector.predecessor_codebook")?,
-    )?;
-    let succ_codebook = upload_slice(
-        ctx,
-        stream,
-        &tensor_u16_bf16(&ar, "candidate_selector.successor_codebook")?,
-    )?;
+    let pred_bf16 = tensor_u16_bf16(&ar, "candidate_selector.predecessor_codebook")?;
+    let succ_bf16 = tensor_u16_bf16(&ar, "candidate_selector.successor_codebook")?;
+    let host_map_codebooks = ctx.info.total_vram_bytes <= (26usize << 30);
+    let pred_codebook = if host_map_codebooks {
+        ctx.alloc_mapped_host_bytes(bytemuck::cast_slice(&pred_bf16))
+            .or_else(|_| upload_slice(ctx, stream, &pred_bf16))?
+    } else {
+        upload_slice(ctx, stream, &pred_bf16)?
+    };
+    let succ_codebook = if host_map_codebooks {
+        ctx.alloc_mapped_host_bytes(bytemuck::cast_slice(&succ_bf16))
+            .or_else(|_| upload_slice(ctx, stream, &succ_bf16))?
+    } else {
+        upload_slice(ctx, stream, &succ_bf16)?
+    };
+    drop(pred_bf16);
+    drop(succ_bf16);
 
     let conv_out_rows = 2 * 2 * (hidden_size / group_size);
     let mut df_layers = Vec::with_capacity(num_layers);
