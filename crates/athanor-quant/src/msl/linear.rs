@@ -141,14 +141,44 @@ kernel void linear_bf16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (active) {
-            for (uint k = lane; k < tile; k += 32u) {
-                float w0 = bf16_to_f32(w[w_base + k0 + k]);
-                float wu = gated ? bf16_to_f32(w[w_up_base + k0 + k]) : 0.0f;
-                for (uint ti = 0u; ti < t_n; ++ti) {
-                    float xv = sx[ti * 256u + k];
-                    acc[ti] += w0 * xv;
-                    if (gated) {
-                        acc_up[ti] += wu * xv;
+            if ((p.cols & 3u) == 0u) {
+                uint tile4 = tile >> 2;
+                device const ushort4* w4 = reinterpret_cast<device const ushort4*>(w + w_base + k0);
+                device const ushort4* wu4 = reinterpret_cast<device const ushort4*>(w + w_up_base + k0);
+                for (uint k4 = lane; k4 < tile4; k4 += 32u) {
+                    float4 fw = bf16x4_to_f32x4(w4[k4]);
+                    float4 fu = gated ? bf16x4_to_f32x4(wu4[k4]) : float4(0.0f);
+                    for (uint ti = 0u; ti < t_n; ++ti) {
+                        threadgroup const float4* sx4 =
+                            reinterpret_cast<threadgroup const float4*>(sx + ti * 256u);
+                        float4 fx = sx4[k4];
+                        acc[ti] += dot(fw, fx);
+                        if (gated) {
+                            acc_up[ti] += dot(fu, fx);
+                        }
+                    }
+                }
+                for (uint k = (tile4 << 2) + lane; k < tile; k += 32u) {
+                    float w0 = bf16_to_f32(w[w_base + k0 + k]);
+                    float wu = gated ? bf16_to_f32(w[w_up_base + k0 + k]) : 0.0f;
+                    for (uint ti = 0u; ti < t_n; ++ti) {
+                        float xv = sx[ti * 256u + k];
+                        acc[ti] += w0 * xv;
+                        if (gated) {
+                            acc_up[ti] += wu * xv;
+                        }
+                    }
+                }
+            } else {
+                for (uint k = lane; k < tile; k += 32u) {
+                    float w0 = bf16_to_f32(w[w_base + k0 + k]);
+                    float wu = gated ? bf16_to_f32(w[w_up_base + k0 + k]) : 0.0f;
+                    for (uint ti = 0u; ti < t_n; ++ti) {
+                        float xv = sx[ti * 256u + k];
+                        acc[ti] += w0 * xv;
+                        if (gated) {
+                            acc_up[ti] += wu * xv;
+                        }
                     }
                 }
             }
@@ -296,14 +326,44 @@ kernel void linear_fp8(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (active) {
-            for (uint k = lane; k < tile; k += 32u) {
-                float w0 = e4m3_to_f32(w[w_base + k0 + k]);
-                float wu = gated ? e4m3_to_f32(w[w_up_base + k0 + k]) : 0.0f;
-                for (uint ti = 0u; ti < t_n; ++ti) {
-                    float xv = sx[ti * 256u + k];
-                    acc[ti] += w0 * xv;
-                    if (gated) {
-                        acc_up[ti] += wu * xv;
+            if ((p.cols & 3u) == 0u) {
+                uint tile4 = tile >> 2;
+                device const uint* w4 = reinterpret_cast<device const uint*>(w + w_base + k0);
+                device const uint* wu4 = reinterpret_cast<device const uint*>(w + w_up_base + k0);
+                for (uint k4 = lane; k4 < tile4; k4 += 32u) {
+                    float4 fw = e4m3x4_to_f32x4(w4[k4]);
+                    float4 fu = gated ? e4m3x4_to_f32x4(wu4[k4]) : float4(0.0f);
+                    for (uint ti = 0u; ti < t_n; ++ti) {
+                        threadgroup const float4* sx4 =
+                            reinterpret_cast<threadgroup const float4*>(sx + ti * 256u);
+                        float4 fx = sx4[k4];
+                        acc[ti] += dot(fw, fx);
+                        if (gated) {
+                            acc_up[ti] += dot(fu, fx);
+                        }
+                    }
+                }
+                for (uint k = (tile4 << 2) + lane; k < tile; k += 32u) {
+                    float w0 = e4m3_to_f32(w[w_base + k0 + k]);
+                    float wu = gated ? e4m3_to_f32(w[w_up_base + k0 + k]) : 0.0f;
+                    for (uint ti = 0u; ti < t_n; ++ti) {
+                        float xv = sx[ti * 256u + k];
+                        acc[ti] += w0 * xv;
+                        if (gated) {
+                            acc_up[ti] += wu * xv;
+                        }
+                    }
+                }
+            } else {
+                for (uint k = lane; k < tile; k += 32u) {
+                    float w0 = e4m3_to_f32(w[w_base + k0 + k]);
+                    float wu = gated ? e4m3_to_f32(w[w_up_base + k0 + k]) : 0.0f;
+                    for (uint ti = 0u; ti < t_n; ++ti) {
+                        float xv = sx[ti * 256u + k];
+                        acc[ti] += w0 * xv;
+                        if (gated) {
+                            acc_up[ti] += wu * xv;
+                        }
                     }
                 }
             }

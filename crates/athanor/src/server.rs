@@ -30,19 +30,55 @@ use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 pub const DEFAULT_MAX_WS_ACTIVE_RESPONSES: usize = 16;
 pub const DEFAULT_MAX_WS_STREAM_SLOTS: usize = 32;
+pub const DEFAULT_MAX_TOKENS: u32 = 4096;
+pub const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const LOOP_EVENT_HEADER: HeaderName = HeaderName::from_static("x-athanor-loop-event");
+const X_SHOULD_RETRY_HEADER: HeaderName = HeaderName::from_static("x-should-retry");
+const RETRY_AFTER_HEADER: HeaderName = HeaderName::from_static("retry-after");
+
+/// Stream wrapper that sets `cancel` to `true` when dropped (for example on HTTP client disconnect).
+pub struct CancelStream<S> {
+    inner: Pin<Box<S>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl<S> CancelStream<S> {
+    pub fn new(stream: S, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: Box::pin(stream),
+            cancel,
+        }
+    }
+}
+
+impl<S: Stream> Stream for CancelStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+impl<S> Drop for CancelStream<S> {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -220,6 +256,10 @@ async fn auth_and_cors_middleware(
     }
 
     let mut resp = next.run(req).await;
+    if !resp.headers().contains_key(X_SHOULD_RETRY_HEADER) {
+        let status = resp.status();
+        attach_retry_headers(&mut resp, status);
+    }
     if state.config.cors_enabled {
         apply_cors_headers(origin.as_deref(), allowed_origins, resp.headers_mut());
     }
@@ -250,21 +290,45 @@ fn unix_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
+fn attach_retry_headers(resp: &mut Response, status: StatusCode) {
+    match status {
+        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
+            resp.headers_mut()
+                .insert(X_SHOULD_RETRY_HEADER, HeaderValue::from_static("false"));
+        }
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
+            resp.headers_mut()
+                .insert(X_SHOULD_RETRY_HEADER, HeaderValue::from_static("true"));
+            resp.headers_mut()
+                .insert(RETRY_AFTER_HEADER, HeaderValue::from_static("1"));
+        }
+        _ => {}
+    }
+}
+
+fn json_error_with_code(
+    status: StatusCode,
+    err_type: &str,
+    code: Option<&str>,
+    message: String,
+) -> Response {
+    let mut err_obj = serde_json::Map::new();
+    err_obj.insert("type".to_string(), Value::String(err_type.to_string()));
+    if let Some(code_val) = code {
+        err_obj.insert("code".to_string(), Value::String(code_val.to_string()));
+    }
+    err_obj.insert("message".to_string(), Value::String(message));
+    let mut resp = (status, Json(json!({ "error": Value::Object(err_obj) }))).into_response();
+    attach_retry_headers(&mut resp, status);
+    resp
+}
+
 fn json_error(status: StatusCode, err_type: &str, message: String) -> Response {
-    (
-        status,
-        Json(json!({
-            "error": {
-                "type": err_type,
-                "message": message,
-            }
-        })),
-    )
-        .into_response()
+    json_error_with_code(status, err_type, None, message)
 }
 
 fn anthropic_error(status: StatusCode, err_type: &str, message: String) -> Response {
-    (
+    let mut resp = (
         status,
         Json(json!({
             "type": "error",
@@ -274,7 +338,9 @@ fn anthropic_error(status: StatusCode, err_type: &str, message: String) -> Respo
             }
         })),
     )
-        .into_response()
+        .into_response();
+    attach_retry_headers(&mut resp, status);
+    resp
 }
 
 fn lifecycle_err_response(err: LifecycleError, anthropic_fmt: bool) -> Response {
@@ -363,6 +429,10 @@ async fn list_models_handler(State(state): State<AppState>) -> impl IntoResponse
         .supervisor
         .active_model_id()
         .unwrap_or_else(|| "athanor-unloaded".to_string());
+    let max_seq = state
+        .supervisor
+        .try_acquire_if_serving()
+        .map(|(active, _guard)| active.config.max_seq_len);
     Json(json!({
         "object": "list",
         "data": [{
@@ -371,6 +441,20 @@ async fn list_models_handler(State(state): State<AppState>) -> impl IntoResponse
             "created": unix_timestamp(),
             "owned_by": "athanor",
             "state": state.supervisor.state(),
+            "mode": "chat",
+            "max_model_len": max_seq,
+            "context_length": max_seq,
+            "context_window": max_seq,
+            "meta": { "n_ctx": max_seq },
+            "input_modalities": ["text"],
+            "output_modalities": ["text"],
+            "supported_parameters": [
+                "tools",
+                "tool_choice",
+                "reasoning_effort",
+                "structured_outputs",
+                "parallel_tool_calls"
+            ],
         }]
     }))
 }
@@ -408,7 +492,7 @@ async fn switch_model_handler(
                 LifecycleError::PrepareFailed { .. } => StatusCode::BAD_REQUEST,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            (
+            let mut resp = (
                 status,
                 Json(json!({
                     "error": err.to_string(),
@@ -417,7 +501,9 @@ async fn switch_model_handler(
                     "stage_history": state.supervisor.stage_history(),
                 })),
             )
-                .into_response()
+                .into_response();
+            attach_retry_headers(&mut resp, status);
+            resp
         }
     }
 }
@@ -644,6 +730,18 @@ struct ChatCompletionRequest {
     thinking_budget: Option<usize>,
     #[serde(default)]
     loop_guard: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    store: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    prompt_cache_key: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    cache_control: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    parallel_tool_calls: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -757,6 +855,9 @@ struct AnthropicMessagesRequest {
     thinking_budget: Option<usize>,
     #[serde(default)]
     loop_guard: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    cache_control: Option<Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -764,14 +865,22 @@ struct AnthropicCountTokensRequest {
     #[allow(dead_code)]
     model: Option<String>,
     #[serde(default)]
+    #[allow(dead_code)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
     system: Option<Value>,
     messages: Vec<AnthropicMessageInput>,
     #[serde(default)]
     tools: Option<Vec<Value>>,
     #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
     enable_thinking: Option<bool>,
     #[serde(default)]
     thinking: Option<AnthropicThinkingSpec>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    cache_control: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -807,6 +916,18 @@ fn parse_tool_choice(raw: Option<&Value>, anthropic_style: bool) -> Result<ToolC
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| "tool_choice.name is required for type=\"tool\"".to_string())?;
+                    Ok(ToolChoiceMode::Named(name.to_string()))
+                }
+                Some("custom") => {
+                    let name = map
+                        .get("custom")
+                        .and_then(|c| c.get("name"))
+                        .and_then(Value::as_str)
+                        .or_else(|| map.get("name").and_then(Value::as_str))
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "tool_choice.name is required for type=\"custom\"".to_string()
+                        })?;
                     Ok(ToolChoiceMode::Named(name.to_string()))
                 }
                 Some("function") => {
@@ -933,6 +1054,95 @@ fn map_openai_reasoning_effort(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Normalizes multi-turn tool history prior to template rendering:
+/// - injects synthetic `"Tool result missing"` replies for dangling assistant `tool_calls`,
+/// - coerces empty/whitespace tool output to `"(no tool output)"`,
+/// - preserves `reasoning_content` across tool-call turns within the active assistant cycle
+///   while clearing older turns' thoughts before the latest user message.
+pub fn normalize_tool_history(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let last_user_idx = messages
+        .iter()
+        .rposition(|m| m.role.eq_ignore_ascii_case("user"));
+
+    let mut out = Vec::with_capacity(messages.len());
+    let mut i = 0usize;
+    while i < messages.len() {
+        let mut msg = messages[i].clone();
+
+        if msg.role.eq_ignore_ascii_case("assistant")
+            && last_user_idx.is_some_and(|u_idx| i < u_idx)
+        {
+            msg.reasoning_content = None;
+        }
+
+        if msg.role.eq_ignore_ascii_case("tool") {
+            if msg.content.trim().is_empty() {
+                msg.content = "(no tool output)".to_string();
+            }
+            out.push(msg);
+            i += 1;
+            continue;
+        }
+
+        let is_assistant_with_calls =
+            msg.role.eq_ignore_ascii_case("assistant") && !msg.tool_calls.is_empty();
+        let calls = msg.tool_calls.clone();
+        out.push(msg);
+        i += 1;
+
+        if is_assistant_with_calls {
+            let mut matched_ids: HashSet<String> = HashSet::new();
+            let mut unkeyed_replies = 0usize;
+            while i < messages.len() && messages[i].role.eq_ignore_ascii_case("tool") {
+                let mut reply = messages[i].clone();
+                if reply.content.trim().is_empty() {
+                    reply.content = "(no tool output)".to_string();
+                }
+                if let Some(id) = reply.tool_call_id.as_ref().filter(|s| !s.is_empty()) {
+                    matched_ids.insert(id.clone());
+                } else {
+                    unkeyed_replies += 1;
+                }
+                out.push(reply);
+                i += 1;
+            }
+            for tc in &calls {
+                let is_matched = match tc.id.as_ref().filter(|s| !s.is_empty()) {
+                    Some(id) => {
+                        if matched_ids.remove(id) {
+                            true
+                        } else if unkeyed_replies > 0 {
+                            unkeyed_replies -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => {
+                        if unkeyed_replies > 0 {
+                            unkeyed_replies -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if !is_matched {
+                    out.push(ChatMessage {
+                        role: "tool".to_string(),
+                        content: "Tool result missing".to_string(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        tool_call_id: tc.id.clone(),
+                        name: Some(tc.name.clone()),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 fn format_openai_prompt(
     active: &ActiveModel,
     messages: &[ChatMessageInput],
@@ -940,7 +1150,7 @@ fn format_openai_prompt(
     enable_thinking: Option<bool>,
     reasoning_effort: Option<&str>,
 ) -> String {
-    let chat_msgs: Vec<ChatMessage> = messages
+    let raw_msgs: Vec<ChatMessage> = messages
         .iter()
         .map(|msg| ChatMessage {
             role: msg.role.clone(),
@@ -951,6 +1161,7 @@ fn format_openai_prompt(
             name: msg.name.clone(),
         })
         .collect();
+    let chat_msgs = normalize_tool_history(&raw_msgs);
     let normalized_tools = tools.map(normalize_tools_for_template);
     render_chat_prompt(
         &active.chat_template,
@@ -1094,7 +1305,8 @@ fn format_anthropic_prompt(
     tools: Option<&[Value]>,
     enable_thinking: Option<bool>,
 ) -> String {
-    let chat_msgs = anthropic_messages_to_chat_messages(system, messages);
+    let raw_msgs = anthropic_messages_to_chat_messages(system, messages);
+    let chat_msgs = normalize_tool_history(&raw_msgs);
     let normalized_tools = tools.map(normalize_tools_for_template);
     render_chat_prompt(
         &active.chat_template,
@@ -1240,6 +1452,7 @@ struct GenerationRequestCfg<'a> {
 struct GenerationOutcome {
     text: String,
     prompt_tokens: usize,
+    prefix_cached_tokens: usize,
     completion_tokens: usize,
     stop_reason: StopReason,
     matched_stop_sequence: Option<String>,
@@ -1248,6 +1461,22 @@ struct GenerationOutcome {
     accepted_tokens: usize,
     loop_events: Vec<LoopEvent>,
     loop_event_header: Option<&'static str>,
+}
+
+fn count_reasoning_tokens(
+    active: &ActiveModel,
+    reasoning: &str,
+    completion_tokens: usize,
+) -> usize {
+    if reasoning.is_empty() || completion_tokens == 0 {
+        return 0;
+    }
+    let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
+    model
+        .tokenizer()
+        .encode(reasoning, false)
+        .len()
+        .clamp(1, completion_tokens)
 }
 
 fn record_outcome_metrics(metrics: &ServerMetrics, out: &GenerationOutcome) {
@@ -1461,6 +1690,7 @@ fn run_generation_sync(
         return Ok(GenerationOutcome {
             text: String::new(),
             prompt_tokens: req_cfg.prompt_tokens.len(),
+            prefix_cached_tokens: 0,
             completion_tokens: 0,
             stop_reason: StopReason::Length,
             matched_stop_sequence: None,
@@ -1481,9 +1711,12 @@ fn run_generation_sync(
 
     if let Some(ref draft_mutex) = active.draft_model {
         let bos_id = active.config.bos_token_id;
-        let (spec_stats, local_stop) = {
+        let (spec_stats, local_stop, prefix_cached_tokens) = {
             let mut target_model = active.model.lock().unwrap_or_else(|p| p.into_inner());
             let mut draft_model = draft_mutex.lock().unwrap_or_else(|p| p.into_inner());
+            let prefix_cached_tokens = target_model
+                .cache_probe(&effective_prompt)
+                .min(req_cfg.prompt_tokens.len());
             let mut local_stop = StopReason::Length;
             let (_toks, stats) = generate_speculative_stream_deferred_with_policy(
                 &mut target_model,
@@ -1529,7 +1762,7 @@ fn run_generation_sync(
                 },
             )
             .map_err(|e| e.to_string())?;
-            (stats, local_stop)
+            (stats, local_stop, prefix_cached_tokens)
         };
         stop_reason = if spec_stats.repetition_stopped {
             StopReason::RepetitionDetected
@@ -1558,6 +1791,7 @@ fn run_generation_sync(
         return Ok(GenerationOutcome {
             text: generated,
             prompt_tokens: req_cfg.prompt_tokens.len(),
+            prefix_cached_tokens,
             completion_tokens,
             stop_reason,
             matched_stop_sequence,
@@ -1600,6 +1834,7 @@ fn run_generation_sync(
         );
         let t_req = Instant::now();
         let mut ttft_ms = 0.0f64;
+        let mut prefix_cached_tokens = 0usize;
         let mut cur_tok = 0u32;
 
         for step in 0..req_cfg.max_new_tokens {
@@ -1628,11 +1863,17 @@ fn run_generation_sync(
                     || (is_greedy_mode && sampling_params.needs_full_logits(&history, active_bias))
                     || active_bias.is_some();
                 let tok = if effective_prompt.len() > PREFILL_INTERLEAVE_SLICE {
-                    let matched = active.run_prefill_turn(|model| {
-                        model
+                    let (matched, probed) = active.run_prefill_turn(|model| {
+                        let probed = model.cache_probe(&effective_prompt);
+                        let matched = model
                             .prefill_prepare_range(slot, &effective_prompt)
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| e.to_string())?;
+                        Ok((matched, probed))
                     })?;
+                    prefix_cached_tokens = matched
+                        .unwrap_or(0)
+                        .max(probed)
+                        .min(req_cfg.prompt_tokens.len());
                     let mut cursor = matched.unwrap_or(0);
                     let total_len = effective_prompt.len();
                     let mut final_tok = 0u32;
@@ -1700,17 +1941,18 @@ fn run_generation_sync(
                     }
                     final_tok
                 } else {
-                    active.run_prefill_turn(|model| {
-                        if let Some(ft) = forced_guard {
+                    let (tok, probed) = active.run_prefill_turn(|model| {
+                        let probed = model.cache_probe(&effective_prompt);
+                        let tok = if let Some(ft) = forced_guard {
                             let _ignored = model
                                 .prefill_greedy(slot, &effective_prompt)
                                 .map_err(|e| e.to_string())?;
-                            Ok(ft)
+                            ft
                         } else if needs_logits {
                             let pre = model
                                 .prefill(slot, &effective_prompt)
                                 .map_err(|e| e.to_string())?;
-                            Ok(sample_logits_with_bias(
+                            sample_logits_with_bias(
                                 &pre.logits,
                                 None,
                                 None,
@@ -1719,12 +1961,12 @@ fn run_generation_sync(
                                 active_bias,
                                 &mut rng,
                             )
-                            .unwrap_or(pre.next_token))
+                            .unwrap_or(pre.next_token)
                         } else if is_greedy_mode {
                             let (next_tok, _) = model
                                 .prefill_greedy(slot, &effective_prompt)
                                 .map_err(|e| e.to_string())?;
-                            Ok(next_tok)
+                            next_tok
                         } else {
                             let (scores, ids) = model
                                 .prefill_topk(slot, &effective_prompt, k_req)
@@ -1738,16 +1980,19 @@ fn run_generation_sync(
                                 active_bias,
                                 &mut rng,
                             ) {
-                                TopKAdjustedOutcome::Picked(t) => Ok(t),
-                                TopKAdjustedOutcome::NeedFullLogits => Ok(sample_topk_candidates(
+                                TopKAdjustedOutcome::Picked(t) => t,
+                                TopKAdjustedOutcome::NeedFullLogits => sample_topk_candidates(
                                     &scores,
                                     &ids,
                                     &sampling_params,
                                     &mut rng,
-                                )),
+                                ),
                             }
-                        }
-                    })?
+                        };
+                        Ok((tok, probed))
+                    })?;
+                    prefix_cached_tokens = probed.min(req_cfg.prompt_tokens.len());
+                    tok
                 };
                 ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
                 tok
@@ -1843,6 +2088,7 @@ fn run_generation_sync(
         return Ok(GenerationOutcome {
             text: generated,
             prompt_tokens: req_cfg.prompt_tokens.len(),
+            prefix_cached_tokens,
             completion_tokens,
             stop_reason,
             matched_stop_sequence,
@@ -1854,8 +2100,11 @@ fn run_generation_sync(
         });
     }
 
-    let (prefill_res, t_prefill_ms) = {
+    let (prefill_res, t_prefill_ms, prefix_cached_tokens) = {
         let mut model = active.model.lock().unwrap_or_else(|p| p.into_inner());
+        let prefix_cached_tokens = model
+            .cache_probe(&effective_prompt)
+            .min(req_cfg.prompt_tokens.len());
         if model.supports_gpu_stream() {
             let bos_id = active.config.bos_token_id;
             let res = model
@@ -1929,6 +2178,7 @@ fn run_generation_sync(
                 return Ok(GenerationOutcome {
                     text: generated,
                     prompt_tokens: req_cfg.prompt_tokens.len(),
+                    prefix_cached_tokens,
                     completion_tokens,
                     stop_reason,
                     matched_stop_sequence,
@@ -1942,7 +2192,7 @@ fn run_generation_sync(
         }
         let t0 = Instant::now();
         let pre = model.prefill(slot, &effective_prompt).map_err(|e| e.to_string())?;
-        (pre, t0.elapsed().as_secs_f64() * 1000.0)
+        (pre, t0.elapsed().as_secs_f64() * 1000.0, prefix_cached_tokens)
     };
 
     let vocab = active.trie.vocab_size();
@@ -2135,6 +2385,7 @@ fn run_generation_sync(
     Ok(GenerationOutcome {
         text: generated,
         prompt_tokens: req_cfg.prompt_tokens.len(),
+        prefix_cached_tokens,
         completion_tokens,
         stop_reason,
         matched_stop_sequence,
@@ -2512,7 +2763,10 @@ async fn openai_chat_completions(
         );
     }
 
-    let requested_max = req.max_completion_tokens.or(req.max_tokens).unwrap_or(128);
+    let requested_max = req
+        .max_completion_tokens
+        .or(req.max_tokens)
+        .unwrap_or(DEFAULT_MAX_TOKENS);
     let max_new = requested_max.min((max_ctx - prompt_tokens.len()) as u32);
     let temperature = req.temperature.unwrap_or(0.0);
     let sampling = SamplingOverrides {
@@ -2559,6 +2813,8 @@ async fn openai_chat_completions(
         let pre_loop_header = (loop_guard_enabled && starts_in_thinking && thinking_budget == Some(0))
             .then_some(LoopEvent::ThinkingBudgetReached.as_str());
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
         let active_c = Arc::clone(&active);
         let model_c = model_name.clone();
         let chat_c = chat_id.clone();
@@ -2588,6 +2844,7 @@ async fn openai_chat_completions(
                 tool_choice_forced,
                 tools_owned.as_deref(),
             );
+            let mut reasoning = String::new();
             let cfg = GenerationRequestCfg {
                 prompt_tokens: &prompt_tokens,
                 max_new_tokens: max_new,
@@ -2599,17 +2856,27 @@ async fn openai_chat_completions(
                 loop_guard_enabled,
                 thinking_budget,
                 starts_in_thinking,
-                cancel: None,
+                cancel: Some(cancel_worker.as_ref()),
             };
             let gen_res = run_generation_sync(&active_c, &cfg, |piece| {
                 let evs = feed.push_str(piece);
+                for ev in &evs {
+                    if let ToolStreamEvent::ReasoningDelta(r) = ev {
+                        reasoning.push_str(r);
+                    }
+                }
                 push_openai_tool_events(evs, &chat_c, created, &model_c, &tx)
             });
 
             let (tail_evs, completed) = feed.finish();
+            for ev in &tail_evs {
+                if let ToolStreamEvent::ReasoningDelta(r) = ev {
+                    reasoning.push_str(r);
+                }
+            }
             let _ = push_openai_tool_events(tail_evs, &chat_c, created, &model_c, &tx); // ignore: receiver may close early.
 
-            let (finish_reason, usage_pair) = match &gen_res {
+            let (finish_reason, usage_tuple) = match &gen_res {
                 Ok(out) => {
                     record_outcome_metrics(&metrics_c, out);
                     let reason = if !completed.is_empty() {
@@ -2621,7 +2888,17 @@ async fn openai_chat_completions(
                     } else {
                         "stop"
                     };
-                    (reason, Some((out.prompt_tokens, out.completion_tokens)))
+                    let reasoning_toks =
+                        count_reasoning_tokens(&active_c, &reasoning, out.completion_tokens);
+                    (
+                        reason,
+                        Some((
+                            out.prompt_tokens,
+                            out.completion_tokens,
+                            out.prefix_cached_tokens,
+                            reasoning_toks,
+                        )),
+                    )
                 }
                 Err(_) => {
                     req_guard.mark_error();
@@ -2640,7 +2917,7 @@ async fn openai_chat_completions(
                 }]
             });
             let _ = send_sse_json(&tx, &done_chunk); // ignore: client disconnect on close.
-            if include_usage && let Some((p_toks, c_toks)) = usage_pair {
+            if include_usage && let Some((p_toks, c_toks, cached_toks, reasoning_toks)) = usage_tuple {
                 let usage_chunk = json!({
                     "id": chat_c,
                     "object": "chat.completion.chunk",
@@ -2651,6 +2928,12 @@ async fn openai_chat_completions(
                         "prompt_tokens": p_toks,
                         "completion_tokens": c_toks,
                         "total_tokens": p_toks + c_toks,
+                        "prompt_tokens_details": {
+                            "cached_tokens": cached_toks,
+                        },
+                        "completion_tokens_details": {
+                            "reasoning_tokens": reasoning_toks,
+                        },
                     }
                 });
                 let _ = send_sse_json(&tx, &usage_chunk); // ignore: client disconnect on usage chunk.
@@ -2658,7 +2941,10 @@ async fn openai_chat_completions(
             let _ = tx.blocking_send(Ok(Event::default().data("[DONE]"))); // ignore: client disconnect on [DONE].
         });
 
-        let body_stream = CountedBody::new(ReceiverStream::new(rx), in_use_guard);
+        let body_stream = CountedBody::new(
+            CancelStream::new(ReceiverStream::new(rx), cancel),
+            in_use_guard,
+        );
         let mut resp = Sse::new(body_stream)
             .keep_alive(KeepAlive::default())
             .into_response();
@@ -2749,6 +3035,7 @@ async fn openai_chat_completions(
     } else {
         msg_obj.insert("content".into(), Value::String(text));
     }
+    let reasoning_toks = count_reasoning_tokens(&active, &reasoning, outcome.completion_tokens);
     if !reasoning.is_empty() {
         msg_obj.insert("reasoning_content".into(), Value::String(reasoning));
     }
@@ -2769,6 +3056,12 @@ async fn openai_chat_completions(
                 "prompt_tokens": outcome.prompt_tokens,
                 "completion_tokens": outcome.completion_tokens,
                 "total_tokens": outcome.prompt_tokens + outcome.completion_tokens,
+                "prompt_tokens_details": {
+                    "cached_tokens": outcome.prefix_cached_tokens,
+                },
+                "completion_tokens_details": {
+                    "reasoning_tokens": reasoning_toks,
+                },
             }
         })),
     )
@@ -2810,7 +3103,7 @@ async fn openai_completions(
     }
     let max_new = req
         .max_tokens
-        .unwrap_or(128)
+        .unwrap_or(DEFAULT_MAX_TOKENS)
         .min((max_ctx - prompt_tokens.len()) as u32);
     let temperature = req.temperature.unwrap_or(0.0);
     let sampling = SamplingOverrides {
@@ -2847,6 +3140,8 @@ async fn openai_completions(
         let pre_loop_header = (loop_guard_enabled && starts_in_thinking && thinking_budget == Some(0))
             .then_some(LoopEvent::ThinkingBudgetReached.as_str());
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
         let active_c = Arc::clone(&active);
         let model_c = model_name.clone();
         let id_c = cmpl_id.clone();
@@ -2865,7 +3160,7 @@ async fn openai_completions(
                 loop_guard_enabled,
                 thinking_budget,
                 starts_in_thinking,
-                cancel: None,
+                cancel: Some(cancel_worker.as_ref()),
             };
             let res = run_generation_sync(&active_c, &cfg, |piece| {
                 send_sse_json(
@@ -2883,7 +3178,7 @@ async fn openai_completions(
                     },
                 )
             });
-            let (finish_reason, usage_pair) = match &res {
+            let (finish_reason, usage_tuple) = match &res {
                 Ok(out) => {
                     record_outcome_metrics(&metrics_c, out);
                     let reason = if out.stop_reason == StopReason::RepetitionDetected {
@@ -2893,7 +3188,14 @@ async fn openai_completions(
                     } else {
                         "stop"
                     };
-                    (reason, Some((out.prompt_tokens, out.completion_tokens)))
+                    (
+                        reason,
+                        Some((
+                            out.prompt_tokens,
+                            out.completion_tokens,
+                            out.prefix_cached_tokens,
+                        )),
+                    )
                 }
                 Err(_) => {
                     req_guard.mark_error();
@@ -2912,7 +3214,7 @@ async fn openai_completions(
                 }],
             };
             let _ = send_sse_json(&tx, &done_payload); // ignore: client disconnect on close.
-            if include_usage && let Some((p_toks, c_toks)) = usage_pair {
+            if include_usage && let Some((p_toks, c_toks, cached_toks)) = usage_tuple {
                 let usage_payload = json!({
                     "id": id_c,
                     "object": "text_completion",
@@ -2923,6 +3225,12 @@ async fn openai_completions(
                         "prompt_tokens": p_toks,
                         "completion_tokens": c_toks,
                         "total_tokens": p_toks + c_toks,
+                        "prompt_tokens_details": {
+                            "cached_tokens": cached_toks,
+                        },
+                        "completion_tokens_details": {
+                            "reasoning_tokens": 0,
+                        },
                     }
                 });
                 let _ = send_sse_json(&tx, &usage_payload); // ignore: client disconnect on usage chunk.
@@ -2930,7 +3238,10 @@ async fn openai_completions(
             let _ = tx.blocking_send(Ok(Event::default().data("[DONE]"))); // ignore: client disconnect on [DONE].
         });
 
-        let body_stream = CountedBody::new(ReceiverStream::new(rx), in_use_guard);
+        let body_stream = CountedBody::new(
+            CancelStream::new(ReceiverStream::new(rx), cancel),
+            in_use_guard,
+        );
         let mut resp = Sse::new(body_stream)
             .keep_alive(KeepAlive::default())
             .into_response();
@@ -2983,6 +3294,12 @@ async fn openai_completions(
                         "prompt_tokens": outcome.prompt_tokens,
                         "completion_tokens": outcome.completion_tokens,
                         "total_tokens": outcome.prompt_tokens + outcome.completion_tokens,
+                        "prompt_tokens_details": {
+                            "cached_tokens": outcome.prefix_cached_tokens,
+                        },
+                        "completion_tokens_details": {
+                            "reasoning_tokens": 0,
+                        },
                     }
                 })),
             )
@@ -3013,6 +3330,14 @@ async fn anthropic_count_tokens(
         Ok(pair) => pair,
         Err(err) => return lifecycle_err_response(err, true),
     };
+    let tool_choice = match parse_tool_choice(req.tool_choice.as_ref(), true) {
+        Ok(tc) => tc,
+        Err(msg) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+    };
+    let effective_tools = match tool_choice {
+        ToolChoiceMode::None => None,
+        _ => req.tools.as_deref().filter(|t| !t.is_empty()),
+    };
     let enable_thinking = req.enable_thinking.or_else(|| {
         req.thinking.as_ref().and_then(|t| match t.kind.as_deref() {
             Some("disabled") => Some(false),
@@ -3024,7 +3349,7 @@ async fn anthropic_count_tokens(
         &active,
         req.system.as_ref(),
         &req.messages,
-        req.tools.as_deref(),
+        effective_tools,
         enable_thinking,
     );
     let count = {
@@ -3174,6 +3499,8 @@ async fn anthropic_messages(
         let pre_loop_header = (loop_guard_enabled && starts_in_thinking && thinking_budget == Some(0))
             .then_some(LoopEvent::ThinkingBudgetReached.as_str());
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
         let active_c = Arc::clone(&active);
         let model_c = model_name.clone();
         let id_c = msg_id.clone();
@@ -3182,6 +3509,10 @@ async fn anthropic_messages(
 
         tokio::task::spawn_blocking(move || {
             let mut req_guard = req_metrics;
+            let initial_cached = {
+                let model = active_c.model.lock().unwrap_or_else(|p| p.into_inner());
+                model.cache_probe(&prompt_tokens).min(input_tokens)
+            };
             let start_ev = json!({
                 "type": "message_start",
                 "message": {
@@ -3192,7 +3523,11 @@ async fn anthropic_messages(
                     "model": model_c,
                     "stop_reason": null,
                     "stop_sequence": null,
-                    "usage": { "input_tokens": input_tokens, "output_tokens": 0 }
+                    "usage": {
+                        "input_tokens": input_tokens,
+                        "cache_read_input_tokens": initial_cached,
+                        "output_tokens": 0
+                    }
                 }
             });
             if !send_anthropic_event(&tx, "message_start", start_ev) {
@@ -3351,7 +3686,7 @@ async fn anthropic_messages(
                 loop_guard_enabled,
                 thinking_budget,
                 starts_in_thinking,
-                cancel: None,
+                cancel: Some(cancel_worker.as_ref()),
             };
             let gen_res = run_generation_sync(&active_c, &cfg, |piece| emit_evs(feed.push_str(piece)));
 
@@ -3380,7 +3715,7 @@ async fn anthropic_messages(
             }
 
             let has_tools = !completed.is_empty();
-            let (stop_reason, stop_seq_out, output_tokens) = match gen_res {
+            let (stop_reason, stop_seq_out, output_tokens, cached_tokens) = match gen_res {
                 Ok(out) => {
                     record_outcome_metrics(&metrics_c, &out);
                     let user_matched = out
@@ -3396,24 +3731,30 @@ async fn anthropic_messages(
                     } else {
                         ("end_turn", None)
                     };
-                    (reason, matched, out.completion_tokens)
+                    (reason, matched, out.completion_tokens, out.prefix_cached_tokens)
                 }
                 Err(_) => {
                     req_guard.mark_error();
-                    ("end_turn", None, 0)
+                    ("end_turn", None, 0, initial_cached)
                 }
             };
 
             let msg_delta = json!({
                 "type": "message_delta",
                 "delta": { "stop_reason": stop_reason, "stop_sequence": stop_seq_out },
-                "usage": { "output_tokens": output_tokens }
+                "usage": {
+                    "cache_read_input_tokens": cached_tokens,
+                    "output_tokens": output_tokens
+                }
             });
             let _ = send_anthropic_event(&tx, "message_delta", msg_delta); // ignore: client disconnect on terminal delta.
             let _ = send_anthropic_event(&tx, "message_stop", json!({ "type": "message_stop" })); // ignore: client disconnect on stop.
         });
 
-        let body_stream = CountedBody::new(ReceiverStream::new(rx), in_use_guard);
+        let body_stream = CountedBody::new(
+            CancelStream::new(ReceiverStream::new(rx), cancel),
+            in_use_guard,
+        );
         let mut resp = Sse::new(body_stream)
             .keep_alive(KeepAlive::default())
             .into_response();
@@ -3513,6 +3854,7 @@ async fn anthropic_messages(
             "stop_sequence": stop_seq_out,
             "usage": {
                 "input_tokens": outcome.prompt_tokens,
+                "cache_read_input_tokens": outcome.prefix_cached_tokens,
                 "output_tokens": outcome.completion_tokens,
             }
         })),
@@ -3592,6 +3934,30 @@ struct WsClientFrame {
     loop_guard: Option<bool>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    store: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    prompt_cache_key: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    cache_control: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    parallel_tool_calls: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    reasoning: Option<ResponsesReasoningSpec>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    tool_choice: Option<Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -3642,13 +4008,39 @@ struct WsResponseCreateSpec {
     thinking_budget: Option<usize>,
     #[serde(default)]
     loop_guard: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    store: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    prompt_cache_key: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    cache_control: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    parallel_tool_calls: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    reasoning: Option<ResponsesReasoningSpec>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    tool_choice: Option<Value>,
 }
 
 async fn ws_responses_handler(
     State(state): State<AppState>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| run_responses_ws(socket, state))
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| run_responses_ws(socket, state))
 }
 
 fn stream_id_key(val: Option<&Value>, fallback: &str) -> Result<(Value, String), String> {
@@ -3873,7 +4265,10 @@ async fn run_responses_ws(mut socket: WebSocket, state: AppState) {
                         let input_val = spec.input.or(parsed.input).unwrap_or(Value::String(String::new()));
                         let instructions = spec.instructions.or(parsed.instructions);
                         let prev_id = spec.previous_response_id.or(parsed.previous_response_id);
-                        let max_out = spec.max_output_tokens.or(parsed.max_output_tokens).unwrap_or(128);
+                        let max_out = spec
+                            .max_output_tokens
+                            .or(parsed.max_output_tokens)
+                            .unwrap_or(DEFAULT_MAX_TOKENS);
                         let temperature = spec.temperature.or(parsed.temperature).unwrap_or(0.0);
                         let sampling = SamplingOverrides {
                             top_p: spec.top_p.or(parsed.top_p),
@@ -4076,7 +4471,13 @@ async fn run_responses_ws(mut socket: WebSocket, state: AppState) {
                                             }],
                                             "usage": {
                                                 "input_tokens": outcome.prompt_tokens,
+                                                "input_tokens_details": {
+                                                    "cached_tokens": outcome.prefix_cached_tokens,
+                                                },
                                                 "output_tokens": outcome.completion_tokens,
+                                                "output_tokens_details": {
+                                                    "reasoning_tokens": 0,
+                                                },
                                                 "total_tokens": outcome.prompt_tokens + outcome.completion_tokens,
                                             }
                                         }
@@ -4123,6 +4524,12 @@ async fn run_responses_ws(mut socket: WebSocket, state: AppState) {
 struct ResponsesReasoningSpec {
     #[serde(default)]
     effort: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    encrypted_content: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    summary: Option<Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -4179,11 +4586,22 @@ struct ResponsesCreateRequest {
     #[serde(default)]
     store: Option<bool>,
     #[serde(default)]
+    #[allow(dead_code)]
+    prompt_cache_key: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    cache_control: Option<Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    parallel_tool_calls: Option<bool>,
+    #[serde(default)]
     tools: Option<Vec<Value>>,
     #[serde(default)]
     tool_choice: Option<Value>,
     #[serde(default)]
     reasoning: Option<ResponsesReasoningSpec>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
     #[serde(default)]
     text: Option<ResponsesTextSpec>,
     #[serde(default)]
@@ -4226,7 +4644,7 @@ fn responses_input_to_chat_messages(
                     continue;
                 };
                 match obj.get("type").and_then(Value::as_str) {
-                    Some("function_call") => {
+                    Some("function_call") | Some("custom_tool_call") => {
                         if let Some(name) = obj.get("name").and_then(Value::as_str)
                             && !name.trim().is_empty()
                         {
@@ -4239,7 +4657,9 @@ fn responses_input_to_chat_messages(
                             let tc = ChatToolCall {
                                 id,
                                 name: name.to_string(),
-                                arguments: parse_tool_arguments_value(obj.get("arguments")),
+                                arguments: parse_tool_arguments_value(
+                                    obj.get("arguments").or_else(|| obj.get("input")),
+                                ),
                             };
                             if let Some(last) = msgs.last_mut()
                                 && last.role.eq_ignore_ascii_case("assistant")
@@ -4257,7 +4677,7 @@ fn responses_input_to_chat_messages(
                             }
                         }
                     }
-                    Some("function_call_output") => {
+                    Some("function_call_output") | Some("custom_tool_call_output") => {
                         let call_id = obj
                             .get("call_id")
                             .and_then(Value::as_str)
@@ -4275,6 +4695,35 @@ fn responses_input_to_chat_messages(
                             tool_call_id: call_id,
                             name: None,
                         });
+                    }
+                    Some("reasoning") => {
+                        // Accept encrypted_content / summary items cleanly without emitting a fake user message.
+                        let summary_text = obj
+                            .get("summary")
+                            .map(extract_text_from_value)
+                            .unwrap_or_default();
+                        if !summary_text.is_empty() {
+                            if let Some(last) = msgs.last_mut()
+                                && last.role.eq_ignore_ascii_case("assistant")
+                            {
+                                match last.reasoning_content.as_mut() {
+                                    Some(existing) if !existing.is_empty() => {
+                                        existing.push('\n');
+                                        existing.push_str(&summary_text);
+                                    }
+                                    _ => last.reasoning_content = Some(summary_text),
+                                }
+                            } else {
+                                msgs.push(ChatMessage {
+                                    role: "assistant".to_string(),
+                                    content: String::new(),
+                                    reasoning_content: Some(summary_text),
+                                    tool_calls: Vec::new(),
+                                    tool_call_id: None,
+                                    name: None,
+                                });
+                            }
+                        }
                     }
                     _ => {
                         let role = obj
@@ -4301,6 +4750,7 @@ fn responses_input_to_chat_messages(
     msgs
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_responses_object(
     resp_id: &str,
     created_at: u64,
@@ -4310,7 +4760,9 @@ fn build_responses_object(
     text: &str,
     tool_calls: &[crate::tool_stream::ParsedToolCall],
     input_tokens: usize,
+    cached_tokens: usize,
     output_tokens: usize,
+    reasoning_tokens: usize,
 ) -> Value {
     let mut output = Vec::new();
     if !reasoning.is_empty() {
@@ -4354,7 +4806,13 @@ fn build_responses_object(
         "output_text": text,
         "usage": {
             "input_tokens": input_tokens,
+            "input_tokens_details": {
+                "cached_tokens": cached_tokens,
+            },
             "output_tokens": output_tokens,
+            "output_tokens_details": {
+                "reasoning_tokens": reasoning_tokens,
+            },
             "total_tokens": input_tokens + output_tokens,
         }
     })
@@ -4401,9 +4859,10 @@ async fn http_responses_create(
         };
         let Some(msgs) = found else {
             req_metrics.mark_error();
-            return json_error(
+            return json_error_with_code(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
+                Some("previous_response_not_found"),
                 format!("unknown previous_response_id {pid:?}"),
             );
         };
@@ -4472,17 +4931,20 @@ async fn http_responses_create(
         };
 
     let reasoning_effort = map_openai_reasoning_effort(
-        req.reasoning.as_ref().and_then(|r| r.effort.as_deref()),
+        req.reasoning_effort
+            .as_deref()
+            .or_else(|| req.reasoning.as_ref().and_then(|r| r.effort.as_deref())),
     );
     let enable_thinking = req.enable_thinking.or_else(|| {
         reasoning_effort.map(|e| e != "off")
     });
 
-    let chat_msgs = responses_input_to_chat_messages(
+    let raw_msgs = responses_input_to_chat_messages(
         prior_msgs,
         req.instructions.as_deref(),
         &req.input,
     );
+    let chat_msgs = normalize_tool_history(&raw_msgs);
     let normalized_tools = effective_tools.map(normalize_tools_for_template);
     let prompt_str = render_chat_prompt(
         &active.chat_template,
@@ -4514,7 +4976,7 @@ async fn http_responses_create(
 
     let max_new = req
         .max_output_tokens
-        .unwrap_or(128)
+        .unwrap_or(DEFAULT_MAX_TOKENS)
         .min((max_ctx - prompt_tokens.len()) as u32);
     let temperature = req.temperature.unwrap_or(0.0);
     let sampling = SamplingOverrides {
@@ -4553,6 +5015,8 @@ async fn http_responses_create(
         let pre_loop_header = (loop_guard_enabled && starts_in_thinking && thinking_budget == Some(0))
             .then_some(LoopEvent::ThinkingBudgetReached.as_str());
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
         let active_c = Arc::clone(&active);
         let model_c = model_name.clone();
         let id_c = resp_id.clone();
@@ -4727,7 +5191,7 @@ async fn http_responses_create(
                 loop_guard_enabled,
                 thinking_budget,
                 starts_in_thinking,
-                cancel: None,
+                cancel: Some(cancel_worker.as_ref()),
             };
             let gen_res = run_generation_sync(&active_c, &cfg, |piece| emit_evs(feed.push_str(piece)));
             let (tail_evs, completed_calls) = feed.finish();
@@ -4791,7 +5255,7 @@ async fn http_responses_create(
                 );
             }
 
-            let (status, out_toks) = match &gen_res {
+            let (status, out_toks, cached_toks, reasoning_toks) = match &gen_res {
                 Ok(out) => {
                     record_outcome_metrics(&metrics_c, out);
                     let st = if out.stop_reason == StopReason::Length && completed_calls.is_empty() {
@@ -4799,11 +5263,18 @@ async fn http_responses_create(
                     } else {
                         "completed"
                     };
-                    (st, out.completion_tokens)
+                    let r_toks =
+                        count_reasoning_tokens(&active_c, &reasoning, out.completion_tokens);
+                    (
+                        st,
+                        out.completion_tokens,
+                        out.prefix_cached_tokens,
+                        r_toks,
+                    )
                 }
                 Err(_) => {
                     req_guard.mark_error();
-                    ("failed", 0)
+                    ("failed", 0, 0, 0)
                 }
             };
             let final_obj = build_responses_object(
@@ -4815,7 +5286,9 @@ async fn http_responses_create(
                 &text,
                 &completed_calls,
                 prompt_len,
+                cached_toks,
                 out_toks,
+                reasoning_toks,
             );
             if should_store && status != "failed" {
                 let mut updated = chat_msgs;
@@ -4847,7 +5320,10 @@ async fn http_responses_create(
             );
         });
 
-        let body_stream = CountedBody::new(ReceiverStream::new(rx), in_use_guard);
+        let body_stream = CountedBody::new(
+            CancelStream::new(ReceiverStream::new(rx), cancel),
+            in_use_guard,
+        );
         let mut resp = Sse::new(body_stream)
             .keep_alive(KeepAlive::default())
             .into_response();
@@ -4915,6 +5391,7 @@ async fn http_responses_create(
     } else {
         "completed"
     };
+    let reasoning_toks = count_reasoning_tokens(&active, &reasoning, outcome.completion_tokens);
     let final_obj = build_responses_object(
         &resp_id,
         created_at,
@@ -4924,7 +5401,9 @@ async fn http_responses_create(
         &text,
         &tool_calls,
         outcome.prompt_tokens,
+        outcome.prefix_cached_tokens,
         outcome.completion_tokens,
+        reasoning_toks,
     );
     if should_store {
         let mut updated = chat_msgs;

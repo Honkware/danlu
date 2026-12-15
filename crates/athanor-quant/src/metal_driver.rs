@@ -3,7 +3,9 @@ use bytemuck::Pod;
 use core::ffi::{CStr, c_char, c_void};
 use std::ffi::CString;
 use std::ptr;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 const MTL_RESOURCE_STORAGE_MODE_SHARED: usize = 0;
 const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
@@ -58,8 +60,12 @@ struct RawMetalApi {
     mtl_create_system_default_device: Option<FnMtlCreateSystemDefaultDevice>,
     mtl_copy_all_devices: Option<FnMtlCopyAllDevices>,
     cls_ns_string: Id,
+    cls_residency_set_desc: Id,
     sel_retain: Sel,
     sel_release: Sel,
+    sel_alloc: Sel,
+    sel_init: Sel,
+    sel_responds_to_selector: Sel,
     sel_string_with_utf8: Sel,
     sel_utf8_string: Sel,
     sel_count: Sel,
@@ -80,7 +86,15 @@ struct RawMetalApi {
     sel_max_total_threads_per_threadgroup: Sel,
     sel_thread_execution_width: Sel,
     sel_command_buffer: Sel,
+    sel_command_buffer_with_unretained_references: Sel,
     sel_compute_command_encoder: Sel,
+    sel_blit_command_encoder: Sel,
+    sel_fill_buffer_range_value: Sel,
+    sel_set_initial_capacity: Sel,
+    sel_new_residency_set_with_descriptor_error: Sel,
+    sel_add_allocation: Sel,
+    sel_request_residency: Sel,
+    sel_end_residency: Sel,
     sel_commit: Sel,
     sel_wait_until_completed: Sel,
     sel_status: Sel,
@@ -166,6 +180,8 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
         if cls_ns_string.is_null() {
             return Err("Foundation NSString class unavailable".into());
         }
+        let cls_residency_set_desc =
+            objc_get_class(b"MTLResidencySetDescriptor\0".as_ptr().cast());
 
         let sel = |name: &[u8]| sel_reg(name.as_ptr().cast());
 
@@ -179,8 +195,12 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
             mtl_create_system_default_device,
             mtl_copy_all_devices,
             cls_ns_string,
+            cls_residency_set_desc,
             sel_retain: sel(b"retain\0"),
             sel_release: sel(b"release\0"),
+            sel_alloc: sel(b"alloc\0"),
+            sel_init: sel(b"init\0"),
+            sel_responds_to_selector: sel(b"respondsToSelector:\0"),
             sel_string_with_utf8: sel(b"stringWithUTF8String:\0"),
             sel_utf8_string: sel(b"UTF8String\0"),
             sel_count: sel(b"count\0"),
@@ -205,7 +225,19 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
             sel_max_total_threads_per_threadgroup: sel(b"maxTotalThreadsPerThreadgroup\0"),
             sel_thread_execution_width: sel(b"threadExecutionWidth\0"),
             sel_command_buffer: sel(b"commandBuffer\0"),
+            sel_command_buffer_with_unretained_references: sel(
+                b"commandBufferWithUnretainedReferences\0",
+            ),
             sel_compute_command_encoder: sel(b"computeCommandEncoder\0"),
+            sel_blit_command_encoder: sel(b"blitCommandEncoder\0"),
+            sel_fill_buffer_range_value: sel(b"fillBuffer:range:value:\0"),
+            sel_set_initial_capacity: sel(b"setInitialCapacity:\0"),
+            sel_new_residency_set_with_descriptor_error: sel(
+                b"newResidencySetWithDescriptor:error:\0",
+            ),
+            sel_add_allocation: sel(b"addAllocation:\0"),
+            sel_request_residency: sel(b"requestResidency\0"),
+            sel_end_residency: sel(b"endResidency\0"),
             sel_commit: sel(b"commit\0"),
             sel_wait_until_completed: sel(b"waitUntilCompleted\0"),
             sel_status: sel(b"status\0"),
@@ -286,6 +318,25 @@ unsafe fn msg_u64(api: &RawMetalApi, obj: Id, sel: Sel) -> u64 {
         unsafe { std::mem::transmute(api.objc_msg_send) };
     // SAFETY: Caller guarantees valid receiver `obj` and selector `sel`.
     unsafe { f(obj, sel) }
+}
+
+#[inline]
+unsafe fn responds_to_selector(api: &RawMetalApi, obj: Id, sel: Sel) -> bool {
+    if obj.is_null() || sel.is_null() {
+        return false;
+    }
+    let f: unsafe extern "C" fn(Id, Sel, Sel) -> u8 =
+        // SAFETY: `objc_msgSend` cast to `-[NSObject respondsToSelector:]` ABI.
+        unsafe { std::mem::transmute(api.objc_msg_send) };
+    // SAFETY: Caller guarantees valid receiver `obj` and registered `sel`.
+    unsafe { f(obj, api.sel_responds_to_selector, sel) != 0 }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NsRange {
+    location: usize,
+    length: usize,
 }
 
 unsafe fn nsstring_from_str(api: &RawMetalApi, s: &str) -> Result<Id, QuantError> {
@@ -748,9 +799,260 @@ impl MetalContext {
         })
     }
 
+    pub fn command_buffer_unretained(&self) -> Result<MetalCommandBuffer, QuantError> {
+        let _pool = AutoreleasePool::new(self.api);
+        // SAFETY: `self.queue` is a valid retained `id<MTLCommandQueue>`.
+        let supported = unsafe {
+            responds_to_selector(
+                self.api,
+                self.queue,
+                self.api.sel_command_buffer_with_unretained_references,
+            )
+        };
+        if !supported {
+            return self.command_buffer();
+        }
+        // SAFETY: `[queue commandBufferWithUnretainedReferences]` returns an autoreleased `MTLCommandBuffer*`.
+        let cmd = unsafe {
+            msg_id(
+                self.api,
+                self.queue,
+                self.api.sel_command_buffer_with_unretained_references,
+            )
+        };
+        if cmd.is_null() {
+            return Err(QuantError::CodecError(
+                "MTLCommandQueue::commandBufferWithUnretainedReferences returned nil".into(),
+            ));
+        }
+        // SAFETY: Retain command buffer so ownership outlives `_pool`.
+        unsafe { msg_id(self.api, cmd, self.api.sel_retain) };
+        Ok(MetalCommandBuffer {
+            api: self.api,
+            handle: cmd,
+            committed: false,
+        })
+    }
+
     pub fn synchronize(&self) -> Result<(), QuantError> {
         let cmd = self.command_buffer()?;
         cmd.commit_and_wait()
+    }
+}
+
+struct ResidencySetHandle {
+    api: &'static RawMetalApi,
+    handle: Id,
+}
+
+// SAFETY: Apple `MTLResidencySet` residency requests and release are thread-safe when
+// `endResidency` and final `release` are serialized after the heartbeat thread joins.
+unsafe impl Send for ResidencySetHandle {}
+// SAFETY: Concurrent `requestResidency` calls on a committed `MTLResidencySet` are safe.
+unsafe impl Sync for ResidencySetHandle {}
+
+impl Drop for ResidencySetHandle {
+    fn drop(&mut self) {
+        let _pool = AutoreleasePool::new(self.api);
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` is +1 owned from `newResidencySetWithDescriptor:error:`.
+            unsafe { msg_void(self.api, self.handle, self.api.sel_release) };
+        }
+    }
+}
+
+/// Pins a set of `MetalBuffer` allocations into an `MTLResidencySet` (macOS 15+) and
+/// refreshes `requestResidency` every 20 seconds on a background heartbeat thread.
+pub struct MetalResidencyGuard {
+    set: Arc<ResidencySetHandle>,
+    stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    _ctx: Arc<MetalContext>,
+}
+
+impl MetalResidencyGuard {
+    pub fn acquire(ctx: &Arc<MetalContext>, buffers: &[&MetalBuffer]) -> Result<Option<Self>, QuantError> {
+        let a = ctx.api;
+        if buffers.is_empty() || a.cls_residency_set_desc.is_null() {
+            return Ok(None);
+        }
+        let _pool = AutoreleasePool::new(a);
+        // SAFETY: `ctx.device` is a valid retained `id<MTLDevice>`.
+        let supported = unsafe {
+            responds_to_selector(a, ctx.device, a.sel_new_residency_set_with_descriptor_error)
+        };
+        if !supported {
+            return Ok(None);
+        }
+
+        // SAFETY: `MTLResidencySetDescriptor alloc` + `init` yields a +1 owned descriptor.
+        let desc_alloc = unsafe { msg_id(a, a.cls_residency_set_desc, a.sel_alloc) };
+        if desc_alloc.is_null() {
+            return Err(QuantError::CodecError(
+                "MTLResidencySetDescriptor::alloc returned nil".into(),
+            ));
+        }
+        // SAFETY: `desc_alloc` is freshly allocated and uninitialized.
+        let desc = unsafe { msg_id(a, desc_alloc, a.sel_init) };
+        if desc.is_null() {
+            return Err(QuantError::CodecError(
+                "MTLResidencySetDescriptor::init returned nil".into(),
+            ));
+        }
+
+        let set_cap_fn: unsafe extern "C" fn(Id, Sel, usize) =
+            // SAFETY: `objc_msgSend` cast to `-[MTLResidencySetDescriptor setInitialCapacity:]` ABI.
+            unsafe { std::mem::transmute(a.objc_msg_send) };
+        // SAFETY: `desc` is a valid initialized `MTLResidencySetDescriptor`.
+        unsafe { set_cap_fn(desc, a.sel_set_initial_capacity, buffers.len()) };
+
+        let mut err: Id = ptr::null_mut();
+        let new_set_fn: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id =
+            // SAFETY: `objc_msgSend` cast to `-[MTLDevice newResidencySetWithDescriptor:error:]` ABI.
+            unsafe { std::mem::transmute(a.objc_msg_send) };
+        // SAFETY: `ctx.device` and `desc` are valid; `&mut err` is stack local.
+        let set_raw = unsafe {
+            new_set_fn(
+                ctx.device,
+                a.sel_new_residency_set_with_descriptor_error,
+                desc,
+                &mut err,
+            )
+        };
+        // SAFETY: Balance +1 ownership of `desc` regardless of creation outcome.
+        unsafe { msg_void(a, desc, a.sel_release) };
+        if set_raw.is_null() {
+            // SAFETY: `err` is an autoreleased `NSError*` within `_pool`.
+            let msg = unsafe { nserror_description(a, err) };
+            return Err(QuantError::CodecError(format!(
+                "MTLDevice::newResidencySetWithDescriptor:error: failed: {msg}"
+            )));
+        }
+
+        let set = Arc::new(ResidencySetHandle {
+            api: a,
+            handle: set_raw,
+        });
+
+        let add_alloc_fn: unsafe extern "C" fn(Id, Sel, Id) =
+            // SAFETY: `objc_msgSend` cast to `-[MTLResidencySet addAllocation:]` ABI.
+            unsafe { std::mem::transmute(a.objc_msg_send) };
+        for buf in buffers {
+            // SAFETY: `set.handle` is a valid `MTLResidencySet` and `buf.handle` is a valid `MTLBuffer`.
+            unsafe { add_alloc_fn(set.handle, a.sel_add_allocation, buf.handle) };
+        }
+        // SAFETY: Commit added allocations before requesting residency.
+        unsafe { msg_void(a, set.handle, a.sel_commit) };
+
+        // Submit a 1-byte non-mutating blit fill on `buffers[0]` to avoid Apple Forum #839089 residency leaks.
+        let cmd = ctx.command_buffer()?;
+        {
+            let _blit_pool = AutoreleasePool::new(a);
+            // SAFETY: `cmd.handle` is a valid uncommitted `MTLCommandBuffer*`.
+            let enc = unsafe { msg_id(a, cmd.handle, a.sel_blit_command_encoder) };
+            if enc.is_null() {
+                return Err(QuantError::CodecError(
+                    "MTLCommandBuffer::blitCommandEncoder returned nil".into(),
+                ));
+            }
+            // SAFETY: `buffers[0]` is `StorageModeShared` with `alloc_bytes >= 16`.
+            let orig_b0 = unsafe { ptr::read(buffers[0].contents) };
+            let fill_fn: unsafe extern "C" fn(Id, Sel, Id, NsRange, u8) =
+                // SAFETY: `objc_msgSend` cast to `-[MTLBlitCommandEncoder fillBuffer:range:value:]` ABI.
+                unsafe { std::mem::transmute(a.objc_msg_send) };
+            // SAFETY: `[0, 1)` is within `buffers[0].alloc_bytes >= 16` and preserves byte 0.
+            unsafe {
+                fill_fn(
+                    enc,
+                    a.sel_fill_buffer_range_value,
+                    buffers[0].handle,
+                    NsRange {
+                        location: 0,
+                        length: 1,
+                    },
+                    orig_b0,
+                );
+                msg_void(a, enc, a.sel_end_encoding);
+            }
+        }
+        cmd.commit_and_wait()?;
+
+        // SAFETY: `set.handle` is a committed `MTLResidencySet`.
+        unsafe { msg_void(a, set.handle, a.sel_request_residency) };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let set_bg = Arc::clone(&set);
+        let stop_bg = Arc::clone(&stop);
+        let wake_bg = Arc::clone(&wake);
+
+        let worker = match std::thread::Builder::new()
+            .name(String::from("athanor-metal-residency"))
+            .spawn(move || {
+                let interval = Duration::from_secs(20);
+                loop {
+                    let (lock, cvar) = &*wake_bg;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if stop_bg.load(Ordering::Acquire) || *guard {
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout_while(guard, interval, |stopped| {
+                            !*stopped && !stop_bg.load(Ordering::Acquire)
+                        })
+                        .unwrap_or_else(|e| e.into_inner());
+                    if stop_bg.load(Ordering::Acquire) || *guard {
+                        break;
+                    }
+                    drop(guard);
+                    let _hb_pool = AutoreleasePool::new(set_bg.api);
+                    // SAFETY: `set_bg.handle` remains valid until `Drop` joins this thread.
+                    unsafe {
+                        msg_void(
+                            set_bg.api,
+                            set_bg.handle,
+                            set_bg.api.sel_request_residency,
+                        )
+                    };
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                // SAFETY: Balance `requestResidency` before dropping `set` on spawn failure.
+                unsafe { msg_void(a, set.handle, a.sel_end_residency) };
+                return Err(QuantError::CodecError(format!(
+                    "failed to spawn Metal residency heartbeat thread: {err}"
+                )));
+            }
+        };
+
+        Ok(Some(Self {
+            set,
+            stop,
+            wake,
+            worker: Some(worker),
+            _ctx: Arc::clone(ctx),
+        }))
+    }
+}
+
+impl Drop for MetalResidencyGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        {
+            let mut stopped = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            self.wake.1.notify_all();
+        }
+        if let Some(handle) = self.worker.take()
+            && handle.join().is_err()
+        {
+            // Thread panicked; proceed to end residency and release handle cleanly.
+        }
+        let _pool = AutoreleasePool::new(self.set.api);
+        // SAFETY: Heartbeat thread has joined; `self.set.handle` is still +1 owned.
+        unsafe { msg_void(self.set.api, self.set.handle, self.set.api.sel_end_residency) };
     }
 }
 

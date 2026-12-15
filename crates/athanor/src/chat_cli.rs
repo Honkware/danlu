@@ -2,20 +2,94 @@ use crate::chat_template::ChatMessage;
 use crate::tool_stream::ToolStreamEvent;
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::time::Duration;
 
 pub const SLASH_HELP: &str = "\
 Commands:\n\
   /clear           Clear conversation turns while keeping the system prompt\n\
   /system <text>   Replace the active system prompt\n\
   /thinking        Toggle thinking mode (or pass /thinking on|off)\n\
+  /verbosity <lvl> Set output verbosity (quiet|default|everything)\n\
   /help            Show this command summary\n\
   /exit, /quit     Leave interactive chat\n";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatVerbosity {
+    Quiet,
+    #[default]
+    Default,
+    Everything,
+}
+
+impl ChatVerbosity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quiet => "quiet",
+            Self::Default => "default",
+            Self::Everything => "everything",
+        }
+    }
+
+    pub const fn shows_thinking(self) -> bool {
+        !matches!(self, Self::Quiet)
+    }
+
+    pub const fn shows_footer(self) -> bool {
+        !matches!(self, Self::Quiet)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnSummary {
+    pub model: String,
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub generated_tokens: usize,
+    pub elapsed: Duration,
+    pub thinking_tokens: usize,
+}
+
+pub fn format_turn_footer(verbosity: ChatVerbosity, summary: &TurnSummary) -> Option<String> {
+    if !verbosity.shows_footer() {
+        return None;
+    }
+    let secs = summary.elapsed.as_secs_f64();
+    let tps = if secs > 0.0 {
+        summary.generated_tokens as f64 / secs
+    } else {
+        0.0
+    };
+    let line = if verbosity == ChatVerbosity::Everything && summary.thinking_tokens > 0 {
+        format!(
+            "[{} \u{00b7} {}/{}/{} toks (think {}) \u{00b7} {:.1} tok/s \u{00b7} {:.2}s]",
+            summary.model,
+            summary.prompt_tokens,
+            summary.cached_tokens,
+            summary.generated_tokens,
+            summary.thinking_tokens,
+            tps,
+            secs,
+        )
+    } else {
+        format!(
+            "[{} \u{00b7} {}/{}/{} toks \u{00b7} {:.1} tok/s \u{00b7} {:.2}s]",
+            summary.model,
+            summary.prompt_tokens,
+            summary.cached_tokens,
+            summary.generated_tokens,
+            tps,
+            secs,
+        )
+    };
+    Some(line)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlashCommand {
     Clear,
     SetSystem(String),
     ToggleThinking(Option<bool>),
+    SetVerbosity(ChatVerbosity),
     Help,
     Exit,
 }
@@ -30,6 +104,7 @@ pub enum SlashEffect {
 pub struct ChatSession {
     pub system_prompt: Option<String>,
     pub enable_thinking: bool,
+    pub verbosity: ChatVerbosity,
     pub turns: Vec<ChatMessage>,
 }
 
@@ -42,8 +117,13 @@ impl ChatSession {
         Self {
             system_prompt,
             enable_thinking,
+            verbosity: ChatVerbosity::Default,
             turns: Vec::new(),
         }
+    }
+
+    pub fn format_turn_footer(&self, summary: &TurnSummary) -> Option<String> {
+        format_turn_footer(self.verbosity, summary)
     }
 
     pub fn push_user(&mut self, content: impl Into<String>) {
@@ -92,6 +172,10 @@ impl ChatSession {
                 };
                 SlashEffect::Output(format!("Thinking {state}."))
             }
+            SlashCommand::SetVerbosity(level) => {
+                self.verbosity = *level;
+                SlashEffect::Output(format!("Verbosity set to {}.", level.as_str()))
+            }
             SlashCommand::Help => SlashEffect::Output(SLASH_HELP.trim_end().to_string()),
             SlashCommand::Exit => SlashEffect::Exit,
         }
@@ -124,6 +208,12 @@ pub fn parse_slash_command(line: &str) -> Option<Result<SlashCommand, String>> {
             "off" | "false" | "0" => Ok(SlashCommand::ToggleThinking(Some(false))),
             _ => Err("usage: /thinking [on|off]".to_string()),
         },
+        "/verbosity" => match rest.to_ascii_lowercase().as_str() {
+            "quiet" => Ok(SlashCommand::SetVerbosity(ChatVerbosity::Quiet)),
+            "default" => Ok(SlashCommand::SetVerbosity(ChatVerbosity::Default)),
+            "everything" => Ok(SlashCommand::SetVerbosity(ChatVerbosity::Everything)),
+            _ => Err("usage: /verbosity <quiet|default|everything>".to_string()),
+        },
         "/help" => Ok(SlashCommand::Help),
         "/exit" | "/quit" => Ok(SlashCommand::Exit),
         other => Err(format!("unknown command {other} (try /help)")),
@@ -139,6 +229,7 @@ enum StreamSection {
 
 pub struct ChatStreamPrinter {
     use_color: bool,
+    verbosity: ChatVerbosity,
     section: StreamSection,
     trailing_newline: bool,
     thinking_buf: String,
@@ -147,13 +238,26 @@ pub struct ChatStreamPrinter {
 
 impl ChatStreamPrinter {
     pub fn new(use_color: bool) -> Self {
+        Self::with_verbosity(use_color, ChatVerbosity::Default)
+    }
+
+    pub fn with_verbosity(use_color: bool, verbosity: ChatVerbosity) -> Self {
         Self {
             use_color,
+            verbosity,
             section: StreamSection::Idle,
             trailing_newline: true,
             thinking_buf: String::new(),
             answer_buf: String::new(),
         }
+    }
+
+    pub fn set_verbosity(&mut self, verbosity: ChatVerbosity) {
+        self.verbosity = verbosity;
+    }
+
+    pub fn verbosity(&self) -> ChatVerbosity {
+        self.verbosity
     }
 
     pub fn push_event<W: Write>(
@@ -163,6 +267,10 @@ impl ChatStreamPrinter {
     ) -> io::Result<()> {
         match event {
             ToolStreamEvent::ReasoningDelta(chunk) if !chunk.is_empty() => {
+                self.thinking_buf.push_str(chunk);
+                if !self.verbosity.shows_thinking() {
+                    return Ok(());
+                }
                 if self.section != StreamSection::Thinking {
                     if self.section == StreamSection::Answer && !self.trailing_newline {
                         out.write_all(b"\n")?;
@@ -177,7 +285,6 @@ impl ChatStreamPrinter {
                 }
                 out.write_all(chunk.as_bytes())?;
                 out.flush()?;
-                self.thinking_buf.push_str(chunk);
                 self.trailing_newline = chunk.ends_with('\n');
             }
             ToolStreamEvent::TextDelta(chunk) if !chunk.is_empty() => {
@@ -450,5 +557,61 @@ mod tests {
         assert!(table.contains("2.00 GiB"));
         assert!(table.contains("512.0 MiB"));
         assert!(table.contains("Total: 2 models (2.50 GiB)"));
+    }
+
+    #[test]
+    fn verbosity_command_controls_thinking_and_turn_footer() {
+        let mut sess = ChatSession::new(None, true);
+        assert_eq!(sess.verbosity, ChatVerbosity::Default);
+
+        assert_eq!(
+            parse_slash_command("/verbosity quiet"),
+            Some(Ok(SlashCommand::SetVerbosity(ChatVerbosity::Quiet)))
+        );
+        assert_eq!(
+            parse_slash_command("/verbosity EVERYTHING"),
+            Some(Ok(SlashCommand::SetVerbosity(ChatVerbosity::Everything)))
+        );
+        assert!(matches!(parse_slash_command("/verbosity loud"), Some(Err(_))));
+
+        assert_eq!(
+            sess.apply_command(&SlashCommand::SetVerbosity(ChatVerbosity::Quiet)),
+            SlashEffect::Output("Verbosity set to quiet.".to_string())
+        );
+        assert_eq!(sess.verbosity, ChatVerbosity::Quiet);
+
+        let mut printer = ChatStreamPrinter::with_verbosity(false, sess.verbosity);
+        let mut out = Vec::new();
+        printer
+            .push_event(&ToolStreamEvent::ReasoningDelta("hidden".to_string()), &mut out)
+            .unwrap();
+        printer
+            .push_event(&ToolStreamEvent::TextDelta("visible".to_string()), &mut out)
+            .unwrap();
+        printer.finish(&mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "visible\n");
+        assert_eq!(printer.thinking_text(), "hidden");
+
+        let summary = TurnSummary {
+            model: "qwen4".to_string(),
+            prompt_tokens: 120,
+            cached_tokens: 64,
+            generated_tokens: 40,
+            elapsed: Duration::from_millis(500),
+            thinking_tokens: 12,
+        };
+        assert_eq!(sess.format_turn_footer(&summary), None);
+
+        sess.apply_command(&SlashCommand::SetVerbosity(ChatVerbosity::Default));
+        let default_footer = sess.format_turn_footer(&summary).expect("default footer");
+        assert!(default_footer.contains("qwen4"));
+        assert!(default_footer.contains("120/64/40 toks"));
+        assert!(default_footer.contains("80.0 tok/s"));
+        assert!(default_footer.contains("0.50s"));
+        assert!(!default_footer.contains("think 12"));
+
+        sess.apply_command(&SlashCommand::SetVerbosity(ChatVerbosity::Everything));
+        let full_footer = sess.format_turn_footer(&summary).expect("everything footer");
+        assert!(full_footer.contains("think 12"));
     }
 }

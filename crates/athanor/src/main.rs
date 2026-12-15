@@ -10,7 +10,7 @@ use athanor::pull::ResolveHfOptions;
 use athanor::qwen4_cli::Qwen4CliArgs;
 use athanor::server::{AppState, ServerConfig, serve_listener};
 use athanor_ir::model::ArchitectureKind;
-use athanor_runtime::{BackendPreference, UnifiedOptions};
+use athanor_runtime::UnifiedOptions;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -133,6 +133,8 @@ enum Command {
         cors_origin: Vec<String>,
         #[arg(long)]
         synthetic: bool,
+        #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
+        backend: CliBackend,
         #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
         quant: CliUnifiedQuant,
         #[arg(long, default_value_t = 4)]
@@ -206,10 +208,10 @@ enum Command {
         dump_layers: Option<PathBuf>,
         #[arg(long)]
         geometry: Option<PathBuf>,
-        #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
-        backend: CliBackend,
         #[arg(long)]
         compare_cpu_gpu: bool,
+        #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
+        backend: CliBackend,
         #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
         quant: CliUnifiedQuant,
         #[arg(long, default_value_t = 1)]
@@ -332,6 +334,7 @@ async fn main() -> Result<()> {
             cors,
             cors_origin,
             synthetic,
+            backend,
             quant,
             max_slots,
             qwen4,
@@ -372,7 +375,7 @@ async fn main() -> Result<()> {
             let loader = Arc::new(LiveModelLoader {
                 qwen4_opts: qwen4.to_options(),
                 unified_opts,
-                backend: BackendPreference::Auto,
+                backend: backend.to_pref(),
                 resolve_opts,
                 strict_vram: resolved.strict_vram,
                 draft_policy: qwen4.draft_policy.into(),

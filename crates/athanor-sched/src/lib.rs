@@ -1,3 +1,4 @@
+pub mod kv_policy;
 pub mod moe_policy;
 pub mod radix;
 pub mod spec;

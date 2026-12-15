@@ -1177,3 +1177,171 @@ fn oracle_bayesian_voi_arbiter() {
         "cold-start scaling collapsed to T=1: {plan:?}"
     );
 }
+
+#[test]
+fn oracle_swa_ring_and_duo_attention_mask() {
+    use athanor_sched::kv_policy::{DuoAttentionMask, DuoHeadClass, StreamingKvSlot, SwaRingIndex};
+
+    // ik_llama.cpp#2171: seq * W + (pos % W)
+    let mut swa = SwaRingIndex::new(3, 8).unwrap();
+    assert_eq!(swa.total_ring_slots(), 24);
+    assert_eq!(SwaRingIndex::slot_for_pos(1, 13, 8), 1 * 8 + (13 % 8));
+
+    for pos in 0..12usize {
+        let slot = swa.append_pos(0, pos).unwrap();
+        assert_eq!(slot, pos % 8);
+    }
+    assert_eq!(swa.visible_range(0).unwrap(), 4..12);
+    assert_eq!(swa.logical_to_ring(0, 3).unwrap(), None);
+    assert_eq!(swa.logical_to_ring(0, 4).unwrap(), Some(4));
+    assert_eq!(swa.logical_to_ring(0, 11).unwrap(), Some(3));
+    assert!(swa.kv_memory_ratio(32) < 0.30);
+
+    // Sequence 2 stays completely disjoint in [16..24).
+    assert_eq!(swa.append_pos(2, 0).unwrap(), 16);
+    assert_eq!(swa.append_pos(2, 9).unwrap(), 17);
+
+    // DuoAttention: 2 layers, 4 kv heads -> half retrieval, half streaming (4 sinks + 16 ring).
+    let scores = [0.9, 0.2, 0.85, 0.1, 0.05, 0.7, 0.3, 0.95];
+    let duo = DuoAttentionMask::from_retrieval_scores(2, 4, &scores, 0.5, 4, 16).unwrap();
+    assert_eq!(duo.head_class(0, 0).unwrap(), DuoHeadClass::Retrieval);
+    assert_eq!(duo.head_class(0, 1).unwrap(), DuoHeadClass::Streaming);
+    assert_eq!(duo.retrieval_heads_in_layer(0), vec![0, 2]);
+    assert_eq!(duo.streaming_heads_in_layer(0), vec![1, 3]);
+    assert_eq!(duo.retrieval_heads_in_layer(1), vec![1, 3]);
+    assert_eq!(duo.streaming_heads_in_layer(1), vec![0, 2]);
+
+    assert_eq!(duo.streaming_slot(0, 2), StreamingKvSlot::Sink(2));
+    assert_eq!(duo.streaming_slot(0, 4), StreamingKvSlot::Ring(4));
+    assert_eq!(duo.streaming_slot(0, 20), StreamingKvSlot::Ring(4));
+    assert_eq!(duo.streaming_slot(1, 3), StreamingKvSlot::Sink(23));
+
+    // At seq_len = 200, 4 retrieval heads use 200 slots and 4 streaming heads use 20 slots -> 0.55x.
+    let frac = duo.memory_fraction(200);
+    assert!((frac - 0.55).abs() < 1e-9, "unexpected duo fraction {frac}");
+}
+
+#[test]
+fn oracle_xxhash64_and_salted_prefix_chaining() {
+    use athanor_sched::kv_policy::{KvCacheSalt, salted_prefix_page_keys, xxhash64};
+
+    // Canonical xxHash64("") with seed 0.
+    assert_eq!(xxhash64(b"", 0), 0xEF46_DB37_51D8_E999);
+
+    let tokens_a: Vec<u32> = (0..128).collect();
+    let mut tokens_b = tokens_a.clone();
+    tokens_b[5] = 9999;
+
+    let salt_m1_fp8 = KvCacheSalt::new("qwen4", "fp8", Some("sess-1".into()));
+    let salt_m1_nvfp4 = KvCacheSalt::new("qwen4", "nvfp4", Some("sess-1".into()));
+    let salt_m1_s2 = KvCacheSalt::new("qwen4", "fp8", Some("sess-2".into()));
+
+    let k_a1 = salted_prefix_page_keys(&salt_m1_fp8, &tokens_a, 64);
+    let k_a2 = salted_prefix_page_keys(&salt_m1_nvfp4, &tokens_a, 64);
+    let k_a3 = salted_prefix_page_keys(&salt_m1_s2, &tokens_a, 64);
+    let k_b = salted_prefix_page_keys(&salt_m1_fp8, &tokens_b, 64);
+
+    assert_eq!(k_a1.len(), 2);
+    assert_ne!(k_a1, k_a2);
+    assert_ne!(k_a1, k_a3);
+    // Page 0 differs -> page 1 (same tokens) MUST also differ due to prefix chaining!
+    assert_ne!(k_a1[0], k_b[0]);
+    assert_ne!(k_a1[1], k_b[1]);
+}
+
+#[test]
+fn oracle_radix_priority_cow_fork_and_diff_diag() {
+    use athanor_sched::radix::{CacheMissReason, CachePriority};
+
+    let mut pool = PhysicalPagePool::new(16);
+    let mut radix = RadixState::new(32, false).unwrap();
+
+    // Empty tree diagnostic.
+    let empty_diag = radix.diagnose_text_prefix(&[1, 2, 3]);
+    assert_eq!(empty_diag.hit_tokens, 0);
+    assert_eq!(empty_diag.miss_pos, Some(0));
+    assert_eq!(empty_diag.miss_reason, CacheMissReason::TreeEmpty);
+
+    // Insert 3 distinct 1-page entries across priorities: CacheControl, SessionAffinity, Normal.
+    let s_ctrl = make_tokens(100, 1, &[]);
+    let s_sess = make_tokens(200, 1, &[]);
+    let s_norm = make_tokens(300, 1, &[]);
+
+    let n_ctrl = radix
+        .insert_text_with_priority(
+            &mut pool,
+            &s_ctrl,
+            RetainedPayload::KvPagesOnly,
+            false,
+            CachePriority::CacheControl,
+            None,
+        )
+        .unwrap()
+        .node;
+    let n_sess = radix
+        .insert_text_with_priority(
+            &mut pool,
+            &s_sess,
+            RetainedPayload::KvPagesOnly,
+            false,
+            CachePriority::SessionAffinity,
+            Some("user-abc"),
+        )
+        .unwrap()
+        .node;
+    let n_norm = radix
+        .insert_text_with_priority(
+            &mut pool,
+            &s_norm,
+            RetainedPayload::KvPagesOnly,
+            false,
+            CachePriority::Normal,
+            None,
+        )
+        .unwrap()
+        .node;
+
+    // Even though n_ctrl was inserted oldest, eviction must purge Normal first, then SessionAffinity.
+    assert_eq!(radix.lru_evictable_order(), vec![n_norm, n_sess, n_ctrl]);
+    assert_eq!(radix.evict_pages(&mut pool, 1).unwrap(), 1);
+    assert!(!radix.is_node_alive(n_norm));
+    assert!(radix.is_node_alive(n_sess));
+    assert!(radix.is_node_alive(n_ctrl));
+
+    assert_eq!(radix.evict_pages(&mut pool, 1).unwrap(), 1);
+    assert!(!radix.is_node_alive(n_sess));
+    assert!(radix.is_node_alive(n_ctrl));
+
+    // CoW fork keeps physical page count invariant with zero new page allocations.
+    let free_before = pool.counts().free;
+    radix.pin(&mut pool, n_ctrl).unwrap();
+    let fork_a = radix.fork_node(&mut pool, n_ctrl).unwrap();
+    let fork_b = radix.fork_node(&mut pool, n_ctrl).unwrap();
+    assert_eq!(pool.counts().free, free_before);
+    assert_eq!(radix.node_ref_count(n_ctrl).unwrap(), 3);
+    assert_eq!(radix.node_pages(fork_a).unwrap(), radix.node_pages(fork_b).unwrap());
+    radix.unpin(&mut pool, fork_b).unwrap();
+    radix.unpin(&mut pool, fork_a).unwrap();
+    radix.unpin(&mut pool, n_ctrl).unwrap();
+
+    // Live KV-cache diff diagnostics pinpoint exact token divergence.
+    let mut diverged = s_ctrl.clone();
+    let expected_tok = diverged[41];
+    diverged[41] = 888_888;
+    let diag = radix.diagnose_text_prefix(&diverged);
+    assert_eq!(diag.hit_tokens, 0);
+    assert_eq!(diag.miss_pos, Some(41));
+    assert_eq!(
+        diag.miss_reason,
+        CacheMissReason::TokenMismatch {
+            expected_token: expected_tok,
+            actual_token: 888_888,
+        }
+    );
+    assert_eq!(diag.cache_section(), "token_divergence");
+
+    let exact_diag = radix.diagnose_text_prefix(&s_ctrl);
+    assert_eq!(exact_diag.hit_tokens, 64);
+    assert_eq!(exact_diag.miss_pos, None);
+    assert_eq!(exact_diag.miss_reason, CacheMissReason::FullHit);
+}

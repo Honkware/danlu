@@ -132,6 +132,7 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "moe_down_combine_nvfp4_t1",
             "moe_down_combine_nvfp4_dedup",
             "moe_down_combine_nvfp4_csr",
+            "moe_nvfp4_blockscale_gemm",
             "moe_down_combine_bf16_t1",
             "moe_down_combine_bf16_dedup",
             "moe_down_combine_fp8_t1",
@@ -207,12 +208,24 @@ const EXPECTED_TRANSFORMER_KERNELS: &[&str] = &[
     "sage2pp_prefill_causal",
     "sage2pp_prefill_causal_k8v4",
     "logit_softcap_f32",
+    "mla_absorb_q_bf16",
+    "mla_latent_decode_bf16",
+    "mla_project_v_bf16",
+    "quest_update_page_bounds_bf16",
+    "quest_score_pages_bf16",
+    "paged_gqa_quest_decode_bf16",
 ];
 
 const EXPECTED_GGUF_NATIVE_KERNELS: &[&str] = &[
     "dequant_q4k_to_bf16",
     "gemv_q4k_t1_bf16",
     "gemv_iq4xs_t1_bf16",
+    "dequant_q5k_to_bf16",
+    "gemv_q5k_t1_bf16",
+    "dequant_q6k_to_bf16",
+    "gemv_q6k_t1_bf16",
+    "dequant_q8_0_to_bf16",
+    "gemv_q8_0_t1_bf16",
 ];
 
 const EXPECTED_EXL3_KERNELS: &[&str] = &[
@@ -222,6 +235,7 @@ const EXPECTED_EXL3_KERNELS: &[&str] = &[
     "gemv_exl3_4bit_t1_bf16",
     "gemv_exl3_4bit_batch_bf16",
     "gemv_exl3_kbit_batch_bf16",
+    "gemm_exl3_mt8_bf16",
     "exl3_4bit_splitk_part_f32",
     "exl3_splitk_wht128_svh_bf16",
     "moe_up_act_exl3_t1",
@@ -1014,6 +1028,401 @@ fn oracle_unified_ptx_modules_validate_across_targets() {
                 );
             }
         }
+    }
+}
+
+fn entry_params<'a>(entry: &'a PtxEntry<'a>) -> Vec<(&'a str, &'a str)> {
+    entry
+        .header_lines
+        .iter()
+        .filter_map(|line| {
+            let t = line.trim().strip_prefix(".param ")?;
+            let mut parts = t.trim_end_matches(',').split_whitespace();
+            Some((parts.next()?, parts.next()?))
+        })
+        .collect()
+}
+
+#[test]
+fn oracle_blackwell_fp4_mla_quest_gguf_exl3_contracts() {
+    let expected_contracts: &[(&str, &str, u32, usize, bool, &[(&str, &str)])] = &[
+        (
+            "gguf_native",
+            "dequant_q5k_to_bf16",
+            128,
+            0,
+            false,
+            &[(".u64", "src_q5k"), (".u64", "dst_bf16"), (".u32", "num_blocks")],
+        ),
+        (
+            "gguf_native",
+            "gemv_q5k_t1_bf16",
+            128,
+            0,
+            false,
+            &[
+                (".u64", "x_bf16"),
+                (".u64", "w_q5k"),
+                (".u64", "y_bf16"),
+                (".u32", "rows"),
+                (".u32", "cols"),
+            ],
+        ),
+        (
+            "gguf_native",
+            "dequant_q6k_to_bf16",
+            128,
+            0,
+            false,
+            &[(".u64", "src_q6k"), (".u64", "dst_bf16"), (".u32", "num_blocks")],
+        ),
+        (
+            "gguf_native",
+            "gemv_q6k_t1_bf16",
+            128,
+            0,
+            false,
+            &[
+                (".u64", "x_bf16"),
+                (".u64", "w_q6k"),
+                (".u64", "y_bf16"),
+                (".u32", "rows"),
+                (".u32", "cols"),
+            ],
+        ),
+        (
+            "gguf_native",
+            "dequant_q8_0_to_bf16",
+            128,
+            0,
+            false,
+            &[(".u64", "src_q8_0"), (".u64", "dst_bf16"), (".u32", "num_blocks")],
+        ),
+        (
+            "gguf_native",
+            "gemv_q8_0_t1_bf16",
+            128,
+            0,
+            false,
+            &[
+                (".u64", "x_bf16"),
+                (".u64", "w_q8_0"),
+                (".u64", "y_bf16"),
+                (".u32", "rows"),
+                (".u32", "cols"),
+            ],
+        ),
+        (
+            "exl3",
+            "gemm_exl3_mt8_bf16",
+            128,
+            4096,
+            true,
+            &[
+                (".u64", "x_bf16"),
+                (".u64", "trellis"),
+                (".u64", "suh_f16"),
+                (".u64", "svh_f16"),
+                (".u64", "y_bf16"),
+                (".u32", "t_count"),
+                (".u32", "rows"),
+                (".u32", "cols"),
+                (".u32", "k_bits"),
+                (".u32", "cb_id"),
+            ],
+        ),
+        (
+            "moe",
+            "moe_nvfp4_blockscale_gemm",
+            32,
+            128,
+            true,
+            &[
+                (".u64", "x_e2m1"),
+                (".u64", "x_scales"),
+                (".u64", "w_e2m1"),
+                (".u64", "w_scales"),
+                (".u64", "scale2"),
+                (".u64", "topk_ids"),
+                (".u64", "out_bf16"),
+                (".u32", "t_count"),
+                (".u32", "n_dim"),
+                (".u32", "k_dim"),
+                (".u32", "top_k"),
+            ],
+        ),
+        (
+            "transformer",
+            "mla_absorb_q_bf16",
+            128,
+            512,
+            true,
+            &[
+                (".u64", "q_nope"),
+                (".u64", "w_uk"),
+                (".u64", "q_absorbed"),
+                (".u32", "num_heads"),
+                (".u32", "d_nope"),
+                (".u32", "d_kv_lora"),
+            ],
+        ),
+        (
+            "transformer",
+            "mla_latent_decode_bf16",
+            128,
+            5136,
+            true,
+            &[
+                (".u64", "q_absorbed"),
+                (".u64", "q_rope"),
+                (".u64", "latent_kv"),
+                (".u64", "out_latent"),
+                (".u32", "num_heads"),
+                (".u32", "seq_len"),
+                (".u32", "d_kv_lora"),
+                (".u32", "d_rope"),
+                (".f32", "scale"),
+            ],
+        ),
+        (
+            "transformer",
+            "mla_project_v_bf16",
+            128,
+            0,
+            true,
+            &[
+                (".u64", "out_latent"),
+                (".u64", "w_uv"),
+                (".u64", "out_v"),
+                (".u32", "num_heads"),
+                (".u32", "d_v"),
+                (".u32", "d_kv_lora"),
+            ],
+        ),
+        (
+            "transformer",
+            "quest_update_page_bounds_bf16",
+            64,
+            0,
+            true,
+            &[
+                (".u64", "k_pool"),
+                (".u64", "page_table"),
+                (".u64", "k_min"),
+                (".u64", "k_max"),
+                (".u32", "num_pages"),
+                (".u32", "num_kv_heads"),
+                (".u32", "page_tokens"),
+                (".u32", "head_dim"),
+                (".u32", "seq_len"),
+            ],
+        ),
+        (
+            "transformer",
+            "quest_score_pages_bf16",
+            128,
+            0,
+            true,
+            &[
+                (".u64", "q_buf"),
+                (".u64", "k_min"),
+                (".u64", "k_max"),
+                (".u64", "page_scores"),
+                (".u32", "num_heads"),
+                (".u32", "num_kv_heads"),
+                (".u32", "num_pages"),
+                (".u32", "page_tokens"),
+                (".u32", "head_dim"),
+                (".u32", "seq_len"),
+            ],
+        ),
+        (
+            "transformer",
+            "paged_gqa_quest_decode_bf16",
+            128,
+            2592,
+            true,
+            &[
+                (".u64", "q_buf"),
+                (".u64", "k_pool"),
+                (".u64", "v_pool"),
+                (".u64", "page_table"),
+                (".u64", "selected_pages"),
+                (".u64", "out_buf"),
+                (".u32", "num_heads"),
+                (".u32", "num_kv_heads"),
+                (".u32", "num_pages"),
+                (".u32", "top_k_pages"),
+                (".u32", "page_tokens"),
+                (".u32", "head_dim"),
+                (".u32", "seq_len"),
+                (".f32", "scale"),
+            ],
+        ),
+    ];
+
+    for target in [
+        PtxTarget::Sm120a,
+        PtxTarget::Sm90a,
+        PtxTarget::Sm89,
+        PtxTarget::Sm80,
+    ] {
+        let modules = build_all_unified_modules(target);
+        for &(mod_name, kernel_name, expected_threads, expected_smem, expect_pdl, expected_params) in
+            expected_contracts
+        {
+            let ptx = modules
+                .iter()
+                .find(|(m, _)| *m == mod_name)
+                .map(|(_, p)| p.as_str())
+                .expect("module exists");
+            let entries = parse_ptx_entries(ptx);
+            let entry = entries
+                .iter()
+                .find(|e| e.name == kernel_name)
+                .unwrap_or_else(|| panic!("missing {mod_name}::{kernel_name} on {target:?}"));
+            assert_eq!(parse_maxntid_threads(entry), Some(expected_threads));
+            assert_eq!(
+                static_smem_bytes(entry),
+                expected_smem,
+                "{kernel_name} static SMEM mismatch"
+            );
+            assert_eq!(
+                entry_params(entry),
+                expected_params,
+                "{kernel_name} on {target:?} param mismatch"
+            );
+
+            let body = entry.body_lines.join("\n");
+            if expect_pdl && target.supports_pdl() {
+                assert!(
+                    body.contains("griddepcontrol.wait;")
+                        && body.contains("griddepcontrol.launch_dependents;"),
+                    "{kernel_name} on {target:?} missing PDL intrinsics"
+                );
+            } else {
+                assert!(
+                    !body.contains("griddepcontrol."),
+                    "{kernel_name} on {target:?} emitted unexpected PDL intrinsic"
+                );
+            }
+
+            if kernel_name == "gemv_q5k_t1_bf16"
+                || kernel_name == "gemv_q6k_t1_bf16"
+                || kernel_name == "gemv_q8_0_t1_bf16"
+            {
+                assert!(
+                    body.contains("dp4a.s32.s32"),
+                    "{kernel_name} missing dp4a.s32.s32"
+                );
+            }
+            if kernel_name == "dequant_q6k_to_bf16"
+                || kernel_name == "gemv_q6k_t1_bf16"
+                || kernel_name == "dequant_q8_0_to_bf16"
+                || kernel_name == "gemv_q8_0_t1_bf16"
+            {
+                assert!(
+                    !body.contains("ld.global.nc.u32") && !body.contains("ld.global.nc.b32"),
+                    "{kernel_name} must use 1/2-byte global loads for 210B/34B alignment safety"
+                );
+            }
+            if kernel_name == "gemm_exl3_mt8_bf16" {
+                assert!(
+                    body.contains("createpolicy.fractional.L2::evict_first.b64")
+                        && body.contains(".L2::cache_hint."),
+                    "gemm_exl3_mt8_bf16 missing L2::evict_first streaming loads"
+                );
+            }
+            if kernel_name == "moe_nvfp4_blockscale_gemm" {
+                assert_eq!(
+                    body.contains("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3"),
+                    target.supports_mxf4nvf4_mma(),
+                    "mxf4nvf4 MMA mismatch on {target:?}"
+                );
+                assert_eq!(
+                    body.contains("fence.proxy.async::generic.release.sync_restrict::shared::cta;"),
+                    target.supports_async_proxy_fence(),
+                    "DeepGEMM#513 release proxy fence mismatch on {target:?}"
+                );
+                assert_eq!(
+                    body.contains("ld.global.cg.u32") && body.contains("ld.global.cg.f32"),
+                    target.supports_pdl(),
+                    "PDL coherent ld.global.cg mismatch on {target:?}"
+                );
+                assert_eq!(
+                    body.contains("prmt.b32") && body.contains("0x3e3c3800"),
+                    !target.supports_fp4_cvt(),
+                    "qwengine prmt.b32 E2M1 LUT mismatch on {target:?}"
+                );
+                assert_eq!(
+                    body.contains("0f7b800000") && body.contains("0xF8"),
+                    !target.supports_fp8_cvt(),
+                    "qwengine 5-inst E4M3FN decoder mismatch on {target:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn oracle_ptx_builder_blackwell_and_streaming() {
+    use athanor_quant::ptx::{PtxModule, PtxType};
+
+    for target in [
+        PtxTarget::Sm120a,
+        PtxTarget::Sm90a,
+        PtxTarget::Sm89,
+        PtxTarget::Sm80,
+    ] {
+        let mut m = PtxModule::new(target);
+        m.add_kernel("blackwell_streaming_smoke", |k| {
+            let ptr = k.param_u64("ptr");
+            let byte_in = k.param_u32("byte_in");
+            let pol = k.create_evict_first_policy();
+            let _cg = k.ld_global_cg_u32(ptr);
+            let _ev = k.ld_global_nc_evict_first_u32(ptr, pol);
+            let _e2m1 = k.e2m1x2_prmt_to_f16x2(byte_in);
+            let _e4m3 = k.e4m3fn_to_f32_5inst(byte_in);
+            let allow = k.pdl_coherent();
+            k.pdl_wait_gated(allow);
+            k.fence_proxy_async_generic_release_cta();
+            if target.supports_mxf4nvf4_mma() {
+                let a = [
+                    k.reg(PtxType::B32),
+                    k.reg(PtxType::B32),
+                    k.reg(PtxType::B32),
+                    k.reg(PtxType::B32),
+                ];
+                let b = [k.reg(PtxType::B32), k.reg(PtxType::B32)];
+                let c = [
+                    k.reg(PtxType::F32),
+                    k.reg(PtxType::F32),
+                    k.reg(PtxType::F32),
+                    k.reg(PtxType::F32),
+                ];
+                let sa = k.reg(PtxType::B32);
+                let sb = k.reg(PtxType::B32);
+                k.mma_m16n8k64_mxf4nvf4(a, b, c, c, sa, 0, 0, sb, 0, 0);
+            }
+            k.pdl_launch_dependents_gated(allow);
+            k.ret();
+        });
+        let ptx = m.finish();
+        assert_eq!(
+            ptx.contains("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4"),
+            target == PtxTarget::Sm120a
+        );
+        assert_eq!(
+            ptx.contains("fence.proxy.async::generic.release.sync_restrict::shared::cta;"),
+            matches!(target, PtxTarget::Sm90a | PtxTarget::Sm120a)
+        );
+        assert_eq!(
+            ptx.contains("griddepcontrol.wait;"),
+            matches!(target, PtxTarget::Sm90a | PtxTarget::Sm120a)
+        );
+        assert!(ptx.contains("ld.global.cg.u32"));
+        assert!(ptx.contains("createpolicy.fractional.L2::evict_first.b64"));
+        assert!(ptx.contains("ld.global.nc.L1::no_allocate.L2::cache_hint.u32"));
     }
 }
 

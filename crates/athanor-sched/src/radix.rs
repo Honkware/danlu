@@ -1,4 +1,5 @@
 use crate::SchedError;
+use crate::kv_policy::xxhash64;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
@@ -350,6 +351,68 @@ impl PhysicalPagePool {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CachePriority {
+    #[default]
+    Normal = 0,
+    SessionAffinity = 1,
+    CacheControl = 2,
+}
+
+impl CachePriority {
+    #[inline]
+    const fn as_tier(self) -> usize {
+        self as usize
+    }
+}
+
+pub fn hash_session_id(session_id: &str) -> u64 {
+    xxhash64(session_id.as_bytes(), 0x5345_5353_494F_4E31)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CacheMissReason {
+    FullHit,
+    EmptyPrompt,
+    TreeEmpty,
+    TokenMismatch {
+        expected_token: u32,
+        actual_token: u32,
+    },
+    MropePosMismatch {
+        expected_pos: [u32; 3],
+        actual_pos: [u32; 3],
+    },
+    MediaDigestMismatch,
+    HybridGdnBoundary,
+    TailUnaligned,
+    EvictedOrMissingPage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheDiffDiag {
+    pub hit_tokens: usize,
+    pub miss_pos: Option<usize>,
+    pub miss_reason: CacheMissReason,
+}
+
+impl CacheDiffDiag {
+    pub const fn cache_section(&self) -> &'static str {
+        match self.miss_reason {
+            CacheMissReason::FullHit => "full_hit",
+            CacheMissReason::EmptyPrompt => "empty",
+            CacheMissReason::TreeEmpty => "cold_tree",
+            CacheMissReason::TokenMismatch { .. } => "token_divergence",
+            CacheMissReason::MropePosMismatch { .. } => "mrope_position",
+            CacheMissReason::MediaDigestMismatch => "media_digest",
+            CacheMissReason::HybridGdnBoundary => "gdn_checkpoint",
+            CacheMissReason::TailUnaligned => "unaligned_tail",
+            CacheMissReason::EvictedOrMissingPage => "evicted_suffix",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RadixNode {
     r#gen: u32,
@@ -363,6 +426,9 @@ struct RadixNode {
     lru_prev: u32,
     lru_next: u32,
     in_lru: bool,
+    lru_tier: u8,
+    priority: CachePriority,
+    session_hash: Option<u64>,
     bucket_next: u32,
     next_free: u32,
     len: u16,
@@ -388,6 +454,9 @@ impl RadixNode {
             lru_prev: INVALID_IDX,
             lru_next: INVALID_IDX,
             in_lru: false,
+            lru_tier: 0,
+            priority: CachePriority::Normal,
+            session_hash: None,
             bucket_next: INVALID_IDX,
             next_free,
             len: 0,
@@ -422,8 +491,8 @@ pub struct RadixState {
     free_count: usize,
     buckets: Vec<u32>,
     bucket_mask: usize,
-    lru_head: u32,
-    lru_tail: u32,
+    lru_heads: [u32; 3],
+    lru_tails: [u32; 3],
     is_hybrid: bool,
 }
 
@@ -456,8 +525,8 @@ impl RadixState {
             free_count: max_nodes - 1,
             buckets: vec![INVALID_IDX; bucket_cap],
             bucket_mask: bucket_cap - 1,
-            lru_head: INVALID_IDX,
-            lru_tail: INVALID_IDX,
+            lru_heads: [INVALID_IDX; 3],
+            lru_tails: [INVALID_IDX; 3],
             is_hybrid,
         })
     }
@@ -507,13 +576,44 @@ impl RadixState {
 
     pub fn lru_evictable_order(&self) -> Vec<NodeId> {
         let mut out = Vec::new();
-        let mut cur = self.lru_head;
-        while cur != INVALID_IDX {
-            let n = &self.slots[cur as usize];
-            out.push(NodeId::new(cur, n.r#gen));
-            cur = n.lru_next;
+        for tier in 0..3 {
+            let mut cur = self.lru_heads[tier];
+            while cur != INVALID_IDX {
+                let n = &self.slots[cur as usize];
+                out.push(NodeId::new(cur, n.r#gen));
+                cur = n.lru_next;
+            }
         }
         out
+    }
+
+    pub fn node_priority(&self, id: NodeId) -> Result<CachePriority, SchedError> {
+        let idx = self.resolve_idx(id)?;
+        Ok(self.slots[idx].priority)
+    }
+
+    pub fn set_node_priority(
+        &mut self,
+        id: NodeId,
+        priority: CachePriority,
+        session_id: Option<&str>,
+    ) -> Result<(), SchedError> {
+        let idx = self.resolve_idx(id)?;
+        if idx == 0 {
+            return Ok(());
+        }
+        let was_in_lru = self.slots[idx].in_lru;
+        if was_in_lru {
+            self.lru_unlink(idx as u32);
+        }
+        self.slots[idx].priority = priority;
+        if let Some(sid) = session_id {
+            self.slots[idx].session_hash = Some(hash_session_id(sid));
+        }
+        if was_in_lru {
+            self.lru_push_tail(idx as u32);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -577,17 +677,18 @@ impl RadixState {
         if !self.slots[i].in_lru {
             return;
         }
+        let tier = self.slots[i].lru_tier as usize;
         let prev = self.slots[i].lru_prev;
         let next = self.slots[i].lru_next;
         if prev != INVALID_IDX {
             self.slots[prev as usize].lru_next = next;
         } else {
-            self.lru_head = next;
+            self.lru_heads[tier] = next;
         }
         if next != INVALID_IDX {
             self.slots[next as usize].lru_prev = prev;
         } else {
-            self.lru_tail = prev;
+            self.lru_tails[tier] = prev;
         }
         self.slots[i].lru_prev = INVALID_IDX;
         self.slots[i].lru_next = INVALID_IDX;
@@ -600,15 +701,17 @@ impl RadixState {
         }
         self.lru_unlink(idx);
         let i = idx as usize;
-        self.slots[i].lru_prev = self.lru_tail;
+        let tier = self.slots[i].priority.as_tier();
+        self.slots[i].lru_tier = tier as u8;
+        self.slots[i].lru_prev = self.lru_tails[tier];
         self.slots[i].lru_next = INVALID_IDX;
         self.slots[i].in_lru = true;
-        if self.lru_tail != INVALID_IDX {
-            self.slots[self.lru_tail as usize].lru_next = idx;
+        if self.lru_tails[tier] != INVALID_IDX {
+            self.slots[self.lru_tails[tier] as usize].lru_next = idx;
         } else {
-            self.lru_head = idx;
+            self.lru_heads[tier] = idx;
         }
-        self.lru_tail = idx;
+        self.lru_tails[tier] = idx;
     }
 
     fn lru_push_head(&mut self, idx: u32) {
@@ -617,15 +720,17 @@ impl RadixState {
         }
         self.lru_unlink(idx);
         let i = idx as usize;
+        let tier = self.slots[i].priority.as_tier();
+        self.slots[i].lru_tier = tier as u8;
         self.slots[i].lru_prev = INVALID_IDX;
-        self.slots[i].lru_next = self.lru_head;
+        self.slots[i].lru_next = self.lru_heads[tier];
         self.slots[i].in_lru = true;
-        if self.lru_head != INVALID_IDX {
-            self.slots[self.lru_head as usize].lru_prev = idx;
+        if self.lru_heads[tier] != INVALID_IDX {
+            self.slots[self.lru_heads[tier] as usize].lru_prev = idx;
         } else {
-            self.lru_tail = idx;
+            self.lru_tails[tier] = idx;
         }
-        self.lru_head = idx;
+        self.lru_heads[tier] = idx;
     }
 
     fn link_child(&mut self, parent: u32, child: u32) {
@@ -768,6 +873,8 @@ impl RadixState {
         self.slots[mi].num_pages = split_pages as u8;
         self.slots[mi].payload = RetainedPayload::KvPagesOnly;
         self.slots[mi].gdn_resumable = false;
+        self.slots[mi].priority = self.slots[ni].priority;
+        self.slots[mi].session_hash = self.slots[ni].session_hash;
 
         self.slots[ni].len = (rem_pages * KV_PAGE_TOKENS as usize) as u16;
         self.slots[ni].num_pages = rem_pages as u8;
@@ -790,6 +897,11 @@ impl RadixState {
             }
             let child = self.slots[i].first_child;
             let ci = child as usize;
+            if self.slots[i].priority != self.slots[ci].priority
+                || self.slots[i].session_hash != self.slots[ci].session_hash
+            {
+                break;
+            }
             let combined_len = self.slots[i].len as usize + self.slots[ci].len as usize;
             if combined_len > EDGE_CAP_TOKENS {
                 break;
@@ -900,16 +1012,171 @@ impl RadixState {
     }
 
     pub fn match_prefix(&mut self, tokens: &[PrefixToken]) -> MatchResult {
+        self.match_with_session(tokens, None)
+    }
+
+    pub fn match_with_session(
+        &mut self,
+        tokens: &[PrefixToken],
+        session_id: Option<&str>,
+    ) -> MatchResult {
         let res = self.peek_prefix(tokens);
         let idx = res.matched_node.index as usize;
-        if idx != 0
-            && self.slots[idx].alive
-            && self.slots[idx].ref_count == 0
-            && self.slots[idx].child_count == 0
-        {
-            self.lru_push_tail(res.matched_node.index);
+        if idx != 0 && self.slots[idx].alive {
+            if let Some(sid) = session_id {
+                let s_hash = hash_session_id(sid);
+                if self.slots[idx].session_hash == Some(s_hash)
+                    && self.slots[idx].priority < CachePriority::SessionAffinity
+                {
+                    self.slots[idx].priority = CachePriority::SessionAffinity;
+                } else if self.slots[idx].session_hash.is_none() {
+                    self.slots[idx].session_hash = Some(s_hash);
+                    if self.slots[idx].priority < CachePriority::SessionAffinity {
+                        self.slots[idx].priority = CachePriority::SessionAffinity;
+                    }
+                }
+            }
+            if self.slots[idx].ref_count == 0 && self.slots[idx].child_count == 0 {
+                self.lru_push_tail(res.matched_node.index);
+            }
         }
         res
+    }
+
+    /// Diagnoses the exact first diverging token position and reason against the radix tree.
+    pub fn diagnose_prefix(&self, tokens: &[PrefixToken]) -> CacheDiffDiag {
+        if tokens.is_empty() {
+            return CacheDiffDiag {
+                hit_tokens: 0,
+                miss_pos: Some(0),
+                miss_reason: CacheMissReason::EmptyPrompt,
+            };
+        }
+        if self.slots[0].first_child == INVALID_IDX {
+            return CacheDiffDiag {
+                hit_tokens: 0,
+                miss_pos: Some(0),
+                miss_reason: CacheMissReason::TreeEmpty,
+            };
+        }
+
+        let page_toks = KV_PAGE_TOKENS as usize;
+        let query_pages = tokens.len() / page_toks;
+        let mut cur = 0u32;
+        let mut page_cursor = 0usize;
+        let mut deepest_gdn: Option<usize> = None;
+
+        while page_cursor < query_pages {
+            let p_slice = &tokens[page_cursor * page_toks..(page_cursor + 1) * page_toks];
+            let d0 = PrefixDigest::from_tokens(p_slice);
+            let Some(child) = self.bucket_find(cur, p_slice, d0) else {
+                let base_pos = page_cursor * page_toks;
+                let (rel_off, reason) =
+                    self.classify_child_divergence(cur, &tokens[base_pos..]);
+                return CacheDiffDiag {
+                    hit_tokens: if self.is_hybrid {
+                        deepest_gdn.unwrap_or(0)
+                    } else {
+                        base_pos
+                    },
+                    miss_pos: Some(base_pos + rel_off),
+                    miss_reason: reason,
+                };
+            };
+            let cn = &self.slots[child as usize];
+            let mut matched_edge_pages = 1usize;
+            while matched_edge_pages < cn.num_pages as usize
+                && page_cursor + matched_edge_pages < query_pages
+            {
+                let off = matched_edge_pages * page_toks;
+                let q_off = (page_cursor + matched_edge_pages) * page_toks;
+                if cn.tokens[off..off + page_toks] == tokens[q_off..q_off + page_toks] {
+                    matched_edge_pages += 1;
+                } else {
+                    let (rel_off, reason) = first_token_diff(
+                        &cn.tokens[off..off + page_toks],
+                        &tokens[q_off..q_off + page_toks],
+                    );
+                    return CacheDiffDiag {
+                        hit_tokens: if self.is_hybrid {
+                            deepest_gdn.unwrap_or(0)
+                        } else {
+                            q_off
+                        },
+                        miss_pos: Some(q_off + rel_off),
+                        miss_reason: reason,
+                    };
+                }
+            }
+
+            page_cursor += matched_edge_pages;
+            if matched_edge_pages == cn.num_pages as usize {
+                cur = child;
+                if cn.gdn_resumable {
+                    deepest_gdn = Some(page_cursor * page_toks);
+                }
+            } else {
+                break;
+            }
+        }
+
+        let aligned_hits = page_cursor * page_toks;
+        if self.is_hybrid {
+            let gdn_hits = deepest_gdn.unwrap_or(0);
+            if gdn_hits < aligned_hits || aligned_hits < tokens.len() {
+                return CacheDiffDiag {
+                    hit_tokens: gdn_hits,
+                    miss_pos: Some(gdn_hits),
+                    miss_reason: CacheMissReason::HybridGdnBoundary,
+                };
+            }
+        }
+
+        if aligned_hits == tokens.len() {
+            CacheDiffDiag {
+                hit_tokens: aligned_hits,
+                miss_pos: None,
+                miss_reason: CacheMissReason::FullHit,
+            }
+        } else {
+            CacheDiffDiag {
+                hit_tokens: aligned_hits,
+                miss_pos: Some(aligned_hits),
+                miss_reason: CacheMissReason::TailUnaligned,
+            }
+        }
+    }
+
+    pub fn diagnose_text_prefix(&self, token_ids: &[u32]) -> CacheDiffDiag {
+        let wrapped: Vec<PrefixToken> = token_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| PrefixToken::text(id, i as u32))
+            .collect();
+        self.diagnose_prefix(&wrapped)
+    }
+
+    fn classify_child_divergence(
+        &self,
+        parent: u32,
+        rem_query: &[PrefixToken],
+    ) -> (usize, CacheMissReason) {
+        let mut child = self.slots[parent as usize].first_child;
+        if child == INVALID_IDX {
+            return (0, CacheMissReason::EvictedOrMissingPage);
+        }
+        let mut best_match_len = 0usize;
+        let mut best_diff: Option<(usize, CacheMissReason)> = None;
+        while child != INVALID_IDX {
+            let cn = &self.slots[child as usize];
+            let (pos, reason) = first_token_diff(&cn.tokens, rem_query);
+            if best_diff.is_none() || pos > best_match_len {
+                best_match_len = pos;
+                best_diff = Some((pos, reason));
+            }
+            child = cn.next_sibling;
+        }
+        best_diff.unwrap_or((0, CacheMissReason::EvictedOrMissingPage))
     }
 
     pub fn match_text_tokens(&mut self, token_ids: &[u32]) -> MatchResult {
@@ -928,12 +1195,31 @@ impl RadixState {
         payload: RetainedPayload,
         pin_leaf: bool,
     ) -> Result<InsertResult, SchedError> {
+        self.insert_text_with_priority(
+            pool,
+            token_ids,
+            payload,
+            pin_leaf,
+            CachePriority::Normal,
+            None,
+        )
+    }
+
+    pub fn insert_text_with_priority(
+        &mut self,
+        pool: &mut PhysicalPagePool,
+        token_ids: &[u32],
+        payload: RetainedPayload,
+        pin_leaf: bool,
+        priority: CachePriority,
+        session_id: Option<&str>,
+    ) -> Result<InsertResult, SchedError> {
         let wrapped: Vec<PrefixToken> = token_ids
             .iter()
             .enumerate()
             .map(|(i, &id)| PrefixToken::text(id, i as u32))
             .collect();
-        self.insert(pool, &wrapped, payload, pin_leaf)
+        self.insert_with_priority(pool, &wrapped, payload, pin_leaf, priority, session_id)
     }
 
     pub fn insert(
@@ -942,6 +1228,25 @@ impl RadixState {
         tokens: &[PrefixToken],
         payload: RetainedPayload,
         pin_leaf: bool,
+    ) -> Result<InsertResult, SchedError> {
+        self.insert_with_priority(
+            pool,
+            tokens,
+            payload,
+            pin_leaf,
+            CachePriority::Normal,
+            None,
+        )
+    }
+
+    pub fn insert_with_priority(
+        &mut self,
+        pool: &mut PhysicalPagePool,
+        tokens: &[PrefixToken],
+        payload: RetainedPayload,
+        pin_leaf: bool,
+        priority: CachePriority,
+        session_id: Option<&str>,
     ) -> Result<InsertResult, SchedError> {
         let page_toks = KV_PAGE_TOKENS as usize;
         let total_pages = tokens.len() / page_toks;
@@ -1016,6 +1321,15 @@ impl RadixState {
         if rem_pages == 0 {
             let cur_id = NodeId::new(cur, self.slots[cur as usize].r#gen);
             self.update_existing_payload(pool, cur as usize, payload)?;
+            if cur != 0 {
+                let cur_i = cur as usize;
+                if priority > self.slots[cur_i].priority {
+                    self.slots[cur_i].priority = priority;
+                }
+                if let Some(sid) = session_id {
+                    self.slots[cur_i].session_hash = Some(hash_session_id(sid));
+                }
+            }
             if pin_leaf {
                 self.pin(pool, cur_id)?;
             } else if cur != 0
@@ -1061,6 +1375,7 @@ impl RadixState {
         let mut parent = cur;
         let mut pg_off = 0usize;
         let mut last_idx = cur;
+        let session_hash = session_id.map(hash_session_id);
         while pg_off < rem_pages {
             let chunk_pages = (rem_pages - pg_off).min(MAX_EDGE_PAGES);
             let chunk_toks = chunk_pages * page_toks;
@@ -1071,6 +1386,8 @@ impl RadixState {
             self.slots[ni].tokens = tokens[tok_start..tok_start + chunk_toks].to_vec();
             self.slots[ni].len = chunk_toks as u16;
             self.slots[ni].num_pages = chunk_pages as u8;
+            self.slots[ni].priority = priority;
+            self.slots[ni].session_hash = session_hash;
             for p in 0..chunk_pages {
                 self.slots[ni].pages[p] = allocated_pages[pg_off + p];
                 let ps = tok_start + p * page_toks;
@@ -1153,6 +1470,28 @@ impl RadixState {
         pages
     }
 
+    /// Zero-copy CoW radix fork: retains all path pages for a new concurrent reader.
+    pub fn fork_node(&mut self, pool: &mut PhysicalPagePool, id: NodeId) -> Result<NodeId, SchedError> {
+        self.pin(pool, id)?;
+        Ok(id)
+    }
+
+    pub fn node_pages(&self, id: NodeId) -> Result<Vec<u32>, SchedError> {
+        let idx = self.resolve_idx(id)?;
+        let mut segs = Vec::new();
+        let mut cur = idx as u32;
+        while cur != 0 && cur != INVALID_IDX {
+            let n = &self.slots[cur as usize];
+            segs.push(&n.pages[..n.num_pages as usize]);
+            cur = n.parent;
+        }
+        let mut out = Vec::new();
+        for seg in segs.into_iter().rev() {
+            out.extend_from_slice(seg);
+        }
+        Ok(out)
+    }
+
     pub fn pin(&mut self, pool: &mut PhysicalPagePool, id: NodeId) -> Result<(), SchedError> {
         let idx = self.resolve_idx(id)?;
         if idx == 0 {
@@ -1200,43 +1539,73 @@ impl RadixState {
         target_pages: usize,
     ) -> Result<usize, SchedError> {
         let mut evicted = 0usize;
-        while evicted < target_pages && self.lru_head != INVALID_IDX {
-            let victim = self.lru_head;
-            self.lru_unlink(victim);
-            let vi = victim as usize;
-            let parent = self.slots[vi].parent;
-            let num_pages = self.slots[vi].num_pages as usize;
-            let victim_pages = self.slots[vi].pages;
-            let tail_page = match self.slots[vi].payload {
-                RetainedPayload::HybridCheckpoint { tail_page, .. } => tail_page,
-                RetainedPayload::KvPagesOnly => None,
-            };
+        for tier in 0..3 {
+            while evicted < target_pages && self.lru_heads[tier] != INVALID_IDX {
+                let victim = self.lru_heads[tier];
+                self.lru_unlink(victim);
+                let vi = victim as usize;
+                let parent = self.slots[vi].parent;
+                let num_pages = self.slots[vi].num_pages as usize;
+                let victim_pages = self.slots[vi].pages;
+                let tail_page = match self.slots[vi].payload {
+                    RetainedPayload::HybridCheckpoint { tail_page, .. } => tail_page,
+                    RetainedPayload::KvPagesOnly => None,
+                };
 
-            for &pg in &victim_pages[..num_pages] {
-                pool.free_written_idle(pg)?;
-                evicted += 1;
-            }
-            if let Some(tp) = tail_page {
-                pool.free_written_idle(tp)?;
-                evicted += 1;
-            }
+                for &pg in &victim_pages[..num_pages] {
+                    pool.free_written_idle(pg)?;
+                    evicted += 1;
+                }
+                if let Some(tp) = tail_page {
+                    pool.free_written_idle(tp)?;
+                    evicted += 1;
+                }
 
-            self.bucket_remove(victim);
-            self.unlink_child(parent, victim);
-            self.free_slot(victim);
+                self.bucket_remove(victim);
+                self.unlink_child(parent, victim);
+                self.free_slot(victim);
 
-            if parent != 0 {
-                let pi = parent as usize;
-                if self.slots[pi].child_count == 0 && self.slots[pi].ref_count == 0 {
-                    // Parent's last remaining child was just the LRU head, so parent stays oldest.
-                    self.lru_push_head(parent);
-                } else if self.slots[pi].child_count == 1 && self.slots[pi].ref_count == 0 {
-                    self.try_merge_upward(parent);
+                if parent != 0 {
+                    let pi = parent as usize;
+                    if self.slots[pi].child_count == 0 && self.slots[pi].ref_count == 0 {
+                        // Parent's last remaining child was just evicted, so parent stays oldest in its tier.
+                        self.lru_push_head(parent);
+                    } else if self.slots[pi].child_count == 1 && self.slots[pi].ref_count == 0 {
+                        self.try_merge_upward(parent);
+                    }
                 }
             }
         }
         Ok(evicted)
     }
+}
+
+fn first_token_diff(expected: &[PrefixToken], actual: &[PrefixToken]) -> (usize, CacheMissReason) {
+    let common = expected.len().min(actual.len());
+    for (i, (&e, &a)) in expected.iter().zip(actual.iter()).enumerate() {
+        if e.token_id != a.token_id {
+            return (
+                i,
+                CacheMissReason::TokenMismatch {
+                    expected_token: e.token_id,
+                    actual_token: a.token_id,
+                },
+            );
+        }
+        if e.media_digest != a.media_digest {
+            return (i, CacheMissReason::MediaDigestMismatch);
+        }
+        if e.mrope_pos != a.mrope_pos {
+            return (
+                i,
+                CacheMissReason::MropePosMismatch {
+                    expected_pos: e.mrope_pos,
+                    actual_pos: a.mrope_pos,
+                },
+            );
+        }
+    }
+    (common, CacheMissReason::EvictedOrMissingPage)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

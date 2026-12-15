@@ -1,7 +1,9 @@
 use athanor_verify::VerifyError;
 use athanor_verify::automaton::{
-    JsonSchemaAutomaton, JsonSchemaOptions, LockstepAutomaton, MaskResult, RegexGbnfAutomaton,
-    StateId, TokTrie, TokenBitmask, TrieNode,
+    BrzozowskiRegex, JsonSchemaAutomaton, JsonSchemaOptions, LockstepAutomaton, MaskResult,
+    PackedBitset64, RegexAnchorMode, RegexGbnfAutomaton, StateId, TagDispatchAutomaton,
+    TagDispatchMode, TagDispatchRule, TagGrammarSpec, TokTrie, TokenBitmask, TokenHealOutcome,
+    TokenHealer, TrieNode, ff_tokens,
 };
 use athanor_verify::bench_guard::{
     BenchGuard, BenchRepInput, BenchSample, CacheProbe, DecodeBenchConfig, WARMUP_REPS,
@@ -9,9 +11,12 @@ use athanor_verify::bench_guard::{
 };
 use athanor_verify::kernel_check::{CellOutcome, CellRunConfig, CellSpec, CellTracker};
 use athanor_verify::parity::{
-    CalibrationBand, GeometryManifest, KL_NOISE, KL_WRONG, KvQualityGate, LayerTap, MarginClause,
-    Verdict, compare_activation_dirs, compare_hidden_states, compare_logits, cosine_similarity,
-    kl_divergence, rel_l2, softmax_f64, total_variation, ulps_between,
+    Bf16KlAccumulator, CalibrationBand, GeometryManifest, KL_NOISE, KL_WRONG, KvQualityGate,
+    LayerTap, MarginClause, NeumaierSum, PerplexityAccumulator, Verdict, bf16_to_f32,
+    compare_activation_dirs, compare_hidden_states, compare_logits, cosine_similarity, f32_to_bf16,
+    kl_divergence, kl_divergence_f32_logits_f64, kl_divergence_logits_f64,
+    kl_divergence_vs_bf16, quantize_logits_bf16, rel_l2, softmax_f64, total_variation,
+    ulps_between, wikitext_eval_windows,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -1279,4 +1284,624 @@ fn hidden_states_vector_parity_verdicts() {
     let wrong = compare_hidden_states(&base, &[-1.0, 2.0, -3.5, 0.25]).unwrap();
     assert_eq!(wrong.verdict, Verdict::Wrong);
     assert!(compare_hidden_states(&base, &[1.0, f32::NAN, 3.5, 0.25]).is_err());
+}
+
+fn brute_force_allowed_mask<A: LockstepAutomaton>(
+    aut: &mut A,
+    trie: &TokTrie,
+    vocab: &[Vec<u8>],
+) -> Vec<bool> {
+    let snap = aut.snapshot();
+    let mut allowed = vec![false; vocab.len()];
+    for (id, bytes) in vocab.iter().enumerate() {
+        let tok = id as u32;
+        if bytes.is_empty() && !trie.is_eos(tok) {
+            continue;
+        }
+        let ok = aut.try_accept_token(tok).unwrap();
+        if ok {
+            allowed[id] = true;
+            aut.rollback_to(snap).unwrap();
+        }
+    }
+    allowed
+}
+
+fn assert_mask_matches_oracle(
+    res: &MaskResult<'_>,
+    mask: &TokenBitmask,
+    oracle: &[bool],
+    vocab_size: usize,
+) {
+    for (tok, &exp) in oracle.iter().enumerate().take(vocab_size) {
+        let got = match res {
+            MaskResult::Terminated => false,
+            MaskResult::AllAllowed => true,
+            MaskResult::ForcedTokens(ff) => ff.first().copied() == Some(tok as u32),
+            MaskResult::Bitmask(_) => mask.is_allowed(tok as u32),
+        };
+        assert_eq!(got, exp, "mask mismatch at token {tok}");
+    }
+}
+
+#[test]
+fn oracle_packed_bitset64_and_substructure_mask_cache() {
+    // 1. PackedBitset64 bit-exact parity against Vec<bool> on non-64-multiple vocab (135).
+    let n = 135usize;
+    let mut bs_a = PackedBitset64::new(n);
+    let mut bs_b = PackedBitset64::new(n);
+    let mut ref_a = vec![false; n];
+    let mut ref_b = vec![false; n];
+    for idx in [0usize, 1, 63, 64, 65, 127, 128, 134] {
+        bs_a.allow_token(idx as u32);
+        ref_a[idx] = true;
+    }
+    for idx in [1usize, 3, 64, 129, 134] {
+        bs_b.allow_token(idx as u32);
+        ref_b[idx] = true;
+    }
+    bs_a.allow_token(TrieNode::NO_TOKEN);
+    bs_a.allow_token(999);
+    assert_eq!(bs_a.count_allowed(), ref_a.iter().filter(|&&v| v).count());
+    assert_eq!(bs_a.first_allowed(), Some(0));
+
+    let mut u32_mask = TokenBitmask::new(n);
+    bs_a.to_token_bitmask(&mut u32_mask).unwrap();
+    for (idx, &exp) in ref_a.iter().enumerate() {
+        assert_eq!(u32_mask.is_allowed(idx as u32), exp);
+    }
+    assert_eq!(PackedBitset64::from_token_bitmask(&u32_mask), bs_a);
+
+    let mut union_bs = bs_a.clone();
+    union_bs.or_assign(&bs_b).unwrap();
+    let mut inter_bs = bs_a.clone();
+    inter_bs.and_assign(&bs_b).unwrap();
+    for idx in 0..n {
+        assert_eq!(union_bs.is_allowed(idx as u32), ref_a[idx] || ref_b[idx]);
+        assert_eq!(inter_bs.is_allowed(idx as u32), ref_a[idx] && ref_b[idx]);
+    }
+    inter_bs.disallow_token(64);
+    assert!(!inter_bs.is_allowed(64));
+
+    // 2. Large vocab TokTrie + JsonSchemaAutomaton split + substructure hash cache parity.
+    let (mut vocab, eos) = build_rich_vocab();
+    for k in 0..2400usize {
+        vocab.push(format!("sym_{k:04}").into_bytes());
+        if k % 15 == 0 {
+            vocab.push(format!("val_{k:04}\",").into_bytes());
+        }
+    }
+    let trie = Arc::new(TokTrie::build(vocab.clone(), vec![eos]).unwrap());
+    let find_tok = |s: &str| -> u32 {
+        trie.find_token_id(s.as_bytes())
+            .unwrap_or_else(|| panic!("missing token {s:?}"))
+    };
+
+    let schema = r#"{
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "tag": {"type": "string"},
+                "val": {"type": "integer"}
+            },
+            "required": ["name", "tag", "val"],
+            "additionalProperties": false
+        }
+    }"#;
+    let mut aut = JsonSchemaAutomaton::new(schema, Arc::clone(&trie)).unwrap();
+    let mut mask = TokenBitmask::new(trie.vocab_size());
+
+    let seq = [
+        "[", "{", "\"", "n", "a", "m", "e", "\"", ":", "\"", "sym_0001", "sym_0002", "\"", ",",
+        "\"", "t", "a", "g", "\"", ":", "\"", "sym_0003", "\"", ",", "\"", "v", "a", "l", "\"",
+        ":", "1", "2", "3", "}", ",", "{", "\"", "n", "a", "m", "e", "\"", ":", "\"", "sym_0010",
+        "\"", ",", "\"", "t", "a", "g", "\"", ":", "\"", "sym_0011", "\"", ",", "\"", "v", "a",
+        "l", "\"", ":", "4", "5", "6", "}", "]",
+    ];
+    for piece in seq {
+        let oracle = brute_force_allowed_mask(&mut aut, &trie, &vocab);
+        let res = aut.compute_mask_into(&mut mask).unwrap();
+        assert_mask_matches_oracle(&res, &mask, &oracle, vocab.len());
+        let tok = find_tok(piece);
+        assert!(aut.try_accept_token(tok).unwrap(), "failed on {piece:?}");
+    }
+    let stats = aut.mask_cache_stats();
+    assert!(stats.split_hits > 0, "expected context split hits: {stats:?}");
+    assert!(
+        stats.full_hits > 0,
+        "expected substructure full-state cache hits: {stats:?}"
+    );
+}
+
+#[test]
+fn oracle_ff_tokens_and_token_healer_boundary() {
+    // 1. Speculative ff_tokens across multi-prefix forced spans.
+    let mut vocab: Vec<Vec<u8>> = vec![
+        b"<EOS>".to_vec(),
+        b"<".to_vec(),
+        b"<tool_call>\n".to_vec(),
+        b"{".to_vec(),
+        b"{\"fn\":".to_vec(),
+        b" ".to_vec(),
+        b"\"".to_vec(),
+        b"get\"".to_vec(),
+        b"put\"".to_vec(),
+        b"}".to_vec(),
+        b"\n</tool_call>".to_vec(),
+    ];
+    for b in 0u8..=127 {
+        let v = vec![b];
+        if !vocab.contains(&v) {
+            vocab.push(v);
+        }
+    }
+    let eos = 0u32;
+    let trie = Arc::new(TokTrie::build(vocab.clone(), vec![eos]).unwrap());
+    let gbnf = r#"
+root ::= "<tool_call>\n{\"fn\": \"" ("get" | "put") "\"}\n</tool_call>"
+"#;
+    let mut aut = RegexGbnfAutomaton::from_gbnf(gbnf, Arc::clone(&trie)).unwrap();
+    let snap0 = aut.snapshot();
+    let emitted = aut.ff_tokens(32).unwrap();
+    let emitted_bytes: Vec<u8> = emitted
+        .iter()
+        .flat_map(|&t| trie.token_bytes(t).unwrap().iter().copied())
+        .collect();
+    assert_eq!(emitted_bytes, b"<tool_call>\n{\"fn\": \"");
+    assert_eq!(
+        emitted,
+        vec![
+            trie.find_token_id(b"<tool_call>\n").unwrap(),
+            trie.find_token_id(b"{\"fn\":").unwrap(),
+            trie.find_token_id(b" ").unwrap(),
+            trie.find_token_id(b"\"").unwrap(),
+        ]
+    );
+
+    // Branching point: both "get\"" and "put\"" are allowed; neither is forced.
+    let mut mask = TokenBitmask::new(trie.vocab_size());
+    let res = aut.compute_mask_into(&mut mask).unwrap();
+    assert!(matches!(res, MaskResult::Bitmask(_)));
+    assert!(mask.is_allowed(trie.find_token_id(b"get\"").unwrap()));
+    assert!(mask.is_allowed(trie.find_token_id(b"put\"").unwrap()));
+
+    // Rollback before ff_tokens restores initial state cleanly.
+    aut.rollback_to(snap0).unwrap();
+    assert_eq!(aut.forced_literal_bytes(), b"<tool_call>\n{\"fn\": \"");
+
+    // Generic ff_tokens helper works on JsonSchemaAutomaton too (strict no-ws deterministic prefix).
+    let json_schema = r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}"#;
+    let mut json_aut = JsonSchemaAutomaton::with_options(
+        json_schema,
+        Arc::clone(&trie),
+        JsonSchemaOptions {
+            allow_whitespace: false,
+        },
+    )
+    .unwrap();
+    let json_ff = ff_tokens(&mut json_aut, trie.vocab_size(), 16).unwrap();
+    assert!(!json_ff.is_empty());
+
+    // 2. 1-token boundary token healing.
+    let heal_vocab = vec![
+        b"<EOS>".to_vec(),
+        b"{".to_vec(),
+        b"\"url\":".to_vec(),
+        b"\"".to_vec(),
+        b"http:".to_vec(),
+        b"http://".to_vec(),
+        b"https://".to_vec(),
+        b"//".to_vec(),
+        b"example.com\"".to_vec(),
+        b"}".to_vec(),
+    ];
+    let heal_trie = Arc::new(TokTrie::build(heal_vocab, vec![0]).unwrap());
+    let url_schema = r#"{
+        "type": "object",
+        "properties": {"url": {"type": "string", "enum": ["http://example.com"]}},
+        "required": ["url"],
+        "additionalProperties": false
+    }"#;
+    let mut heal_aut = JsonSchemaAutomaton::new(url_schema, Arc::clone(&heal_trie)).unwrap();
+    assert!(heal_aut.try_accept_token(1).unwrap()); // {
+    assert!(heal_aut.try_accept_token(2).unwrap()); // "url":
+    assert!(heal_aut.try_accept_token(3).unwrap()); // "
+    let before_last = heal_aut.snapshot();
+    assert!(heal_aut.try_accept_token(4).unwrap()); // "http:" (split boundary!)
+
+    let mut heal_mask = TokenBitmask::new(heal_trie.vocab_size());
+    let outcome = TokenHealer::heal_automaton_boundary(
+        &mut heal_aut,
+        &heal_trie,
+        before_last,
+        4,
+        &mut heal_mask,
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        TokenHealOutcome::Healed {
+            popped_token: 4,
+            ..
+        }
+    ));
+    // Must allow "http:" and "http://" (starts with "http:" and valid in schema), reject "https://" and "//".
+    assert!(heal_mask.is_allowed(4));
+    assert!(heal_mask.is_allowed(5));
+    assert!(!heal_mask.is_allowed(6));
+    assert!(!heal_mask.is_allowed(7));
+    assert!(!heal_mask.is_allowed(0));
+    assert!(heal_aut.try_accept_token(5).unwrap()); // "http://"
+    assert!(heal_aut.try_accept_token(8).unwrap()); // example.com"
+    assert!(heal_aut.try_accept_token(9).unwrap()); // }
+    assert!(heal_aut.is_accepting());
+
+    // EOS needs no healing.
+    assert_eq!(
+        TokenHealer::heal_boundary_mask(&heal_trie, 0, &mut heal_mask).unwrap(),
+        TokenHealOutcome::NoHealNeeded
+    );
+}
+
+#[test]
+fn oracle_tag_dispatch_freetext_tool_switching() {
+    let vocab = vec![
+        b"<EOS>".to_vec(),
+        b"Hello ".to_vec(),
+        b"<".to_vec(),
+        b"tool_call>".to_vec(),
+        b"\n".to_vec(),
+        b"{\"fn\":".to_vec(),
+        b"\"get\"".to_vec(),
+        b",\"arg\":".to_vec(),
+        b"42".to_vec(),
+        b"}".to_vec(),
+        b"\n</tool_call> Done".to_vec(),
+        b"<tool_call>\nINVALID".to_vec(),
+        b"<calc>".to_vec(),
+        b"12+34".to_vec(),
+        b"</calc>".to_vec(),
+        b"<json>".to_vec(),
+        b"{\"ok\":true}".to_vec(),
+        b" tail".to_vec(),
+    ];
+    let eos = 0u32;
+    let trie = Arc::new(TokTrie::build(vocab.clone(), vec![eos]).unwrap());
+    let tok_id = |s: &[u8]| trie.find_token_id(s).unwrap();
+
+    let tool_schema = r#"{
+        "type": "object",
+        "properties": {
+            "fn": {"type": "string", "enum": ["get", "put"]},
+            "arg": {"type": "integer"}
+        },
+        "required": ["fn", "arg"],
+        "additionalProperties": false
+    }"#;
+    let ok_schema = r#"{
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+        "additionalProperties": false
+    }"#;
+
+    let rules = vec![
+        TagDispatchRule {
+            name: "tool".into(),
+            open_tag: b"<tool_call>\n".to_vec(),
+            close_tag: Some(b"\n</tool_call>".to_vec()),
+            grammar: TagGrammarSpec::JsonSchema {
+                schema_json: tool_schema.into(),
+                options: JsonSchemaOptions::default(),
+            },
+        },
+        TagDispatchRule {
+            name: "calc".into(),
+            open_tag: b"<calc>".to_vec(),
+            close_tag: Some(b"</calc>".to_vec()),
+            grammar: TagGrammarSpec::Regex(r"[0-9]+\+[0-9]+".into()),
+        },
+        TagDispatchRule {
+            name: "auto_json".into(),
+            open_tag: b"<json>".to_vec(),
+            close_tag: None,
+            grammar: TagGrammarSpec::JsonSchema {
+                schema_json: ok_schema.into(),
+                options: JsonSchemaOptions {
+                    allow_whitespace: false,
+                },
+            },
+        },
+    ];
+
+    let mut td = TagDispatchAutomaton::new(rules, Arc::clone(&trie)).unwrap();
+    let mut mask = TokenBitmask::new(trie.vocab_size());
+    assert_eq!(td.mode(), TagDispatchMode::FreeText);
+
+    // Invalid tag+payload token must be blocked right in FreeText mode.
+    td.compute_mask_into(&mut mask).unwrap();
+    assert!(mask.is_allowed(tok_id(b"Hello ")));
+    assert!(!mask.is_allowed(tok_id(b"<tool_call>\nINVALID")));
+    assert!(!td.try_accept_token(tok_id(b"<tool_call>\nINVALID")).unwrap());
+
+    // Split open tag across multiple tokens: "<", "tool_call>", "\n".
+    assert!(td.try_accept_token(tok_id(b"Hello ")).unwrap());
+    assert!(td.try_accept_token(tok_id(b"<")).unwrap());
+    assert_eq!(td.mode(), TagDispatchMode::FreeText);
+    assert!(td.try_accept_token(tok_id(b"tool_call>")).unwrap());
+    assert_eq!(td.mode(), TagDispatchMode::FreeText);
+    assert!(td.try_accept_token(tok_id(b"\n")).unwrap());
+    assert_eq!(td.mode(), TagDispatchMode::Tool { rule_idx: 0 });
+
+    let tool_snap = td.snapshot();
+    assert!(td.try_accept_token(tok_id(b"{\"fn\":")).unwrap());
+    assert!(td.try_accept_token(tok_id(b"\"get\"")).unwrap());
+    assert!(td.try_accept_token(tok_id(b",\"arg\":")).unwrap());
+    assert!(td.try_accept_token(tok_id(b"42")).unwrap());
+    assert!(td.try_accept_token(tok_id(b"}")).unwrap());
+    // Cross-boundary closing tag + free text in a single token transitions back to FreeText.
+    assert!(td.try_accept_token(tok_id(b"\n</tool_call> Done")).unwrap());
+    assert_eq!(td.mode(), TagDispatchMode::FreeText);
+
+    // Enter second rule (<calc>), complete, and verify rollback across tool boundaries.
+    assert!(td.try_accept_token(tok_id(b"<calc>")).unwrap());
+    assert_eq!(td.mode(), TagDispatchMode::Tool { rule_idx: 1 });
+    assert!(td.try_accept_token(tok_id(b"12+34")).unwrap());
+    assert!(td.try_accept_token(tok_id(b"</calc>")).unwrap());
+    assert_eq!(td.mode(), TagDispatchMode::FreeText);
+
+    // Auto-close rule (<json> without close_tag) exits back to FreeText on non-JSON suffix.
+    assert!(td.try_accept_token(tok_id(b"<json>")).unwrap());
+    assert_eq!(td.mode(), TagDispatchMode::Tool { rule_idx: 2 });
+    assert!(td.try_accept_token(tok_id(b"{\"ok\":true}")).unwrap());
+    assert!(td.try_accept_token(tok_id(b" tail")).unwrap());
+    assert_eq!(td.mode(), TagDispatchMode::FreeText);
+    assert!(td.is_accepting());
+    assert!(td.try_accept_token(eos).unwrap());
+    assert_eq!(td.mode(), TagDispatchMode::Terminated);
+
+    // Rollback across multiple tool calls restores rule 0 inner state cleanly.
+    td.rollback_to(tool_snap).unwrap();
+    assert_eq!(td.mode(), TagDispatchMode::Tool { rule_idx: 0 });
+    assert!(td.try_accept_token(tok_id(b"{\"fn\":")).unwrap());
+}
+
+#[test]
+fn oracle_brzozowski_unanchored_regex_and_no_backtracking() {
+    let cases: &[(&str, &[&str])] = &[
+        ("^ses", &["ses", "session", "ses\nx", "xses", "xs", ""]),
+        ("ses$", &["ses", "xses", "\nses", "sesx", "se", ""]),
+        ("^ses$", &["ses", "session", "xses", "ses\n", ""]),
+        ("pat", &["pat", "xxpatyy", "a\npat\nb", "pa", "at", ""]),
+        ("^alpha|beta$", &["alpha", "alphax", "xbeta", "beta", "xalpha", "betax"]),
+        ("(?i)Tool", &["TOOL", "my_tool_call", "tol"]),
+        ("[α-ω]{2}", &["αβ", "xxαβyy", "α", "ab"]),
+    ];
+    for &(pat, inputs) in cases {
+        let oracle = regex::Regex::new(pat).unwrap();
+        let mut brz = BrzozowskiRegex::compile_unanchored(pat).unwrap();
+        for &s in inputs {
+            assert_eq!(
+                brz.is_match(s.as_bytes()),
+                oracle.is_match(s),
+                "unanchored mismatch for pattern {pat:?} on input {s:?}"
+            );
+        }
+    }
+
+    // Catastrophic backtracking stress pattern: (a+)+b and a?^20 a^20.
+    let mut evil = BrzozowskiRegex::compile("(a+)+b", RegexAnchorMode::Anchored).unwrap();
+    let mut long_reject = vec![b'a'; 256];
+    long_reject.push(b'c');
+    assert!(!evil.is_match(&long_reject));
+    let mut long_accept = vec![b'a'; 256];
+    long_accept.push(b'b');
+    assert!(evil.is_match(&long_accept));
+    assert!(evil.dfa_state_count() < 32);
+
+    let mut anch_ses = BrzozowskiRegex::compile("^ses", RegexAnchorMode::Anchored).unwrap();
+    assert!(anch_ses.is_match(b"ses"));
+    assert!(!anch_ses.is_match(b"session"));
+    let mut unanch_ses = BrzozowskiRegex::compile("^ses", RegexAnchorMode::Unanchored).unwrap();
+    assert!(unanch_ses.is_match(b"session"));
+    assert!(!unanch_ses.is_match(b"xses"));
+
+    let mut exp_pat = String::new();
+    for _ in 0..20 {
+        exp_pat.push_str("a?");
+    }
+    for _ in 0..20 {
+        exp_pat.push('a');
+    }
+    let mut poly = BrzozowskiRegex::compile_anchored(&exp_pat).unwrap();
+    assert!(poly.is_match(&[b'a'; 20]));
+    assert!(!poly.is_match(&[b'a'; 19]));
+    assert!(poly.dfa_state_count() < 128);
+
+    // TokTrie LockstepAutomaton bitmask oracle for unanchored ^ses.
+    let vocab = vec![
+        b"<EOS>".to_vec(),
+        b"ses".to_vec(),
+        b"sion".to_vec(),
+        b"x".to_vec(),
+        b"s".to_vec(),
+        b"es".to_vec(),
+    ];
+    let trie = Arc::new(TokTrie::build(vocab.clone(), vec![0]).unwrap());
+    let mut aut = RegexGbnfAutomaton::from_regex_unanchored("^ses", Arc::clone(&trie)).unwrap();
+    let mut mask = TokenBitmask::new(trie.vocab_size());
+
+    let oracle0 = brute_force_allowed_mask(&mut aut, &trie, &vocab);
+    let res0 = aut.compute_mask_into(&mut mask).unwrap();
+    assert_mask_matches_oracle(&res0, &mask, &oracle0, vocab.len());
+    assert!(mask.is_allowed(1)); // "ses"
+    assert!(mask.is_allowed(4)); // "s"
+    assert!(!mask.is_allowed(3)); // "x"
+
+    assert!(aut.try_accept_token(1).unwrap()); // "ses" -> enters .* (AllAllowed)
+    assert!(aut.is_accepting());
+    assert_eq!(aut.compute_mask_into(&mut mask).unwrap(), MaskResult::AllAllowed);
+    assert!(aut.try_accept_token(2).unwrap()); // "sion"
+    assert!(aut.try_accept_token(0).unwrap()); // EOS
+}
+
+fn naive_f32_kl(ref_logits: &[f32], cand_logits: &[f32]) -> f32 {
+    let softmax32 = |xs: &[f32]| -> Vec<f32> {
+        let m = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = xs.iter().map(|&x| (x - m).exp()).collect();
+        let s: f32 = exps.iter().sum();
+        exps.into_iter().map(|e| e / s).collect()
+    };
+    let p = softmax32(ref_logits);
+    let q = softmax32(cand_logits);
+    let mut kl = 0.0f32;
+    for (&pi, &qi) in p.iter().zip(q.iter()) {
+        if pi > 0.0 {
+            kl += pi * (pi / qi.max(f32::MIN_POSITIVE)).ln();
+        }
+    }
+    kl
+}
+
+#[test]
+fn oracle_fp64_kl_vs_bf16_and_wikitext_perplexity() {
+    // 1. BF16 IEEE-754 round-to-nearest-even invariants.
+    assert_eq!(bf16_to_f32(f32_to_bf16(1.0)), 1.0);
+    assert_eq!(bf16_to_f32(f32_to_bf16(-0.0)).to_bits(), (-0.0f32).to_bits());
+    assert!(bf16_to_f32(f32_to_bf16(f32::NAN)).is_nan());
+    assert_eq!(bf16_to_f32(f32_to_bf16(f32::INFINITY)), f32::INFINITY);
+
+    // 2. Construct large vocab logits with tiny FP32-vs-BF16 perturbation where naive FP32 KL
+    //    cancels into negative values, while FP64 Bregman KL stays strictly non-negative and exact.
+    let v = 4096usize;
+    let mut ref_logits = Vec::with_capacity(v);
+    let mut tiny_perturbed = Vec::with_capacity(v);
+    for i in 0..v {
+        let base = if i == 77 {
+            4.25
+        } else {
+            ((i as f32) * 0.0137).sin() * 2.5
+        };
+        ref_logits.push(base);
+        // Tiny 1e-6 perturbation causes sum(p_i * ln(p_i/q_i)) in FP32 to cancel into < 0.
+        tiny_perturbed.push(base + if i % 2 == 0 { 1e-6 } else { -1e-6 });
+    }
+    let naive_kl = naive_f32_kl(&ref_logits, &tiny_perturbed);
+    let exact_kl = kl_divergence_f32_logits_f64(&ref_logits, &tiny_perturbed).unwrap();
+    assert!(
+        naive_kl <= 0.0 || (naive_kl as f64 - exact_kl).abs() > exact_kl * 0.1,
+        "expected FP32 cancellation vs FP64: naive={naive_kl}, exact={exact_kl}"
+    );
+    assert!(exact_kl >= 0.0 && exact_kl.is_finite());
+
+    // Zero-KL identity.
+    assert_eq!(
+        kl_divergence_f32_logits_f64(&ref_logits, &ref_logits).unwrap(),
+        0.0
+    );
+    let ref_f64: Vec<f64> = ref_logits.iter().map(|&x| x as f64).collect();
+    assert_eq!(kl_divergence_logits_f64(&ref_f64, &ref_f64).unwrap(), 0.0);
+
+    // Exact FP64 KL vs BF16 + Bf16KlAccumulator.
+    let cand_bf16 = quantize_logits_bf16(&ref_logits);
+    let kl_bf16 = kl_divergence_vs_bf16(&ref_logits, &cand_bf16).unwrap();
+    let cand_bf16_as_f64: Vec<f64> = cand_bf16.iter().map(|&b| bf16_to_f32(b) as f64).collect();
+    let oracle_bf16_kl = kl_divergence_logits_f64(&ref_f64, &cand_bf16_as_f64).unwrap();
+    assert!((kl_bf16 - oracle_bf16_kl).abs() < 1e-15);
+    assert!((0.0..1e-4).contains(&kl_bf16));
+
+    let mut kl_acc = Bf16KlAccumulator::new();
+    assert!(kl_acc.report().is_err());
+    kl_acc.push_step_f32(&ref_logits, &cand_bf16).unwrap();
+    kl_acc.push_step_f64(&ref_f64, &cand_bf16).unwrap();
+    let kl_rep = kl_acc.report().unwrap();
+    assert_eq!(kl_rep.steps, 2);
+    assert!((kl_rep.mean_kl - kl_bf16).abs() < 1e-15);
+    assert!((kl_rep.argmax_match_rate - 1.0).abs() < 1e-12);
+
+    // 3. WikiText-style PerplexityAccumulator + parallel merge + windows oracle.
+    let step_logits = [
+        vec![3.0f32, 1.0, 0.0, -1.0],
+        vec![0.5f32, 2.5, 1.5, 0.0],
+        vec![-1.0f32, 0.0, 2.0, 4.0],
+        vec![1.0f32, 1.0, 1.0, 1.0],
+    ];
+    let targets = [0u32, 2, 3, 1];
+
+    let mut nlls = Vec::new();
+    let mut hits = 0usize;
+    let mut full_acc = PerplexityAccumulator::new();
+    let mut left_acc = PerplexityAccumulator::new();
+    let mut right_acc = PerplexityAccumulator::new();
+
+    for (idx, (logits, &tgt)) in step_logits.iter().zip(targets.iter()).enumerate() {
+        let p = softmax_f64(logits);
+        let oracle_nll = -p[tgt as usize].ln();
+        let argmax = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+            .unwrap()
+            .0;
+        if argmax == tgt as usize {
+            hits += 1;
+        }
+        nlls.push(oracle_nll);
+
+        let got_nll = full_acc.push_logits_f32(logits, tgt).unwrap();
+        assert!((got_nll - oracle_nll).abs() < 1e-13);
+
+        let lf64: Vec<f64> = logits.iter().map(|&x| x as f64).collect();
+        if idx < 2 {
+            left_acc.push_logits_f64(&lf64, tgt).unwrap();
+        } else {
+            right_acc.push_logits_f64(&lf64, tgt).unwrap();
+        }
+    }
+    left_acc.merge(&right_acc);
+
+    let rep_full = full_acc.report().unwrap();
+    let rep_merged = left_acc.report().unwrap();
+
+    let mut sum_nll = NeumaierSum::new();
+    for &v in &nlls {
+        sum_nll.add(v);
+    }
+    let mean_nll = sum_nll.finish() / nlls.len() as f64;
+    let oracle_ppl = mean_nll.exp();
+    let var = nlls.iter().map(|&x| (x - mean_nll).powi(2)).sum::<f64>() / (nlls.len() - 1) as f64;
+    let oracle_nll_se = (var / nlls.len() as f64).sqrt();
+    let oracle_ppl_se = oracle_ppl * oracle_nll_se;
+
+    assert_eq!(rep_full.token_count, 4);
+    assert!((rep_full.mean_nll - mean_nll).abs() < 1e-13);
+    assert!((rep_full.perplexity - oracle_ppl).abs() < 1e-12);
+    assert!((rep_full.nll_std_err - oracle_nll_se).abs() < 1e-13);
+    assert!((rep_full.ppl_std_err - oracle_ppl_se).abs() < 1e-12);
+    assert!((rep_full.top1_accuracy - (hits as f64 / 4.0)).abs() < 1e-12);
+    assert!((rep_full.perplexity - rep_merged.perplexity).abs() < 1e-12);
+    assert!((rep_full.ppl_std_err - rep_merged.ppl_std_err).abs() < 1e-12);
+
+    // BF16 perplexity step & WikiText strided window coverage.
+    let mut bf16_acc = PerplexityAccumulator::new();
+    for (logits, &tgt) in step_logits.iter().zip(targets.iter()) {
+        let bf16 = quantize_logits_bf16(logits);
+        bf16_acc.push_logits_bf16(&bf16, tgt).unwrap();
+    }
+    let bf16_rep = bf16_acc.report().unwrap();
+    assert!((bf16_rep.perplexity - rep_full.perplexity).abs() < 0.05);
+
+    let wins = wikitext_eval_windows(10, 4, 2).unwrap();
+    let mut covered = Vec::new();
+    for w in wins {
+        for pos in w.eval_start..w.ctx_end {
+            covered.push(pos);
+        }
+    }
+    assert_eq!(covered, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert!(wikitext_eval_windows(10, 4, 5).is_err());
+    assert!(full_acc.push_logits_f32(&[1.0, f32::NAN], 0).is_err());
+    assert!(full_acc.push_logits_f32(&[1.0, 2.0], 5).is_err());
 }

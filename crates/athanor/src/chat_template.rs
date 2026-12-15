@@ -4,6 +4,7 @@ use minijinja::syntax::SyntaxConfig;
 use minijinja_contrib::pycompat::unknown_method_callback;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -289,9 +290,27 @@ fn json_to_jinja(v: &Value) -> minijinja::Value {
         Value::Array(items) => minijinja::Value::from(
             items.iter().map(json_to_jinja).collect::<Vec<_>>(),
         ),
-        Value::Object(map) => minijinja::Value::from_pairs(
-            map.iter().map(|(k, val)| (k.as_str(), json_to_jinja(val))),
-        ),
+        Value::Object(map) => {
+            let sorted: BTreeMap<&String, &Value> = map.iter().collect();
+            minijinja::Value::from_pairs(
+                sorted.into_iter().map(|(k, val)| (k.as_str(), json_to_jinja(val))),
+            )
+        }
+    }
+}
+
+pub fn canonicalize_json_value(v: &Value) -> Value {
+    match v {
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json_value).collect()),
+        Value::Object(map) => {
+            let sorted: BTreeMap<&String, &Value> = map.iter().collect();
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, val) in sorted {
+                out.insert(k.clone(), canonicalize_json_value(val));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
     }
 }
 
@@ -330,20 +349,23 @@ fn strip_hf_generation_tags(source: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Normalize Anthropic-style `{name, description, input_schema}` tool definitions
-/// into OpenAI/Jinja-compatible `{type: "function", function: {name, description, parameters}}`.
+/// Normalize Anthropic-style `{name, description, input_schema}` and OpenAI
+/// Responses-style `{type: "custom", ...}` tool definitions into canonical
+/// OpenAI/Jinja-compatible `{type: "function", function: {name, description, parameters}}`
+/// with deterministic sorted JSON key ordering for radix KV prefix caching.
 pub fn normalize_tools_for_template(tools: &[Value]) -> Vec<Value> {
     tools
         .iter()
         .map(|tool| {
             let Some(obj) = tool.as_object() else {
-                return tool.clone();
+                return canonicalize_json_value(tool);
             };
-            if obj.get("type").and_then(Value::as_str) == Some("function")
+            let kind = obj.get("type").and_then(Value::as_str);
+            if kind == Some("function")
                 && let Some(func) = obj.get("function").and_then(Value::as_object)
             {
                 if func.contains_key("parameters") || !func.contains_key("input_schema") {
-                    return tool.clone();
+                    return canonicalize_json_value(tool);
                 }
                 let mut new_func = func.clone();
                 if let Some(schema) = new_func.remove("input_schema") {
@@ -351,7 +373,29 @@ pub fn normalize_tools_for_template(tools: &[Value]) -> Vec<Value> {
                 }
                 let mut new_obj = obj.clone();
                 new_obj.insert("function".to_string(), Value::Object(new_func));
-                return Value::Object(new_obj);
+                return canonicalize_json_value(&Value::Object(new_obj));
+            }
+            if kind == Some("custom") {
+                let inner = obj.get("custom").and_then(Value::as_object).unwrap_or(obj);
+                if let Some(name) = inner.get("name").and_then(Value::as_str) {
+                    let mut func = serde_json::Map::new();
+                    func.insert("name".to_string(), Value::String(name.to_string()));
+                    if let Some(desc) = inner.get("description").or_else(|| obj.get("description")) {
+                        func.insert("description".to_string(), desc.clone());
+                    }
+                    let params = inner
+                        .get("parameters")
+                        .or_else(|| inner.get("input_schema"))
+                        .or_else(|| obj.get("parameters"))
+                        .or_else(|| obj.get("input_schema"))
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }));
+                    func.insert("parameters".to_string(), params);
+                    let mut wrapped = serde_json::Map::new();
+                    wrapped.insert("type".to_string(), Value::String("function".to_string()));
+                    wrapped.insert("function".to_string(), Value::Object(func));
+                    return canonicalize_json_value(&Value::Object(wrapped));
+                }
             }
             if let Some(name) = obj.get("name").and_then(Value::as_str) {
                 let mut func = serde_json::Map::new();
@@ -370,11 +414,128 @@ pub fn normalize_tools_for_template(tools: &[Value]) -> Vec<Value> {
                 let mut wrapped = serde_json::Map::new();
                 wrapped.insert("type".to_string(), Value::String("function".to_string()));
                 wrapped.insert("function".to_string(), Value::Object(func));
-                return Value::Object(wrapped);
+                return canonicalize_json_value(&Value::Object(wrapped));
             }
-            tool.clone()
+            canonicalize_json_value(tool)
         })
         .collect()
+}
+
+fn is_system_like_role(role: &str) -> bool {
+    role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer")
+}
+
+/// Folds multiple leading `system`/`developer` messages into a single leading message
+/// and converts mid-conversation `system`/`developer` injections into cleanly
+/// delimited `[System context]` blocks inside `user` messages so strict Jinja
+/// templates never fail or drop mid-turn instructions.
+pub fn normalize_messages_for_template(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    let mut seen_non_system = false;
+    let mut pending_user_prefix: Option<String> = None;
+
+    for msg in messages {
+        if is_system_like_role(&msg.role) {
+            let trimmed = msg.content.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !seen_non_system {
+                if let Some(first) = out.first_mut() {
+                    if !first.content.is_empty() {
+                        first.content.push_str("\n\n");
+                    }
+                    first.content.push_str(trimmed);
+                    if msg.role.eq_ignore_ascii_case("system") {
+                        first.role = "system".to_string();
+                    }
+                } else {
+                    let mut copy = msg.clone();
+                    copy.content = trimmed.to_string();
+                    out.push(copy);
+                }
+                continue;
+            }
+
+            let block = format!("[System context]\n{trimmed}\n[/System context]");
+            if let Some(last) = out.last_mut()
+                && last.role.eq_ignore_ascii_case("user")
+                && last.tool_calls.is_empty()
+            {
+                if !last.content.trim().is_empty() {
+                    last.content.push_str("\n\n");
+                }
+                last.content.push_str(&block);
+            } else if let Some(prev) = pending_user_prefix.as_mut() {
+                prev.push_str("\n\n");
+                prev.push_str(&block);
+            } else {
+                pending_user_prefix = Some(block);
+            }
+            continue;
+        }
+
+        seen_non_system = true;
+        if let Some(prefix) = pending_user_prefix.take() {
+            if msg.role.eq_ignore_ascii_case("user") && msg.tool_calls.is_empty() {
+                let mut merged = msg.clone();
+                merged.content = if merged.content.trim().is_empty() {
+                    prefix
+                } else {
+                    format!("{prefix}\n\n{}", merged.content)
+                };
+                out.push(merged);
+                continue;
+            }
+            out.push(ChatMessage::text("user", prefix));
+        }
+        out.push(msg.clone());
+    }
+
+    if let Some(trailing) = pending_user_prefix {
+        out.push(ChatMessage::text("user", trailing));
+    }
+    out
+}
+
+fn fold_leading_system_into_user(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut pending_sys = String::new();
+    for msg in messages {
+        if is_system_like_role(&msg.role) {
+            let trimmed = msg.content.trim();
+            if !trimmed.is_empty() {
+                if !pending_sys.is_empty() {
+                    pending_sys.push_str("\n\n");
+                }
+                pending_sys.push_str(trimmed);
+            }
+        } else if !pending_sys.is_empty() && msg.role.eq_ignore_ascii_case("user") {
+            let mut merged = msg.clone();
+            let block = format!("[System context]\n{pending_sys}\n[/System context]");
+            pending_sys.clear();
+            merged.content = if merged.content.trim().is_empty() {
+                block
+            } else {
+                format!("{block}\n\n{}", merged.content)
+            };
+            out.push(merged);
+        } else {
+            if !pending_sys.is_empty() {
+                let block = format!("[System context]\n{pending_sys}\n[/System context]");
+                pending_sys.clear();
+                out.push(ChatMessage::text("user", block));
+            }
+            out.push(msg.clone());
+        }
+    }
+    if !pending_sys.is_empty() {
+        out.push(ChatMessage::text(
+            "user",
+            format!("[System context]\n{pending_sys}\n[/System context]"),
+        ));
+    }
+    out
 }
 
 fn tool_call_to_jinja(call: &ChatToolCall) -> minijinja::Value {
@@ -433,32 +594,58 @@ pub fn render_chat_prompt(
     messages: &[ChatMessage],
     opts: &ChatRenderOptions<'_>,
 ) -> String {
+    let normalized = normalize_messages_for_template(messages);
     if let Some(raw_source) = tmpl.jinja_source.as_deref() {
         let source = strip_hf_generation_tags(raw_source);
         if let Ok(compiled) = chat_jinja_env().template_from_str(source.as_ref()) {
-            let msg_vals: Vec<minijinja::Value> = messages.iter().map(message_to_jinja).collect();
+            let render_with = |msgs: &[ChatMessage]| -> Result<String, minijinja::Error> {
+                let msg_vals: Vec<minijinja::Value> = msgs.iter().map(message_to_jinja).collect();
 
-            let mut ctx_pairs: Vec<(&str, minijinja::Value)> = vec![
-                ("messages", minijinja::Value::from(msg_vals)),
-                (
-                    "add_generation_prompt",
-                    minijinja::Value::from(opts.add_generation_prompt),
-                ),
-                ("bos_token", minijinja::Value::from(tmpl.bos_token.as_str())),
-                ("eos_token", minijinja::Value::from(tmpl.eos_token.as_str())),
-            ];
-            if let Some(enable_thinking) = opts.enable_thinking {
-                ctx_pairs.push(("enable_thinking", minijinja::Value::from(enable_thinking)));
-            }
-            if let Some(effort) = opts.reasoning_effort {
-                ctx_pairs.push(("reasoning_effort", minijinja::Value::from(effort)));
-            }
-            if let Some(tools) = opts.tools.filter(|t| !t.is_empty()) {
-                let tool_vals: Vec<minijinja::Value> = tools.iter().map(json_to_jinja).collect();
-                ctx_pairs.push(("tools", minijinja::Value::from(tool_vals)));
-            }
-            if let Ok(rendered) = compiled.render(minijinja::Value::from_pairs(ctx_pairs)) {
+                let mut ctx_pairs: Vec<(&str, minijinja::Value)> = vec![
+                    ("messages", minijinja::Value::from(msg_vals)),
+                    (
+                        "add_generation_prompt",
+                        minijinja::Value::from(opts.add_generation_prompt),
+                    ),
+                    ("bos_token", minijinja::Value::from(tmpl.bos_token.as_str())),
+                    ("eos_token", minijinja::Value::from(tmpl.eos_token.as_str())),
+                ];
+                if let Some(enable_thinking) = opts.enable_thinking {
+                    ctx_pairs.push(("enable_thinking", minijinja::Value::from(enable_thinking)));
+                }
+                if let Some(effort) = opts.reasoning_effort {
+                    ctx_pairs.push(("reasoning_effort", minijinja::Value::from(effort)));
+                }
+                if let Some(tools) = opts.tools.filter(|t| !t.is_empty()) {
+                    let tool_vals: Vec<minijinja::Value> =
+                        tools.iter().map(json_to_jinja).collect();
+                    ctx_pairs.push(("tools", minijinja::Value::from(tool_vals)));
+                }
+                compiled.render(minijinja::Value::from_pairs(ctx_pairs))
+            };
+
+            if let Ok(rendered) = render_with(&normalized) {
                 return rendered;
+            }
+            if normalized
+                .iter()
+                .any(|m| m.role.eq_ignore_ascii_case("developer"))
+            {
+                let mut dev_as_sys = normalized.clone();
+                for m in &mut dev_as_sys {
+                    if m.role.eq_ignore_ascii_case("developer") {
+                        m.role = "system".to_string();
+                    }
+                }
+                if let Ok(rendered) = render_with(&dev_as_sys) {
+                    return rendered;
+                }
+            }
+            if normalized.iter().any(|m| is_system_like_role(&m.role)) {
+                let folded = fold_leading_system_into_user(&normalized);
+                if let Ok(rendered) = render_with(&folded) {
+                    return rendered;
+                }
             }
         }
     }
@@ -466,8 +653,11 @@ pub fn render_chat_prompt(
     let tools_json = opts
         .tools
         .filter(|t| !t.is_empty())
-        .and_then(|t| serde_json::to_string(t).ok());
-    format_chat_prompt(tmpl.family, messages, tools_json.as_deref())
+        .and_then(|t| {
+            let canonical: Vec<Value> = t.iter().map(canonicalize_json_value).collect();
+            serde_json::to_string(&canonical).ok()
+        });
+    format_chat_prompt(tmpl.family, &normalized, tools_json.as_deref())
 }
 
 pub fn stop_strings(family: ChatTemplateFamily) -> &'static [&'static str] {
@@ -1119,5 +1309,76 @@ mod tests {
         assert!(rendered.contains("<parameter=limit>\n20\n</parameter>"));
         assert!(rendered.contains("<|im_start|>tool\n[call_0] [workspace]\nmembers = []<|im_end|>"));
         assert!(rendered.ends_with("<|im_start|>assistant\n<think>"));
+    }
+
+    #[test]
+    fn normalize_tools_sorts_keys_deterministically_and_handles_custom_tools() {
+        let mut p1 = serde_json::Map::new();
+        p1.insert("z_flag".to_string(), json!({ "type": "boolean" }));
+        p1.insert("a_path".to_string(), json!({ "type": "string" }));
+        let mut s1 = serde_json::Map::new();
+        s1.insert("properties".to_string(), Value::Object(p1));
+        s1.insert("type".to_string(), json!("object"));
+
+        let mut p2 = serde_json::Map::new();
+        p2.insert("a_path".to_string(), json!({ "type": "string" }));
+        p2.insert("z_flag".to_string(), json!({ "type": "boolean" }));
+        let mut s2 = serde_json::Map::new();
+        s2.insert("type".to_string(), json!("object"));
+        s2.insert("properties".to_string(), Value::Object(p2));
+
+        let t1 = normalize_tools_for_template(&[json!({
+            "type": "function",
+            "function": { "name": "edit", "parameters": Value::Object(s1) }
+        })]);
+        let t2 = normalize_tools_for_template(&[json!({
+            "type": "function",
+            "function": { "name": "edit", "parameters": Value::Object(s2) }
+        })]);
+        assert_eq!(
+            serde_json::to_string(&t1).unwrap(),
+            serde_json::to_string(&t2).unwrap()
+        );
+
+        let custom = normalize_tools_for_template(&[json!({
+            "type": "custom",
+            "name": "apply_patch",
+            "description": "Applies a patch"
+        })]);
+        assert_eq!(custom[0]["type"], "function");
+        assert_eq!(custom[0]["function"]["name"], "apply_patch");
+        assert!(custom[0]["function"]["parameters"].is_object());
+    }
+
+    #[test]
+    fn mid_turn_system_and_developer_messages_fold_into_user_context_for_strict_jinja() {
+        let strict_src = concat!(
+            "{%- for message in messages -%}",
+            "{%- if message.role in ['system', 'developer'] and not loop.first -%}",
+            "{{ raise_exception('System message must be at the beginning') }}",
+            "{%- endif -%}",
+            "{%- if message.role == 'developer' -%}",
+            "{{ raise_exception('Developer role unsupported') }}",
+            "{%- endif -%}",
+            "<|{{ message.role }}|>{{ message.content }}<|end|>",
+            "{%- endfor -%}"
+        );
+        let tmpl = ResolvedChatTemplate {
+            family: ChatTemplateFamily::Generic,
+            jinja_source: Some(strict_src.to_string()),
+            bos_token: String::new(),
+            eos_token: String::new(),
+        };
+        let msgs = vec![
+            ChatMessage::text("system", "Lead rule."),
+            ChatMessage::text("user", "Hello"),
+            ChatMessage::text("assistant", "Hi"),
+            ChatMessage::text("developer", "Updated workspace rule."),
+            ChatMessage::text("user", "Continue"),
+        ];
+        let rendered = render_chat_prompt(&tmpl, &msgs, &ChatRenderOptions::default());
+        assert!(rendered.starts_with("<|system|>Lead rule.<|end|>"));
+        assert!(rendered.contains("[System context]\nUpdated workspace rule.\n[/System context]\n\nContinue"));
+        assert!(!rendered.contains("<|developer|>"));
     }
 }

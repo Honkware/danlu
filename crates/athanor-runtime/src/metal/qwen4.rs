@@ -1,7 +1,8 @@
 use crate::loop_guard::{GuardAction, LoopGuard};
 use crate::metal::forward::{
     Exl3ScratchRefs, METAL_TOPK_CANDIDATES, METAL_TOPK_PARTS_CAP, encode_exl3_moe_experts,
-    encode_gated_pair, encode_linear, encode_lm_head_logits, encode_lm_head_topk, tg_1d,
+    encode_gated_pair, encode_linear, encode_lm_head_logits, encode_lm_head_topk,
+    push_metal_experts_bufs, push_metal_gated_pair_bufs, push_metal_linear_bufs, tg_1d,
 };
 use crate::metal::weights::{
     try_upload_metal_experts_raw_exl3, upload_bf16_gated_pair, upload_bf16_linear,
@@ -30,8 +31,8 @@ use athanor_quant::msl::{
 };
 use athanor_quant::{
     HostPleStore, MetalBuffer, MetalComputeEncoder, MetalContext, MetalEncodeQosGuard,
-    MetalLibrary, MetalPipeline, MtlSize, NgramHistory, PLE_NGRAM_HEADS, PLE_TOKEN_BYTES,
-    QuantError, SafetensorsArchive, TensorSource, Tokenizer,
+    MetalLibrary, MetalPipeline, MetalResidencyGuard, MtlSize, NgramHistory, PLE_NGRAM_HEADS,
+    PLE_TOKEN_BYTES, QuantError, SafetensorsArchive, TensorSource, Tokenizer,
 };
 use athanor_sched::spec::SplitMix64;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
@@ -1324,7 +1325,151 @@ fn copy_buffer_slices(
     Ok(())
 }
 
+fn push_gr_mixer_bufs<'a>(hc: &'a MetalGrMixerWeights, out: &mut Vec<&'a MetalBuffer>) {
+    out.push(&hc.hc_norm);
+    for mat in [&hc.down_w, &hc.up_perm] {
+        match mat {
+            MetalGrMatrix::Bf16(b) => out.push(b),
+            MetalGrMatrix::Fp8 { w, scales } => {
+                out.push(w);
+                out.push(scales);
+            }
+        }
+    }
+    if let Some(ref inj) = hc.inj_w {
+        out.push(inj);
+    }
+}
+
+fn collect_qwen4_residency_bufs<'a>(
+    weights: &'a Qwen4MetalWeights,
+    state: &'a Qwen4MetalState,
+) -> Vec<&'a MetalBuffer> {
+    let mut bufs = Vec::new();
+    bufs.push(&weights.embed_tokens);
+    push_metal_linear_bufs(&weights.lm_head, &mut bufs);
+    push_gr_mixer_bufs(&weights.final_mixer, &mut bufs);
+    bufs.push(&weights.qsa_rope_inv_freq);
+
+    for layer in &weights.layers {
+        push_gr_mixer_bufs(&layer.attn_hc, &mut bufs);
+        match &layer.attn {
+            MetalAttnBranchWeights::Gdn(gdn) => {
+                push_metal_linear_bufs(&gdn.in_proj_qkv, &mut bufs);
+                push_metal_linear_bufs(&gdn.in_proj_z, &mut bufs);
+                push_metal_linear_bufs(&gdn.in_proj_a, &mut bufs);
+                push_metal_linear_bufs(&gdn.in_proj_b, &mut bufs);
+                bufs.push(&gdn.conv_w);
+                bufs.push(&gdn.dt_bias);
+                bufs.push(&gdn.a_log);
+                bufs.push(&gdn.norm_w);
+                push_metal_linear_bufs(&gdn.out_proj, &mut bufs);
+            }
+            MetalAttnBranchWeights::Qsa(qsa) => {
+                push_metal_linear_bufs(&qsa.q_proj, &mut bufs);
+                push_metal_linear_bufs(&qsa.k_proj, &mut bufs);
+                push_metal_linear_bufs(&qsa.v_proj, &mut bufs);
+                push_metal_linear_bufs(&qsa.o_proj, &mut bufs);
+                bufs.push(&qsa.q_norm_p1);
+                bufs.push(&qsa.k_norm_p1);
+                push_metal_linear_bufs(&qsa.index_qk_proj, &mut bufs);
+                bufs.push(&qsa.idx_q_norm_p1);
+                bufs.push(&qsa.idx_k_norm_p1);
+            }
+        }
+        push_gr_mixer_bufs(&layer.mlp_hc, &mut bufs);
+        push_metal_linear_bufs(&layer.moe.router_gate, &mut bufs);
+        bufs.push(&layer.moe.shared_gate_w);
+        push_metal_gated_pair_bufs(&layer.moe.shared_gate_up, &mut bufs);
+        push_metal_linear_bufs(&layer.moe.shared_down, &mut bufs);
+        push_metal_experts_bufs(&layer.moe.experts, &mut bufs);
+        if let Some(ref ple) = layer.ple {
+            push_metal_linear_bufs(&ple.key_proj, &mut bufs);
+            push_metal_linear_bufs(&ple.value_proj, &mut bufs);
+            bufs.push(&ple.conv_w);
+            bufs.push(&ple.norm_key_p1);
+            bufs.push(&ple.norm_query_p1);
+            bufs.push(&ple.norm_conv_p1);
+        }
+    }
+
+    bufs.extend_from_slice(&[
+        &state.tok_dev,
+        &state.dummy,
+        &state.r,
+        &state.xn,
+        &state.gr_r,
+        &state.gr_inj,
+        &state.x,
+        &state.final_h,
+        &state.qkv,
+        &state.z,
+        &state.g_a,
+        &state.g_b,
+        &state.gdn_decay,
+        &state.gdn_beta,
+        &state.gdn_y,
+        &state.q_gate,
+        &state.k_in,
+        &state.v_in,
+        &state.iqk,
+        &state.q_rot,
+        &state.gate_buf,
+        &state.iq_rot,
+        &state.qsa_scores,
+        &state.qsa_sel_blocks,
+        &state.qsa_sel_counts,
+        &state.qsa_splitk_o,
+        &state.qsa_splitk_m,
+        &state.qsa_splitk_l,
+        &state.qsa_y,
+        &state.branch_out,
+        &state.router_logits,
+        &state.topk_ids,
+        &state.topk_weights,
+        &state.shared_scale,
+        &state.shared_h,
+        &state.shared_y,
+        &state.moe_h,
+        &state.y_accum,
+        &state.exl3_x_rot,
+        &state.exl3_x_rot_b,
+        &state.exl3_part_a,
+        &state.exl3_part_b,
+        &state.exl3_moe_x_rot,
+        &state.exl3_moe_raw,
+        &state.ple_conv_state,
+        &state.ple_fp8_dev,
+        &state.ple_bf16_dev,
+        &state.ple_k_dev,
+        &state.ple_v_dev,
+        &state.ple_u_dev,
+        &state.ple_c_dev,
+        &state.lm_topk_part_scores,
+        &state.lm_topk_part_ids,
+        &state.lm_topk_out_scores,
+        &state.lm_topk_out_ids,
+        &state.lm_logits_dev,
+    ]);
+    for b in state
+        .gdn_conv_states
+        .iter()
+        .chain(state.gdn_states.iter())
+        .chain(state.qsa_kv_k.iter())
+        .chain(state.qsa_kv_v.iter())
+        .chain(state.qsa_kv_scale_k.iter())
+        .chain(state.qsa_kv_scale_v.iter())
+        .chain(state.qsa_raw_ik.iter())
+        .chain(state.qsa_pooled_k.iter())
+    {
+        bufs.push(b);
+    }
+    bufs
+}
+
 pub struct Qwen4MetalEngine {
+    // Drop residency guard before weights, state buffers, and MetalContext.
+    _residency_guard: Option<MetalResidencyGuard>,
     pub ctx: Arc<MetalContext>,
     pub kernels: Qwen4MetalKernels,
     pub config: ModelConfig,
@@ -1360,8 +1505,11 @@ impl Qwen4MetalEngine {
             std::env::var("ATHANOR_METAL_SPEC").as_deref().map(str::trim),
             Ok("0" | "false" | "FALSE" | "off" | "OFF")
         );
+        let residency_bufs = collect_qwen4_residency_bufs(&weights, &state);
+        let residency_guard = MetalResidencyGuard::acquire(&ctx, &residency_bufs)?;
 
         Ok(Self {
+            _residency_guard: residency_guard,
             ctx,
             kernels,
             config,
@@ -1427,8 +1575,12 @@ impl Qwen4MetalEngine {
     pub fn reconfigure_kv_cache(&mut self, mode: KvCacheMode) -> Result<(), RuntimeError> {
         if self.opts.kv_cache != mode {
             self.opts.kv_cache = mode;
+            // Drop old residency pin before reallocating KV buffers.
+            self._residency_guard = None;
             self.state
                 .reconfigure_kv_cache(&self.ctx, &self.dims, &self.opts)?;
+            let residency_bufs = collect_qwen4_residency_bufs(&self.weights, &self.state);
+            self._residency_guard = MetalResidencyGuard::acquire(&self.ctx, &residency_bufs)?;
         }
         self.reset()
     }
@@ -2304,7 +2456,7 @@ impl Qwen4MetalEngine {
 
         if let Some(ref mut p) = prof {
             let t0 = Instant::now();
-            let mut cmd = self.ctx.command_buffer()?;
+            let mut cmd = self.ctx.command_buffer_unretained()?;
             {
                 let mut enc = cmd.compute_encoder()?;
                 enc.set_pipeline(&self.kernels.embed_gather_4stream);
@@ -2324,7 +2476,7 @@ impl Qwen4MetalEngine {
                     && let Some(ref ple) = lw.ple
                 {
                     let t_s = Instant::now();
-                    let mut cmd = self.ctx.command_buffer()?;
+                    let mut cmd = self.ctx.command_buffer_unretained()?;
                     {
                         let mut enc = cmd.compute_encoder()?;
                         Self::encode_ple_block(
@@ -2344,7 +2496,7 @@ impl Qwen4MetalEngine {
                 }
 
                 let t_gr = Instant::now();
-                let mut cmd = self.ctx.command_buffer()?;
+                let mut cmd = self.ctx.command_buffer_unretained()?;
                 {
                     let mut enc = cmd.compute_encoder()?;
                     Self::encode_gr_mix(
@@ -2363,7 +2515,7 @@ impl Qwen4MetalEngine {
                 p.gr_mix_ms += t_gr.elapsed().as_secs_f64() * 1000.0;
 
                 let t_br = Instant::now();
-                let mut cmd = self.ctx.command_buffer()?;
+                let mut cmd = self.ctx.command_buffer_unretained()?;
                 {
                     let mut enc = cmd.compute_encoder()?;
                     match &lw.attn {
@@ -2406,7 +2558,7 @@ impl Qwen4MetalEngine {
                 }
 
                 let t_gr2 = Instant::now();
-                let mut cmd = self.ctx.command_buffer()?;
+                let mut cmd = self.ctx.command_buffer_unretained()?;
                 {
                     let mut enc = cmd.compute_encoder()?;
                     Self::encode_gr_mix(
@@ -2425,7 +2577,7 @@ impl Qwen4MetalEngine {
                 p.gr_mix_ms += t_gr2.elapsed().as_secs_f64() * 1000.0;
 
                 let t_moe = Instant::now();
-                let mut cmd = self.ctx.command_buffer()?;
+                let mut cmd = self.ctx.command_buffer_unretained()?;
                 {
                     let mut enc = cmd.compute_encoder()?;
                     Self::encode_moe_branch(
@@ -2446,7 +2598,7 @@ impl Qwen4MetalEngine {
                     && let Some(ref ple) = lw.ple
                 {
                     let t_s = Instant::now();
-                    let mut cmd = self.ctx.command_buffer()?;
+                    let mut cmd = self.ctx.command_buffer_unretained()?;
                     {
                         let mut enc = cmd.compute_encoder()?;
                         Self::encode_ple_block(
@@ -2467,7 +2619,7 @@ impl Qwen4MetalEngine {
             }
 
             let t_fin = Instant::now();
-            let mut cmd = self.ctx.command_buffer()?;
+            let mut cmd = self.ctx.command_buffer_unretained()?;
             {
                 let mut enc = cmd.compute_encoder()?;
                 Self::encode_gr_mix(
@@ -2485,7 +2637,7 @@ impl Qwen4MetalEngine {
             cmd.commit_and_wait()?;
             p.gr_mix_ms += t_fin.elapsed().as_secs_f64() * 1000.0;
         } else {
-            let mut cmd = self.ctx.command_buffer()?;
+            let mut cmd = self.ctx.command_buffer_unretained()?;
             {
                 let mut enc = cmd.compute_encoder()?;
                 enc.set_pipeline(&self.kernels.embed_gather_4stream);
@@ -2641,7 +2793,7 @@ impl Qwen4MetalEngine {
         let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
 
         let t0 = Instant::now();
-        let mut cmd = self.ctx.command_buffer()?;
+        let mut cmd = self.ctx.command_buffer_unretained()?;
         {
             let mut enc = cmd.compute_encoder()?;
             encode_lm_head_logits(
@@ -2685,7 +2837,7 @@ impl Qwen4MetalEngine {
         let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
 
         let t0 = Instant::now();
-        let mut cmd = self.ctx.command_buffer()?;
+        let mut cmd = self.ctx.command_buffer_unretained()?;
         {
             let mut enc = cmd.compute_encoder()?;
             encode_lm_head_topk(

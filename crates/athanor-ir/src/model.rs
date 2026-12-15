@@ -173,6 +173,18 @@ impl MlaConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DFlashConfig {
+    pub target_layers_count: u32,
+    pub target_layer_ids: Vec<u32>,
+    pub block_size: u32,
+    pub mask_token_id: Option<u32>,
+    pub conv_group_size: u32,
+    pub selector_rank: u32,
+    pub selector_top_k: u32,
+    pub is_causal: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub arch: ArchitectureKind,
@@ -243,6 +255,12 @@ pub struct ModelConfig {
     pub mtp_num_hidden_layers: u32,
     #[serde(default)]
     pub mla: Option<MlaConfig>,
+    #[serde(default)]
+    pub shared_kv_layers: u32,
+    #[serde(default)]
+    pub leading_dense_layers: u32,
+    #[serde(default)]
+    pub dflash: Option<DFlashConfig>,
 }
 
 impl Default for ModelConfig {
@@ -291,6 +309,9 @@ impl Default for ModelConfig {
             attn_output_gate: None,
             mtp_num_hidden_layers: 0,
             mla: None,
+            shared_kv_layers: 0,
+            leading_dense_layers: 0,
+            dflash: None,
         }
     }
 }
@@ -320,6 +341,19 @@ impl ModelConfig {
             .iter()
             .filter(|k| matches!(k, LayerKind::GatedDeltaNet { .. }))
             .count()
+    }
+
+    pub fn is_kv_shared_layer(&self, layer_idx: usize) -> bool {
+        if self.shared_kv_layers == 0 {
+            return false;
+        }
+        let n = self.num_layers as usize;
+        layer_idx < n && layer_idx >= n.saturating_sub(self.shared_kv_layers as usize)
+    }
+
+    pub fn unique_kv_layer_count(&self) -> usize {
+        self.kv_layer_count()
+            .saturating_sub(self.shared_kv_layers as usize)
     }
 
     pub fn layer_attn_spec(&self, layer_idx: usize) -> LayerAttentionSpec {
@@ -528,7 +562,16 @@ impl ModelConfig {
             .and_then(Value::as_u64)
             .map(|v| v as u32)
             .unwrap_or_else(|| hidden_size / num_heads.max(1));
-        let vocab_size = req_u32(text, "vocab_size")?;
+        let is_dflash = arch_norm == "dflash" || root.get("dflash_config").is_some();
+        let vocab_size = if is_dflash {
+            text.get("vocab_size")
+                .or_else(|| root.get("vocab_size"))
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)
+                .unwrap_or(0)
+        } else {
+            req_u32(text, "vocab_size")?
+        };
         let intermediate_size = text
             .get("intermediate_size")
             .and_then(Value::as_u64)
@@ -591,29 +634,41 @@ impl ModelConfig {
         let num_experts = text
             .get("num_experts")
             .or_else(|| text.get("num_local_experts"))
+            .or_else(|| text.get("n_routed_experts"))
             .and_then(Value::as_u64)
             .map(|v| v as u32);
-        let moe = num_experts.map(|ne| MoeConfig {
-            num_experts: ne,
-            num_experts_per_tok: text
-                .get("num_experts_per_tok")
-                .or_else(|| text.get("top_k_experts"))
-                .and_then(Value::as_u64)
-                .map(|v| v as u32)
-                .unwrap_or(2),
-            moe_intermediate_size: text
+        let moe = num_experts.map(|ne| {
+            let moe_inter = text
                 .get("moe_intermediate_size")
                 .and_then(Value::as_u64)
                 .map(|v| v as u32)
-                .unwrap_or(intermediate_size),
-            shared_expert_intermediate_size: text
+                .unwrap_or(intermediate_size);
+            let shared_inter = text
                 .get("shared_expert_intermediate_size")
                 .and_then(Value::as_u64)
-                .map(|v| v as u32),
-            norm_topk_prob: text
-                .get("norm_topk_prob")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
+                .map(|v| v as u32)
+                .or_else(|| {
+                    text.get("n_shared_experts")
+                        .and_then(Value::as_u64)
+                        .filter(|&n| n > 0)
+                        .map(|n| (n as u32) * moe_inter)
+                });
+            MoeConfig {
+                num_experts: ne,
+                num_experts_per_tok: text
+                    .get("num_experts_per_tok")
+                    .or_else(|| text.get("top_k_experts"))
+                    .or_else(|| text.get("num_selected_experts"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(2),
+                moe_intermediate_size: moe_inter,
+                shared_expert_intermediate_size: shared_inter,
+                norm_topk_prob: text
+                    .get("norm_topk_prob")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            }
         });
 
         let gdn_defaults = if text.get("linear_num_value_heads").is_some()
@@ -804,6 +859,7 @@ impl ModelConfig {
                     | "gemma4"
                     | "gemma4_text"
                     | "olmoe"
+                    | "dflash"
             ));
         let has_v_norm = is_gemma4;
         let embed_scale = text
@@ -900,6 +956,82 @@ impl ModelConfig {
                 }
             });
 
+        let shared_kv_layers = text
+            .get("num_kv_shared_layers")
+            .or_else(|| text.get("shared_kv_layers"))
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .unwrap_or(0);
+        let leading_dense_layers = text
+            .get("first_k_dense_replace")
+            .or_else(|| root.get("first_k_dense_replace"))
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .unwrap_or(0);
+        let dflash = if is_dflash {
+            let df_cfg = root
+                .get("dflash_config")
+                .or_else(|| text.get("dflash_config"))
+                .unwrap_or(text);
+            let target_layer_ids: Vec<u32> = df_cfg
+                .get("target_layer_ids")
+                .or_else(|| df_cfg.get("target_layers"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64().map(|x| x as u32))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let target_layers_count = if target_layer_ids.is_empty() {
+                df_cfg
+                    .get("target_layers")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(0)
+            } else {
+                target_layer_ids.len() as u32
+            };
+            Some(DFlashConfig {
+                target_layers_count,
+                target_layer_ids,
+                block_size: df_cfg
+                    .get("block_size")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(8),
+                mask_token_id: df_cfg
+                    .get("mask_token_id")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32),
+                conv_group_size: df_cfg
+                    .get("conv_group_size")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(16),
+                selector_rank: df_cfg
+                    .get("selector_rank")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(256),
+                selector_top_k: df_cfg
+                    .get("selector_top_k")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(16),
+                is_causal: text
+                    .get("is_causal")
+                    .and_then(Value::as_bool)
+                    .or_else(|| df_cfg.get("is_causal").and_then(Value::as_bool))
+                    .unwrap_or(true),
+            })
+        } else {
+            None
+        };
+        let rope_neox = !matches!(
+            arch_norm,
+            "deepseek2" | "deepseek_v2" | "deepseek_v3" | "glm4_moe_lite"
+        );
         let mut rope_scaling = parse_hf_rope_scaling(rope_scaling_obj);
         if is_gemma4
             && matches!(rope_scaling, RopeScaling::None)
@@ -922,7 +1054,7 @@ impl ModelConfig {
             head_dim,
             rms_norm_eps,
             rope_theta,
-            rope_neox: true,
+            rope_neox,
             max_seq_len,
             layer_kinds,
             moe,
@@ -954,6 +1086,9 @@ impl ModelConfig {
             attn_output_gate,
             mtp_num_hidden_layers,
             mla,
+            shared_kv_layers,
+            leading_dense_layers,
+            dflash,
         })
     }
 
@@ -1011,6 +1146,7 @@ impl ModelConfig {
             .get(&key("vocab_size"))
             .and_then(GgufMetaValue::as_u32)
             .or_else(|| kv.get("tokenizer.ggml.tokens").and_then(GgufMetaValue::array_len))
+            .or_else(|| (arch_str == "dflash").then_some(0))
             .ok_or_else(|| IrError::InvalidConfig("missing vocab_size in GGUF".into()))?;
         let rms_norm_eps = kv
             .get(&key("attention.layer_norm_rms_epsilon"))
@@ -1049,32 +1185,51 @@ impl ModelConfig {
         let moe = kv
             .get(&key("expert_count"))
             .and_then(GgufMetaValue::as_u32)
-            .map(|num_experts| MoeConfig {
-                num_experts,
-                num_experts_per_tok: kv
-                    .get(&key("expert_used_count"))
-                    .and_then(GgufMetaValue::as_u32)
-                    .unwrap_or(2),
-                moe_intermediate_size: kv
+            .map(|num_experts| {
+                let moe_inter = kv
                     .get(&key("expert_feed_forward_length"))
                     .and_then(GgufMetaValue::as_u32)
-                    .unwrap_or(intermediate_size),
-                shared_expert_intermediate_size: kv
+                    .unwrap_or(intermediate_size);
+                let shared_inter = kv
                     .get(&key("expert_shared_feed_forward_length"))
-                    .and_then(GgufMetaValue::as_u32),
-                norm_topk_prob: arch_str != "olmoe",
+                    .and_then(GgufMetaValue::as_u32)
+                    .or_else(|| {
+                        kv.get(&key("expert_shared_count"))
+                            .and_then(GgufMetaValue::as_u32)
+                            .filter(|&c| c > 0)
+                            .map(|c| c * moe_inter)
+                    });
+                MoeConfig {
+                    num_experts,
+                    num_experts_per_tok: kv
+                        .get(&key("expert_used_count"))
+                        .and_then(GgufMetaValue::as_u32)
+                        .unwrap_or(2),
+                    moe_intermediate_size: moe_inter,
+                    shared_expert_intermediate_size: shared_inter,
+                    norm_topk_prob: kv
+                        .get(&key("expert_weights_norm"))
+                        .and_then(GgufMetaValue::as_bool)
+                        .unwrap_or(arch_str != "olmoe"),
+                }
             });
 
         let ssm_inner = kv
             .get(&key("ssm.state_size"))
             .and_then(GgufMetaValue::as_u32);
+        let ssm_inner_dim = kv
+            .get(&key("ssm.inner_size"))
+            .and_then(GgufMetaValue::as_u32);
+        let has_ssm = ssm_inner.is_some() || ssm_inner_dim.is_some();
         let gdn_interval = kv
             .get(&key("full_attention_interval"))
             .and_then(GgufMetaValue::as_u32)
             .or_else(|| {
-                (matches!(arch_str.as_str(), "qwen35" | "qwen35moe" | "qwen3next")
-                    && ssm_inner.is_some())
-                .then_some(4)
+                (matches!(
+                    arch_str.as_str(),
+                    "qwen35" | "qwen35moe" | "qwen3next" | "qwen4moe" | "qwen4exp"
+                ) && has_ssm)
+                    .then_some(4)
             });
         let nextn_layers = kv
             .get(&key("nextn_predict_layers"))
@@ -1090,17 +1245,28 @@ impl ModelConfig {
         {
             num_layers -= nextn_layers;
         }
-        let gdn_defaults = if gdn_interval.is_some() || ssm_inner.is_some() {
+        let gdn_defaults = if gdn_interval.is_some() || has_ssm {
+            let state_dim = ssm_inner.unwrap_or(128);
+            let value_heads = kv
+                .get(&key("ssm.time_step_rank"))
+                .and_then(GgufMetaValue::as_u32)
+                .or_else(|| {
+                    ssm_inner_dim.and_then(|d| {
+                        if state_dim > 0 && d.is_multiple_of(state_dim) {
+                            Some(d / state_dim)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or(num_heads);
             Some(GdnDefaults {
                 qk_heads: kv
                     .get(&key("ssm.group_count"))
                     .and_then(GgufMetaValue::as_u32)
                     .unwrap_or(num_kv_heads),
-                value_heads: kv
-                    .get(&key("ssm.time_step_rank"))
-                    .and_then(GgufMetaValue::as_u32)
-                    .unwrap_or(num_heads),
-                state_dim: ssm_inner.unwrap_or(128),
+                value_heads,
+                state_dim,
                 conv_width: kv
                     .get(&key("ssm.conv_kernel"))
                     .and_then(GgufMetaValue::as_u32)
@@ -1111,13 +1277,17 @@ impl ModelConfig {
             None
         };
 
+        let is_gemma4 = matches!(arch_str.as_str(), "gemma4" | "gemma4_text");
         let sliding_window = kv
             .get(&key("attention.sliding_window"))
             .and_then(GgufMetaValue::as_u32);
         let sliding_pattern = kv
             .get(&key("attention.sliding_window_pattern"))
             .or_else(|| kv.get(&key("sliding_window_pattern")))
-            .and_then(GgufMetaValue::as_u32);
+            .and_then(GgufMetaValue::as_u32)
+            .or_else(|| {
+                (is_gemma4 && global_head_dim.is_some() && num_layers >= 6).then_some(6)
+            });
         let mut layer_kinds = Vec::with_capacity(num_layers as usize);
         for l in 0..num_layers {
             if let (Some(interval), Some(gdn)) = (gdn_interval, gdn_defaults)
@@ -1145,7 +1315,7 @@ impl ModelConfig {
             {
                 let is_sliding = match arch_str.as_str() {
                     "gemma2" => l % 2 == 0,
-                    "mistral" | "mixtral" | "mistral3" => true,
+                    "mistral" | "mixtral" | "mistral3" | "dflash" => true,
                     _ => l % 2 == 1,
                 };
                 if is_sliding {
@@ -1178,10 +1348,9 @@ impl ModelConfig {
             .and_then(GgufMetaValue::as_bool)
             .unwrap_or(!matches!(
                 arch_str.as_str(),
-                "llama" | "mistral" | "baichuan" | "internlm2"
+                "llama" | "mistral" | "baichuan" | "internlm2" | "deepseek2"
             ));
 
-        let is_gemma4 = matches!(arch_str.as_str(), "gemma4" | "gemma4_text");
         let is_any_gemma = arch_str.starts_with("gemma");
         let activation = match kv
             .get(&key("feed_forward.activation"))
@@ -1220,6 +1389,7 @@ impl ModelConfig {
                     | "gemma4"
                     | "gemma4_text"
                     | "olmoe"
+                    | "dflash"
             ));
         let has_v_norm = is_gemma4;
         let embed_scale = is_any_gemma.then(|| (hidden_size as f32).sqrt());
@@ -1228,6 +1398,11 @@ impl ModelConfig {
             .and_then(GgufMetaValue::as_f32)
             .filter(|s| *s > 0.0)
             .map(|s| 1.0 / (s * s))
+            .or_else(|| {
+                kv.get(&key("query_pre_attn_scalar"))
+                    .and_then(GgufMetaValue::as_f32)
+                    .filter(|s| *s > 0.0)
+            })
             .or_else(|| is_gemma4.then_some(1.0));
         let attn_logit_softcapping = kv
             .get(&key("attn_logit_softcapping"))
@@ -1240,6 +1415,7 @@ impl ModelConfig {
             .filter(|v| *v > 0.0);
         let global_k_eq_v = kv
             .get(&key("attention.k_eq_v"))
+            .or_else(|| kv.get(&key("attention_k_eq_v")))
             .and_then(GgufMetaValue::as_bool)
             .unwrap_or(is_gemma4 && global_head_dim.is_some());
 
@@ -1334,8 +1510,12 @@ impl ModelConfig {
             .and_then(GgufMetaValue::as_u32);
         let hc_lowrank = kv
             .get(&key("hc_lowrank"))
+            .or_else(|| kv.get(&key("hc_low_rank")))
+            .or_else(|| kv.get(&key("hyper_connection.low_rank")))
             .or_else(|| kv.get(&key("hyper_connection.lowrank")))
+            .or_else(|| kv.get(&key("hyper_connection_low_rank")))
             .or_else(|| kv.get(&key("hyper_connection_lowrank")))
+            .or_else(|| kv.get(&key("hc.low_rank")))
             .or_else(|| kv.get(&key("hc.lowrank")))
             .and_then(GgufMetaValue::as_u32);
         let hc_flag = kv
@@ -1352,7 +1532,9 @@ impl ModelConfig {
         };
 
         let indexer_n_heads = kv
-            .get(&key("indexer_n_heads"))
+            .get(&key("attention.indexer.head_count"))
+            .or_else(|| kv.get(&key("attention.indexer.n_heads")))
+            .or_else(|| kv.get(&key("indexer_n_heads")))
             .or_else(|| kv.get(&key("qsa.indexer_n_heads")))
             .or_else(|| kv.get(&key("qsa.indexer_head_count")))
             .and_then(GgufMetaValue::as_u32);
@@ -1360,16 +1542,37 @@ impl ModelConfig {
             .get(&key("qsa"))
             .and_then(GgufMetaValue::as_bool)
             .unwrap_or(false);
-        let has_qsa_budget = kv.contains_key(&key("indexer_budget"))
-            || kv.contains_key(&key("qsa.indexer_budget"));
-        let qsa = if indexer_n_heads.is_some() || qsa_flag || (is_qwen4_arch && has_qsa_budget) {
+        let has_qsa_keys = kv.contains_key(&key("indexer_budget"))
+            || kv.contains_key(&key("qsa.indexer_budget"))
+            || kv.contains_key(&key("attention.indexer.budget"))
+            || kv.contains_key(&key("attention.indexer.top_k"))
+            || kv.contains_key(&key("attention.indexer.compress_ratio"))
+            || kv.contains_key(&key("attention.indexer.compress_ratios"))
+            || kv.contains_key(&key("compress_ratios"));
+        let indexer_head_dim = kv
+            .get(&key("attention.indexer.key_length"))
+            .or_else(|| kv.get(&key("attention.indexer.head_dim")))
+            .or_else(|| kv.get(&key("indexer_head_dim")))
+            .or_else(|| kv.get(&key("qsa.indexer_head_dim")))
+            .or_else(|| kv.get(&key("qsa.indexer_key_length")))
+            .and_then(GgufMetaValue::as_u32)
+            .unwrap_or(128);
+        let qsa = if indexer_n_heads.is_some() || qsa_flag || (is_qwen4_arch && has_qsa_keys) {
+            let indexer_prf = kv
+                .get(&key("attention.indexer.partial_rotary_factor"))
+                .or_else(|| kv.get(&key("qsa.partial_rotary_factor")))
+                .or_else(|| kv.get(&key("partial_rotary_factor")))
+                .and_then(GgufMetaValue::as_f32)
+                .or_else(|| {
+                    kv.get(&key("attention.indexer.rope.dimension_count"))
+                        .and_then(GgufMetaValue::as_u32)
+                        .filter(|&rd| rd > 0 && indexer_head_dim > 0)
+                        .map(|rd| rd as f32 / indexer_head_dim as f32)
+                })
+                .or(global_partial_rotary_factor)
+                .unwrap_or(if is_qwen4_arch { 0.25 } else { 1.0 });
             Some(QsaConfig {
-                partial_rotary_factor: kv
-                    .get(&key("qsa.partial_rotary_factor"))
-                    .or_else(|| kv.get(&key("partial_rotary_factor")))
-                    .and_then(GgufMetaValue::as_f32)
-                    .or(global_partial_rotary_factor)
-                    .unwrap_or(if is_qwen4_arch { 0.25 } else { 1.0 }),
+                partial_rotary_factor: indexer_prf,
                 output_gate_sigmoid: kv
                     .get(&key("qsa.output_gate_sigmoid"))
                     .and_then(GgufMetaValue::as_bool)
@@ -1379,24 +1582,28 @@ impl ModelConfig {
                     }),
                 indexer_n_heads: indexer_n_heads.unwrap_or(4),
                 indexer_kv_heads: kv
-                    .get(&key("indexer_kv_heads"))
+                    .get(&key("attention.indexer.head_count_kv"))
+                    .or_else(|| kv.get(&key("attention.indexer.kv_heads")))
+                    .or_else(|| kv.get(&key("indexer_kv_heads")))
                     .or_else(|| kv.get(&key("qsa.indexer_kv_heads")))
                     .or_else(|| kv.get(&key("qsa.indexer_head_count_kv")))
                     .and_then(GgufMetaValue::as_u32)
                     .unwrap_or(1),
-                indexer_head_dim: kv
-                    .get(&key("indexer_head_dim"))
-                    .or_else(|| kv.get(&key("qsa.indexer_head_dim")))
-                    .or_else(|| kv.get(&key("qsa.indexer_key_length")))
-                    .and_then(GgufMetaValue::as_u32)
-                    .unwrap_or(128),
+                indexer_head_dim,
                 indexer_compress_ratio: kv
-                    .get(&key("indexer_compress_ratio"))
+                    .get(&key("attention.indexer.compress_ratio"))
+                    .or_else(|| kv.get(&key("attention.indexer.compress_ratios")))
+                    .or_else(|| kv.get(&key("compress_ratios")))
+                    .or_else(|| kv.get(&key("compress_ratio")))
+                    .or_else(|| kv.get(&key("indexer_compress_ratio")))
                     .or_else(|| kv.get(&key("qsa.indexer_compress_ratio")))
                     .and_then(GgufMetaValue::as_u32)
                     .unwrap_or(4),
                 indexer_budget: kv
-                    .get(&key("indexer_budget"))
+                    .get(&key("attention.indexer.budget"))
+                    .or_else(|| kv.get(&key("attention.indexer.top_k")))
+                    .or_else(|| kv.get(&key("attention.indexer.sparse_budget")))
+                    .or_else(|| kv.get(&key("indexer_budget")))
                     .or_else(|| kv.get(&key("qsa.indexer_budget")))
                     .and_then(GgufMetaValue::as_u32)
                     .unwrap_or(2048),
@@ -1409,7 +1616,13 @@ impl ModelConfig {
             .get(&key("ple"))
             .and_then(GgufMetaValue::as_bool)
             .unwrap_or(false);
-        let has_ple_keys = kv.contains_key(&key("ngram_vocab_size_base"))
+        let ple_layers_present = kv.get(&key("ple.layers")).is_some_and(|v| {
+            v.as_bool().unwrap_or(true)
+                && v.as_u32() != Some(0)
+                && v.array_len() != Some(0)
+        });
+        let has_ple_keys = ple_layers_present
+            || kv.contains_key(&key("ngram_vocab_size_base"))
             || kv.contains_key(&key("ple.ngram_vocab_size_base"))
             || kv.contains_key(&key("ple_embed_dim"))
             || kv.contains_key(&key("ple.embed_dim"))
@@ -1462,25 +1675,104 @@ impl ModelConfig {
             .get(&key("attention.kv_lora_rank"))
             .and_then(GgufMetaValue::as_u32)
             .filter(|&v| v > 0)
-            .map(|kv_lora| MlaConfig {
-                kv_lora_rank: kv_lora,
-                q_lora_rank: kv
-                    .get(&key("attention.q_lora_rank"))
-                    .and_then(GgufMetaValue::as_u32)
-                    .filter(|&v| v > 0),
-                qk_nope_head_dim: kv
-                    .get(&key("attention.key_length_mla"))
-                    .and_then(GgufMetaValue::as_u32)
-                    .unwrap_or(128),
-                qk_rope_head_dim: kv
+            .map(|kv_lora| {
+                let qk_rope_head_dim = kv
                     .get(&key("rope.dimension_count"))
                     .and_then(GgufMetaValue::as_u32)
-                    .unwrap_or(64),
-                v_head_dim: kv
-                    .get(&key("attention.value_length_mla"))
+                    .unwrap_or(64);
+                let qk_nope_head_dim = kv
+                    .get(&key("attention.key_length_mla"))
+                    .or_else(|| kv.get(&key("attention.qk_nope_head_dim")))
                     .and_then(GgufMetaValue::as_u32)
-                    .unwrap_or(128),
+                    .unwrap_or_else(|| {
+                        if raw_head_dim > qk_rope_head_dim {
+                            raw_head_dim - qk_rope_head_dim
+                        } else {
+                            128
+                        }
+                    });
+                let v_head_dim = kv
+                    .get(&key("attention.value_length_mla"))
+                    .or_else(|| kv.get(&key("attention.v_head_dim")))
+                    .or_else(|| kv.get(&key("attention.value_length")))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(128);
+                MlaConfig {
+                    kv_lora_rank: kv_lora,
+                    q_lora_rank: kv
+                        .get(&key("attention.q_lora_rank"))
+                        .and_then(GgufMetaValue::as_u32)
+                        .filter(|&v| v > 0),
+                    qk_nope_head_dim,
+                    qk_rope_head_dim,
+                    v_head_dim,
+                }
             });
+
+        let shared_kv_layers = kv
+            .get(&key("attention.shared_kv_layers"))
+            .or_else(|| kv.get(&key("shared_kv_layers")))
+            .or_else(|| kv.get(&key("num_kv_shared_layers")))
+            .and_then(GgufMetaValue::as_u32)
+            .unwrap_or(0);
+        let leading_dense_layers = kv
+            .get(&key("leading_dense_block_count"))
+            .or_else(|| kv.get(&key("first_k_dense_replace")))
+            .and_then(GgufMetaValue::as_u32)
+            .unwrap_or(0);
+        let dflash = if arch_str == "dflash"
+            || kv.contains_key(&key("target_layers"))
+            || kv.contains_key("dflash.target_layers")
+        {
+            let target_val = kv
+                .get(&key("target_layers"))
+                .or_else(|| kv.get("dflash.target_layers"))
+                .or_else(|| kv.get(&key("target_layer_ids")));
+            let target_layer_ids = target_val
+                .and_then(GgufMetaValue::as_str)
+                .map(|s| {
+                    s.split(',')
+                        .filter_map(|p| p.trim().parse::<u32>().ok())
+                        .collect::<Vec<u32>>()
+                })
+                .unwrap_or_default();
+            let target_layers_count = if !target_layer_ids.is_empty() {
+                target_layer_ids.len() as u32
+            } else {
+                target_val
+                    .and_then(|v| v.array_len().or_else(|| v.as_u32()))
+                    .unwrap_or(0)
+            };
+            Some(DFlashConfig {
+                target_layers_count,
+                target_layer_ids,
+                block_size: kv
+                    .get(&key("block_size"))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(8),
+                mask_token_id: kv
+                    .get(&key("mask_token_id"))
+                    .and_then(GgufMetaValue::as_u32),
+                conv_group_size: kv
+                    .get(&key("conv_group_size"))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(16),
+                selector_rank: kv
+                    .get(&key("selector_rank"))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(256),
+                selector_top_k: kv
+                    .get(&key("selector_top_k"))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(16),
+                is_causal: kv
+                    .get(&key("is_causal"))
+                    .and_then(GgufMetaValue::as_bool)
+                    .unwrap_or(true),
+            })
+        } else {
+            None
+        };
 
         Ok(Self {
             arch,
@@ -1526,6 +1818,9 @@ impl ModelConfig {
             attn_output_gate,
             mtp_num_hidden_layers,
             mla,
+            shared_kv_layers,
+            leading_dense_layers,
+            dflash,
         })
     }
 

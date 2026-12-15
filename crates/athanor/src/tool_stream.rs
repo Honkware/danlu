@@ -7,6 +7,7 @@ const TOOL_OPEN_TAG: &str = "<tool_call>";
 const MISTRAL_OPEN_TAG: &str = "[TOOL_CALLS]";
 const TOOL_BODY_TAGS: &[&str] = &["</tool_call>", "<function="];
 const FN_BODY_TAGS: &[&str] = &["</function>", "<parameter="];
+const STRAY_THINK_CLOSE: &str = "</think>";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolStreamEvent {
@@ -176,22 +177,38 @@ impl ToolStreamEmitter {
                 ParseMode::Text => {
                     let think_active =
                         !self.think_open.is_empty() && !self.think_close.is_empty();
-                    let mut earliest: Option<(usize, usize, ParseMode)> = None;
+                    let mut earliest: Option<(usize, usize, Option<ParseMode>)> = None;
 
                     if think_active && let Some(idx) = self.buf.find(&self.think_open) {
-                        earliest = Some((idx, self.think_open.len(), ParseMode::InThink));
+                        earliest = Some((idx, self.think_open.len(), Some(ParseMode::InThink)));
+                    }
+                    if !self.think_close.is_empty()
+                        && let Some(idx) = self.buf.find(&self.think_close)
+                        && earliest.is_none_or(|(best, _, _)| idx < best)
+                    {
+                        earliest = Some((idx, self.think_close.len(), None));
+                    }
+                    if self.think_close != STRAY_THINK_CLOSE
+                        && let Some(idx) = self.buf.find(STRAY_THINK_CLOSE)
+                        && earliest.is_none_or(|(best, _, _)| idx < best)
+                    {
+                        earliest = Some((idx, STRAY_THINK_CLOSE.len(), None));
                     }
                     if self.tools_enabled {
                         if let Some(idx) = self.buf.find(TOOL_OPEN_TAG)
                             && earliest.is_none_or(|(best, _, _)| idx < best)
                         {
-                            earliest = Some((idx, TOOL_OPEN_TAG.len(), ParseMode::InToolCall));
+                            earliest =
+                                Some((idx, TOOL_OPEN_TAG.len(), Some(ParseMode::InToolCall)));
                         }
                         if let Some(idx) = self.buf.find(MISTRAL_OPEN_TAG)
                             && earliest.is_none_or(|(best, _, _)| idx < best)
                         {
-                            earliest =
-                                Some((idx, MISTRAL_OPEN_TAG.len(), ParseMode::InMistralStart));
+                            earliest = Some((
+                                idx,
+                                MISTRAL_OPEN_TAG.len(),
+                                Some(ParseMode::InMistralStart),
+                            ));
                         }
                     }
 
@@ -201,14 +218,24 @@ impl ToolStreamEmitter {
                         }
                         self.buf.drain(..idx + tag_len);
                         self.json_scan = JsonScanState::default();
-                        self.mode = next_mode;
+                        if let Some(mode) = next_mode {
+                            self.mode = mode;
+                        }
                         continue;
                     }
 
-                    let mut open_tags: [&str; 3] = ["", "", ""];
+                    let mut open_tags: [&str; 5] = ["", "", "", "", ""];
                     let mut tag_count = 0usize;
                     if think_active {
                         open_tags[tag_count] = self.think_open.as_str();
+                        tag_count += 1;
+                    }
+                    if !self.think_close.is_empty() {
+                        open_tags[tag_count] = self.think_close.as_str();
+                        tag_count += 1;
+                    }
+                    if self.think_close != STRAY_THINK_CLOSE {
+                        open_tags[tag_count] = STRAY_THINK_CLOSE;
                         tag_count += 1;
                     }
                     if self.tools_enabled {
@@ -252,6 +279,9 @@ impl ToolStreamEmitter {
                     break;
                 }
                 ParseMode::InMistralStart => {
+                    if self.strip_leading_stray_think() {
+                        continue;
+                    }
                     let first_non_ws = self
                         .buf
                         .as_bytes()
@@ -260,6 +290,18 @@ impl ToolStreamEmitter {
                     let Some(pos) = first_non_ws else {
                         break;
                     };
+                    let after_ws = &self.buf[pos..];
+                    if self.is_stray_think_prefix(after_ws) {
+                        break;
+                    }
+                    if after_ws.starts_with(STRAY_THINK_CLOSE) {
+                        self.buf.drain(..pos + STRAY_THINK_CLOSE.len());
+                        continue;
+                    }
+                    if !self.think_close.is_empty() && after_ws.starts_with(&self.think_close) {
+                        self.buf.drain(..pos + self.think_close.len());
+                        continue;
+                    }
                     let lead = self.buf.as_bytes()[pos];
                     if lead == b'{' || lead == b'[' {
                         self.buf.drain(..pos);
@@ -279,6 +321,9 @@ impl ToolStreamEmitter {
                     trim_leading_ascii_ws(&mut self.buf);
                     if self.buf.is_empty() {
                         break;
+                    }
+                    if self.strip_leading_stray_think() {
+                        continue;
                     }
                     if self.buf.starts_with("</tool_call>") {
                         self.buf.drain(.."</tool_call>".len());
@@ -325,7 +370,9 @@ impl ToolStreamEmitter {
                         };
                         continue;
                     }
-                    if is_prefix_of_any(&self.buf, TOOL_BODY_TAGS) {
+                    if is_prefix_of_any(&self.buf, TOOL_BODY_TAGS)
+                        || self.is_stray_think_prefix(&self.buf)
+                    {
                         break;
                     }
                     if let Some(pos) = self.buf.find(['<', '{', '[']) {
@@ -373,7 +420,7 @@ impl ToolStreamEmitter {
                         break;
                     };
 
-                    if let Ok(val) = serde_json::from_str::<Value>(&self.buf[..end]) {
+                    if let Some(val) = parse_json_with_salvage(&self.buf[..end], false) {
                         self.emit_json_tool_calls(&val, &mut events);
                     }
                     self.buf.drain(..end);
@@ -389,6 +436,9 @@ impl ToolStreamEmitter {
                     trim_leading_ascii_ws(&mut self.buf);
                     if self.buf.is_empty() {
                         break;
+                    }
+                    if self.strip_leading_stray_think() {
+                        continue;
                     }
                     if self.buf.starts_with("</function>") {
                         self.buf.drain(.."</function>".len());
@@ -436,7 +486,9 @@ impl ToolStreamEmitter {
                         }
                         break;
                     }
-                    if is_prefix_of_any(&self.buf, FN_BODY_TAGS) {
+                    if is_prefix_of_any(&self.buf, FN_BODY_TAGS)
+                        || self.is_stray_think_prefix(&self.buf)
+                    {
                         break;
                     }
                     if let Some(lt) = self.buf.find('<') {
@@ -451,7 +503,31 @@ impl ToolStreamEmitter {
                     break;
                 }
                 ParseMode::InParameter => {
-                    if let Some(idx) = self.buf.find("</parameter>") {
+                    let close_pos = self.buf.find("</parameter>");
+                    let mut think_hit: Option<(usize, usize)> = None;
+                    if let Some(idx) = self.buf.find(STRAY_THINK_CLOSE)
+                        && close_pos.is_none_or(|p| idx < p)
+                    {
+                        think_hit = Some((idx, STRAY_THINK_CLOSE.len()));
+                    }
+                    if !self.think_close.is_empty()
+                        && self.think_close != STRAY_THINK_CLOSE
+                        && let Some(idx) = self.buf.find(&self.think_close)
+                        && close_pos.is_none_or(|p| idx < p)
+                        && think_hit.is_none_or(|(best, _)| idx < best)
+                    {
+                        think_hit = Some((idx, self.think_close.len()));
+                    }
+                    if let Some((idx, len)) = think_hit {
+                        if idx > 0 {
+                            let raw_val = self.buf[..idx].to_string();
+                            self.emit_param_fragment(&raw_val, &mut events);
+                        }
+                        self.buf.drain(..idx + len);
+                        continue;
+                    }
+
+                    if let Some(idx) = close_pos {
                         let raw_val = self.buf[..idx].to_string();
                         self.emit_param_fragment(&raw_val, &mut events);
                         self.close_active_param(true, &mut events);
@@ -460,7 +536,22 @@ impl ToolStreamEmitter {
                         continue;
                     }
 
-                    let hold = trailing_prefix_len(&self.buf, STOPS);
+                    let mut stop_pats: [&str; 5] = [
+                        STOPS[0],
+                        STOPS[1],
+                        STOPS[2],
+                        STOPS[3],
+                        "",
+                    ];
+                    let pat_len = if !self.think_close.is_empty()
+                        && self.think_close != STRAY_THINK_CLOSE
+                    {
+                        stop_pats[4] = self.think_close.as_str();
+                        5
+                    } else {
+                        4
+                    };
+                    let hold = trailing_prefix_len(&self.buf, &stop_pats[..pat_len]);
                     let safe_end = self.buf.len() - hold;
                     if safe_end > 0 {
                         let raw_val = self.buf[..safe_end].to_string();
@@ -473,6 +564,23 @@ impl ToolStreamEmitter {
         }
 
         events
+    }
+
+    fn strip_leading_stray_think(&mut self) -> bool {
+        if self.buf.starts_with(STRAY_THINK_CLOSE) {
+            self.buf.drain(..STRAY_THINK_CLOSE.len());
+            return true;
+        }
+        if !self.think_close.is_empty() && self.buf.starts_with(&self.think_close) {
+            self.buf.drain(..self.think_close.len());
+            return true;
+        }
+        false
+    }
+
+    fn is_stray_think_prefix(&self, s: &str) -> bool {
+        STRAY_THINK_CLOSE.starts_with(s)
+            || (!self.think_close.is_empty() && self.think_close.starts_with(s))
     }
 
     pub fn finish(&mut self) -> Vec<ToolStreamEvent> {
@@ -500,7 +608,8 @@ impl ToolStreamEmitter {
             }
             ParseMode::InToolJson { .. } => {
                 let raw = std::mem::take(&mut self.buf);
-                if let Ok(val) = serde_json::from_str::<Value>(raw.trim()) {
+                let cleaned = raw.replace(STRAY_THINK_CLOSE, "");
+                if let Some(val) = parse_json_with_salvage(cleaned.trim(), true) {
                     self.emit_json_tool_calls(&val, &mut events);
                 }
                 self.json_scan = JsonScanState::default();
@@ -565,6 +674,8 @@ impl ToolStreamEmitter {
                         "{}".to_string()
                     } else if serde_json::from_str::<Value>(trimmed).is_ok() {
                         trimmed.to_string()
+                    } else if let Some(val) = parse_json_with_salvage(trimmed, true) {
+                        val.to_string()
                     } else {
                         Value::String(s.clone()).to_string()
                     }
@@ -712,8 +823,8 @@ impl ToolStreamEmitter {
             }
             ParamEncoding::BufferTypedJson => {
                 let trimmed = active.current_param_value.trim();
-                let rendered = match serde_json::from_str::<Value>(trimmed) {
-                    Ok(v) if !v.is_string() => v.to_string(),
+                let rendered = match parse_json_with_salvage(trimmed, false) {
+                    Some(v) if !v.is_string() => v.to_string(),
                     _ => serde_json::to_string(&active.current_param_value)
                         .unwrap_or_else(|_| "\"\"".to_string()),
                 };
@@ -731,6 +842,13 @@ impl ToolStreamEmitter {
     fn close_active_function(&mut self, events: &mut Vec<ToolStreamEvent>) {
         if let Some(mut active) = self.active.take() {
             active.args_json.push('}');
+            let final_args = if serde_json::from_str::<Value>(&active.args_json).is_ok() {
+                active.args_json.clone()
+            } else if let Some(salvaged) = parse_json_with_salvage(&active.args_json, true) {
+                salvaged.to_string()
+            } else {
+                active.args_json.clone()
+            };
             events.push(ToolStreamEvent::ToolArgumentsDelta {
                 index: active.index,
                 delta: "}".to_string(),
@@ -742,7 +860,7 @@ impl ToolStreamEmitter {
                 index: active.index,
                 id: active.id,
                 name: active.name,
-                arguments: active.args_json,
+                arguments: final_args,
             });
         }
     }
@@ -752,6 +870,14 @@ fn extract_tool_spec(tool: &Value) -> Option<(&str, Option<&Value>)> {
     if let Some(func) = tool.get("function").and_then(Value::as_object) {
         let name = func.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())?;
         let params = func.get("parameters").or_else(|| func.get("input_schema"));
+        return Some((name, params));
+    }
+    if let Some(custom) = tool.get("custom").and_then(Value::as_object) {
+        let name = custom
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())?;
+        let params = custom.get("parameters").or_else(|| custom.get("input_schema"));
         return Some((name, params));
     }
     let obj = tool.as_object()?;
@@ -1034,6 +1160,125 @@ impl Utf8ChunkDecoder {
 fn escape_json_str_inner(s: &str) -> String {
     let quoted = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
     quoted[1..quoted.len() - 1].to_string()
+}
+
+/// Escapes literal control characters inside JSON string literals and strips trailing
+/// commas before `}` or `]` outside strings, returning `Some(Value)` on recovery.
+pub fn parse_json_with_salvage(raw: &str, close_truncated: bool) -> Option<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+
+    // Pass 1: escape literal newlines, tabs, and control chars inside JSON string literals.
+    let mut escaped_pass = String::with_capacity(trimmed.len() + 16);
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in trimmed.chars() {
+        if in_string {
+            if escaped {
+                escaped_pass.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped_pass.push(ch);
+                escaped = true;
+            } else if ch == '"' {
+                escaped_pass.push(ch);
+                in_string = false;
+            } else if ch == '\n' {
+                escaped_pass.push_str("\\n");
+            } else if ch == '\r' {
+                escaped_pass.push_str("\\r");
+            } else if ch == '\t' {
+                escaped_pass.push_str("\\t");
+            } else if (ch as u32) < 0x20 {
+                escaped_pass.push_str(&format!("\\u{:04x}", ch as u32));
+            } else {
+                escaped_pass.push(ch);
+            }
+        } else {
+            if ch == '"' {
+                in_string = true;
+            }
+            escaped_pass.push(ch);
+        }
+    }
+
+    // Pass 2: strip trailing commas immediately preceding `}` or `]` outside strings.
+    let mut cleaned = String::with_capacity(escaped_pass.len());
+    let mut iter = escaped_pass.char_indices().peekable();
+    in_string = false;
+    escaped = false;
+    let mut open_stack: Vec<char> = Vec::new();
+    while let Some((idx, ch)) = iter.next() {
+        if in_string {
+            cleaned.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            cleaned.push(ch);
+            continue;
+        }
+        if ch == ',' {
+            let rest = &escaped_pass[idx + 1..];
+            if let Some(next_non_ws) = rest.chars().find(|c| !c.is_ascii_whitespace())
+                && matches!(next_non_ws, '}' | ']')
+            {
+                continue;
+            }
+        }
+        match ch {
+            '{' => open_stack.push('}'),
+            '[' => open_stack.push(']'),
+            '}' | ']' => {
+                if open_stack.last() == Some(&ch) {
+                    open_stack.pop();
+                }
+            }
+            _ => {}
+        }
+        cleaned.push(ch);
+    }
+
+    if let Ok(v) = serde_json::from_str::<Value>(&cleaned) {
+        return Some(v);
+    }
+
+    if close_truncated && (!open_stack.is_empty() || in_string) {
+        let mut closed = cleaned;
+        if in_string {
+            if escaped {
+                closed.push('\\');
+            }
+            closed.push('"');
+        }
+        while closed.ends_with(',') || closed.ends_with(char::is_whitespace) {
+            if closed.ends_with(',') {
+                closed.pop();
+                break;
+            }
+            closed.pop();
+        }
+        while let Some(closer) = open_stack.pop() {
+            closed.push(closer);
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(&closed) {
+            return Some(v);
+        }
+    }
+
+    None
 }
 
 fn trim_leading_ascii_ws(s: &mut String) {
@@ -1335,5 +1580,62 @@ mod tests {
             let parsed: Value = serde_json::from_str(&calls[0].arguments).expect("valid json");
             assert_eq!(parsed, expected, "chunk_size={chunk_size}");
         }
+    }
+
+    #[test]
+    fn strips_stray_think_close_inside_and_outside_tool_calls() {
+        let raw = "hello</think> world\
+                   <tool_call></think>\n\
+                   <function=read_file></think>\n\
+                   <parameter=path>src/main.rs</think></parameter>\n\
+                   </function></think>\n\
+                   </tool_call></think>!";
+        for cs in [1usize, 2, 5, 19, raw.len()] {
+            let (t, r, c) = collect_stream(ToolStreamEmitter::new(), raw, cs);
+            assert_eq!(r, "", "chunk_size={cs}");
+            assert_eq!(t, "hello world!", "chunk_size={cs}");
+            assert_eq!(c.len(), 1);
+            assert_eq!(c[0].name, "read_file");
+            assert_eq!(
+                c[0].arguments_value().unwrap(),
+                json!({ "path": "src/main.rs" })
+            );
+        }
+    }
+
+    #[test]
+    fn salvages_malformed_json_tool_arguments_and_falls_back_gracefully() {
+        let trailing_comma = "<tool_call>{\"name\":\"edit\",\"arguments\":{\"a\":1,}}</tool_call>";
+        let (_, _, c1) = collect_stream(ToolStreamEmitter::new(), trailing_comma, 3);
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c1[0].name, "edit");
+        assert_eq!(c1[0].arguments_value().unwrap(), json!({ "a": 1 }));
+
+        let literal_nl = "<tool_call>{\"name\":\"edit\",\"arguments\":{\"code\":\"line1\nline2\",}}</tool_call>";
+        let (_, _, c2) = collect_stream(ToolStreamEmitter::new(), literal_nl, 4);
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].arguments_value().unwrap(), json!({ "code": "line1\nline2" }));
+
+        let stringified_broken = "<tool_call>{\"name\":\"edit\",\"arguments\":\"{\\\"k\\\":\\\"a\nb\\\",}\"}</tool_call>";
+        let (_, _, c3) = collect_stream(ToolStreamEmitter::new(), stringified_broken, 5);
+        assert_eq!(c3.len(), 1);
+        assert_eq!(c3[0].arguments_value().unwrap(), json!({ "k": "a\nb" }));
+
+        let unrecoverable = "<tool_call>{\"name\":\"edit\",\"arguments\":\"raw non-json {[\"}</tool_call>";
+        let (_, _, c4) = collect_stream(ToolStreamEmitter::new(), unrecoverable, 7);
+        assert_eq!(c4.len(), 1);
+        assert_eq!(c4[0].arguments_value().unwrap(), json!("raw non-json {["));
+
+        let custom_tools = vec![json!({
+            "type": "custom",
+            "name": "apply_patch",
+            "description": "Patch files"
+        })];
+        let schema = build_tool_choice_schema(&custom_tools, Some("apply_patch"))
+            .expect("custom tool schema");
+        assert!(automaton_accepts(
+            &schema,
+            r#"{"name":"apply_patch","arguments":{"input":"*** Begin Patch"}}"#
+        ));
     }
 }
