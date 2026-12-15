@@ -164,10 +164,16 @@ impl From<athanor_verify::VerifyError> for LifecycleError {
     }
 }
 
+enum BatchDecodeReply {
+    Greedy(u32),
+    TopK(Vec<f32>, Vec<u32>),
+}
+
 struct PendingBatchDecode {
     slot: u32,
     token: u32,
-    reply: std::sync::mpsc::SyncSender<Result<u32, String>>,
+    want_topk: usize,
+    reply: std::sync::mpsc::SyncSender<Result<BatchDecodeReply, String>>,
 }
 
 #[derive(Default)]
@@ -339,14 +345,18 @@ impl ActiveModel {
         res
     }
 
-    /// Cooperative leader-follower batch decode for greedy steps across concurrent slots.
-    /// Executes with zero wait delay for `B=1` and coalesces up to 8 ready slots per GPU step.
-    pub fn submit_batch_decode_greedy(&self, slot: u32, token: u32) -> Result<u32, String> {
+    fn submit_batch_decode_inner(
+        &self,
+        slot: u32,
+        token: u32,
+        want_topk: usize,
+    ) -> Result<BatchDecodeReply, String> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let mut q = self.batch_queue.lock().unwrap_or_else(|p| p.into_inner());
         q.pending.push(PendingBatchDecode {
             slot,
             token,
+            want_topk,
             reply: tx,
         });
         self.batch_cv.notify_all();
@@ -385,20 +395,47 @@ impl ActiveModel {
                 drop(q);
 
                 let pairs: Vec<(u32, u32)> = batch.iter().map(|p| (p.slot, p.token)).collect();
-                let batch_res = {
-                    let mut model = self.model.lock().unwrap_or_else(|p| p.into_inner());
-                    model.decode_batch_greedy(&pairs)
-                };
-                match batch_res {
-                    Ok(toks) => {
-                        for (item, tok) in batch.into_iter().zip(toks.into_iter()) {
-                            let _ = item.reply.send(Ok(tok)); // ignore: receiver may have dropped
+                let max_k = batch.iter().map(|p| p.want_topk).max().unwrap_or(0);
+                if max_k == 0 {
+                    let batch_res = {
+                        let mut model = self.model.lock().unwrap_or_else(|p| p.into_inner());
+                        model.decode_batch_greedy(&pairs)
+                    };
+                    match batch_res {
+                        Ok(toks) => {
+                            for (item, tok) in batch.into_iter().zip(toks.into_iter()) {
+                                let _ = item.reply.send(Ok(BatchDecodeReply::Greedy(tok))); // ignore: receiver may have dropped
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            for item in batch {
+                                let _ = item.reply.send(Err(msg.clone())); // ignore: receiver may have dropped
+                            }
                         }
                     }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        for item in batch {
-                            let _ = item.reply.send(Err(msg.clone())); // ignore: receiver may have dropped
+                } else {
+                    let k_bucket = if max_k <= 64 { 64 } else { 128 };
+                    let batch_res = {
+                        let mut model = self.model.lock().unwrap_or_else(|p| p.into_inner());
+                        model.decode_batch_topk(&pairs, k_bucket)
+                    };
+                    match batch_res {
+                        Ok(rows) => {
+                            for (item, (scores, ids)) in batch.into_iter().zip(rows.into_iter()) {
+                                let reply = if item.want_topk == 0 {
+                                    BatchDecodeReply::Greedy(ids.first().copied().unwrap_or(0))
+                                } else {
+                                    BatchDecodeReply::TopK(scores, ids)
+                                };
+                                let _ = item.reply.send(Ok(reply)); // ignore: receiver may have dropped
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            for item in batch {
+                                let _ = item.reply.send(Err(msg.clone())); // ignore: receiver may have dropped
+                            }
                         }
                     }
                 }
@@ -409,6 +446,30 @@ impl ActiveModel {
             } else {
                 q = self.batch_cv.wait(q).unwrap_or_else(|p| p.into_inner());
             }
+        }
+    }
+
+    /// Cooperative leader-follower batch decode for greedy steps across concurrent slots.
+    /// Executes with zero wait delay for `B=1` and coalesces up to 8 ready slots per GPU step.
+    pub fn submit_batch_decode_greedy(&self, slot: u32, token: u32) -> Result<u32, String> {
+        match self.submit_batch_decode_inner(slot, token, 0)? {
+            BatchDecodeReply::Greedy(tok) => Ok(tok),
+            BatchDecodeReply::TopK(_, ids) => Ok(ids.first().copied().unwrap_or(0)),
+        }
+    }
+
+    /// Cooperative leader-follower batch decode returning top-K candidate scores and token IDs.
+    /// Coalesces cleanly with both greedy and sampled requests in the same GPU step.
+    pub fn submit_batch_decode_topk(
+        &self,
+        slot: u32,
+        token: u32,
+        k_top: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>), String> {
+        let k = k_top.clamp(1, 128);
+        match self.submit_batch_decode_inner(slot, token, k)? {
+            BatchDecodeReply::TopK(scores, ids) => Ok((scores, ids)),
+            BatchDecodeReply::Greedy(tok) => Ok((vec![0.0], vec![tok])),
         }
     }
 }

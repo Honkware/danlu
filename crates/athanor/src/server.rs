@@ -13,7 +13,10 @@ use athanor_quant::Tokenizer;
 use athanor_runtime::loop_guard::{
     GuardAction, LoopEvent, LoopGuard, LoopGuardConfig, prompt_opens_thinking,
 };
-use athanor_runtime::sampling::{SamplingParams, sample_logits_with_bias};
+use athanor_runtime::sampling::{
+    SamplingParams, TopKAdjustedOutcome, sample_logits_with_bias, sample_topk_candidates,
+    sample_topk_candidates_with_adjustments,
+};
 use athanor_runtime::speculative::generate_speculative_stream_deferred;
 use athanor_sched::spec::SplitMix64;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
@@ -1565,13 +1568,22 @@ fn run_generation_sync(
         });
     }
 
-    if active.supports_batch_decode
-        && sampling_params.temperature <= 0.0
-        && !sampling_params.has_token_penalties()
-        && automaton.is_none()
-    {
+    if active.supports_batch_decode && automaton.is_none() {
         let bos_id = active.config.bos_token_id;
-        let track_history = sampling_params.has_dry() || guard.is_some();
+        let vocab_size = active.trie.vocab_size();
+        let is_greedy_mode = sampling_params.temperature <= 0.0 && !sampling_params.has_token_penalties();
+        let k_req = if sampling_params.top_k > 0 && sampling_params.top_k <= 64 {
+            64
+        } else {
+            128
+        };
+        let needs_unbounded_logits = sampling_params.top_k > 128
+            || (sampling_params.repetition_penalty > 0.0 && sampling_params.repetition_penalty < 1.0)
+            || sampling_params.frequency_penalty < 0.0
+            || sampling_params.presence_penalty < 0.0;
+        let track_history = sampling_params.has_token_penalties()
+            || sampling_params.has_dry()
+            || guard.is_some();
         let mut history = if track_history {
             let mut v = Vec::with_capacity(effective_prompt.len() + req_cfg.max_new_tokens as usize);
             v.extend_from_slice(&effective_prompt);
@@ -1610,9 +1622,16 @@ fn run_generation_sync(
             }
 
             let chosen = if step == 0 {
-                let needs_logits = sampling_params.needs_full_logits(&history, active_bias);
+                let needs_logits = needs_unbounded_logits
+                    || (is_greedy_mode && sampling_params.needs_full_logits(&history, active_bias))
+                    || active_bias.is_some();
                 let tok = active.run_prefill_turn(|model| {
-                    if needs_logits && forced_guard.is_none() {
+                    if let Some(ft) = forced_guard {
+                        let _ = model
+                            .prefill_greedy(slot, &effective_prompt)
+                            .map_err(|e| e.to_string())?;
+                        Ok(ft)
+                    } else if needs_logits {
                         let pre = model
                             .prefill(slot, &effective_prompt)
                             .map_err(|e| e.to_string())?;
@@ -1626,35 +1645,75 @@ fn run_generation_sync(
                             &mut rng,
                         )
                         .unwrap_or(pre.next_token))
-                    } else {
+                    } else if is_greedy_mode {
                         let (next_tok, _) = model
                             .prefill_greedy(slot, &effective_prompt)
                             .map_err(|e| e.to_string())?;
-                        Ok(forced_guard.unwrap_or(next_tok))
+                        Ok(next_tok)
+                    } else {
+                        let (scores, ids) = model
+                            .prefill_topk(slot, &effective_prompt, k_req)
+                            .map_err(|e| e.to_string())?;
+                        match sample_topk_candidates_with_adjustments(
+                            &scores,
+                            &ids,
+                            vocab_size,
+                            &history,
+                            &sampling_params,
+                            active_bias,
+                            &mut rng,
+                        ) {
+                            TopKAdjustedOutcome::Picked(t) => Ok(t),
+                            TopKAdjustedOutcome::NeedFullLogits => Ok(sample_topk_candidates(
+                                &scores,
+                                &ids,
+                                &sampling_params,
+                                &mut rng,
+                            )),
+                        }
                     }
                 })?;
                 ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
                 tok
             } else {
-                let needs_logits = sampling_params.needs_full_logits(&history, active_bias);
-                if needs_logits && forced_guard.is_none() {
-                    let step_res = {
-                        let mut model = active.model.lock().unwrap_or_else(|p| p.into_inner());
-                        model.decode_step(slot, cur_tok).map_err(|e| e.to_string())?
-                    };
-                    sample_logits_with_bias(
-                        &step_res.logits,
-                        None,
-                        None,
+                let needs_logits = needs_unbounded_logits
+                    || (is_greedy_mode && sampling_params.needs_full_logits(&history, active_bias))
+                    || active_bias.is_some();
+                if let Some(ft) = forced_guard {
+                    let _ignored_tok = active.submit_batch_decode_greedy(slot, cur_tok)?;
+                    ft
+                } else if needs_logits {
+                    active.run_prefill_turn(|model| {
+                        let step_res = model.decode_step(slot, cur_tok).map_err(|e| e.to_string())?;
+                        Ok(sample_logits_with_bias(
+                            &step_res.logits,
+                            None,
+                            None,
+                            &history,
+                            &sampling_params,
+                            active_bias,
+                            &mut rng,
+                        )
+                        .unwrap_or(step_res.next_token))
+                    })?
+                } else if is_greedy_mode {
+                    active.submit_batch_decode_greedy(slot, cur_tok)?
+                } else {
+                    let (scores, ids) = active.submit_batch_decode_topk(slot, cur_tok, k_req)?;
+                    match sample_topk_candidates_with_adjustments(
+                        &scores,
+                        &ids,
+                        vocab_size,
                         &history,
                         &sampling_params,
                         active_bias,
                         &mut rng,
-                    )
-                    .unwrap_or(step_res.next_token)
-                } else {
-                    let next_tok = active.submit_batch_decode_greedy(slot, cur_tok)?;
-                    forced_guard.unwrap_or(next_tok)
+                    ) {
+                        TopKAdjustedOutcome::Picked(t) => t,
+                        TopKAdjustedOutcome::NeedFullLogits => {
+                            sample_topk_candidates(&scores, &ids, &sampling_params, &mut rng)
+                        }
+                    }
                 }
             };
 

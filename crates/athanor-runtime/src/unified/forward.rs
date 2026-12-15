@@ -78,6 +78,8 @@ pub struct UnifiedScratch {
     pub batch_slots_dev: CudaBuffer,
     pub batch_pos_dev: CudaBuffer,
     pub batch_seq_lens_dev: CudaBuffer,
+    pub batch_ctrl_pinned: CudaPinnedBuf,
+    pub batch_argmax_pinned: CudaPinnedBuf,
     pub total_vram_bytes: usize,
 }
 
@@ -126,8 +128,8 @@ impl UnifiedScratch {
         let ctrl_dev = ctx.alloc(16)?;
         let ctrl_pinned = ctx.alloc_pinned(16)?;
         let argmax_pinned = ctx.alloc_pinned(4)?;
-        let topk_scores_pinned = ctx.alloc_pinned(UNIFIED_MAX_GPU_TOPK * 4)?;
-        let topk_ids_pinned = ctx.alloc_pinned(UNIFIED_MAX_GPU_TOPK * 4)?;
+        let topk_scores_pinned = ctx.alloc_pinned(32 * UNIFIED_MAX_GPU_TOPK * 4)?;
+        let topk_ids_pinned = ctx.alloc_pinned(32 * UNIFIED_MAX_GPU_TOPK * 4)?;
         let x_res = ctx.alloc(max_t_chunk * hidden * 2)?;
         let x_norm = ctx.alloc(max_t_chunk * hidden * 2)?;
         let q_buf = ctx.alloc(max_t_chunk * max_q_dim * 2)?;
@@ -165,14 +167,16 @@ impl UnifiedScratch {
         let lm_argmax_out = ctx.alloc(max_t_chunk * 4)?;
         let lm_topk_part_scores = ctx.alloc(max_t_chunk * UNIFIED_MAX_TOPK_PARTS * 16 * 4)?;
         let lm_topk_part_ids = ctx.alloc(max_t_chunk * UNIFIED_MAX_TOPK_PARTS * 16 * 4)?;
-        let lm_topk_out_scores = ctx.alloc(UNIFIED_MAX_GPU_TOPK * 4)?;
-        let lm_topk_out_ids = ctx.alloc(UNIFIED_MAX_GPU_TOPK * 4)?;
+        let lm_topk_out_scores = ctx.alloc(32 * UNIFIED_MAX_GPU_TOPK * 4)?;
+        let lm_topk_out_ids = ctx.alloc(32 * UNIFIED_MAX_GPU_TOPK * 4)?;
         let lm_logits_dev = ctx.alloc(vocab * 4)?;
         let max_exl3_rows = hidden.max(max_q_dim).max(max_kv_dim).max(max_inter);
         let exl3_splitk_part = ctx.alloc((8 * max_exl3_rows * 4).max(4))?;
         let batch_slots_dev = ctx.alloc(32 * 4)?;
         let batch_pos_dev = ctx.alloc(32 * 4)?;
         let batch_seq_lens_dev = ctx.alloc(32 * 4)?;
+        let batch_ctrl_pinned = ctx.alloc_pinned(4 * 32 * 4)?;
+        let batch_argmax_pinned = ctx.alloc_pinned(32 * 4)?;
 
         x_res.memset_zero_async(x_res.bytes, stream)?;
         x_norm.memset_zero_async(x_norm.bytes, stream)?;
@@ -270,6 +274,8 @@ impl UnifiedScratch {
             batch_slots_dev,
             batch_pos_dev,
             batch_seq_lens_dev,
+            batch_ctrl_pinned,
+            batch_argmax_pinned,
             total_vram_bytes,
         })
     }
@@ -280,6 +286,32 @@ impl UnifiedScratch {
         buf[0..4].copy_from_slice(&token.to_le_bytes());
         buf[4..8].copy_from_slice(&pos.to_le_bytes());
         buf[8..12].copy_from_slice(&seq_len.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_batch_ctrl_pinned(
+        &mut self,
+        toks: &[u32],
+        slots: &[u32],
+        pos: &[u32],
+        seq_lens: &[u32],
+    ) {
+        let buf = self.batch_ctrl_pinned.as_mut_slice();
+        for (i, &v) in toks.iter().enumerate() {
+            buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, &v) in slots.iter().enumerate() {
+            let off = 128 + i * 4;
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, &v) in pos.iter().enumerate() {
+            let off = 256 + i * 4;
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, &v) in seq_lens.iter().enumerate() {
+            let off = 384 + i * 4;
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
     }
 }
 
@@ -1846,6 +1878,8 @@ pub struct UnifiedEngine {
     decode_graphs: HashMap<(usize, bool), CudaGraphExec>,
     greedy_decode_graphs: HashMap<(usize, bool), CudaGraphExec>,
     topk_decode_graphs: HashMap<(usize, bool, usize), CudaGraphExec>,
+    batch_greedy_graphs: HashMap<usize, CudaGraphExec>,
+    batch_topk_graphs: HashMap<(usize, usize), CudaGraphExec>,
     measured_d2d_gb_s: f64,
     sm_count: u32,
 }
@@ -1913,6 +1947,8 @@ impl UnifiedEngine {
             decode_graphs: HashMap::new(),
             greedy_decode_graphs: HashMap::new(),
             topk_decode_graphs: HashMap::new(),
+            batch_greedy_graphs: HashMap::new(),
+            batch_topk_graphs: HashMap::new(),
             measured_d2d_gb_s,
             sm_count,
         })
@@ -3028,23 +3064,24 @@ impl UnifiedEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_lm_head_topk_row(
+    fn record_lm_head_topk_rows(
         stream: &CudaStream,
         kernels: &UnifiedKernels,
         weights: &UnifiedWeights,
         scratch: &UnifiedScratch,
         cfg: &ModelConfig,
         pdl: bool,
-        row_idx: usize,
+        start_row: usize,
+        count: usize,
         k_clamped: usize,
         apply_softcap: bool,
     ) -> Result<(), RuntimeError> {
-        let mut h_p = scratch.x_norm.slice_ptr(row_idx * (cfg.hidden_size as usize) * 2);
+        let mut h_p = scratch.x_norm.slice_ptr(start_row * (cfg.hidden_size as usize) * 2);
         let mut ps_p = scratch.lm_topk_part_scores.dev_ptr();
         let mut pi_p = scratch.lm_topk_part_ids.dev_ptr();
         let mut os_p = scratch.lm_topk_out_scores.dev_ptr();
         let mut oi_p = scratch.lm_topk_out_ids.dev_ptr();
-        let mut t_u = 1u32;
+        let mut t_u = count as u32;
         let mut v_u = cfg.vocab_size;
         let mut h_u = cfg.hidden_size;
         let mut n_parts = v_u.div_ceil(64).clamp(1, UNIFIED_MAX_TOPK_PARTS as u32);
@@ -3062,10 +3099,10 @@ impl UnifiedEngine {
                     std::ptr::addr_of_mut!(h_u).cast(),
                     std::ptr::addr_of_mut!(n_parts).cast(),
                 ];
-                // SAFETY: lm_head_topk_bf16 writes n_parts * 16 candidate scores/IDs.
+                // SAFETY: lm_head_topk_bf16 writes count * n_parts * 16 candidate scores/IDs.
                 unsafe {
                     kernels.lm_head_topk_bf16.launch(
-                        (n_parts, 1, 1),
+                        (n_parts, t_u, 1),
                         (128, 1, 1),
                         0,
                         stream,
@@ -3088,10 +3125,10 @@ impl UnifiedEngine {
                     std::ptr::addr_of_mut!(h_u).cast(),
                     std::ptr::addr_of_mut!(n_parts).cast(),
                 ];
-                // SAFETY: lm_head_topk_fp8 writes n_parts * 16 candidate scores/IDs.
+                // SAFETY: lm_head_topk_fp8 writes count * n_parts * 16 candidate scores/IDs.
                 unsafe {
                     kernels.lm_head_topk_fp8.launch(
-                        (n_parts, 1, 1),
+                        (n_parts, t_u, 1),
                         (128, 1, 1),
                         0,
                         stream,
@@ -3116,10 +3153,10 @@ impl UnifiedEngine {
                     std::ptr::addr_of_mut!(h_u).cast(),
                     std::ptr::addr_of_mut!(n_parts).cast(),
                 ];
-                // SAFETY: lm_head_topk_nvfp4 writes n_parts * 16 candidate scores/IDs.
+                // SAFETY: lm_head_topk_nvfp4 writes count * n_parts * 16 candidate scores/IDs.
                 unsafe {
                     kernels.lm_head_topk_nvfp4.launch(
-                        (n_parts, 1, 1),
+                        (n_parts, t_u, 1),
                         (128, 1, 1),
                         0,
                         stream,
@@ -3151,10 +3188,10 @@ impl UnifiedEngine {
             std::ptr::addr_of_mut!(k_u).cast(),
             std::ptr::addr_of_mut!(cap_mut).cast(),
         ];
-        // SAFETY: lm_head_topk_reduce reduces n_parts*16 entries into k_clamped outputs cleanly.
+        // SAFETY: lm_head_topk_reduce reduces n_parts*16 entries into count * k_clamped outputs cleanly.
         unsafe {
             kernels.lm_head_topk_reduce.launch(
-                (1, 1, 1),
+                (t_u, 1, 1),
                 (256, 1, 1),
                 0,
                 stream,
@@ -3163,6 +3200,32 @@ impl UnifiedEngine {
             )?;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_lm_head_topk_row(
+        stream: &CudaStream,
+        kernels: &UnifiedKernels,
+        weights: &UnifiedWeights,
+        scratch: &UnifiedScratch,
+        cfg: &ModelConfig,
+        pdl: bool,
+        row_idx: usize,
+        k_clamped: usize,
+        apply_softcap: bool,
+    ) -> Result<(), RuntimeError> {
+        Self::record_lm_head_topk_rows(
+            stream,
+            kernels,
+            weights,
+            scratch,
+            cfg,
+            pdl,
+            row_idx,
+            1,
+            k_clamped,
+            apply_softcap,
+        )
     }
 
     fn launch_lm_head_topk_row(&self, row_idx: usize, k_top: usize, apply_softcap: bool) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
@@ -3703,48 +3766,391 @@ impl UnifiedEngine {
                 seq_lens_host.push(end_len as u32);
             }
 
-            self.scratch.tok_dev.htod_async(&toks_host, &self.stream)?;
-            self.scratch
-                .batch_slots_dev
-                .htod_async(&slots_host, &self.stream)?;
-            self.scratch
-                .batch_pos_dev
-                .htod_async(&pos_host, &self.stream)?;
-            self.scratch
-                .batch_seq_lens_dev
-                .htod_async(&seq_lens_host, &self.stream)?;
+            if self.opts.use_graphs && b >= 2 && self.can_use_full_argmax_kernel(b) {
+                self.scratch
+                    .write_batch_ctrl_pinned(&toks_host, &slots_host, &pos_host, &seq_lens_host);
+                let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    self.batch_greedy_graphs.entry(b)
+                {
+                    self.stream.begin_capture()?;
+                    // SAFETY: batch_ctrl_pinned holds 4 contiguous 128-byte lanes for [toks, slots, pos, seq_lens].
+                    unsafe {
+                        let base = self.scratch.batch_ctrl_pinned.as_ptr();
+                        self.stream
+                            .htod_ptr_async(self.scratch.tok_dev.dev_ptr(), base, b * 4)?;
+                        self.stream.htod_ptr_async(
+                            self.scratch.batch_slots_dev.dev_ptr(),
+                            base.add(128),
+                            b * 4,
+                        )?;
+                        self.stream.htod_ptr_async(
+                            self.scratch.batch_pos_dev.dev_ptr(),
+                            base.add(256),
+                            b * 4,
+                        )?;
+                        self.stream.htod_ptr_async(
+                            self.scratch.batch_seq_lens_dev.dev_ptr(),
+                            base.add(384),
+                            b * 4,
+                        )?;
+                    }
+                    Self::record_forward_chunk(
+                        &self.ctx,
+                        &self.stream,
+                        &self.kernels,
+                        &self.weights,
+                        &self.kv_pool,
+                        &self.scratch,
+                        &self.config,
+                        &self.opts,
+                        0,
+                        b,
+                        self.scratch.tok_dev.dev_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        false,
+                        Some((
+                            self.scratch.batch_slots_dev.dev_ptr(),
+                            self.scratch.batch_pos_dev.dev_ptr(),
+                            self.scratch.batch_seq_lens_dev.dev_ptr(),
+                            self.kv_pool.max_pages_per_slot as u32,
+                        )),
+                    )?;
+                    Self::record_full_argmax_rows(
+                        &self.stream,
+                        &self.kernels,
+                        &self.weights,
+                        &self.scratch,
+                        &self.config,
+                        self.sm_count,
+                        pdl,
+                        0,
+                        b,
+                    )?;
+                    // SAFETY: batch_argmax_pinned holds 32 u32 token IDs (>= b * 4 bytes).
+                    unsafe {
+                        self.stream.dtoh_ptr_async(
+                            self.scratch
+                                .batch_argmax_pinned
+                                .as_mut_slice()
+                                .as_mut_ptr()
+                                .cast(),
+                            self.scratch.lm_argmax_out.dev_ptr(),
+                            b * 4,
+                        )?;
+                    }
+                    let exec = self.stream.end_capture_instantiate()?;
+                    e.insert(exec);
+                }
+                self.batch_greedy_graphs[&b].launch(&self.stream)?;
+                self.stream.sync()?;
+                let raw = self.scratch.batch_argmax_pinned.as_slice();
+                for i in 0..b {
+                    let off = i * 4;
+                    results.push(u32::from_le_bytes([
+                        raw[off],
+                        raw[off + 1],
+                        raw[off + 2],
+                        raw[off + 3],
+                    ]));
+                }
+            } else {
+                self.scratch.tok_dev.htod_async(&toks_host, &self.stream)?;
+                self.scratch
+                    .batch_slots_dev
+                    .htod_async(&slots_host, &self.stream)?;
+                self.scratch
+                    .batch_pos_dev
+                    .htod_async(&pos_host, &self.stream)?;
+                self.scratch
+                    .batch_seq_lens_dev
+                    .htod_async(&seq_lens_host, &self.stream)?;
 
-            Self::record_forward_chunk(
-                &self.ctx,
-                &self.stream,
-                &self.kernels,
-                &self.weights,
-                &self.kv_pool,
-                &self.scratch,
-                &self.config,
-                &self.opts,
-                0,
-                b,
-                self.scratch.tok_dev.dev_ptr(),
-                0,
-                0,
-                0,
-                0,
-                false,
-                Some((
-                    self.scratch.batch_slots_dev.dev_ptr(),
-                    self.scratch.batch_pos_dev.dev_ptr(),
-                    self.scratch.batch_seq_lens_dev.dev_ptr(),
-                    self.kv_pool.max_pages_per_slot as u32,
-                )),
-            )?;
+                Self::record_forward_chunk(
+                    &self.ctx,
+                    &self.stream,
+                    &self.kernels,
+                    &self.weights,
+                    &self.kv_pool,
+                    &self.scratch,
+                    &self.config,
+                    &self.opts,
+                    0,
+                    b,
+                    self.scratch.tok_dev.dev_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                    Some((
+                        self.scratch.batch_slots_dev.dev_ptr(),
+                        self.scratch.batch_pos_dev.dev_ptr(),
+                        self.scratch.batch_seq_lens_dev.dev_ptr(),
+                        self.kv_pool.max_pages_per_slot as u32,
+                    )),
+                )?;
 
-            let mut out_chunk = vec![0u32; b];
-            self.greedy_argmax_rows_into(0, &mut out_chunk)?;
-            results.extend_from_slice(&out_chunk);
+                let mut out_chunk = vec![0u32; b];
+                self.greedy_argmax_rows_into(0, &mut out_chunk)?;
+                results.extend_from_slice(&out_chunk);
+            }
         }
 
         Ok(results)
+    }
+
+    pub fn decode_batch_topk(
+        &mut self,
+        batch: &[(usize, u32)],
+        k_top: usize,
+    ) -> Result<Vec<(Vec<f32>, Vec<u32>)>, RuntimeError> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ctx.make_current()?;
+        let k_clamped = k_top.clamp(1, UNIFIED_MAX_GPU_TOPK);
+        if batch.len() == 1 {
+            let (slot, tok) = batch[0];
+            let start_pos = self.kv_mgr.slot_seq_len(slot)?;
+            let pair = if self.opts.use_graphs {
+                self.run_topk_decode_graph_step(slot, tok, start_pos, k_clamped)?
+            } else {
+                let last_row = self.run_hidden_forward_chunk(slot, &[tok], start_pos)?;
+                self.launch_lm_head_topk_row(last_row, k_clamped, true)?
+            };
+            return Ok(vec![pair]);
+        }
+
+        let max_chunk = self.scratch.max_t_chunk.min(32);
+        let mut results = Vec::with_capacity(batch.len());
+        let mut toks_host = Vec::with_capacity(max_chunk);
+        let mut slots_host = Vec::with_capacity(max_chunk);
+        let mut pos_host = Vec::with_capacity(max_chunk);
+        let mut seq_lens_host = Vec::with_capacity(max_chunk);
+        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+
+        for chunk in batch.chunks(max_chunk) {
+            let b = chunk.len();
+            toks_host.clear();
+            slots_host.clear();
+            pos_host.clear();
+            seq_lens_host.clear();
+
+            for &(slot, tok) in chunk {
+                let pos = self.kv_mgr.slot_seq_len(slot)?;
+                let end_len = pos + 1;
+                let grew = self.kv_mgr.advance_seq_len(slot, end_len)?;
+                if grew || pos == 0 {
+                    let pages = self.kv_mgr.slot_pages(slot)?;
+                    self.kv_pool
+                        .sync_slot_page_table(slot, pages, &self.stream)?;
+                }
+                toks_host.push(tok);
+                slots_host.push(slot as u32);
+                pos_host.push(pos as u32);
+                seq_lens_host.push(end_len as u32);
+            }
+
+            let total_elems = b * k_clamped;
+            if self.opts.use_graphs && b >= 2 {
+                self.scratch
+                    .write_batch_ctrl_pinned(&toks_host, &slots_host, &pos_host, &seq_lens_host);
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    self.batch_topk_graphs.entry((b, k_clamped))
+                {
+                    self.stream.begin_capture()?;
+                    // SAFETY: batch_ctrl_pinned holds 4 contiguous 128-byte lanes for [toks, slots, pos, seq_lens].
+                    unsafe {
+                        let base = self.scratch.batch_ctrl_pinned.as_ptr();
+                        self.stream
+                            .htod_ptr_async(self.scratch.tok_dev.dev_ptr(), base, b * 4)?;
+                        self.stream.htod_ptr_async(
+                            self.scratch.batch_slots_dev.dev_ptr(),
+                            base.add(128),
+                            b * 4,
+                        )?;
+                        self.stream.htod_ptr_async(
+                            self.scratch.batch_pos_dev.dev_ptr(),
+                            base.add(256),
+                            b * 4,
+                        )?;
+                        self.stream.htod_ptr_async(
+                            self.scratch.batch_seq_lens_dev.dev_ptr(),
+                            base.add(384),
+                            b * 4,
+                        )?;
+                    }
+                    Self::record_forward_chunk(
+                        &self.ctx,
+                        &self.stream,
+                        &self.kernels,
+                        &self.weights,
+                        &self.kv_pool,
+                        &self.scratch,
+                        &self.config,
+                        &self.opts,
+                        0,
+                        b,
+                        self.scratch.tok_dev.dev_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        false,
+                        Some((
+                            self.scratch.batch_slots_dev.dev_ptr(),
+                            self.scratch.batch_pos_dev.dev_ptr(),
+                            self.scratch.batch_seq_lens_dev.dev_ptr(),
+                            self.kv_pool.max_pages_per_slot as u32,
+                        )),
+                    )?;
+                    Self::record_lm_head_topk_rows(
+                        &self.stream,
+                        &self.kernels,
+                        &self.weights,
+                        &self.scratch,
+                        &self.config,
+                        pdl,
+                        0,
+                        b,
+                        k_clamped,
+                        true,
+                    )?;
+                    // SAFETY: topk_scores_pinned and topk_ids_pinned hold 32 * 128 * 4 bytes (>= total_elems * 4).
+                    unsafe {
+                        self.stream.dtoh_ptr_async(
+                            self.scratch
+                                .topk_scores_pinned
+                                .as_mut_slice()
+                                .as_mut_ptr()
+                                .cast(),
+                            self.scratch.lm_topk_out_scores.dev_ptr(),
+                            total_elems * 4,
+                        )?;
+                        self.stream.dtoh_ptr_async(
+                            self.scratch
+                                .topk_ids_pinned
+                                .as_mut_slice()
+                                .as_mut_ptr()
+                                .cast(),
+                            self.scratch.lm_topk_out_ids.dev_ptr(),
+                            total_elems * 4,
+                        )?;
+                    }
+                    let exec = self.stream.end_capture_instantiate()?;
+                    e.insert(exec);
+                }
+                self.batch_topk_graphs[&(b, k_clamped)].launch(&self.stream)?;
+                self.stream.sync()?;
+                let sc_raw = self.scratch.topk_scores_pinned.as_slice();
+                let id_raw = self.scratch.topk_ids_pinned.as_slice();
+                for row in 0..b {
+                    let mut scores = Vec::with_capacity(k_clamped);
+                    let mut ids = Vec::with_capacity(k_clamped);
+                    for j in 0..k_clamped {
+                        let off = (row * k_clamped + j) * 4;
+                        scores.push(f32::from_le_bytes([
+                            sc_raw[off],
+                            sc_raw[off + 1],
+                            sc_raw[off + 2],
+                            sc_raw[off + 3],
+                        ]));
+                        ids.push(u32::from_le_bytes([
+                            id_raw[off],
+                            id_raw[off + 1],
+                            id_raw[off + 2],
+                            id_raw[off + 3],
+                        ]));
+                    }
+                    results.push((scores, ids));
+                }
+            } else {
+                self.scratch.tok_dev.htod_async(&toks_host, &self.stream)?;
+                self.scratch
+                    .batch_slots_dev
+                    .htod_async(&slots_host, &self.stream)?;
+                self.scratch
+                    .batch_pos_dev
+                    .htod_async(&pos_host, &self.stream)?;
+                self.scratch
+                    .batch_seq_lens_dev
+                    .htod_async(&seq_lens_host, &self.stream)?;
+                Self::record_forward_chunk(
+                    &self.ctx,
+                    &self.stream,
+                    &self.kernels,
+                    &self.weights,
+                    &self.kv_pool,
+                    &self.scratch,
+                    &self.config,
+                    &self.opts,
+                    0,
+                    b,
+                    self.scratch.tok_dev.dev_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                    Some((
+                        self.scratch.batch_slots_dev.dev_ptr(),
+                        self.scratch.batch_pos_dev.dev_ptr(),
+                        self.scratch.batch_seq_lens_dev.dev_ptr(),
+                        self.kv_pool.max_pages_per_slot as u32,
+                    )),
+                )?;
+                Self::record_lm_head_topk_rows(
+                    &self.stream,
+                    &self.kernels,
+                    &self.weights,
+                    &self.scratch,
+                    &self.config,
+                    pdl,
+                    0,
+                    b,
+                    k_clamped,
+                    true,
+                )?;
+                let mut scores_flat = vec![0.0f32; total_elems];
+                let mut ids_flat = vec![u32::MAX; total_elems];
+                self.scratch
+                    .lm_topk_out_scores
+                    .dtoh_async(&mut scores_flat, &self.stream)?;
+                self.scratch
+                    .lm_topk_out_ids
+                    .dtoh_async(&mut ids_flat, &self.stream)?;
+                self.stream.sync()?;
+                for row in 0..b {
+                    let s0 = row * k_clamped;
+                    results.push((
+                        scores_flat[s0..s0 + k_clamped].to_vec(),
+                        ids_flat[s0..s0 + k_clamped].to_vec(),
+                    ));
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    pub fn prefill_topk(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        k_top: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        if tokens.is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "prefill_topk requires non-empty tokens".into(),
+            ));
+        }
+        self.ctx.make_current()?;
+        let last_row = self.run_prefill_sequence(slot, tokens)?;
+        self.launch_lm_head_topk_row(last_row, k_top, true)
     }
 
     pub fn prefill_greedy(&mut self, slot: usize, tokens: &[u32]) -> Result<u32, RuntimeError> {
