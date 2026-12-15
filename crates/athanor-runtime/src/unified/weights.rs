@@ -601,9 +601,9 @@ fn try_decode_exl3_matrix(
         return Ok(None);
     }
     let k_bits = (tile_i16 / 16) as u32;
-    if k_bits != 4 && k_bits != 6 {
+    if !(2..=8).contains(&k_bits) {
         return Err(RuntimeError::InvalidArgument(format!(
-            "{tr_name}: EXL3 k_bits={k_bits} currently supports 4 or 6 bpw"
+            "{tr_name}: EXL3 k_bits={k_bits} currently supports 2..=8 bpw"
         )));
     }
     let cols = k_tiles * 16;
@@ -889,7 +889,7 @@ fn upload_quant_linear_inner(
     } = &mat
     {
         if allow_native_exl3
-            && *k_bits == 4
+            && (2..=8).contains(k_bits)
             && matches!(eff, DenseQuantMode::Nvfp4 | DenseQuantMode::Nvfp4NoHad)
             && rows.is_multiple_of(128)
             && cols.is_multiple_of(128)
@@ -901,6 +901,7 @@ fn upload_quant_linear_inner(
                 svh: upload_slice(ctx, stream, svh)?,
                 rows: rows as u32,
                 cols: cols as u32,
+                k_bits: *k_bits,
                 cb_id: *cb_id,
             });
         }

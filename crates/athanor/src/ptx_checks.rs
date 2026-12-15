@@ -9078,5 +9078,106 @@ fn cell_exl3_moe_parity() -> Result<(), String> {
         }
     }
 
+    // Dynamic-BPW native EXL3 GEMV parity across k_bits = 2, 3, 4, 5, 6, 8.
+    let y_kbit_dev = alloc_dev_bytes(&ctx, &stream, inter * 2)?;
+    for kb in [2u32, 3, 4, 5, 6, 8] {
+        let kb_bytes = (hidden * inter * (kb as usize)) / 8;
+        let tr_kb: Vec<u8> = (0..kb_bytes).map(|i| ((i * 73 + (kb as usize) * 19) & 0xff) as u8).collect();
+        let tr_kb_dev = upload_slice(&ctx, &stream, &tr_kb).map_err(|e| e.to_string())?;
+
+        // Reference via dequant_exl3_mul1_tiles_bf16 + row/col WHT-128.
+        let mut trp = tr_kb_dev.dev_ptr();
+        let mut wp = w_stage.dev_ptr();
+        let mut r_u = inter as u32;
+        let mut c_u = hidden as u32;
+        let mut kb_u = kb;
+        let mut cb_u = 2u32;
+        let mut sup = gsu_dev.dev_ptr();
+        let mut svp = gsv_dev.dev_ptr();
+        let gx_tiles = (((hidden / 16) * (inter / 16)) as u32).div_ceil(4);
+        let gx_suh = ((inter * (hidden / 128)) as u32).div_ceil(4);
+        let gx_svh = (((inter / 128) * hidden) as u32).div_ceil(4);
+        let mut dq_params = [
+            addr_of_mut!(trp).cast(),
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(r_u).cast(),
+            addr_of_mut!(c_u).cast(),
+            addr_of_mut!(kb_u).cast(),
+            addr_of_mut!(cb_u).cast(),
+        ];
+        let mut su_params = [
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(sup).cast(),
+            addr_of_mut!(r_u).cast(),
+            addr_of_mut!(c_u).cast(),
+        ];
+        let mut sv_params = [
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(svp).cast(),
+            addr_of_mut!(r_u).cast(),
+            addr_of_mut!(c_u).cast(),
+        ];
+        let mut xp = x_dev.dev_ptr();
+        let mut yp = y_kbit_dev.dev_ptr();
+        let mut t1 = 1u32;
+        let mut gv_params = [
+            addr_of_mut!(xp).cast(),
+            addr_of_mut!(trp).cast(),
+            addr_of_mut!(sup).cast(),
+            addr_of_mut!(svp).cast(),
+            addr_of_mut!(yp).cast(),
+            addr_of_mut!(t1).cast(),
+            addr_of_mut!(r_u).cast(),
+            addr_of_mut!(c_u).cast(),
+            addr_of_mut!(kb_u).cast(),
+            addr_of_mut!(cb_u).cast(),
+        ];
+        // SAFETY: dequant + WHT-128 + gemv_exl3_kbit_batch_bf16 operate within allocated buffers.
+        unsafe {
+            kernels
+                .dequant_exl3_mul1_tiles_bf16
+                .launch((gx_tiles, 1, 1), (128, 1, 1), 0, &stream, false, &mut dq_params)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .exl3_wht128_rows_suh_bf16
+                .launch((gx_suh, 1, 1), (128, 1, 1), 0, &stream, false, &mut su_params)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .exl3_wht128_cols_svh_bf16
+                .launch((gx_svh, 1, 1), (128, 1, 1), 0, &stream, false, &mut sv_params)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .gemv_exl3_kbit_batch_bf16
+                .launch(((inter / 128) as u32, 1, 1), (128, 1, 1), 0, &stream, false, &mut gv_params)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut w_bf16 = vec![0u16; inter * hidden];
+        let mut y_bf16 = vec![0u16; inter];
+        w_stage.dtoh_async(&mut w_bf16, &stream).map_err(|e| e.to_string())?;
+        y_kbit_dev.dtoh_async(&mut y_bf16, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        let gpu_f64: Vec<f64> = y_bf16.iter().map(|&b| bf16_bits_to_f32(b) as f64).collect();
+        let mut ref_f64 = vec![0.0f64; inter];
+        for r in 0..inter {
+            let mut acc = 0.0f64;
+            for c in 0..hidden {
+                acc += (bf16_bits_to_f32(w_bf16[r * hidden + c]) as f64) * (x_f32[c] as f64);
+            }
+            ref_f64[r] = acc;
+        }
+        let cos = cosine_f64(&gpu_f64, &ref_f64);
+        let max_err = gpu_f64
+            .iter()
+            .zip(ref_f64.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        if cos < 0.999 || max_err > 5e-2 {
+            return Err(format!(
+                "gemv_exl3_kbit parity failed k_bits={kb}: cos={cos:.6} max_err={max_err:.5}"
+            ));
+        }
+    }
+
     Ok(())
 }

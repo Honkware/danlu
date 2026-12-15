@@ -144,6 +144,7 @@ pub struct Qwen4Kernels {
     pub exl3_wht128_rows_suh_bf16: CudaFunction,
     pub exl3_wht128_cols_svh_bf16: CudaFunction,
     pub gemv_exl3_4bit_batch_bf16: CudaFunction,
+    pub gemv_exl3_kbit_batch_bf16: CudaFunction,
     pub moe_up_act_exl3_t1: CudaFunction,
     pub moe_down_combine_exl3_t1: CudaFunction,
     pub moe_up_act_exl3_dedup: CudaFunction,
@@ -334,6 +335,7 @@ impl Qwen4Kernels {
             exl3_wht128_rows_suh_bf16: m_exl3.function("exl3_wht128_rows_suh_bf16")?,
             exl3_wht128_cols_svh_bf16: m_exl3.function("exl3_wht128_cols_svh_bf16")?,
             gemv_exl3_4bit_batch_bf16: m_exl3.function("gemv_exl3_4bit_batch_bf16")?,
+            gemv_exl3_kbit_batch_bf16: m_exl3.function("gemv_exl3_kbit_batch_bf16")?,
             moe_up_act_exl3_t1: m_exl3.function("moe_up_act_exl3_t1")?,
             moe_down_combine_exl3_t1: m_exl3.function("moe_down_combine_exl3_t1")?,
             moe_up_act_exl3_dedup: m_exl3.function("moe_up_act_exl3_dedup")?,
@@ -370,6 +372,7 @@ pub enum QuantLinear {
         svh: CudaBuffer,
         rows: u32,
         cols: u32,
+        k_bits: u32,
         cb_id: u32,
     },
 }
@@ -595,7 +598,9 @@ impl Qwen4Weights {
             QuantLinear::Nvfp4 { cols, .. } => {
                 (eval_rows * ((*cols as usize) / 2 + (*cols as usize) / 16)) as u64
             }
-            QuantLinear::Exl3 { cols, .. } => (eval_rows * (*cols as usize) / 2) as u64,
+            QuantLinear::Exl3 { cols, k_bits, .. } => {
+                (eval_rows * (*cols as usize) * (*k_bits as usize) / 8) as u64
+            }
         };
         for l in &self.layers {
             bytes += (l.attn_hc.down_w.byte_len() + l.attn_hc.up_perm.byte_len()) as u64;
@@ -1234,9 +1239,9 @@ fn try_stage_exl3_bf16_gpu(
         return Ok(None);
     }
     let k_bits = (tile_i16 / 16) as u32;
-    if k_bits != 4 && k_bits != 6 {
+    if !(2..=8).contains(&k_bits) {
         return Err(RuntimeError::InvalidArgument(format!(
-            "{tr_name}: EXL3 k_bits={k_bits} currently supports 4 or 6 bpw"
+            "{tr_name}: EXL3 k_bits={k_bits} currently supports 2..=8 bpw"
         )));
     }
     let cols = k_tiles * 16;

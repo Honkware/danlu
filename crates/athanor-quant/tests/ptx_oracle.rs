@@ -217,6 +217,7 @@ const EXPECTED_EXL3_KERNELS: &[&str] = &[
     "exl3_wht128_cols_svh_bf16",
     "gemv_exl3_4bit_t1_bf16",
     "gemv_exl3_4bit_batch_bf16",
+    "gemv_exl3_kbit_batch_bf16",
     "exl3_4bit_splitk_part_f32",
     "exl3_splitk_wht128_svh_bf16",
     "moe_up_act_exl3_t1",

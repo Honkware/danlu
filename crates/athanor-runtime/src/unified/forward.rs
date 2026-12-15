@@ -698,6 +698,7 @@ pub(crate) fn launch_linear(
             svh,
             rows,
             cols,
+            k_bits,
             cb_id,
         } => {
             if epi != LinearEpilogue::StoreBf16 {
@@ -713,9 +714,36 @@ pub(crate) fn launch_linear(
             let mut t_reg = t_u;
             let mut n_u = *rows;
             let mut c_u = *cols;
+            let mut kb_u = *k_bits;
             let mut cb_u = *cb_id;
             let row_blocks = n_u.div_ceil(128);
             let k_tiles = c_u / 128;
+            if kb_u != 4 {
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(tp).cast(),
+                    std::ptr::addr_of_mut!(suhp).cast(),
+                    std::ptr::addr_of_mut!(svhp).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                    std::ptr::addr_of_mut!(kb_u).cast(),
+                    std::ptr::addr_of_mut!(cb_u).cast(),
+                ];
+                // SAFETY: gemv_exl3_kbit_batch_bf16 uses 2560 B static SMEM across (rows/128, t_u, 1), 128 threads/CTA.
+                unsafe {
+                    kernels.gemv_exl3_kbit_batch_bf16.launch(
+                        (row_blocks, t_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut params,
+                    )?;
+                }
+                return Ok(());
+            }
             if t_count == 1
                 && exl3_splitk_part_ptr != 0
                 && n_u.is_multiple_of(128)
