@@ -97,6 +97,7 @@ fn oracle_hf_config_and_vram_planning_profiles() {
     }"#;
     let cfg = ModelConfig::from_hf_config_json(hybrid_json).unwrap();
     assert_eq!(cfg.arch, ArchitectureKind::HybridAttentionGdn);
+    assert!(cfg.rms_norm_add_one);
     assert_eq!(cfg.gdn_layer_count(), 48);
     assert_eq!(cfg.kv_layer_count(), 16);
 
@@ -522,6 +523,7 @@ fn oracle_qwen3_6_27b_and_35b_a3b_hf_config() {
     }"#;
     let cfg_27b = ModelConfig::from_hf_config_json(qwen3_6_27b_json).unwrap();
     assert!(cfg_27b.has_qk_norm);
+    assert!(cfg_27b.rms_norm_add_one);
     assert!(!cfg_27b.is_qwen4_moe());
     assert!(cfg_27b.qsa.is_none());
     assert_eq!(cfg_27b.attn_output_gate, Some(AttnOutputGateKind::Swish));
@@ -556,6 +558,7 @@ fn oracle_qwen3_6_27b_and_35b_a3b_hf_config() {
     }"#;
     let cfg_35b = ModelConfig::from_hf_config_json(qwen3_6_35b_json).unwrap();
     assert!(cfg_35b.has_qk_norm);
+    assert!(cfg_35b.rms_norm_add_one);
     assert!(!cfg_35b.is_qwen4_moe());
     assert!(cfg_35b.qsa.is_none());
     assert_eq!(cfg_35b.attn_output_gate, Some(AttnOutputGateKind::Sigmoid));

@@ -1897,10 +1897,16 @@ pub fn load_metal_unified_weights_with_policy(
                 )));
             }
 
-            let mut a_log_vec = load_f32_candidates(
-                source,
-                &layer_candidates(l, &["ssm_a"], &["linear_attn.a_log"]),
-            )?;
+            let a_log_cands = layer_candidates(
+                l,
+                &["ssm_a"],
+                &["linear_attn.a_log", "linear_attn.A_log"],
+            );
+            let a_log_from_ssm_a = a_log_cands
+                .iter()
+                .find(|name| source.tensor_meta(name).is_some())
+                .is_some_and(|name| name.ends_with("ssm_a"));
+            let mut a_log_vec = load_f32_candidates(source, &a_log_cands)?;
             if a_log_vec.len() != shape.value_heads {
                 return Err(RuntimeError::InvalidPlan(format!(
                     "layer {l} ssm_a len {} != v_heads {}",
@@ -1908,7 +1914,8 @@ pub fn load_metal_unified_weights_with_policy(
                     shape.value_heads
                 )));
             }
-            if matches!(cfg.model_type.as_str(), "qwen35" | "qwen35moe")
+            if a_log_from_ssm_a
+                && matches!(cfg.model_type.as_str(), "qwen35" | "qwen35moe")
                 && a_log_vec.iter().all(|&v| v < 0.0)
             {
                 for v in &mut a_log_vec {

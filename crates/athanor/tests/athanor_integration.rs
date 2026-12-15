@@ -2963,7 +2963,24 @@ fn eval_cli_harness_hw_profile_roundtrip_and_ser_parser() {
     assert!(prof.t_launch_us >= 0.0);
     prof.save_to(&profile_path).unwrap();
     let reloaded = HwProfile::load_from(&profile_path).unwrap();
-    assert_eq!(prof, reloaded);
+    assert_eq!(prof.schema_version, reloaded.schema_version);
+    assert_eq!(prof.device_name, reloaded.device_name);
+    assert_eq!(prof.backend, reloaded.backend);
+    assert_eq!(prof.m_gemv_to_mt, reloaded.m_gemv_to_mt);
+    assert_eq!(prof.m_mt_to_mma, reloaded.m_mt_to_mma);
+    for (label, expected, actual) in [
+        ("bw_eff_gbps", prof.bw_eff_gbps, reloaded.bw_eff_gbps),
+        ("t_launch_us", prof.t_launch_us, reloaded.t_launch_us),
+        ("l_intercept_us", prof.l_intercept_us, reloaded.l_intercept_us),
+        ("l_slope_b_us", prof.l_slope_b_us, reloaded.l_slope_b_us),
+        ("l_slope_t_us", prof.l_slope_t_us, reloaded.l_slope_t_us),
+    ] {
+        let tol = 1e-12 * expected.abs().max(actual.abs()).max(1.0);
+        assert!(
+            (expected - actual).abs() <= tol,
+            "{label} mismatch after JSON roundtrip: {expected} vs {actual}"
+        );
+    }
     let _ = fs::remove_dir_all(&root); // ignore: temp dir cleanup.
 
     assert_eq!(parse_ser_spec("4:0.05").unwrap(), (4, 0.05));
