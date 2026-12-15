@@ -1881,6 +1881,34 @@ inline void topk16_insert(
     }
 }
 
+inline void topk16_insert_tg(
+    threadgroup float* best_s,
+    threadgroup uint* best_i,
+    float score,
+    uint row_id
+) {
+    uint worst_idx = 0u;
+    float worst_s = best_s[0];
+    uint worst_id = best_i[0];
+    for (uint m = 1u; m < 16u; ++m) {
+        bool worse = (best_i[m] == 0xFFFFFFFFu && worst_id != 0xFFFFFFFFu)
+            || (best_s[m] < worst_s)
+            || (best_s[m] == worst_s && best_i[m] > worst_id);
+        if (worse) {
+            worst_idx = m;
+            worst_s = best_s[m];
+            worst_id = best_i[m];
+        }
+    }
+    bool better = (worst_id == 0xFFFFFFFFu)
+        || (score > worst_s)
+        || (score == worst_s && row_id < worst_id);
+    if (better) {
+        best_s[worst_idx] = score;
+        best_i[worst_idx] = row_id;
+    }
+}
+
 inline void emit_partition_top16(
     thread float best_s[16],
     thread uint best_i[16],
@@ -1925,7 +1953,40 @@ inline void emit_partition_top16(
     }
 }
 
-// LM head stage 1 top-16 per partition (BF16). Grid: (n_parts, t_count, 1), TG: (256, 1, 1).
+inline void emit_tile_top16(
+    threadgroup float* sm_best_s,
+    threadgroup uint* sm_best_i,
+    device float* part_scores,
+    device uint* part_ids,
+    constant MslLmHeadParams& p,
+    threadgroup float* sm_scores,
+    threadgroup uint* sm_ids,
+    threadgroup float* sm_f,
+    threadgroup uint* sm_u,
+    uint tid,
+    uint part_id,
+    uint t0,
+    uint t_n,
+    uint simd_id,
+    uint lane
+) {
+    for (uint ti = 0u; ti < t_n; ++ti) {
+        float best_s[16];
+        uint best_i[16];
+        uint base = ti * 128u + simd_id * 16u;
+        for (uint m = 0u; m < 16u; ++m) {
+            best_s[m] = (lane == 0u) ? sm_best_s[base + m] : NEG_INF_SENTINEL;
+            best_i[m] = (lane == 0u) ? sm_best_i[base + m] : 0xFFFFFFFFu;
+        }
+        emit_partition_top16(
+            best_s, best_i, part_scores, part_ids, p,
+            sm_scores, sm_ids, sm_f, sm_u,
+            tid, part_id, t0 + ti, simd_id, lane
+        );
+    }
+}
+
+// LM head stage 1 top-16 per partition (BF16). Grid: (n_parts, ceil(t_count / 8), 1), TG: (256, 1, 1).
 kernel void lm_head_topk_stage1_bf16(
     device const ushort* h [[buffer(0)]],
     device const ushort* w [[buffer(1)]],
@@ -1941,43 +2002,103 @@ kernel void lm_head_topk_stage1_bf16(
     threadgroup uint sm_ids[128];
     threadgroup float sm_f[8];
     threadgroup uint sm_u[8];
+    threadgroup float sm_best_s[8 * 8 * 16];
+    threadgroup uint sm_best_i[8 * 8 * 16];
 
     uint part_id = tg_id.x;
-    uint t_idx = tg_id.y;
-    if (t_idx >= p.t_count || part_id >= p.n_parts) {
+    uint t0 = tg_id.y * 8u;
+    uint t_n = (t0 < p.t_count) ? min(8u, p.t_count - t0) : 0u;
+    if (t_n == 0u || part_id >= p.n_parts) {
         return;
     }
 
-    float best_s[16];
-    uint best_i[16];
-    for (uint m = 0u; m < 16u; ++m) {
-        best_s[m] = NEG_INF_SENTINEL;
-        best_i[m] = 0xFFFFFFFFu;
+    uint row_stride = p.n_parts * 8u;
+    uint max_rounds = (p.vocab + row_stride - 1u) / max(row_stride, 1u);
+
+    if (t_n == 1u) {
+        float best_s[16];
+        uint best_i[16];
+        for (uint m = 0u; m < 16u; ++m) {
+            best_s[m] = NEG_INF_SENTINEL;
+            best_i[m] = 0xFFFFFFFFu;
+        }
+        ulong h_base = ulong(t0) * ulong(p.h_dim);
+        for (uint round = 0u; round < max_rounds; ++round) {
+            uint row = (round * p.n_parts + part_id) * 8u + simd_id;
+            if (row < p.vocab) {
+                float acc = dot_bf16_row_vec(h + h_base, w + ulong(row) * ulong(p.h_dim), p.h_dim, lane);
+                float sc = simd_sum(acc);
+                if (lane == 0u) {
+                    topk16_insert(best_s, best_i, sc, row);
+                }
+            }
+        }
+        emit_partition_top16(
+            best_s, best_i, part_scores, part_ids, p,
+            sm_scores, sm_ids, sm_f, sm_u,
+            tid, part_id, t0, simd_id, lane
+        );
+        return;
     }
 
-    uint row_stride = p.n_parts * 8u;
-    ulong h_base = ulong(t_idx) * ulong(p.h_dim);
-    uint max_rounds = (p.vocab + row_stride - 1u) / max(row_stride, 1u);
+    for (uint idx = tid; idx < t_n * 128u; idx += 256u) {
+        sm_best_s[idx] = NEG_INF_SENTINEL;
+        sm_best_i[idx] = 0xFFFFFFFFu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool vec4 = (p.h_dim & 3u) == 0u;
+    uint n4 = p.h_dim >> 2;
+    device const ushort4* h4 = reinterpret_cast<device const ushort4*>(h + ulong(t0) * ulong(p.h_dim));
 
     for (uint round = 0u; round < max_rounds; ++round) {
         uint row = (round * p.n_parts + part_id) * 8u + simd_id;
         if (row < p.vocab) {
-            float acc = dot_bf16_row_vec(h + h_base, w + ulong(row) * ulong(p.h_dim), p.h_dim, lane);
-            float sc = simd_sum(acc);
-            if (lane == 0u) {
-                topk16_insert(best_s, best_i, sc, row);
+            float acc[8];
+            for (uint ti = 0u; ti < t_n; ++ti) {
+                acc[ti] = 0.0f;
+            }
+            ulong w_base = ulong(row) * ulong(p.h_dim);
+            if (vec4) {
+                device const ushort4* w4 = reinterpret_cast<device const ushort4*>(w + w_base);
+                for (uint k4 = lane; k4 < n4; k4 += 32u) {
+                    float4 fw = bf16x4_to_f32x4(w4[k4]);
+                    for (uint ti = 0u; ti < t_n; ++ti) {
+                        float4 fx = bf16x4_to_f32x4(h4[ulong(ti) * ulong(n4) + ulong(k4)]);
+                        acc[ti] += dot(fw, fx);
+                    }
+                }
+            } else {
+                for (uint k = lane; k < p.h_dim; k += 32u) {
+                    float fw = bf16_to_f32(w[w_base + ulong(k)]);
+                    for (uint ti = 0u; ti < t_n; ++ti) {
+                        float fx = bf16_to_f32(h[ulong(t0 + ti) * ulong(p.h_dim) + ulong(k)]);
+                        acc[ti] = fma(fw, fx, acc[ti]);
+                    }
+                }
+            }
+            for (uint ti = 0u; ti < t_n; ++ti) {
+                float sc = simd_sum(acc[ti]);
+                if (lane == 0u) {
+                    topk16_insert_tg(
+                        sm_best_s + ti * 128u + simd_id * 16u,
+                        sm_best_i + ti * 128u + simd_id * 16u,
+                        sc,
+                        row
+                    );
+                }
             }
         }
     }
 
-    emit_partition_top16(
-        best_s, best_i, part_scores, part_ids, p,
+    emit_tile_top16(
+        sm_best_s, sm_best_i, part_scores, part_ids, p,
         sm_scores, sm_ids, sm_f, sm_u,
-        tid, part_id, t_idx, simd_id, lane
+        tid, part_id, t0, t_n, simd_id, lane
     );
 }
 
-// LM head stage 1 top-16 per partition (FP8). Grid: (n_parts, t_count, 1), TG: (256, 1, 1).
+// LM head stage 1 top-16 per partition (FP8). Grid: (n_parts, ceil(t_count / 8), 1), TG: (256, 1, 1).
 kernel void lm_head_topk_stage1_fp8(
     device const ushort* h [[buffer(0)]],
     device const uchar* w [[buffer(1)]],
@@ -1994,43 +2115,120 @@ kernel void lm_head_topk_stage1_fp8(
     threadgroup uint sm_ids[128];
     threadgroup float sm_f[8];
     threadgroup uint sm_u[8];
+    threadgroup float sm_best_s[8 * 8 * 16];
+    threadgroup uint sm_best_i[8 * 8 * 16];
 
     uint part_id = tg_id.x;
-    uint t_idx = tg_id.y;
-    if (t_idx >= p.t_count || part_id >= p.n_parts) {
+    uint t0 = tg_id.y * 8u;
+    uint t_n = (t0 < p.t_count) ? min(8u, p.t_count - t0) : 0u;
+    if (t_n == 0u || part_id >= p.n_parts) {
         return;
     }
 
-    float best_s[16];
-    uint best_i[16];
-    for (uint m = 0u; m < 16u; ++m) {
-        best_s[m] = NEG_INF_SENTINEL;
-        best_i[m] = 0xFFFFFFFFu;
+    uint row_stride = p.n_parts * 8u;
+    uint max_rounds = (p.vocab + row_stride - 1u) / max(row_stride, 1u);
+
+    if (t_n == 1u) {
+        float best_s[16];
+        uint best_i[16];
+        for (uint m = 0u; m < 16u; ++m) {
+            best_s[m] = NEG_INF_SENTINEL;
+            best_i[m] = 0xFFFFFFFFu;
+        }
+        ulong h_base = ulong(t0) * ulong(p.h_dim);
+        for (uint round = 0u; round < max_rounds; ++round) {
+            uint row = (round * p.n_parts + part_id) * 8u + simd_id;
+            if (row < p.vocab) {
+                float acc = dot_fp8_row_vec(h + h_base, w + ulong(row) * ulong(p.h_dim), p.h_dim, lane);
+                float sc = simd_sum(acc) * w_scales[row];
+                if (lane == 0u) {
+                    topk16_insert(best_s, best_i, sc, row);
+                }
+            }
+        }
+        emit_partition_top16(
+            best_s, best_i, part_scores, part_ids, p,
+            sm_scores, sm_ids, sm_f, sm_u,
+            tid, part_id, t0, simd_id, lane
+        );
+        return;
     }
 
-    uint row_stride = p.n_parts * 8u;
-    ulong h_base = ulong(t_idx) * ulong(p.h_dim);
-    uint max_rounds = (p.vocab + row_stride - 1u) / max(row_stride, 1u);
+    for (uint idx = tid; idx < t_n * 128u; idx += 256u) {
+        sm_best_s[idx] = NEG_INF_SENTINEL;
+        sm_best_i[idx] = 0xFFFFFFFFu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool vec8 = (p.h_dim & 7u) == 0u;
+    bool vec4 = (p.h_dim & 3u) == 0u;
+    uint n8 = p.h_dim >> 3;
+    uint n4 = p.h_dim >> 2;
+    device const ushort4* h4 = reinterpret_cast<device const ushort4*>(h + ulong(t0) * ulong(p.h_dim));
 
     for (uint round = 0u; round < max_rounds; ++round) {
         uint row = (round * p.n_parts + part_id) * 8u + simd_id;
         if (row < p.vocab) {
-            float acc = dot_fp8_row_vec(h + h_base, w + ulong(row) * ulong(p.h_dim), p.h_dim, lane);
-            float sc = simd_sum(acc) * w_scales[row];
-            if (lane == 0u) {
-                topk16_insert(best_s, best_i, sc, row);
+            float acc[8];
+            for (uint ti = 0u; ti < t_n; ++ti) {
+                acc[ti] = 0.0f;
+            }
+            ulong w_base = ulong(row) * ulong(p.h_dim);
+            if (vec8) {
+                device const uint2* w8 = reinterpret_cast<device const uint2*>(w + w_base);
+                for (uint k8 = lane; k8 < n8; k8 += 32u) {
+                    uint2 pw = w8[k8];
+                    float4 fw0 = e4m3x4_to_f32x4(pw.x);
+                    float4 fw1 = e4m3x4_to_f32x4(pw.y);
+                    uint xk = k8 << 1;
+                    for (uint ti = 0u; ti < t_n; ++ti) {
+                        ulong h_off4 = ulong(ti) * ulong(n4) + ulong(xk);
+                        float4 fx0 = bf16x4_to_f32x4(h4[h_off4]);
+                        float4 fx1 = bf16x4_to_f32x4(h4[h_off4 + 1u]);
+                        acc[ti] += dot(fw0, fx0) + dot(fw1, fx1);
+                    }
+                }
+            } else if (vec4) {
+                device const uint* w4 = reinterpret_cast<device const uint*>(w + w_base);
+                for (uint k4 = lane; k4 < n4; k4 += 32u) {
+                    float4 fw = e4m3x4_to_f32x4(w4[k4]);
+                    for (uint ti = 0u; ti < t_n; ++ti) {
+                        float4 fx = bf16x4_to_f32x4(h4[ulong(ti) * ulong(n4) + ulong(k4)]);
+                        acc[ti] += dot(fw, fx);
+                    }
+                }
+            } else {
+                for (uint k = lane; k < p.h_dim; k += 32u) {
+                    float fw = e4m3_to_f32(w[w_base + ulong(k)]);
+                    for (uint ti = 0u; ti < t_n; ++ti) {
+                        float fx = bf16_to_f32(h[ulong(t0 + ti) * ulong(p.h_dim) + ulong(k)]);
+                        acc[ti] = fma(fw, fx, acc[ti]);
+                    }
+                }
+            }
+            float w_sc = w_scales[row];
+            for (uint ti = 0u; ti < t_n; ++ti) {
+                float sc = simd_sum(acc[ti]) * w_sc;
+                if (lane == 0u) {
+                    topk16_insert_tg(
+                        sm_best_s + ti * 128u + simd_id * 16u,
+                        sm_best_i + ti * 128u + simd_id * 16u,
+                        sc,
+                        row
+                    );
+                }
             }
         }
     }
 
-    emit_partition_top16(
-        best_s, best_i, part_scores, part_ids, p,
+    emit_tile_top16(
+        sm_best_s, sm_best_i, part_scores, part_ids, p,
         sm_scores, sm_ids, sm_f, sm_u,
-        tid, part_id, t_idx, simd_id, lane
+        tid, part_id, t0, t_n, simd_id, lane
     );
 }
 
-// LM head stage 1 top-16 per partition (NVFP4). Grid: (n_parts, t_count, 1), TG: (256, 1, 1).
+// LM head stage 1 top-16 per partition (NVFP4). Grid: (n_parts, ceil(t_count / 8), 1), TG: (256, 1, 1).
 kernel void lm_head_topk_stage1_nvfp4(
     device const ushort* h [[buffer(0)]],
     device const uchar* w_packed [[buffer(1)]],
@@ -2047,71 +2245,148 @@ kernel void lm_head_topk_stage1_nvfp4(
     threadgroup uint sm_ids[128];
     threadgroup float sm_f[8];
     threadgroup uint sm_u[8];
+    threadgroup float sm_best_s[8 * 8 * 16];
+    threadgroup uint sm_best_i[8 * 8 * 16];
 
     uint part_id = tg_id.x;
-    uint t_idx = tg_id.y;
-    if (t_idx >= p.t_count || part_id >= p.n_parts) {
+    uint t0 = tg_id.y * 8u;
+    uint t_n = (t0 < p.t_count) ? min(8u, p.t_count - t0) : 0u;
+    if (t_n == 0u || part_id >= p.n_parts) {
         return;
-    }
-
-    float best_s[16];
-    uint best_i[16];
-    for (uint m = 0u; m < 16u; ++m) {
-        best_s[m] = NEG_INF_SENTINEL;
-        best_i[m] = 0xFFFFFFFFu;
     }
 
     uint half_cols = p.h_dim >> 1;
     uint blk_cols = p.h_dim >> 4;
     uint row_stride = p.n_parts * 8u;
-    ulong h_base = ulong(t_idx) * ulong(p.h_dim);
     uint max_rounds = (p.vocab + row_stride - 1u) / max(row_stride, 1u);
-    device const ushort4* x4_base = reinterpret_cast<device const ushort4*>(h + h_base);
+
+    if (t_n == 1u) {
+        float best_s[16];
+        uint best_i[16];
+        for (uint m = 0u; m < 16u; ++m) {
+            best_s[m] = NEG_INF_SENTINEL;
+            best_i[m] = 0xFFFFFFFFu;
+        }
+        ulong h_base = ulong(t0) * ulong(p.h_dim);
+        device const ushort4* x4_base = reinterpret_cast<device const ushort4*>(h + h_base);
+        for (uint round = 0u; round < max_rounds; ++round) {
+            uint row = (round * p.n_parts + part_id) * 8u + simd_id;
+            if (row < p.vocab) {
+                ulong w_base = ulong(row) * ulong(half_cols);
+                ulong s_base = ulong(row) * ulong(blk_cols);
+                device const uint2* wp = reinterpret_cast<device const uint2*>(w_packed + w_base);
+                float acc = 0.0f;
+                if (p.use_hadamard == 0u) {
+                    for (uint gb = lane; gb < blk_cols; gb += 32u) {
+                        acc += dot_nvfp4_blk_global(wp[gb], w_scales[s_base + gb], x4_base + (gb << 2));
+                    }
+                } else {
+                    for (uint gb = lane; gb < blk_cols; gb += 32u) {
+                        device const ushort4* xt = x4_base + (gb << 2);
+                        float4 a0 = bf16x4_to_f32x4(xt[0]);
+                        float4 a1 = bf16x4_to_f32x4(xt[1]);
+                        float4 a2 = bf16x4_to_f32x4(xt[2]);
+                        float4 a3 = bf16x4_to_f32x4(xt[3]);
+                        float xv[16] = {
+                            a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w,
+                            a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w
+                        };
+                        hadamard16_inplace(xv);
+                        acc += dot_nvfp4_blk_f32x4(
+                            wp[gb],
+                            w_scales[s_base + gb],
+                            float4(xv[0], xv[1], xv[2], xv[3]),
+                            float4(xv[4], xv[5], xv[6], xv[7]),
+                            float4(xv[8], xv[9], xv[10], xv[11]),
+                            float4(xv[12], xv[13], xv[14], xv[15])
+                        );
+                    }
+                }
+                float sc = simd_sum(acc) * p.tensor_scale;
+                if (lane == 0u) {
+                    topk16_insert(best_s, best_i, sc, row);
+                }
+            }
+        }
+        emit_partition_top16(
+            best_s, best_i, part_scores, part_ids, p,
+            sm_scores, sm_ids, sm_f, sm_u,
+            tid, part_id, t0, simd_id, lane
+        );
+        return;
+    }
+
+    for (uint idx = tid; idx < t_n * 128u; idx += 256u) {
+        sm_best_s[idx] = NEG_INF_SENTINEL;
+        sm_best_i[idx] = 0xFFFFFFFFu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint h_stride4 = blk_cols << 2;
+    device const ushort4* h4 = reinterpret_cast<device const ushort4*>(h + ulong(t0) * ulong(p.h_dim));
 
     for (uint round = 0u; round < max_rounds; ++round) {
         uint row = (round * p.n_parts + part_id) * 8u + simd_id;
         if (row < p.vocab) {
+            float acc[8];
+            for (uint ti = 0u; ti < t_n; ++ti) {
+                acc[ti] = 0.0f;
+            }
             ulong w_base = ulong(row) * ulong(half_cols);
             ulong s_base = ulong(row) * ulong(blk_cols);
             device const uint2* wp = reinterpret_cast<device const uint2*>(w_packed + w_base);
-            float acc = 0.0f;
-            if (p.use_hadamard == 0u) {
-                for (uint gb = lane; gb < blk_cols; gb += 32u) {
-                    acc += dot_nvfp4_blk_global(wp[gb], w_scales[s_base + gb], x4_base + (gb << 2));
+            for (uint gb = lane; gb < blk_cols; gb += 32u) {
+                uint2 blk = wp[gb];
+                float bs = UE4M3_LUT_2P14[w_scales[s_base + gb] & 0x7Fu];
+                uint w0 = blk.x;
+                float2 w04_l = float2(as_type<half2>(((w0 & 0x00080008u) << 12u) | ((w0 & 0x00070007u) << 9u))) * bs;
+                float2 w15_l = float2(as_type<half2>(((w0 & 0x00800080u) << 8u)  | ((w0 & 0x00700070u) << 5u))) * bs;
+                float2 w26_l = float2(as_type<half2>(((w0 & 0x08000800u) << 4u)  | ((w0 & 0x07000700u) << 1u))) * bs;
+                float2 w37_l = float2(as_type<half2>((w0 & 0x80008000u)          | ((w0 & 0x70007000u) >> 3u))) * bs;
+                uint w1 = blk.y;
+                float2 w04_h = float2(as_type<half2>(((w1 & 0x00080008u) << 12u) | ((w1 & 0x00070007u) << 9u))) * bs;
+                float2 w15_h = float2(as_type<half2>(((w1 & 0x00800080u) << 8u)  | ((w1 & 0x00700070u) << 5u))) * bs;
+                float2 w26_h = float2(as_type<half2>(((w1 & 0x08000800u) << 4u)  | ((w1 & 0x07000700u) << 1u))) * bs;
+                float2 w37_h = float2(as_type<half2>((w1 & 0x80008000u)          | ((w1 & 0x70007000u) >> 3u))) * bs;
+                float wf[16] = {
+                    w04_l.x, w15_l.x, w26_l.x, w37_l.x,
+                    w04_l.y, w15_l.y, w26_l.y, w37_l.y,
+                    w04_h.x, w15_h.x, w26_h.x, w37_h.x,
+                    w04_h.y, w15_h.y, w26_h.y, w37_h.y
+                };
+                if (p.use_hadamard != 0u) {
+                    hadamard16_inplace(wf);
                 }
-            } else {
-                for (uint gb = lane; gb < blk_cols; gb += 32u) {
-                    device const ushort4* xt = x4_base + (gb << 2);
-                    float4 a0 = bf16x4_to_f32x4(xt[0]);
-                    float4 a1 = bf16x4_to_f32x4(xt[1]);
-                    float4 a2 = bf16x4_to_f32x4(xt[2]);
-                    float4 a3 = bf16x4_to_f32x4(xt[3]);
-                    float xv[16] = {
-                        a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w,
-                        a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w
-                    };
-                    hadamard16_inplace(xv);
-                    acc += dot_nvfp4_blk_f32x4(
-                        wp[gb],
-                        w_scales[s_base + gb],
-                        float4(xv[0], xv[1], xv[2], xv[3]),
-                        float4(xv[4], xv[5], xv[6], xv[7]),
-                        float4(xv[8], xv[9], xv[10], xv[11]),
-                        float4(xv[12], xv[13], xv[14], xv[15])
-                    );
+                float4 wf0 = float4(wf[0], wf[1], wf[2], wf[3]);
+                float4 wf1 = float4(wf[4], wf[5], wf[6], wf[7]);
+                float4 wf2 = float4(wf[8], wf[9], wf[10], wf[11]);
+                float4 wf3 = float4(wf[12], wf[13], wf[14], wf[15]);
+                for (uint ti = 0u; ti < t_n; ++ti) {
+                    device const ushort4* xt = h4 + ulong(ti) * ulong(h_stride4) + ulong(gb << 2);
+                    acc[ti] += dot(wf0, bf16x4_to_f32x4(xt[0]))
+                             + dot(wf1, bf16x4_to_f32x4(xt[1]))
+                             + dot(wf2, bf16x4_to_f32x4(xt[2]))
+                             + dot(wf3, bf16x4_to_f32x4(xt[3]));
                 }
             }
-            float sc = simd_sum(acc) * p.tensor_scale;
-            if (lane == 0u) {
-                topk16_insert(best_s, best_i, sc, row);
+            for (uint ti = 0u; ti < t_n; ++ti) {
+                float sc = simd_sum(acc[ti]) * p.tensor_scale;
+                if (lane == 0u) {
+                    topk16_insert_tg(
+                        sm_best_s + ti * 128u + simd_id * 16u,
+                        sm_best_i + ti * 128u + simd_id * 16u,
+                        sc,
+                        row
+                    );
+                }
             }
         }
     }
 
-    emit_partition_top16(
-        best_s, best_i, part_scores, part_ids, p,
+    emit_tile_top16(
+        sm_best_s, sm_best_i, part_scores, part_ids, p,
         sm_scores, sm_ids, sm_f, sm_u,
-        tid, part_id, t_idx, simd_id, lane
+        tid, part_id, t0, t_n, simd_id, lane
     );
 }
 

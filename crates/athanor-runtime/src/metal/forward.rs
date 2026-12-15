@@ -26,7 +26,8 @@ use athanor_quant::msl::{
 };
 use athanor_quant::{
     MetalBuffer, MetalComputeEncoder, MetalContext, MetalEncodeQosGuard, MetalLibrary,
-    MetalPipeline, MtlSize, QuantError, TQ_SINK_TOKENS, TQ_WINDOW_TOKENS, TensorSource, Tokenizer,
+    MetalPipeline, MetalResidencyGuard, MtlSize, QuantError, TQ_SINK_TOKENS, TQ_WINDOW_TOKENS,
+    TensorSource, Tokenizer,
 };
 use athanor_sched::spec::SplitMix64;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
@@ -966,6 +967,53 @@ fn encode_hadamard16_bf16(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn encode_gguf_native_op(
+    enc: &mut MetalComputeEncoder<'_>,
+    gemv_pso: &MetalPipeline,
+    linear_pso: &MetalPipeline,
+    mma_pso: &MetalPipeline,
+    use_mma: bool,
+    x: &MetalBuffer,
+    x_offset: usize,
+    w: &MetalBuffer,
+    out_bf16: &MetalBuffer,
+    out_f32: &MetalBuffer,
+    t_count: usize,
+    rows: u32,
+    cols: u32,
+    epilogue: u32,
+) {
+    let params = MslLinearParams {
+        t_count: t_count as u32,
+        rows,
+        cols,
+        epilogue,
+        use_hadamard: 0,
+        _pad0: 0,
+    };
+    let (pso, dispatch_grid) = if t_count == 1 {
+        (gemv_pso, MtlSize::grid_1d((rows as usize).div_ceil(4)))
+    } else if use_mma {
+        (
+            mma_pso,
+            MtlSize::grid_2d((rows as usize).div_ceil(32), t_count.div_ceil(32)),
+        )
+    } else {
+        (
+            linear_pso,
+            MtlSize::grid_2d((rows as usize).div_ceil(4), t_count.div_ceil(8)),
+        )
+    };
+    enc.set_pipeline(pso);
+    enc.set_buffer(0, x, x_offset);
+    enc.set_buffer(1, w, 0);
+    enc.set_buffer(2, out_bf16, 0);
+    enc.set_buffer(3, out_f32, 0);
+    enc.set_bytes(4, &params);
+    enc.dispatch_threadgroups(dispatch_grid, tg_1d(128));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn encode_linear_prehad(
     enc: &mut MetalComputeEncoder<'_>,
     kernels: &MetalKernels,
@@ -1140,64 +1188,103 @@ fn encode_linear_prehad(
             );
         }
         MetalLinear::Q4K { w, .. } => {
-            let params = MslLinearParams {
-                t_count: t_u,
+            encode_gguf_native_op(
+                enc,
+                &kernels.gemv_q4k_t1_bf16,
+                &kernels.linear_q4k_bf16,
+                &kernels.gemm_mma_q4k,
+                t_count >= 16 && kernels.supports_simdgroup_matrix,
+                x,
+                x_offset,
+                w,
+                out_bf16,
+                out_f32,
+                t_count,
                 rows,
                 cols,
                 epilogue,
-                use_hadamard: 0,
-                _pad0: 0,
-            };
-            let (pso, dispatch_grid) = if t_count == 1 {
-                (&kernels.gemv_q4k_t1_bf16, MtlSize::grid_1d((rows as usize).div_ceil(4)))
-            } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
-                (
-                    &kernels.gemm_mma_q4k,
-                    MtlSize::grid_2d((rows as usize).div_ceil(32), t_count.div_ceil(32)),
-                )
-            } else {
-                (
-                    &kernels.linear_q4k_bf16,
-                    MtlSize::grid_2d((rows as usize).div_ceil(4), t_count.div_ceil(8)),
-                )
-            };
-            enc.set_pipeline(pso);
-            enc.set_buffer(0, x, x_offset);
-            enc.set_buffer(1, w, 0);
-            enc.set_buffer(2, out_bf16, 0);
-            enc.set_buffer(3, out_f32, 0);
-            enc.set_bytes(4, &params);
-            enc.dispatch_threadgroups(dispatch_grid, tg_1d(128));
+            );
         }
         MetalLinear::Iq4Xs { w, .. } => {
-            let params = MslLinearParams {
-                t_count: t_u,
+            encode_gguf_native_op(
+                enc,
+                &kernels.gemv_iq4xs_t1_bf16,
+                &kernels.linear_iq4xs_bf16,
+                &kernels.gemm_mma_iq4xs,
+                t_count >= 16 && kernels.supports_simdgroup_matrix,
+                x,
+                x_offset,
+                w,
+                out_bf16,
+                out_f32,
+                t_count,
                 rows,
                 cols,
                 epilogue,
-                use_hadamard: 0,
-                _pad0: 0,
-            };
-            let (pso, dispatch_grid) = if t_count == 1 {
-                (&kernels.gemv_iq4xs_t1_bf16, MtlSize::grid_1d((rows as usize).div_ceil(4)))
-            } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
-                (
-                    &kernels.gemm_mma_iq4xs,
-                    MtlSize::grid_2d((rows as usize).div_ceil(32), t_count.div_ceil(32)),
-                )
-            } else {
-                (
-                    &kernels.linear_iq4xs_bf16,
-                    MtlSize::grid_2d((rows as usize).div_ceil(4), t_count.div_ceil(8)),
-                )
-            };
-            enc.set_pipeline(pso);
-            enc.set_buffer(0, x, x_offset);
-            enc.set_buffer(1, w, 0);
-            enc.set_buffer(2, out_bf16, 0);
-            enc.set_buffer(3, out_f32, 0);
-            enc.set_bytes(4, &params);
-            enc.dispatch_threadgroups(dispatch_grid, tg_1d(128));
+            );
+        }
+        MetalLinear::Q5K { w, .. } => {
+            encode_gguf_native_op(
+                enc,
+                &kernels.gemv_q5k_t1_bf16,
+                &kernels.linear_q5k_bf16,
+                &kernels.gemm_mma_q5k,
+                t_count >= 16
+                    && kernels.supports_simdgroup_matrix
+                    && cols.is_multiple_of(256)
+                    && rows.is_multiple_of(32),
+                x,
+                x_offset,
+                w,
+                out_bf16,
+                out_f32,
+                t_count,
+                rows,
+                cols,
+                epilogue,
+            );
+        }
+        MetalLinear::Q6K { w, .. } => {
+            encode_gguf_native_op(
+                enc,
+                &kernels.gemv_q6k_t1_bf16,
+                &kernels.linear_q6k_bf16,
+                &kernels.gemm_mma_q6k,
+                t_count >= 16
+                    && kernels.supports_simdgroup_matrix
+                    && cols.is_multiple_of(256)
+                    && rows.is_multiple_of(32),
+                x,
+                x_offset,
+                w,
+                out_bf16,
+                out_f32,
+                t_count,
+                rows,
+                cols,
+                epilogue,
+            );
+        }
+        MetalLinear::Q8_0 { w, .. } => {
+            encode_gguf_native_op(
+                enc,
+                &kernels.gemv_q8_0_t1_bf16,
+                &kernels.linear_q8_0_bf16,
+                &kernels.gemm_mma_q8_0,
+                t_count >= 16
+                    && kernels.supports_simdgroup_matrix
+                    && cols.is_multiple_of(64)
+                    && rows.is_multiple_of(32),
+                x,
+                x_offset,
+                w,
+                out_bf16,
+                out_f32,
+                t_count,
+                rows,
+                cols,
+                epilogue,
+            );
         }
     }
     let _ = dummy;
@@ -1253,7 +1340,10 @@ pub(crate) fn encode_gated_pair_prehad(
         | MetalGatedPair::Nvfp4 { inter, cols, .. }
         | MetalGatedPair::Exl3 { inter, cols, .. }
         | MetalGatedPair::Q4K { inter, cols, .. }
-        | MetalGatedPair::Iq4Xs { inter, cols, .. } => (*inter, *cols),
+        | MetalGatedPair::Iq4Xs { inter, cols, .. }
+        | MetalGatedPair::Q5K { inter, cols, .. }
+        | MetalGatedPair::Q6K { inter, cols, .. }
+        | MetalGatedPair::Q8_0 { inter, cols, .. } => (*inter, *cols),
     };
     let grid = if t_count == 1 {
         MtlSize::grid_1d((inter as usize).div_ceil(8))
@@ -1449,70 +1539,103 @@ pub(crate) fn encode_gated_pair_prehad(
             );
         }
         MetalGatedPair::Q4K { w, .. } => {
-            let params = MslLinearParams {
-                t_count: t_u,
-                rows: inter,
+            encode_gguf_native_op(
+                enc,
+                &kernels.gemv_q4k_t1_bf16,
+                &kernels.linear_q4k_bf16,
+                &kernels.gemm_mma_q4k,
+                t_count >= 16 && kernels.supports_simdgroup_matrix,
+                x,
+                0,
+                w,
+                out_bf16,
+                dummy,
+                t_count,
+                inter,
                 cols,
                 epilogue,
-                use_hadamard: 0,
-                _pad0: 0,
-            };
-            let (pso, dispatch_grid) = if t_count == 1 {
-                (
-                    &kernels.gemv_q4k_t1_bf16,
-                    MtlSize::grid_1d((inter as usize).div_ceil(4)),
-                )
-            } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
-                (
-                    &kernels.gemm_mma_q4k,
-                    MtlSize::grid_2d((inter as usize).div_ceil(32), t_count.div_ceil(32)),
-                )
-            } else {
-                (
-                    &kernels.linear_q4k_bf16,
-                    MtlSize::grid_2d((inter as usize).div_ceil(4), t_count.div_ceil(8)),
-                )
-            };
-            enc.set_pipeline(pso);
-            enc.set_buffer(0, x, 0);
-            enc.set_buffer(1, w, 0);
-            enc.set_buffer(2, out_bf16, 0);
-            enc.set_buffer(3, dummy, 0);
-            enc.set_bytes(4, &params);
-            enc.dispatch_threadgroups(dispatch_grid, tg_1d(128));
+            );
         }
         MetalGatedPair::Iq4Xs { w, .. } => {
-            let params = MslLinearParams {
-                t_count: t_u,
-                rows: inter,
+            encode_gguf_native_op(
+                enc,
+                &kernels.gemv_iq4xs_t1_bf16,
+                &kernels.linear_iq4xs_bf16,
+                &kernels.gemm_mma_iq4xs,
+                t_count >= 16 && kernels.supports_simdgroup_matrix,
+                x,
+                0,
+                w,
+                out_bf16,
+                dummy,
+                t_count,
+                inter,
                 cols,
                 epilogue,
-                use_hadamard: 0,
-                _pad0: 0,
-            };
-            let (pso, dispatch_grid) = if t_count == 1 {
-                (
-                    &kernels.gemv_iq4xs_t1_bf16,
-                    MtlSize::grid_1d((inter as usize).div_ceil(4)),
-                )
-            } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
-                (
-                    &kernels.gemm_mma_iq4xs,
-                    MtlSize::grid_2d((inter as usize).div_ceil(32), t_count.div_ceil(32)),
-                )
-            } else {
-                (
-                    &kernels.linear_iq4xs_bf16,
-                    MtlSize::grid_2d((inter as usize).div_ceil(4), t_count.div_ceil(8)),
-                )
-            };
-            enc.set_pipeline(pso);
-            enc.set_buffer(0, x, 0);
-            enc.set_buffer(1, w, 0);
-            enc.set_buffer(2, out_bf16, 0);
-            enc.set_buffer(3, dummy, 0);
-            enc.set_bytes(4, &params);
-            enc.dispatch_threadgroups(dispatch_grid, tg_1d(128));
+            );
+        }
+        MetalGatedPair::Q5K { w, .. } => {
+            encode_gguf_native_op(
+                enc,
+                &kernels.gemv_q5k_t1_bf16,
+                &kernels.linear_q5k_bf16,
+                &kernels.gemm_mma_q5k,
+                t_count >= 16
+                    && kernels.supports_simdgroup_matrix
+                    && cols.is_multiple_of(256)
+                    && inter.is_multiple_of(32),
+                x,
+                0,
+                w,
+                out_bf16,
+                dummy,
+                t_count,
+                inter,
+                cols,
+                epilogue,
+            );
+        }
+        MetalGatedPair::Q6K { w, .. } => {
+            encode_gguf_native_op(
+                enc,
+                &kernels.gemv_q6k_t1_bf16,
+                &kernels.linear_q6k_bf16,
+                &kernels.gemm_mma_q6k,
+                t_count >= 16
+                    && kernels.supports_simdgroup_matrix
+                    && cols.is_multiple_of(256)
+                    && inter.is_multiple_of(32),
+                x,
+                0,
+                w,
+                out_bf16,
+                dummy,
+                t_count,
+                inter,
+                cols,
+                epilogue,
+            );
+        }
+        MetalGatedPair::Q8_0 { w, .. } => {
+            encode_gguf_native_op(
+                enc,
+                &kernels.gemv_q8_0_t1_bf16,
+                &kernels.linear_q8_0_bf16,
+                &kernels.gemm_mma_q8_0,
+                t_count >= 16
+                    && kernels.supports_simdgroup_matrix
+                    && cols.is_multiple_of(64)
+                    && inter.is_multiple_of(32),
+                x,
+                0,
+                w,
+                out_bf16,
+                dummy,
+                t_count,
+                inter,
+                cols,
+                epilogue,
+            );
         }
     }
 }
@@ -1788,7 +1911,328 @@ fn encode_moe_ffn(
     enc.dispatch_threadgroups(MtlSize::grid_2d(hidden.div_ceil(256), t_count), tg_1d(256));
 }
 
+pub(crate) fn push_metal_linear_bufs<'a>(lin: &'a MetalLinear, out: &mut Vec<&'a MetalBuffer>) {
+    match lin {
+        MetalLinear::Bf16 { w, .. }
+        | MetalLinear::Q4K { w, .. }
+        | MetalLinear::Iq4Xs { w, .. }
+        | MetalLinear::Q5K { w, .. }
+        | MetalLinear::Q6K { w, .. }
+        | MetalLinear::Q8_0 { w, .. } => out.push(w),
+        MetalLinear::Fp8 { w, scales, .. } => {
+            out.push(w);
+            out.push(scales);
+        }
+        MetalLinear::Nvfp4 {
+            packed,
+            scales,
+            scale2,
+            ..
+        } => {
+            out.push(packed);
+            out.push(scales);
+            out.push(scale2);
+        }
+        MetalLinear::Exl3 {
+            trellis, suh, svh, ..
+        } => {
+            out.push(trellis);
+            out.push(suh);
+            out.push(svh);
+        }
+    }
+}
+
+pub(crate) fn push_metal_gated_pair_bufs<'a>(
+    pair: &'a MetalGatedPair,
+    out: &mut Vec<&'a MetalBuffer>,
+) {
+    match pair {
+        MetalGatedPair::Bf16 { w, .. }
+        | MetalGatedPair::Q4K { w, .. }
+        | MetalGatedPair::Iq4Xs { w, .. }
+        | MetalGatedPair::Q5K { w, .. }
+        | MetalGatedPair::Q6K { w, .. }
+        | MetalGatedPair::Q8_0 { w, .. } => out.push(w),
+        MetalGatedPair::Fp8 { w, scales, .. } => {
+            out.push(w);
+            out.push(scales);
+        }
+        MetalGatedPair::Nvfp4 {
+            packed,
+            scales,
+            scale2,
+            ..
+        } => {
+            out.push(packed);
+            out.push(scales);
+            out.push(scale2);
+        }
+        MetalGatedPair::Exl3 {
+            gate_trellis,
+            gate_suh,
+            gate_svh,
+            up_trellis,
+            up_suh,
+            up_svh,
+            ..
+        } => {
+            out.push(gate_trellis);
+            out.push(gate_suh);
+            out.push(gate_svh);
+            out.push(up_trellis);
+            out.push(up_suh);
+            out.push(up_svh);
+        }
+    }
+}
+
+pub(crate) fn push_metal_experts_bufs<'a>(
+    exp: &'a MetalExperts,
+    out: &mut Vec<&'a MetalBuffer>,
+) {
+    match exp {
+        MetalExperts::Bf16 { gate_up_w, down_w } => {
+            out.push(gate_up_w);
+            out.push(down_w);
+        }
+        MetalExperts::Fp8 {
+            gate_up_w,
+            gate_up_scales,
+            down_w,
+            down_scales,
+        } => {
+            out.push(gate_up_w);
+            out.push(gate_up_scales);
+            out.push(down_w);
+            out.push(down_scales);
+        }
+        MetalExperts::Nvfp4 {
+            gate_up_packed,
+            gate_up_scales,
+            gate_scale2,
+            up_scale2,
+            down_packed,
+            down_scales,
+            down_scale2,
+        } => {
+            out.push(gate_up_packed);
+            out.push(gate_up_scales);
+            out.push(gate_scale2);
+            out.push(up_scale2);
+            out.push(down_packed);
+            out.push(down_scales);
+            out.push(down_scale2);
+        }
+        MetalExperts::Exl3 {
+            gate_trellis,
+            gate_suh,
+            gate_svh,
+            up_trellis,
+            up_suh,
+            up_svh,
+            down_trellis,
+            down_suh,
+            down_svh,
+            ..
+        } => {
+            out.push(gate_trellis);
+            out.push(gate_suh);
+            out.push(gate_svh);
+            out.push(up_trellis);
+            out.push(up_suh);
+            out.push(up_svh);
+            out.push(down_trellis);
+            out.push(down_suh);
+            out.push(down_svh);
+        }
+    }
+}
+
+fn collect_unified_residency_bufs<'a>(
+    weights: &'a MetalUnifiedWeights,
+    mtp_head: Option<&'a MetalMtpEagleHead>,
+    kv_pool: &'a MetalPagedKvPool,
+    gdn_pool: &'a MetalGdnStatePool,
+    scratch: &'a MetalScratch,
+) -> Vec<&'a MetalBuffer> {
+    let mut bufs = Vec::new();
+    bufs.push(&weights.embed_bf16);
+    bufs.push(&weights.final_norm);
+    push_metal_linear_bufs(&weights.lm_head, &mut bufs);
+    for layer in &weights.layers {
+        bufs.push(&layer.attn_norm);
+        if let Some(ref b) = layer.post_attn_norm {
+            bufs.push(b);
+        }
+        bufs.push(&layer.ffn_norm);
+        if let Some(ref b) = layer.post_ffn_norm {
+            bufs.push(b);
+        }
+        match &layer.mixer {
+            MetalTokenMixerWeights::Attention {
+                inv_freq_dev,
+                q_proj,
+                q_gate_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                q_bias,
+                k_bias,
+                v_bias,
+                q_norm,
+                k_norm,
+                ..
+            } => {
+                bufs.push(inv_freq_dev);
+                push_metal_linear_bufs(q_proj, &mut bufs);
+                if let Some(qg) = q_gate_proj {
+                    push_metal_linear_bufs(qg, &mut bufs);
+                }
+                push_metal_linear_bufs(k_proj, &mut bufs);
+                if let Some(vp) = v_proj {
+                    push_metal_linear_bufs(vp, &mut bufs);
+                }
+                push_metal_linear_bufs(o_proj, &mut bufs);
+                for b in [q_bias, k_bias, v_bias, q_norm, k_norm].into_iter().flatten() {
+                    bufs.push(b);
+                }
+            }
+            MetalTokenMixerWeights::Gdn(gdn) => {
+                push_metal_linear_bufs(&gdn.in_proj_qkv, &mut bufs);
+                push_metal_linear_bufs(&gdn.in_proj_z, &mut bufs);
+                push_metal_linear_bufs(&gdn.in_proj_a, &mut bufs);
+                push_metal_linear_bufs(&gdn.in_proj_b, &mut bufs);
+                bufs.push(&gdn.conv1d_w);
+                bufs.push(&gdn.a_log);
+                bufs.push(&gdn.dt_bias);
+                bufs.push(&gdn.norm_w);
+                push_metal_linear_bufs(&gdn.out_proj, &mut bufs);
+            }
+        }
+        match &layer.ffn {
+            MetalFfnWeights::Dense { gate_up, down } => {
+                push_metal_gated_pair_bufs(gate_up, &mut bufs);
+                push_metal_linear_bufs(down, &mut bufs);
+            }
+            MetalFfnWeights::Moe(moe) => {
+                push_metal_linear_bufs(&moe.router_w, &mut bufs);
+                push_metal_experts_bufs(&moe.experts, &mut bufs);
+                if let Some(ref gu) = moe.shared_gate_up {
+                    push_metal_gated_pair_bufs(gu, &mut bufs);
+                }
+                if let Some(ref dn) = moe.shared_down {
+                    push_metal_linear_bufs(dn, &mut bufs);
+                }
+                if let Some(ref sg) = moe.shared_gate_w {
+                    bufs.push(sg);
+                }
+            }
+        }
+    }
+    if let Some(mtp) = mtp_head {
+        if let Some(ref b) = mtp.enorm {
+            bufs.push(b);
+        }
+        if let Some(ref b) = mtp.hnorm {
+            bufs.push(b);
+        }
+        push_metal_linear_bufs(&mtp.eh_proj, &mut bufs);
+        bufs.push(&mtp.attn_norm);
+        push_metal_linear_bufs(&mtp.q_proj, &mut bufs);
+        push_metal_linear_bufs(&mtp.k_proj, &mut bufs);
+        push_metal_linear_bufs(&mtp.v_proj, &mut bufs);
+        push_metal_linear_bufs(&mtp.o_proj, &mut bufs);
+        bufs.push(&mtp.ffn_norm);
+        match &mtp.ffn {
+            MetalFfnWeights::Dense { gate_up, down } => {
+                push_metal_gated_pair_bufs(gate_up, &mut bufs);
+                push_metal_linear_bufs(down, &mut bufs);
+            }
+            MetalFfnWeights::Moe(moe) => {
+                push_metal_linear_bufs(&moe.router_w, &mut bufs);
+                push_metal_experts_bufs(&moe.experts, &mut bufs);
+            }
+        }
+        bufs.push(&mtp.final_norm);
+        bufs.push(&mtp.emb_buf);
+        bufs.push(&mtp.cat_buf);
+        bufs.push(&mtp.h_state);
+        bufs.push(&mtp.h_normed);
+        bufs.push(&mtp.tok_buf);
+        bufs.push(&mtp.draft_scores);
+    }
+    for lay in &kv_pool.layers {
+        bufs.push(&lay.k_pool);
+        bufs.push(&lay.v_pool);
+        for b in [
+            &lay.k_scales,
+            &lay.v_scales,
+            &lay.ov_k,
+            &lay.ov_v,
+            &lay.ov_tags,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            bufs.push(b);
+        }
+    }
+    bufs.push(&kv_pool.page_table_all);
+    for slot in &gdn_pool.slots {
+        for lay in &slot.layers {
+            bufs.push(&lay.conv_state);
+            bufs.push(&lay.s_state);
+        }
+    }
+    bufs.extend_from_slice(&[
+        &scratch.dummy,
+        &scratch.tok_dev,
+        &scratch.batch_slots_dev,
+        &scratch.batch_pos_dev,
+        &scratch.x_res,
+        &scratch.x_norm,
+        &scratch.x_had,
+        &scratch.q_buf,
+        &scratch.q_gate_buf,
+        &scratch.k_buf,
+        &scratch.v_buf,
+        &scratch.attn_out,
+        &scratch.gdn_qkv,
+        &scratch.gdn_z,
+        &scratch.gdn_a,
+        &scratch.gdn_b,
+        &scratch.gdn_decay,
+        &scratch.gdn_beta,
+        &scratch.gdn_y,
+        &scratch.branch_out,
+        &scratch.ffn_h,
+        &scratch.router_logits,
+        &scratch.topk_ids,
+        &scratch.topk_weights,
+        &scratch.shared_scale,
+        &scratch.moe_h,
+        &scratch.shared_y,
+        &scratch.y_accum,
+        &scratch.exl3_x_rot,
+        &scratch.exl3_x_rot_b,
+        &scratch.exl3_x_rot_c,
+        &scratch.exl3_part_a,
+        &scratch.exl3_part_b,
+        &scratch.exl3_moe_x_rot,
+        &scratch.exl3_moe_raw,
+        &scratch.lm_topk_part_scores,
+        &scratch.lm_topk_part_ids,
+        &scratch.lm_topk_out_scores,
+        &scratch.lm_topk_out_ids,
+        &scratch.lm_logits_dev,
+    ]);
+    bufs
+}
+
 pub struct UnifiedMetalEngine {
+    // Drop residency guard before weights, KV/GDN pools, scratch, and MetalContext.
+    _residency_guard: Option<MetalResidencyGuard>,
     pub ctx: Arc<MetalContext>,
     pub kernels: MetalKernels,
     pub gdn_kernels: Option<MetalGdnKernels>,
@@ -1834,7 +2278,15 @@ impl UnifiedMetalEngine {
         let working_set = ctx.info.recommended_max_working_set_bytes;
         let quant_mode = resolve_auto_quant_metal(&cfg, &opts, working_set);
 
-        let weights = load_metal_unified_weights(source, &cfg, &ctx, &kernels, quant_mode)?;
+        let preserve_native_gguf = opts.quant != crate::unified::UnifiedQuantPref::Bf16;
+        let weights = load_metal_unified_weights(
+            source,
+            &cfg,
+            &ctx,
+            &kernels,
+            quant_mode,
+            preserve_native_gguf,
+        )?;
         let mtp_head = MetalMtpEagleHead::try_load(source, &cfg, &ctx, &kernels, quant_mode)?;
         let mtp_bytes = mtp_head.as_ref().map_or(0, |m| m.total_vram_bytes);
         let spec_enabled = !matches!(
@@ -1916,8 +2368,17 @@ impl UnifiedMetalEngine {
         )?;
         let gdn_pool = MetalGdnStatePool::allocate(&ctx, &cfg, max_slots)?;
         let kv_mgr = SlotPageTable::new(max_slots, total_pages, max_pages_per_slot)?;
+        let residency_bufs = collect_unified_residency_bufs(
+            &weights,
+            mtp_head.as_ref(),
+            &kv_pool,
+            &gdn_pool,
+            &scratch,
+        );
+        let residency_guard = MetalResidencyGuard::acquire(&ctx, &residency_bufs)?;
 
         Ok(Self {
+            _residency_guard: residency_guard,
             ctx,
             kernels,
             gdn_kernels,
@@ -2185,7 +2646,12 @@ impl UnifiedMetalEngine {
         let suffix_spec_eligible = self.spec_enabled
             && !matches!(
                 self.weights.lm_head,
-                MetalLinear::Exl3 { .. } | MetalLinear::Q4K { .. } | MetalLinear::Iq4Xs { .. }
+                MetalLinear::Exl3 { .. }
+                    | MetalLinear::Q4K { .. }
+                    | MetalLinear::Iq4Xs { .. }
+                    | MetalLinear::Q5K { .. }
+                    | MetalLinear::Q6K { .. }
+                    | MetalLinear::Q8_0 { .. }
             );
 
         if max_new_tokens > 0 {
@@ -2819,7 +3285,7 @@ impl UnifiedMetalEngine {
             self.scratch.batch_pos_dev.write_pod(0, &pos_host)?;
 
             let _qos = MetalEncodeQosGuard::enter_user_interactive();
-            let mut cmd = self.ctx.command_buffer()?;
+            let mut cmd = self.ctx.command_buffer_unretained()?;
             {
                 let mut enc = cmd.compute_encoder()?;
                 self.encode_hidden_forward_chunk(&mut enc, 0, b, 0, Some(&slots_host));
@@ -2927,7 +3393,7 @@ impl UnifiedMetalEngine {
             self.scratch.batch_pos_dev.write_pod(0, &pos_host)?;
 
             let _qos = MetalEncodeQosGuard::enter_user_interactive();
-            let mut cmd = self.ctx.command_buffer()?;
+            let mut cmd = self.ctx.command_buffer_unretained()?;
             {
                 let mut enc = cmd.compute_encoder()?;
                 self.encode_hidden_forward_chunk(&mut enc, 0, b, 0, Some(&slots_host));
@@ -3028,7 +3494,7 @@ impl UnifiedMetalEngine {
         let t_count = tokens.len();
         self.prepare_chunk_inputs(slot, tokens, start_pos)?;
 
-        let mut cmd = self.ctx.command_buffer()?;
+        let mut cmd = self.ctx.command_buffer_unretained()?;
         {
             let mut enc = cmd.compute_encoder()?;
             self.encode_hidden_forward_chunk(&mut enc, slot, t_count, start_pos, None);
@@ -3056,7 +3522,7 @@ impl UnifiedMetalEngine {
         let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
         let use_fused_topk = self.lm_head_supports_fused_topk();
 
-        let mut cmd = self.ctx.command_buffer()?;
+        let mut cmd = self.ctx.command_buffer_unretained()?;
         {
             let mut enc = cmd.compute_encoder()?;
             self.encode_hidden_forward_chunk(&mut enc, slot, t_count, start_pos, None);
@@ -3142,7 +3608,7 @@ impl UnifiedMetalEngine {
         let vocab = self.config.vocab_size as usize;
         let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
 
-        let mut cmd = self.ctx.command_buffer()?;
+        let mut cmd = self.ctx.command_buffer_unretained()?;
         {
             let mut enc = cmd.compute_encoder()?;
             self.encode_hidden_forward_chunk(&mut enc, slot, 1, pos, None);
@@ -4215,7 +4681,11 @@ pub(crate) fn encode_lm_head_logits(
                 enc.dispatch_threadgroups(MtlSize::grid_1d(total.div_ceil(256)), tg_1d(256));
             }
         }
-        MetalLinear::Q4K { .. } | MetalLinear::Iq4Xs { .. } => {
+        MetalLinear::Q4K { .. }
+        | MetalLinear::Iq4Xs { .. }
+        | MetalLinear::Q5K { .. }
+        | MetalLinear::Q6K { .. }
+        | MetalLinear::Q8_0 { .. } => {
             encode_linear(
                 enc,
                 kernels,
@@ -4268,7 +4738,20 @@ pub(crate) fn encode_lm_head_topk_into_offset(
     k_top: usize,
     softcap: f32,
 ) -> Result<(), RuntimeError> {
-    let stage1_grid = MtlSize::grid_2d(n_parts, t_count);
+    if t_count == 0 {
+        return Ok(());
+    }
+    let req_part_bytes = t_count
+        .checked_mul(n_parts)
+        .and_then(|v| v.checked_mul(16 * 4))
+        .ok_or_else(|| RuntimeError::InvalidArgument("topk partition buffer size overflow".into()))?;
+    if part_scores.bytes < req_part_bytes || part_ids.bytes < req_part_bytes {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "topk partition scratch too small: need {req_part_bytes} B for t_count={t_count}, n_parts={n_parts}, got {}/{} B",
+            part_scores.bytes, part_ids.bytes
+        )));
+    }
+    let stage1_grid = MtlSize::grid_2d(n_parts, t_count.div_ceil(8));
     match lm_head {
         MetalLinear::Bf16 { w, .. } => {
             let params = MslLmHeadParams {
@@ -4335,9 +4818,14 @@ pub(crate) fn encode_lm_head_topk_into_offset(
             enc.set_bytes(5, &params);
             enc.dispatch_threadgroups(stage1_grid, tg_1d(256));
         }
-        MetalLinear::Exl3 { .. } | MetalLinear::Q4K { .. } | MetalLinear::Iq4Xs { .. } => {
+        MetalLinear::Exl3 { .. }
+        | MetalLinear::Q4K { .. }
+        | MetalLinear::Iq4Xs { .. }
+        | MetalLinear::Q5K { .. }
+        | MetalLinear::Q6K { .. }
+        | MetalLinear::Q8_0 { .. } => {
             return Err(RuntimeError::InvalidArgument(
-                "fused topk stage1 expects materialized lm_head (BF16/FP8/NVFP4), not raw Exl3/Q4K/IQ4_XS"
+                "fused topk stage1 expects materialized lm_head (BF16/FP8/NVFP4), not raw Exl3/GGUF"
                     .into(),
             ));
         }
@@ -4405,7 +4893,12 @@ impl UnifiedMetalEngine {
     fn lm_head_supports_fused_topk(&self) -> bool {
         !matches!(
             self.weights.lm_head,
-            MetalLinear::Exl3 { .. } | MetalLinear::Q4K { .. } | MetalLinear::Iq4Xs { .. }
+            MetalLinear::Exl3 { .. }
+                | MetalLinear::Q4K { .. }
+                | MetalLinear::Iq4Xs { .. }
+                | MetalLinear::Q5K { .. }
+                | MetalLinear::Q6K { .. }
+                | MetalLinear::Q8_0 { .. }
         )
     }
 
@@ -4435,7 +4928,7 @@ impl UnifiedMetalEngine {
         let x_off = start_row * hidden * 2;
         let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
 
-        let mut cmd = self.ctx.command_buffer()?;
+        let mut cmd = self.ctx.command_buffer_unretained()?;
         {
             let mut enc = cmd.compute_encoder()?;
             encode_lm_head_logits(
@@ -4474,7 +4967,7 @@ impl UnifiedMetalEngine {
         let x_off = start_row * hidden * 2;
         let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
 
-        let mut cmd = self.ctx.command_buffer()?;
+        let mut cmd = self.ctx.command_buffer_unretained()?;
         {
             let mut enc = cmd.compute_encoder()?;
             encode_lm_head_topk(

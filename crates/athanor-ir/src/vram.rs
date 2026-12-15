@@ -448,7 +448,7 @@ pub fn plan_vram(
         .layer_kinds
         .iter()
         .enumerate()
-        .filter(|(_, k)| !matches!(k, LayerKind::GatedDeltaNet { .. }))
+        .filter(|(l, k)| !matches!(k, LayerKind::GatedDeltaNet { .. }) && !cfg.is_kv_shared_layer(*l))
         .map(|(l, _)| {
             let spec = cfg.layer_attn_spec(l);
             spec.num_kv_heads as u64 * kv_codec.bytes_per_head_token(spec.head_dim) as u64

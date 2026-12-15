@@ -102,15 +102,13 @@ impl VoiController {
         }
 
         out.clear();
-        let steps = logits.len() / vocab_size;
         let inv_temp = if temperature > 0.0 {
             1.0 / (temperature as f64)
         } else {
             1.0
         };
 
-        for s in 0..steps {
-            let row = &logits[s * vocab_size..(s + 1) * vocab_size];
+        for row in logits.chunks_exact(vocab_size) {
             let mut max_scaled = f64::NEG_INFINITY;
             for &raw in row {
                 if raw.is_finite() {
@@ -394,10 +392,7 @@ impl Default for BayesianVoiArbiter {
             0.90, 0.82, 0.74, 0.67, 0.61, 0.55, 0.50,
             0.46, 0.42, 0.38, 0.35, 0.32, 0.30, 0.28,
         ];
-        let mut dflash_pos_post = [ConjugateBeta::from_prior(0.5, 4.0); 14];
-        for (i, &p) in df_priors.iter().enumerate() {
-            dflash_pos_post[i] = ConjugateBeta::from_prior(p, 4.0);
-        }
+        let dflash_pos_post = df_priors.map(|p| ConjugateBeta::from_prior(p, 4.0));
         let mut suffix_pos_post = [ConjugateBeta::from_prior(0.65, 3.0); 15];
         for (i, slot) in suffix_pos_post.iter_mut().enumerate() {
             let prior = (0.78 - 0.035 * (i as f64)).clamp(0.25, 0.88);
@@ -501,12 +496,12 @@ impl BayesianVoiArbiter {
     pub fn observe_dflash_round(&mut self, drafted: usize, accepted: usize) {
         let cap = 32.0;
         let used = drafted.min(self.dflash_pos_post.len());
-        for i in 0..used {
+        for (i, slot) in self.dflash_pos_post.iter_mut().take(used).enumerate() {
             if i < accepted {
-                self.dflash_pos_post[i].observe(true, self.posterior_decay, cap);
+                slot.observe(true, self.posterior_decay, cap);
                 self.accept_post.observe(true, self.posterior_decay, cap);
             } else if i == accepted {
-                self.dflash_pos_post[i].observe(false, self.posterior_decay, cap);
+                slot.observe(false, self.posterior_decay, cap);
                 self.accept_post.observe(false, self.posterior_decay, cap);
                 break;
             }
@@ -517,11 +512,11 @@ impl BayesianVoiArbiter {
         let acc = accepted.min(drafted);
         let used = drafted.min(self.pos_accept_ema.len());
         let decay = 1.0 - POS_ACCEPT_EMA_ALPHA;
-        for i in 0..used {
+        for (i, slot) in self.pos_accept_ema.iter_mut().take(used).enumerate() {
             if i < acc {
-                self.pos_accept_ema[i] = decay * self.pos_accept_ema[i] + POS_ACCEPT_EMA_ALPHA;
+                *slot = decay * *slot + POS_ACCEPT_EMA_ALPHA;
             } else {
-                self.pos_accept_ema[i] *= decay;
+                *slot *= decay;
                 break;
             }
         }
@@ -591,11 +586,11 @@ impl BayesianVoiArbiter {
 
     pub fn observe_suffix_round(&mut self, drafted: usize, accepted: usize) {
         let cap = 32.0;
-        for i in 0..drafted.min(self.suffix_pos_post.len()) {
+        for (i, slot) in self.suffix_pos_post.iter_mut().take(drafted).enumerate() {
             if i < accepted {
-                self.suffix_pos_post[i].observe(true, self.posterior_decay, cap);
+                slot.observe(true, self.posterior_decay, cap);
             } else if i == accepted {
-                self.suffix_pos_post[i].observe(false, self.posterior_decay, cap);
+                slot.observe(false, self.posterior_decay, cap);
                 break;
             }
         }
@@ -604,8 +599,8 @@ impl BayesianVoiArbiter {
     pub fn expected_dflash_tokens(&self, k: usize, slot_probs: Option<&[f32]>) -> f64 {
         let mut expected = 1.0;
         let mut surv = 1.0;
-        for i in 0..k.min(self.dflash_pos_post.len()) {
-            let post_p = self.dflash_pos_post[i].mean();
+        for (i, post) in self.dflash_pos_post.iter().take(k).enumerate() {
+            let post_p = post.mean();
             let eff_p = if let Some(sp) = slot_probs
                 && i < sp.len()
                 && sp[i].is_finite()
@@ -639,8 +634,8 @@ impl BayesianVoiArbiter {
         if suffix_only_k > 0 {
             let mut surv = 1.0;
             let mut exp_tok = 1.0;
-            for i in 0..suffix_only_k.min(15) {
-                surv *= self.suffix_pos_post[i].mean();
+            for post in self.suffix_pos_post.iter().take(suffix_only_k.min(15)) {
+                surv *= post.mean();
                 exp_tok += surv;
             }
             let width = (suffix_only_k + 1).clamp(1, 16);
@@ -688,8 +683,8 @@ impl BayesianVoiArbiter {
                 surv *= (p as f64).clamp(0.05, 0.99);
             }
             let mut exp_ext = exp_7;
-            for i in 0..avail_suf.min(15) {
-                surv *= self.suffix_pos_post[i].mean();
+            for post in self.suffix_pos_post.iter().take(avail_suf.min(15)) {
+                surv *= post.mean();
                 exp_ext += surv;
             }
             let rate_ext = exp_ext / (self.width_cost_ms(target_w) + self.dflash_round_ms).max(1e-3);
@@ -812,13 +807,13 @@ mod tests {
         arb.observe_round_positions(7, 3);
 
         let decay = 1.0 - POS_ACCEPT_EMA_ALPHA;
-        for i in 0..3 {
-            let want = decay * init[i] + POS_ACCEPT_EMA_ALPHA;
-            assert!((arb.pos_accept_ema[i] - want).abs() < 1e-12);
+        for (&got, &prev) in arb.pos_accept_ema[..3].iter().zip(&init[..3]) {
+            let want = decay * prev + POS_ACCEPT_EMA_ALPHA;
+            assert!((got - want).abs() < 1e-12);
         }
         assert!((arb.pos_accept_ema[3] - decay * init[3]).abs() < 1e-12);
-        for i in 4..8 {
-            assert!((arb.pos_accept_ema[i] - init[i]).abs() < 1e-12);
+        for (&got, &prev) in arb.pos_accept_ema[4..8].iter().zip(&init[4..8]) {
+            assert!((got - prev).abs() < 1e-12);
         }
 
         // Oracle check: expected_tokens(k) == 1 + sum_{i=0..k-1} prod_{j=0..i} pos_accept_ema[j]
@@ -827,8 +822,8 @@ mod tests {
             let mut oracle = 1.0_f64;
             for i in 0..k {
                 let mut prod = 1.0_f64;
-                for j in 0..=i {
-                    prod *= arb.pos_accept_ema[j];
+                for &p in &arb.pos_accept_ema[..=i] {
+                    prod *= p;
                 }
                 oracle += prod;
             }

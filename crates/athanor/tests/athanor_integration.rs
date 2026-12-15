@@ -1,3 +1,11 @@
+use athanor::chat_cli::{
+    ChatSession, ChatStreamPrinter, ChatVerbosity, SlashCommand, SlashEffect, TurnSummary,
+    parse_slash_command,
+};
+use athanor::chat_template::{
+    ChatMessage, ChatRenderOptions, ChatTemplateFamily, ChatToolCall, ResolvedChatTemplate,
+    normalize_tools_for_template, render_chat_prompt,
+};
 use athanor::config::{
     AthanorConfig, ServeOverrides, parse_auto_budget_comment, render_toml_with_auto_budget,
     resolve_config_layered,
@@ -11,7 +19,7 @@ use athanor::pull::{
     part_path_for, safe_join_rel, sha256_file_hex,
 };
 use athanor::qwen4_cli::{DEFAULT_L2_CAP_MB, Qwen4CliArgs, is_qwen4_model_dir, stats_to_json};
-use athanor::server::{AppState, ServerConfig, build_router};
+use athanor::server::{AppState, CancelStream, ServerConfig, build_router, normalize_tool_history};
 use athanor::tool_stream::{STOPS, ToolStreamEmitter, ToolStreamEvent};
 use athanor_ir::model::{ArchitectureKind, GgufMetaValue, ModelConfig};
 use athanor_ir::vram::{CardClass, HardwareProbe, SyntheticHardwareProbe};
@@ -30,7 +38,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -2195,5 +2203,407 @@ async fn openai_stream_options_usage_and_anthropic_multiturn_tool_history() {
     assert!(r2_sse.contains("event: response.completed"), "r2_sse={r2_sse}");
 
     srv_handle.abort();
+}
+
+#[tokio::test]
+async fn agentic_server_hardening_telemetry_cancellation_and_ux() {
+    // 1. CancelStream sets atomic flag on Drop.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut cs = CancelStream::new(futures_util::stream::iter(vec![10u8, 20u8]), Arc::clone(&cancelled));
+    assert!(!cancelled.load(Ordering::Relaxed));
+    assert_eq!(cs.next().await, Some(10u8));
+    assert!(!cancelled.load(Ordering::Relaxed));
+    drop(cs);
+    assert!(cancelled.load(Ordering::Relaxed));
+
+    // 2. Start server with synthetic dense model.
+    let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+        .probe()
+        .unwrap();
+    let loader = Arc::new(SyntheticTestLoader::new());
+    let supervisor = ModelSupervisor::start_with(
+        loader,
+        hw.clone(),
+        "synthetic-dense".into(),
+        ModelTarget::Synthetic(ArchitectureKind::DenseTransformer),
+    )
+    .await
+    .expect("start supervisor");
+
+    let state = AppState::new(supervisor, ServerConfig::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = build_router(state);
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await; // ignore: test server stops on abort.
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // 3. Enriched /v1/models with all 4 context-window aliases and capability metadata.
+    let models_json: Value = client
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let m0 = &models_json["data"][0];
+    assert_eq!(m0["mode"], "chat");
+    assert_eq!(m0["max_model_len"], 512);
+    assert_eq!(m0["context_length"], 512);
+    assert_eq!(m0["context_window"], 512);
+    assert_eq!(m0["meta"]["n_ctx"], 512);
+    assert_eq!(m0["input_modalities"], json!(["text"]));
+    assert_eq!(m0["output_modalities"], json!(["text"]));
+    assert!(
+        m0["supported_parameters"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == "parallel_tool_calls"))
+    );
+
+    // 4. OpenAI /v1/chat/completions usage details + omitted max_tokens (4096 default clamped cleanly).
+    let chat_ok: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "synthetic-dense",
+            "messages": [{"role": "user", "content": "hi"}],
+            "store": false,
+            "prompt_cache_key": "k-1",
+            "parallel_tool_calls": true,
+            "reasoning_effort": "none",
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(chat_ok["usage"]["prompt_tokens_details"]["cached_tokens"].is_u64());
+    assert!(chat_ok["usage"]["completion_tokens_details"]["reasoning_tokens"].is_u64());
+
+    // 5. HTTP SSE disconnect cancels active stream cleanly and returns active_requests to 0.
+    let mut sse_resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "synthetic-dense",
+            "messages": [{"role": "user", "content": "stream"}],
+            "max_tokens": 128,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    let _first_chunk = sse_resp.chunk().await.unwrap();
+    drop(sse_resp);
+    let mut active_zero = false;
+    for _ in 0..40 {
+        let h: Value = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if h["active_requests"].as_u64() == Some(0) {
+            active_zero = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(active_zero, "dropped SSE client should release active request");
+
+    // 6. Anthropic /v1/messages/count_tokens + cache_read_input_tokens + x-should-retry: false on 400.
+    let anth_count: Value = client
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&json!({
+            "model": "synthetic-dense",
+            "max_tokens": 64,
+            "system": "Be terse.",
+            "tools": [{ "name": "rf", "input_schema": { "type": "object" } }],
+            "tool_choice": { "type": "auto" },
+            "messages": [{"role": "user", "content": "count me"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(anth_count["input_tokens"].as_u64().unwrap_or(0) > 0);
+
+    let anth_msg: Value = client
+        .post(format!("{base}/v1/messages"))
+        .json(&json!({
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(anth_msg["usage"]["cache_read_input_tokens"].is_u64());
+
+    let bad_anth = client
+        .post(format!("{base}/v1/messages"))
+        .json(&json!({
+            "max_tokens": 8,
+            "tool_choice": "invalid_choice",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_anth.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_anth
+            .headers()
+            .get("x-should-retry")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+
+    // 7. OpenAI /v1/responses hardening: previous_response_not_found, custom apply_patch, extra fields, 404 retry header.
+    let missing_prev = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "previous_response_id": "resp_missing_999",
+            "input": "hello"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_prev.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        missing_prev
+            .headers()
+            .get("x-should-retry")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+    let missing_prev_json: Value = missing_prev.json().await.unwrap();
+    assert_eq!(
+        missing_prev_json["error"]["code"],
+        "previous_response_not_found"
+    );
+
+    let not_found = client
+        .get(format!("{base}/v1/responses/resp_missing_999"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_found.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(
+        not_found
+            .headers()
+            .get("x-should-retry")
+            .and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+
+    let custom_resp = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "synthetic-dense",
+            "store": false,
+            "prompt_cache_key": "codex-key",
+            "cache_control": { "type": "ephemeral" },
+            "parallel_tool_calls": true,
+            "reasoning": { "effort": "minimal", "encrypted_content": "enc_blob" },
+            "tools": [{
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Applies unified patch"
+            }],
+            "input": [
+                { "type": "reasoning", "id": "rs_0", "encrypted_content": "enc_old", "summary": [] },
+                { "role": "user", "content": "patch file" }
+            ],
+            "max_output_tokens": 8
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(custom_resp.status(), reqwest::StatusCode::OK);
+    let custom_json: Value = custom_resp.json().await.unwrap();
+    assert!(custom_json["usage"]["input_tokens_details"]["cached_tokens"].is_u64());
+    assert!(custom_json["usage"]["output_tokens_details"]["reasoning_tokens"].is_u64());
+
+    srv_handle.abort();
+
+    // 8. Transient 503 attaches x-should-retry: true and Retry-After: 1.
+    let fail_loader = Arc::new(SyntheticTestLoader::new());
+    fail_loader.fail_load_for("m-fail");
+    let fail_sup = ModelSupervisor::new_unloaded(
+        fail_loader,
+        hw,
+        Some((
+            "m-fail".to_string(),
+            ModelTarget::Synthetic(ArchitectureKind::DenseTransformer),
+        )),
+    );
+    let fail_router = build_router(AppState::new(fail_sup, ServerConfig::default()));
+    let fail_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let fail_addr = fail_listener.local_addr().expect("addr");
+    let fail_srv = tokio::spawn(async move {
+        let _ = axum::serve(fail_listener, fail_router).await; // ignore: test server terminates on abort.
+    });
+    let err_503 = client
+        .post(format!("http://{fail_addr}/v1/chat/completions"))
+        .json(&json!({ "messages": [{"role": "user", "content": "hi"}] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(err_503.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        err_503
+            .headers()
+            .get("x-should-retry")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(
+        err_503
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    fail_srv.abort();
+
+    // 9. normalize_tool_history: dangling tool_calls, whitespace tool content, thought retention & clearing, mid-turn system hoisting.
+    let history = vec![
+        ChatMessage::text("user", "turn 1"),
+        ChatMessage {
+            role: "assistant".to_string(),
+            content: "done".to_string(),
+            reasoning_content: Some("old thought".to_string()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+        },
+        ChatMessage::text("user", "turn 2"),
+        ChatMessage {
+            role: "assistant".to_string(),
+            content: String::new(),
+            reasoning_content: Some("active cycle thought".to_string()),
+            tool_calls: vec![
+                ChatToolCall {
+                    id: Some("c1".to_string()),
+                    name: "read".to_string(),
+                    arguments: json!({}),
+                },
+                ChatToolCall {
+                    id: Some("c2".to_string()),
+                    name: "write".to_string(),
+                    arguments: json!({}),
+                },
+            ],
+            tool_call_id: None,
+            name: None,
+        },
+        ChatMessage {
+            role: "tool".to_string(),
+            content: "   \n ".to_string(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("c1".to_string()),
+            name: Some("read".to_string()),
+        },
+        ChatMessage::text("system", "mid-turn policy update"),
+    ];
+    let normalized = normalize_tool_history(&history);
+    assert_eq!(normalized[1].reasoning_content, None);
+    assert_eq!(
+        normalized[3].reasoning_content.as_deref(),
+        Some("active cycle thought")
+    );
+    assert_eq!(normalized[4].content, "(no tool output)");
+    assert_eq!(normalized[5].role, "tool");
+    assert_eq!(normalized[5].tool_call_id.as_deref(), Some("c2"));
+    assert_eq!(normalized[5].content, "Tool result missing");
+
+    let strict_jinja = concat!(
+        "{%- for m in messages -%}",
+        "{%- if m.role == 'system' and not loop.first -%}",
+        "{{ raise_exception('non-leading system') }}",
+        "{%- endif -%}",
+        "{{ m.role }}: {{ m.content }}\n",
+        "{%- endfor -%}"
+    );
+    let tmpl = ResolvedChatTemplate {
+        family: ChatTemplateFamily::Generic,
+        jinja_source: Some(strict_jinja.to_string()),
+        bos_token: String::new(),
+        eos_token: String::new(),
+    };
+    let custom_tools = normalize_tools_for_template(&[json!({
+        "type": "custom",
+        "name": "apply_patch"
+    })]);
+    let rendered = render_chat_prompt(
+        &tmpl,
+        &normalized,
+        &ChatRenderOptions {
+            tools: Some(&custom_tools),
+            ..ChatRenderOptions::default()
+        },
+    );
+    assert!(rendered.contains("[System context]\nmid-turn policy update\n[/System context]"));
+
+    // 10. tool_stream </think> strip & JSON salvage + chat_cli /verbosity & footer.
+    let mut emitter = ToolStreamEmitter::new();
+    let mut events = emitter.push_str("ok</think><tool_call>{\"name\":\"edit\",\"arguments\":{\"x\":1,}}</tool_call></think>");
+    events.extend(emitter.finish());
+    let txt: String = events
+        .iter()
+        .filter_map(|e| match e {
+            ToolStreamEvent::TextDelta(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(txt, "ok");
+    assert!(!STOPS.is_empty());
+    let calls = emitter.into_completed_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].arguments_value().unwrap(), json!({ "x": 1 }));
+
+    let mut sess = ChatSession::new(None, true);
+    assert_eq!(
+        parse_slash_command("/verbosity everything"),
+        Some(Ok(SlashCommand::SetVerbosity(ChatVerbosity::Everything)))
+    );
+    assert_eq!(
+        sess.apply_command(&SlashCommand::SetVerbosity(ChatVerbosity::Everything)),
+        SlashEffect::Output("Verbosity set to everything.".to_string())
+    );
+    let mut printer = ChatStreamPrinter::with_verbosity(false, sess.verbosity);
+    let mut out = Vec::new();
+    printer
+        .push_event(&ToolStreamEvent::ReasoningDelta("r".to_string()), &mut out)
+        .unwrap();
+    printer
+        .push_event(&ToolStreamEvent::TextDelta("a".to_string()), &mut out)
+        .unwrap();
+    printer.finish(&mut out).unwrap();
+    assert!(String::from_utf8(out).unwrap().contains("[thinking]"));
+    let footer = sess
+        .format_turn_footer(&TurnSummary {
+            model: "synthetic-dense".to_string(),
+            prompt_tokens: 32,
+            cached_tokens: 16,
+            generated_tokens: 8,
+            elapsed: Duration::from_millis(250),
+            thinking_tokens: 3,
+        })
+        .expect("footer");
+    assert!(footer.contains("synthetic-dense"));
+    assert!(footer.contains("32/16/8 toks"));
 }
 

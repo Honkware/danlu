@@ -1,5 +1,5 @@
 use crate::chat_cli::{
-    CacheTableRow, ChatSession, ChatStreamPrinter, SlashEffect, format_cache_table,
+    CacheTableRow, ChatSession, ChatStreamPrinter, SlashEffect, TurnSummary, format_cache_table,
     parse_slash_command,
 };
 use crate::chat_template::{ChatRenderOptions, render_chat_prompt, stop_strings};
@@ -364,6 +364,7 @@ fn push_cli_piece(
 
 struct CliTurnSummary {
     text: String,
+    cached_tokens: usize,
     generated_tokens: u32,
     ttft_ms: f64,
     decode_tps: f64,
@@ -399,6 +400,7 @@ fn generate_cli_turn(
         let mut target = active.model.lock().unwrap_or_else(|p| p.into_inner());
         let mut draft = draft_mutex.lock().unwrap_or_else(|p| p.into_inner());
         let backend_name = target.backend_name();
+        let cached_tokens = target.cache_probe(prompt_tokens).min(prompt_tokens.len());
         let bos_id = active.config.bos_token_id;
         let (_toks, stats) = generate_speculative_stream_with_policy(
             &mut target,
@@ -459,6 +461,7 @@ fn generate_cli_turn(
             && !stats.repetition_stopped;
         return Ok(CliTurnSummary {
             text: out_text,
+            cached_tokens,
             generated_tokens,
             ttft_ms: stats.ttft_ms,
             decode_tps,
@@ -474,6 +477,7 @@ fn generate_cli_turn(
 
     let mut model = active.model.lock().unwrap_or_else(|p| p.into_inner());
     let backend_name = model.backend_name();
+    let cached_tokens = model.cache_probe(prompt_tokens).min(prompt_tokens.len());
     if model.supports_gpu_stream() {
         let bos_id = active.config.bos_token_id;
         if let Some((_toks, stats, report)) = model.try_generate_stream_with_guard(
@@ -528,6 +532,7 @@ fn generate_cli_turn(
                 && !report.repetition_stopped;
             return Ok(CliTurnSummary {
                 text: out_text,
+                cached_tokens,
                 generated_tokens,
                 ttft_ms: stats.ttft_ms,
                 decode_tps: stats.decode_tps,
@@ -718,6 +723,7 @@ fn generate_cli_turn(
         max_tokens > 0 && generated_tokens >= max_tokens && !stopped_by_eos && !stopped_by_seq;
     Ok(CliTurnSummary {
         text: out_text,
+        cached_tokens,
         generated_tokens,
         ttft_ms,
         decode_tps,
@@ -920,7 +926,8 @@ pub fn chat_cmd(
 
     let mut session = ChatSession::new(system, enable_thinking);
     let is_tty = io::stdin().is_terminal();
-    let mut printer = ChatStreamPrinter::new(io::stdout().is_terminal());
+    let err_is_tty = io::stderr().is_terminal();
+    let mut printer = ChatStreamPrinter::with_verbosity(io::stdout().is_terminal(), session.verbosity);
     let stop_seqs: Vec<String> = stop_strings(active.chat_template.family)
         .iter()
         .map(|s| (*s).to_string())
@@ -947,7 +954,10 @@ pub fn chat_cmd(
         if let Some(cmd_res) = parse_slash_command(trimmed) {
             match cmd_res {
                 Ok(cmd) => match session.apply_command(&cmd) {
-                    SlashEffect::Output(msg) => println!("{msg}"),
+                    SlashEffect::Output(msg) => {
+                        printer.set_verbosity(session.verbosity);
+                        println!("{msg}");
+                    }
                     SlashEffect::Exit => break,
                 },
                 Err(msg) => eprintln!("{msg}"),
@@ -1012,6 +1022,7 @@ pub fn chat_cmd(
             )
         });
 
+        let t_turn = Instant::now();
         let mut stdout = io::stdout().lock();
         let turn_res = generate_cli_turn(
             &active,
@@ -1046,6 +1057,34 @@ pub fn chat_cmd(
                     err_out,
                     "[truncated: reached max_tokens={turn_max}; pass --max-tokens to allow longer replies]"
                 )?;
+            }
+        }
+
+        let thinking_tokens = if printer.thinking_text().is_empty() || turn_res.generated_tokens == 0
+        {
+            0
+        } else {
+            let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
+            model
+                .tokenizer()
+                .encode(printer.thinking_text(), false)
+                .len()
+                .clamp(1, turn_res.generated_tokens as usize)
+        };
+        let turn_summary = TurnSummary {
+            model: active.id.clone(),
+            prompt_tokens: prompt_tokens.len(),
+            cached_tokens: turn_res.cached_tokens,
+            generated_tokens: turn_res.generated_tokens as usize,
+            elapsed: t_turn.elapsed(),
+            thinking_tokens,
+        };
+        if let Some(footer) = session.format_turn_footer(&turn_summary) {
+            let mut err_out = io::stderr().lock();
+            if err_is_tty {
+                writeln!(err_out, "\x1b[2m{footer}\x1b[0m")?;
+            } else {
+                writeln!(err_out, "{footer}")?;
             }
         }
 

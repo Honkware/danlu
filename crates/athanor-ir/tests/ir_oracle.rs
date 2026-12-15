@@ -4,7 +4,10 @@ use athanor_ir::model::{
     ModelConfig, Qwen4HyperConnConfig, RopeScaling,
 };
 use athanor_ir::plan::{BatchLadder, ContextBucket, build_decode_plan};
-use athanor_ir::quant::{PrecisionClass, WeightFormat, classify_tensor_name};
+use athanor_ir::quant::{
+    Exl3Codebook, PrecisionClass, SmartQuantPolicy, SmartQuantReason, SmartQuantTier,
+    WeightFormat, classify_tensor_name,
+};
 use athanor_ir::vram::{
     CardClass, HardwareProbe, LayerTopology, LinuxSysfsProbe, MoeResidencyMode,
     SyntheticHardwareProbe, TopologyPlan, plan_vram,
@@ -764,4 +767,284 @@ fn oracle_qwen3_8_flash_next_and_qwen4_gguf_metadata() {
         assert!(cfg_35.qsa.is_none());
         assert!(cfg_35.ple.is_none());
     }
+}
+
+#[test]
+fn oracle_unsloth_qwen4exp_gguf_metadata() {
+    let mut kv = HashMap::new();
+    kv.insert("general.architecture".into(), GgufMetaValue::String("qwen4exp".into()));
+    kv.insert("qwen4exp.embedding_length".into(), GgufMetaValue::U32(2048));
+    kv.insert("qwen4exp.block_count".into(), GgufMetaValue::U32(41));
+    kv.insert("qwen4exp.nextn_predict_layers".into(), GgufMetaValue::U32(1));
+    kv.insert("qwen4exp.attention.head_count".into(), GgufMetaValue::U32(16));
+    kv.insert("qwen4exp.attention.head_count_kv".into(), GgufMetaValue::U32(2));
+    kv.insert("qwen4exp.attention.key_length".into(), GgufMetaValue::U32(256));
+    kv.insert("qwen4exp.rope.dimension_count".into(), GgufMetaValue::U32(64));
+    kv.insert("qwen4exp.rope.freq_base".into(), GgufMetaValue::F32(10_000_000.0));
+    kv.insert("qwen4exp.vocab_size".into(), GgufMetaValue::U32(248320));
+    kv.insert("qwen4exp.ple.layers".into(), GgufMetaValue::ArrayLen(1));
+    kv.insert("qwen4exp.ple.embed_dim".into(), GgufMetaValue::U32(2048));
+    kv.insert("qwen4exp.hyper_connection.count".into(), GgufMetaValue::U32(4));
+    kv.insert("qwen4exp.hyper_connection.low_rank".into(), GgufMetaValue::U32(256));
+    kv.insert("qwen4exp.attention.indexer.head_count".into(), GgufMetaValue::U32(4));
+    kv.insert("qwen4exp.attention.indexer.head_count_kv".into(), GgufMetaValue::U32(1));
+    kv.insert("qwen4exp.attention.indexer.key_length".into(), GgufMetaValue::U32(128));
+    kv.insert("qwen4exp.attention.indexer.budget".into(), GgufMetaValue::U32(2048));
+    kv.insert("qwen4exp.compress_ratios".into(), GgufMetaValue::U32(4));
+    kv.insert("qwen4exp.ssm.state_size".into(), GgufMetaValue::U32(128));
+    kv.insert("qwen4exp.ssm.group_count".into(), GgufMetaValue::U32(16));
+    kv.insert("qwen4exp.ssm.inner_size".into(), GgufMetaValue::U32(4096));
+    kv.insert("qwen4exp.ssm.conv_kernel".into(), GgufMetaValue::U32(4));
+    kv.insert("qwen4exp.expert_count".into(), GgufMetaValue::U32(256));
+    kv.insert("qwen4exp.expert_used_count".into(), GgufMetaValue::U32(8));
+    kv.insert("qwen4exp.expert_feed_forward_length".into(), GgufMetaValue::U32(512));
+    kv.insert(
+        "qwen4exp.expert_shared_feed_forward_length".into(),
+        GgufMetaValue::U32(512),
+    );
+
+    let cfg = ModelConfig::from_gguf_kv(&kv).unwrap();
+    assert!(cfg.is_qwen4_moe());
+    assert_eq!(cfg.arch, ArchitectureKind::HybridAttentionGdn);
+    assert_eq!(cfg.num_layers, 40);
+    assert_eq!(cfg.mtp_num_hidden_layers, 1);
+    assert_eq!(cfg.gdn_layer_count(), 30);
+    assert_eq!(cfg.kv_layer_count(), 10);
+    let gdn = cfg.gdn_defaults.unwrap();
+    assert_eq!(gdn.qk_heads, 16);
+    assert_eq!(gdn.value_heads, 32);
+    assert_eq!(gdn.state_dim, 128);
+    assert_eq!(gdn.conv_width, 3);
+    assert_eq!(
+        cfg.qwen4_hc,
+        Some(Qwen4HyperConnConfig {
+            hc_count: 4,
+            hc_lowrank: 256,
+        })
+    );
+    let qsa = cfg.qsa.unwrap();
+    assert_eq!(qsa.indexer_n_heads, 4);
+    assert_eq!(qsa.indexer_kv_heads, 1);
+    assert_eq!(qsa.indexer_head_dim, 128);
+    assert_eq!(qsa.indexer_compress_ratio, 4);
+    assert_eq!(qsa.indexer_budget, 2048);
+    assert!((qsa.partial_rotary_factor - 0.25).abs() < 1e-6);
+    let ple = cfg.ple.unwrap();
+    assert_eq!(ple.layer_id, 1);
+    assert_eq!(ple.embed_dim, 2048);
+}
+
+#[test]
+fn oracle_dflash_gguf_and_hf_metadata() {
+    let mut kv = HashMap::new();
+    kv.insert("general.architecture".into(), GgufMetaValue::String("dflash".into()));
+    kv.insert("dflash.embedding_length".into(), GgufMetaValue::U32(2048));
+    kv.insert("dflash.feed_forward_length".into(), GgufMetaValue::U32(6144));
+    kv.insert("dflash.block_count".into(), GgufMetaValue::U32(5));
+    kv.insert("dflash.attention.head_count".into(), GgufMetaValue::U32(16));
+    kv.insert("dflash.attention.head_count_kv".into(), GgufMetaValue::U32(2));
+    kv.insert("dflash.attention.key_length".into(), GgufMetaValue::U32(128));
+    kv.insert("dflash.attention.sliding_window".into(), GgufMetaValue::U32(2048));
+    kv.insert("dflash.target_layers".into(), GgufMetaValue::ArrayLen(5));
+    kv.insert("dflash.block_size".into(), GgufMetaValue::U32(8));
+    kv.insert("dflash.mask_token_id".into(), GgufMetaValue::U32(248077));
+
+    let cfg = ModelConfig::from_gguf_kv(&kv).unwrap();
+    assert_eq!(cfg.model_type, "dflash");
+    assert_eq!(cfg.num_layers, 5);
+    assert!(cfg.has_qk_norm);
+    assert!(
+        cfg.layer_kinds
+            .iter()
+            .all(|k| matches!(k, LayerKind::SlidingWindowAttention { window: 2048 }))
+    );
+    let df = cfg.dflash.as_ref().unwrap();
+    assert_eq!(df.target_layers_count, 5);
+    assert_eq!(df.block_size, 8);
+    assert_eq!(df.mask_token_id, Some(248077));
+
+    kv.insert("dflash.target_layers".into(), GgufMetaValue::String("19,23,27,31,35".into()));
+    let cfg_ids = ModelConfig::from_gguf_kv(&kv).unwrap();
+    assert_eq!(
+        cfg_ids.dflash.as_ref().unwrap().target_layer_ids,
+        vec![19, 23, 27, 31, 35]
+    );
+    assert_eq!(cfg_ids.dflash.as_ref().unwrap().target_layers_count, 5);
+
+    let df_json = r#"{
+        "model_type": "dflash",
+        "hidden_size": 2048,
+        "intermediate_size": 6144,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "sliding_window": 2048,
+        "dflash_config": {
+            "target_layer_ids": [19, 23, 27, 31, 35],
+            "block_size": 8,
+            "mask_token_id": 248077,
+            "conv_group_size": 16,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+            "is_causal": false
+        }
+    }"#;
+    let hf_df = ModelConfig::from_hf_config_json(df_json).unwrap();
+    let hf_meta = hf_df.dflash.as_ref().unwrap();
+    assert_eq!(hf_meta.target_layer_ids, vec![19, 23, 27, 31, 35]);
+    assert_eq!(hf_meta.target_layers_count, 5);
+    assert!(!hf_meta.is_causal);
+}
+
+#[test]
+fn oracle_deepseek2_glm4_moe_lite_mla_metadata() {
+    let mut kv = HashMap::new();
+    kv.insert("general.architecture".into(), GgufMetaValue::String("deepseek2".into()));
+    kv.insert("deepseek2.embedding_length".into(), GgufMetaValue::U32(2048));
+    kv.insert("deepseek2.feed_forward_length".into(), GgufMetaValue::U32(10240));
+    kv.insert("deepseek2.block_count".into(), GgufMetaValue::U32(47));
+    kv.insert("deepseek2.leading_dense_block_count".into(), GgufMetaValue::U32(1));
+    kv.insert("deepseek2.attention.head_count".into(), GgufMetaValue::U32(20));
+    kv.insert("deepseek2.attention.head_count_kv".into(), GgufMetaValue::U32(1));
+    kv.insert("deepseek2.attention.kv_lora_rank".into(), GgufMetaValue::U32(512));
+    kv.insert("deepseek2.attention.q_lora_rank".into(), GgufMetaValue::U32(768));
+    kv.insert("deepseek2.attention.key_length_mla".into(), GgufMetaValue::U32(192));
+    kv.insert("deepseek2.attention.value_length_mla".into(), GgufMetaValue::U32(256));
+    kv.insert("deepseek2.rope.dimension_count".into(), GgufMetaValue::U32(64));
+    kv.insert("deepseek2.rope.freq_base".into(), GgufMetaValue::F32(1_000_000.0));
+    kv.insert("deepseek2.expert_count".into(), GgufMetaValue::U32(64));
+    kv.insert("deepseek2.expert_used_count".into(), GgufMetaValue::U32(4));
+    kv.insert("deepseek2.expert_feed_forward_length".into(), GgufMetaValue::U32(1536));
+    kv.insert("deepseek2.expert_shared_count".into(), GgufMetaValue::U32(1));
+    kv.insert("deepseek2.vocab_size".into(), GgufMetaValue::U32(154880));
+
+    let cfg = ModelConfig::from_gguf_kv(&kv).unwrap();
+    assert_eq!(cfg.arch, ArchitectureKind::MixtureOfExperts);
+    assert_eq!(cfg.num_kv_heads, 1);
+    assert!(!cfg.rope_neox);
+    assert_eq!(cfg.leading_dense_layers, 1);
+    let mla = cfg.mla.unwrap();
+    assert_eq!(mla.kv_lora_rank, 512);
+    assert_eq!(mla.q_lora_rank, Some(768));
+    assert_eq!(mla.qk_nope_head_dim, 192);
+    assert_eq!(mla.qk_rope_head_dim, 64);
+    assert_eq!(mla.v_head_dim, 256);
+    assert_eq!(mla.latent_kv_dim(), 576);
+    let moe = cfg.moe.as_ref().unwrap();
+    assert_eq!(moe.num_experts, 64);
+    assert_eq!(moe.num_experts_per_tok, 4);
+    assert_eq!(moe.shared_expert_intermediate_size, Some(1536));
+
+    let hf_json = r#"{
+        "model_type": "glm4_moe_lite",
+        "hidden_size": 2048,
+        "intermediate_size": 10240,
+        "num_hidden_layers": 47,
+        "first_k_dense_replace": 1,
+        "num_attention_heads": 20,
+        "num_key_value_heads": 1,
+        "vocab_size": 154880,
+        "kv_lora_rank": 512,
+        "q_lora_rank": 768,
+        "qk_nope_head_dim": 192,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 256,
+        "n_routed_experts": 64,
+        "num_experts_per_tok": 4,
+        "moe_intermediate_size": 1536,
+        "n_shared_experts": 1
+    }"#;
+    let hf_cfg = ModelConfig::from_hf_config_json(hf_json).unwrap();
+    assert!(!hf_cfg.rope_neox);
+    assert_eq!(hf_cfg.leading_dense_layers, 1);
+    assert_eq!(hf_cfg.mla, cfg.mla);
+    assert_eq!(hf_cfg.moe.as_ref().unwrap().shared_expert_intermediate_size, Some(1536));
+}
+
+#[test]
+fn oracle_gemma4_shared_kv_layers_and_attention_k_eq_v() {
+    let mut kv = HashMap::new();
+    kv.insert("general.architecture".into(), GgufMetaValue::String("gemma4".into()));
+    kv.insert("gemma4.embedding_length".into(), GgufMetaValue::U32(2560));
+    kv.insert("gemma4.block_count".into(), GgufMetaValue::U32(12));
+    kv.insert("gemma4.attention.head_count".into(), GgufMetaValue::U32(8));
+    kv.insert("gemma4.attention.head_count_kv".into(), GgufMetaValue::U32(2));
+    kv.insert("gemma4.attention.head_count_kv_swa".into(), GgufMetaValue::U32(4));
+    kv.insert("gemma4.attention.key_length".into(), GgufMetaValue::U32(512));
+    kv.insert("gemma4.attention.key_length_swa".into(), GgufMetaValue::U32(256));
+    kv.insert("gemma4.attention.sliding_window".into(), GgufMetaValue::U32(512));
+    kv.insert("gemma4.attention.sliding_window_pattern".into(), GgufMetaValue::U32(6));
+    kv.insert("gemma4.attention_k_eq_v".into(), GgufMetaValue::Bool(true));
+    kv.insert("gemma4.attention.shared_kv_layers".into(), GgufMetaValue::U32(4));
+    kv.insert("gemma4.vocab_size".into(), GgufMetaValue::U32(262144));
+
+    let cfg = ModelConfig::from_gguf_kv(&kv).unwrap();
+    assert!(cfg.global_k_eq_v);
+    assert_eq!(cfg.shared_kv_layers, 4);
+    assert_eq!(cfg.kv_layer_count(), 12);
+    assert_eq!(cfg.unique_kv_layer_count(), 8);
+    assert!(!cfg.is_kv_shared_layer(7));
+    assert!(cfg.is_kv_shared_layer(8));
+    assert!(cfg.is_kv_shared_layer(11));
+    assert!(matches!(
+        cfg.layer_kinds[4],
+        LayerKind::SlidingWindowAttention { window: 512 }
+    ));
+    assert!(matches!(cfg.layer_kinds[5], LayerKind::FullAttention));
+    assert!(matches!(cfg.layer_kinds[11], LayerKind::FullAttention));
+    assert!(cfg.layer_attn_spec(5).k_eq_v);
+    assert!(!cfg.layer_attn_spec(4).k_eq_v);
+
+    let mut cfg_unshared = cfg.clone();
+    cfg_unshared.shared_kv_layers = 0;
+    let hw = SyntheticHardwareProbe::with_single_card(32, 64, (8, 9))
+        .probe()
+        .unwrap();
+    let plan_shared = plan_vram(&cfg, &hw, None).unwrap();
+    let plan_unshared = plan_vram(&cfg_unshared, &hw, None).unwrap();
+    assert!(plan_shared.max_kv_tokens > plan_unshared.max_kv_tokens);
+}
+
+#[test]
+fn oracle_smart_quant_policy_tiers() {
+    let policy = SmartQuantPolicy::for_gguf_q4k().with_spike_layers(vec![14]);
+
+    assert_eq!(
+        policy.classify("model.layers.3.linear_attn.in_proj_a.weight", Some(3), 40).tier,
+        SmartQuantTier::Tier0Critical
+    );
+    assert_eq!(
+        policy.classify("blk.3.attention.indexer.wk.weight", None, 40).reason,
+        SmartQuantReason::QsaIndexer
+    );
+    assert_eq!(
+        policy.classify("blk.1.ffn_down.weight", None, 40).tier,
+        SmartQuantTier::Tier0Critical
+    );
+    assert_eq!(
+        policy.classify("blk.14.ffn_down_exps.weight", None, 40).reason,
+        SmartQuantReason::SuperWeightDownProj
+    );
+    assert_eq!(
+        policy.classify("blk.15.attn_v.weight", None, 40).tier,
+        SmartQuantTier::Tier1HighPrecision
+    );
+    assert_eq!(
+        policy.classify("blk.15.ffn_down_shexp.weight", None, 40).tier,
+        SmartQuantTier::Tier1HighPrecision
+    );
+    assert_eq!(
+        policy.classify("blk.15.ffn_gate_exps.weight", None, 40).format,
+        WeightFormat::Q4K
+    );
+    assert_eq!(
+        SmartQuantPolicy::for_exl3(8, Exl3Codebook::Mul1)
+            .classify("blk.15.ffn_up_exps.weight", None, 40)
+            .format,
+        WeightFormat::Exl3Trellis {
+            k_x2: 8,
+            codebook: Exl3Codebook::Mul1,
+        }
+    );
 }

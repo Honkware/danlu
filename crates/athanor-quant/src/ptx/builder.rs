@@ -51,6 +51,14 @@ impl PtxTarget {
     pub const fn supports_pdl(self) -> bool {
         matches!(self, Self::Sm90a | Self::Sm120a)
     }
+
+    pub const fn supports_mxf4nvf4_mma(self) -> bool {
+        matches!(self, Self::Sm120a)
+    }
+
+    pub const fn supports_async_proxy_fence(self) -> bool {
+        matches!(self, Self::Sm90a | Self::Sm120a)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -440,8 +448,18 @@ impl PtxKernel {
         self.emit("bar.sync 0;");
     }
 
+    pub fn pdl_coherent(&self) -> bool {
+        self.target.supports_pdl()
+    }
+
     pub fn pdl_wait(&mut self) {
         if self.target.supports_pdl() {
+            self.emit("griddepcontrol.wait;");
+        }
+    }
+
+    pub fn pdl_wait_gated(&mut self, allow_pdl: bool) {
+        if allow_pdl && self.target.supports_pdl() {
             self.emit("griddepcontrol.wait;");
         }
     }
@@ -449,6 +467,26 @@ impl PtxKernel {
     pub fn pdl_launch_dependents(&mut self) {
         if self.target.supports_pdl() {
             self.emit("griddepcontrol.launch_dependents;");
+        }
+    }
+
+    pub fn pdl_launch_dependents_gated(&mut self, allow_pdl: bool) {
+        if allow_pdl && self.target.supports_pdl() {
+            self.emit("griddepcontrol.launch_dependents;");
+        }
+    }
+
+    /// DeepGEMM#513 unidirectional read-only release proxy fence: drains generic-proxy
+    /// shared-memory accesses before releasing an async-proxy stage (TMA/WGMMA) via mbarrier.
+    pub fn fence_proxy_async_generic_release_cta(&mut self) {
+        if self.target.supports_async_proxy_fence() {
+            self.emit("fence.proxy.async::generic.release.sync_restrict::shared::cta;");
+        }
+    }
+
+    pub fn fence_proxy_async_cta(&mut self) {
+        if self.target.supports_async_proxy_fence() {
+            self.emit("fence.proxy.async.shared::cta;");
         }
     }
 
@@ -475,6 +513,72 @@ impl PtxKernel {
         [d0, d1, d2, d3]
     }
 
+    pub fn ld_global_cg_u32(&mut self, addr: PtxReg) -> PtxReg {
+        let d = self.reg(PtxType::U32);
+        self.emit(format!("ld.global.cg.u32 {d}, [{addr}];"));
+        d
+    }
+
+    pub fn ld_global_cg_f32(&mut self, addr: PtxReg) -> PtxReg {
+        let d = self.reg(PtxType::F32);
+        self.emit(format!("ld.global.cg.f32 {d}, [{addr}];"));
+        d
+    }
+
+    pub fn ld_global_cg_v4_b32(&mut self, addr: PtxReg) -> [PtxReg; 4] {
+        let d0 = self.reg(PtxType::B32);
+        let d1 = self.reg(PtxType::B32);
+        let d2 = self.reg(PtxType::B32);
+        let d3 = self.reg(PtxType::B32);
+        self.emit(format!(
+            "ld.global.cg.v4.b32 {{{d0}, {d1}, {d2}, {d3}}}, [{addr}];"
+        ));
+        [d0, d1, d2, d3]
+    }
+
+    pub fn ld_global_nc_evict_first_u32(&mut self, addr: PtxReg, policy: PtxReg) -> PtxReg {
+        let d = self.reg(PtxType::U32);
+        self.emit(format!(
+            "ld.global.nc.L1::no_allocate.L2::cache_hint.u32 {d}, [{addr}], {policy};"
+        ));
+        d
+    }
+
+    pub fn ld_global_nc_evict_first_u16(&mut self, addr: PtxReg, policy: PtxReg) -> PtxReg {
+        let d = self.reg(PtxType::U16);
+        self.emit(format!(
+            "ld.global.nc.L1::no_allocate.L2::cache_hint.u16 {d}, [{addr}], {policy};"
+        ));
+        d
+    }
+
+    /// `qwengine` `prmt.b32` 8-byte LUT decoder for two packed E2M1 nibbles in the low byte
+    /// of `byte_u32`, returning packed `f16x2` (`.b32`). Uses hardware `cvt` on `sm_120a`.
+    pub fn e2m1x2_prmt_to_f16x2(&mut self, byte_u32: PtxReg) -> PtxReg {
+        self.e2m1x2_lo_byte_u32_to_f16x2(byte_u32)
+    }
+
+    /// `qwengine` 5-instruction branchless E4M3FN -> F32 decoder (`and`, `shl`, `shl`, `lop3`, `mul.f32`).
+    /// Decodes all 254 finite E4M3FN values (zero, subnormals, normals) using `2^120` exponent-bias scale.
+    pub fn e4m3fn_to_f32_5inst(&mut self, byte_u32: PtxReg) -> PtxReg {
+        if self.target.supports_fp8_cvt() {
+            return self.e4m3_to_f32_exact(byte_u32);
+        }
+        let mag = self.reg(PtxType::U32);
+        let msh = self.reg(PtxType::U32);
+        let s31 = self.reg(PtxType::U32);
+        let raw_b = self.reg(PtxType::B32);
+        let raw_f = self.reg(PtxType::F32);
+        let f_out = self.reg(PtxType::F32);
+        self.emit(format!("and.b32 {mag}, {byte_u32}, 0x7f;"));
+        self.emit(format!("shl.b32 {msh}, {mag}, 20;"));
+        self.emit(format!("shl.b32 {s31}, {byte_u32}, 24;"));
+        self.emit(format!("lop3.b32 {raw_b}, {msh}, {s31}, 0x80000000, 0xF8;"));
+        self.emit(format!("mov.b32 {raw_f}, {raw_b};"));
+        self.emit(format!("mul.f32 {f_out}, {raw_f}, 0f7b800000;"));
+        f_out
+    }
+
     pub fn e2m1x2_b8_to_f16x2(&mut self, b8: PtxReg) -> PtxReg {
         let dst = self.reg(PtxType::B32);
         if self.target.supports_fp4_cvt() {
@@ -483,19 +587,9 @@ impl PtxKernel {
         }
         let u16_tmp = self.reg(PtxType::U16);
         let u32_tmp = self.reg(PtxType::U32);
-        let lo_u = self.reg(PtxType::U32);
-        let hi_u = self.reg(PtxType::U32);
-        let hi_s = self.reg(PtxType::U32);
         self.emit(format!("mov.b16 {u16_tmp}, {{{b8}, {b8}}};"));
         self.emit(format!("cvt.u32.u16 {u32_tmp}, {u16_tmp};"));
-        self.emit(format!("and.b32 {lo_u}, {u32_tmp}, 0xf;"));
-        self.emit(format!("shr.u32 {hi_s}, {u32_tmp}, 4;"));
-        self.emit(format!("and.b32 {hi_u}, {hi_s}, 0xf;"));
-        let f0 = self.e2m1_nibble_to_f32_alu(lo_u);
-        let f1 = self.e2m1_nibble_to_f32_alu(hi_u);
-        let pair = self.f32_pair_to_f16x2(f0, f1);
-        self.emit(format!("mov.b32 {dst}, {pair};"));
-        dst
+        self.e2m1x2_lo_byte_u32_to_f16x2(u32_tmp)
     }
 
     pub fn ld_global_nc_v4_stream(&mut self, addr: PtxReg, policy: PtxReg) -> [PtxReg; 4] {
@@ -1336,6 +1430,34 @@ impl PtxKernel {
     ) {
         self.emit(format!(
             "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{{}, {}, {}, {}}}, {{{}, {}, {}, {}}}, {{{}, {}}}, {{{}, {}, {}, {}}};",
+            d[0], d[1], d[2], d[3],
+            a[0], a[1], a[2], a[3],
+            b[0], b[1],
+            c[0], c[1], c[2], c[3],
+        ));
+    }
+
+    /// Blackwell `sm_120a` block-scaled NVFP4 Tensor Core MMA (`m16n8k64`, `e2m1` x `e2m1`, `ue4m3` 4X).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mma_m16n8k64_mxf4nvf4(
+        &mut self,
+        a: [PtxReg; 4],
+        b: [PtxReg; 2],
+        c: [PtxReg; 4],
+        d: [PtxReg; 4],
+        scale_a: PtxReg,
+        byte_id_a: u16,
+        thread_id_a: u16,
+        scale_b: PtxReg,
+        byte_id_b: u16,
+        thread_id_b: u16,
+    ) {
+        assert!(
+            self.target.supports_mxf4nvf4_mma(),
+            "mma_m16n8k64_mxf4nvf4 requires sm_120a"
+        );
+        self.emit(format!(
+            "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 {{{}, {}, {}, {}}}, {{{}, {}, {}, {}}}, {{{}, {}}}, {{{}, {}, {}, {}}}, {scale_a}, {{{byte_id_a}, {thread_id_a}}}, {scale_b}, {{{byte_id_b}, {thread_id_b}}};",
             d[0], d[1], d[2], d[3],
             a[0], a[1], a[2], a[3],
             b[0], b[1],

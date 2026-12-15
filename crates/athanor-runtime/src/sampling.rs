@@ -22,9 +22,72 @@ pub struct Qwen4SamplingParams {
     pub dry_count_min_match: usize,
     pub dry_penalty_last_n: usize,
     pub dry_sequence_breakers: Vec<u32>,
+    pub xtc_probability: f32,
+    pub xtc_threshold: f32,
+    pub adaptive_target: f32,
+    pub adaptive_decay: f32,
 }
 
 pub type SamplingParams = Qwen4SamplingParams;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdaptivePState {
+    pub target: f64,
+    pub decay: f64,
+    pub weighted_sum: f64,
+    pub total_weight: f64,
+}
+
+impl AdaptivePState {
+    pub fn new(target: f32, decay: f32) -> Self {
+        let t = if target.is_finite() {
+            (target as f64).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let d = if decay.is_finite() {
+            (decay as f64).clamp(0.0, 0.9999)
+        } else {
+            0.90
+        };
+        Self {
+            target: t,
+            decay: d,
+            weighted_sum: 0.0,
+            total_weight: 0.0,
+        }
+    }
+
+    pub fn from_params(params: &SamplingParams) -> Option<Self> {
+        params
+            .has_adaptive_p()
+            .then(|| Self::new(params.adaptive_target, params.adaptive_decay))
+    }
+
+    #[inline]
+    pub fn ema_prob(&self) -> f64 {
+        if self.total_weight > 0.0 {
+            self.weighted_sum / self.total_weight
+        } else {
+            self.target
+        }
+    }
+
+    #[inline]
+    pub fn adapted_target(&self) -> f64 {
+        (2.0 * self.target - self.ema_prob()).clamp(0.0, 1.0)
+    }
+
+    pub fn observe(&mut self, chosen_prob: f64) {
+        let p = if chosen_prob.is_finite() {
+            chosen_prob.clamp(0.0, 1.0)
+        } else {
+            self.target
+        };
+        self.weighted_sum = p + self.decay * self.weighted_sum;
+        self.total_weight = 1.0 + self.decay * self.total_weight;
+    }
+}
 
 impl Default for Qwen4SamplingParams {
     fn default() -> Self {
@@ -46,6 +109,10 @@ impl Default for Qwen4SamplingParams {
             dry_count_min_match: 2,
             dry_penalty_last_n: 256,
             dry_sequence_breakers: Vec::new(),
+            xtc_probability: 0.0,
+            xtc_threshold: 0.1,
+            adaptive_target: -1.0,
+            adaptive_decay: 0.90,
         }
     }
 }
@@ -85,6 +152,20 @@ impl Qwen4SamplingParams {
             && self.dry_count_base > 0.0
             && self.dry_count_min_match > 0;
         classic || count_only
+    }
+
+    pub fn has_xtc(&self) -> bool {
+        self.xtc_probability.is_finite()
+            && self.xtc_probability > 0.0
+            && self.xtc_threshold.is_finite()
+            && self.xtc_threshold >= 0.0
+            && self.xtc_threshold <= 0.5
+    }
+
+    pub fn has_adaptive_p(&self) -> bool {
+        self.adaptive_target.is_finite()
+            && self.adaptive_target >= 0.0
+            && self.adaptive_target <= 1.0
     }
 
     pub fn needs_full_logits(&self, recent_tokens: &[u32], logit_bias: Option<(u32, f64)>) -> bool {
@@ -514,11 +595,160 @@ fn visit_allowed_logits<F>(
     }
 }
 
+fn apply_xtc_probs(
+    cands: &mut Vec<(u32, f64)>,
+    params: &Qwen4SamplingParams,
+    rng: &mut SplitMix64,
+) {
+    if !params.has_xtc() || cands.len() < 2 {
+        return;
+    }
+    let thresh = params.xtc_threshold as f64;
+    let n_above = cands.iter().take_while(|&&(_, p)| p >= thresh).count();
+    if n_above < 2 {
+        return;
+    }
+    let xtc_prob = (params.xtc_probability as f64).clamp(0.0, 1.0);
+    if xtc_prob < 1.0 && rng.next_f64_unit() >= xtc_prob {
+        return;
+    }
+    cands.drain(..(n_above - 1));
+    let sum: f64 = cands.iter().map(|&(_, p)| p).sum();
+    if sum > 0.0 && sum.is_finite() {
+        let inv = 1.0 / sum;
+        for (_, p) in cands.iter_mut() {
+            *p *= inv;
+        }
+    }
+}
+
+fn apply_top_p_probs(cands: &mut Vec<(u32, f64)>, top_p: f64) {
+    if top_p >= 1.0 || cands.len() <= 1 {
+        return;
+    }
+    if top_p <= 0.0 {
+        cands.truncate(1);
+        cands[0].1 = 1.0;
+        return;
+    }
+    let mut cum = 0.0_f64;
+    let mut keep_len = 0usize;
+    for &(_, p) in cands.iter() {
+        keep_len += 1;
+        cum += p;
+        if cum >= top_p {
+            break;
+        }
+    }
+    cands.truncate(keep_len);
+    let sum: f64 = cands.iter().map(|&(_, p)| p).sum();
+    if sum > 0.0 && sum.is_finite() {
+        let inv = 1.0 / sum;
+        for (_, p) in cands.iter_mut() {
+            *p *= inv;
+        }
+    }
+}
+
+fn adaptive_p_weights(cands: &[(u32, f64)], adapted_target: f64) -> Vec<(u32, f64)> {
+    const ADAPTIVE_SHARPNESS: f64 = 20.0;
+    let mut weighted = Vec::with_capacity(cands.len());
+    let mut max_score = f64::NEG_INFINITY;
+    for &(tok, p) in cands {
+        let score = -ADAPTIVE_SHARPNESS * (p - adapted_target).abs();
+        if score > max_score {
+            max_score = score;
+        }
+        weighted.push((tok, score));
+    }
+    let mut sum = 0.0_f64;
+    for (_, w) in &mut weighted {
+        let e = (*w - max_score).exp();
+        *w = e;
+        sum += e;
+    }
+    if sum > 0.0 && sum.is_finite() {
+        let inv = 1.0 / sum;
+        for (_, w) in &mut weighted {
+            *w *= inv;
+        }
+    } else if let Some((_, first_w)) = weighted.first_mut() {
+        *first_w = 1.0;
+    }
+    weighted
+}
+
+fn sample_from_normalized_cands(
+    cands: &[(u32, f64)],
+    params: &Qwen4SamplingParams,
+    adaptive_state: Option<&mut AdaptivePState>,
+    rng: &mut SplitMix64,
+) -> Option<u32> {
+    if cands.is_empty() {
+        return None;
+    }
+    if params.has_adaptive_p() {
+        if cands.len() == 1 {
+            let (tok, orig_p) = cands[0];
+            if let Some(st) = adaptive_state {
+                st.observe(orig_p);
+            }
+            return Some(tok);
+        }
+        let adapted_target = adaptive_state
+            .as_deref()
+            .map_or((params.adaptive_target as f64).clamp(0.0, 1.0), AdaptivePState::adapted_target);
+        let weights = adaptive_p_weights(cands, adapted_target);
+        let total: f64 = weights.iter().map(|&(_, w)| w).sum();
+        let chosen_idx = if total <= 0.0 || !total.is_finite() {
+            0
+        } else {
+            let target = rng.next_f64_unit() * total;
+            let mut cdf = 0.0_f64;
+            let mut pick = 0usize;
+            for (idx, &(_, w)) in weights.iter().enumerate() {
+                if w > 0.0 {
+                    pick = idx;
+                    cdf += w;
+                    if cdf > target {
+                        break;
+                    }
+                }
+            }
+            pick
+        };
+        let (tok, orig_p) = cands[chosen_idx];
+        if let Some(st) = adaptive_state {
+            st.observe(orig_p);
+        }
+        return Some(tok);
+    }
+
+    let total: f64 = cands.iter().map(|&(_, p)| p).sum();
+    if total <= 0.0 || !total.is_finite() {
+        return Some(cands[0].0);
+    }
+    let target = rng.next_f64_unit() * total;
+    let mut cdf = 0.0_f64;
+    let mut last_nonzero = cands[0].0;
+    for &(tok, p) in cands {
+        if p > 0.0 {
+            last_nonzero = tok;
+            cdf += p;
+            if cdf > target {
+                return Some(tok);
+            }
+        }
+    }
+    Some(last_nonzero)
+}
+
 fn build_filtered_nucleus(
     logits: &[f32],
     bitmask: Option<&TokenBitmask>,
     adj: &LogitAdjustments,
     params: &Qwen4SamplingParams,
+    rng: Option<&mut SplitMix64>,
 ) -> Vec<(u32, f64)> {
     let inv_temp = 1.0_f64 / (params.temperature as f64);
     let top_p = if params.top_p.is_finite() {
@@ -575,7 +805,7 @@ fn build_filtered_nucleus(
         let Some(top1) = best_tok else {
             return Vec::new();
         };
-        if top_p <= 0.0 {
+        if top_p <= 0.0 && !params.has_xtc() {
             return vec![(top1, 1.0)];
         }
         let min_p_cutoff = if min_p_active {
@@ -583,7 +813,7 @@ fn build_filtered_nucleus(
         } else {
             f64::NEG_INFINITY
         };
-        let cutoff = if top_p < 1.0 {
+        let cutoff = if top_p < 1.0 && !params.has_xtc() && !params.has_adaptive_p() {
             (max_scaled - 16.0).max(min_p_cutoff)
         } else {
             min_p_cutoff
@@ -603,7 +833,7 @@ fn build_filtered_nucleus(
         kept
     };
 
-    if top_p <= 0.0 {
+    if top_p <= 0.0 && !params.has_xtc() && !params.has_adaptive_p() {
         let top_tok = cands[0].0;
         return vec![(top_tok, 1.0)];
     }
@@ -620,35 +850,27 @@ fn build_filtered_nucleus(
         return vec![(top_tok, 1.0)];
     }
 
-    if top_p < 1.0 {
-        let inv_sum = 1.0 / sum_exp;
-        let mut cum = 0.0_f64;
-        let mut keep_len = 0usize;
-        for &(_, e) in &cands {
-            keep_len += 1;
-            cum += e * inv_sum;
-            if cum >= top_p {
-                break;
-            }
-        }
-        cands.truncate(keep_len);
-        sum_exp = cands.iter().map(|&(_, e)| e).sum();
-    }
-
-    let inv_norm = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+    let inv_norm = 1.0 / sum_exp;
     for (_, e) in &mut cands {
         *e *= inv_norm;
     }
+
+    // Pipeline order: Grammar -> DRY -> min_p -> XTC -> (top_p) -> Adaptive-P.
+    if let Some(r) = rng {
+        apply_xtc_probs(&mut cands, params, r);
+    }
+    apply_top_p_probs(&mut cands, top_p);
     cands
 }
 
-pub fn sample_logits_with_bias(
+pub fn sample_logits_with_state(
     logits: &[f32],
     bitmask: Option<&TokenBitmask>,
     forced: Option<&[u32]>,
     recent_tokens: &[u32],
     params: &SamplingParams,
     logit_bias: Option<(u32, f64)>,
+    adaptive_state: Option<&mut AdaptivePState>,
     rng: &mut SplitMix64,
 ) -> Option<u32> {
     if let Some(forced_toks) = forced {
@@ -685,7 +907,12 @@ pub fn sample_logits_with_bias(
         1.0
     };
     let min_p_active = params.min_p.is_finite() && params.min_p > 0.0;
-    if params.top_k == 0 && top_p >= 1.0 && !min_p_active {
+    if params.top_k == 0
+        && top_p >= 1.0
+        && !min_p_active
+        && !params.has_xtc()
+        && !params.has_adaptive_p()
+    {
         let inv_temp = 1.0_f64 / (params.temperature as f64);
         let mut max_scaled = f64::NEG_INFINITY;
         let mut best_tok = None;
@@ -729,27 +956,29 @@ pub fn sample_logits_with_bias(
         return chosen.or(last_tok);
     }
 
-    let cands = build_filtered_nucleus(logits, bitmask, &adj, params);
-    if cands.is_empty() {
-        return None;
-    }
-    let total: f64 = cands.iter().map(|&(_, p)| p).sum();
-    if total <= 0.0 || !total.is_finite() {
-        return Some(cands[0].0);
-    }
-    let target = rng.next_f64_unit() * total;
-    let mut cdf = 0.0_f64;
-    let mut last_nonzero = cands[0].0;
-    for &(tok, p) in &cands {
-        if p > 0.0 {
-            last_nonzero = tok;
-            cdf += p;
-            if cdf > target {
-                return Some(tok);
-            }
-        }
-    }
-    Some(last_nonzero)
+    let cands = build_filtered_nucleus(logits, bitmask, &adj, params, Some(rng));
+    sample_from_normalized_cands(&cands, params, adaptive_state, rng)
+}
+
+pub fn sample_logits_with_bias(
+    logits: &[f32],
+    bitmask: Option<&TokenBitmask>,
+    forced: Option<&[u32]>,
+    recent_tokens: &[u32],
+    params: &SamplingParams,
+    logit_bias: Option<(u32, f64)>,
+    rng: &mut SplitMix64,
+) -> Option<u32> {
+    sample_logits_with_state(
+        logits,
+        bitmask,
+        forced,
+        recent_tokens,
+        params,
+        logit_bias,
+        None,
+        rng,
+    )
 }
 
 pub fn sample_logits(
@@ -794,7 +1023,7 @@ pub fn target_probs_from_logits(
         1.0
     };
     let min_p_active = params.min_p.is_finite() && params.min_p > 0.0;
-    if params.top_k == 0 && top_p >= 1.0 && !min_p_active {
+    if params.top_k == 0 && top_p >= 1.0 && !min_p_active && !params.has_adaptive_p() {
         let inv_temp = 1.0_f64 / (params.temperature as f64);
         let mut max_scaled = f64::NEG_INFINITY;
         let mut has_finite = false;
@@ -828,8 +1057,13 @@ pub fn target_probs_from_logits(
         return out;
     }
 
-    let cands = build_filtered_nucleus(logits, bitmask, &adj, params);
-    for (tok, p) in cands {
+    let cands = build_filtered_nucleus(logits, bitmask, &adj, params, None);
+    let final_cands = if params.has_adaptive_p() && !cands.is_empty() {
+        adaptive_p_weights(&cands, (params.adaptive_target as f64).clamp(0.0, 1.0))
+    } else {
+        cands
+    };
+    for (tok, p) in final_cands {
         out[tok as usize] = p as f32;
     }
     out
@@ -1222,7 +1456,7 @@ pub fn sample_topk_candidates(
     } else {
         1.0
     };
-    if top_p <= 0.0 {
+    if top_p <= 0.0 && !params.has_xtc() && !params.has_adaptive_p() {
         return valid[0].0;
     }
 
@@ -1236,38 +1470,13 @@ pub fn sample_topk_candidates(
     if sum_exp <= 0.0 || !sum_exp.is_finite() {
         return valid[0].0;
     }
-
-    if top_p < 1.0 {
-        let inv_sum = 1.0 / sum_exp;
-        let mut cum = 0.0_f64;
-        let mut keep_len = 0usize;
-        for &(_, e) in &valid {
-            keep_len += 1;
-            cum += e * inv_sum;
-            if cum >= top_p {
-                break;
-            }
-        }
-        valid.truncate(keep_len);
-        sum_exp = valid.iter().map(|&(_, e)| e).sum();
-        if sum_exp <= 0.0 || !sum_exp.is_finite() {
-            return valid[0].0;
-        }
+    let inv_sum = 1.0 / sum_exp;
+    for (_, p) in &mut valid {
+        *p *= inv_sum;
     }
-
-    let target = rng.next_f64_unit() * sum_exp;
-    let mut cdf = 0.0_f64;
-    let mut last_nonzero = valid[0].0;
-    for &(tok, p) in &valid {
-        if p > 0.0 {
-            last_nonzero = tok;
-            cdf += p;
-            if cdf > target {
-                return tok;
-            }
-        }
-    }
-    last_nonzero
+    apply_xtc_probs(&mut valid, params, rng);
+    apply_top_p_probs(&mut valid, top_p);
+    sample_from_normalized_cands(&valid, params, None, rng).unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1290,7 +1499,7 @@ pub fn sample_topk_candidates_with_adjustments(
         return TopKAdjustedOutcome::NeedFullLogits;
     }
     let covers_all = k_avail >= vocab_size;
-    if !covers_all && params.top_k > k_avail {
+    if !covers_all && (params.top_k > k_avail || params.has_xtc() || params.has_adaptive_p()) {
         return TopKAdjustedOutcome::NeedFullLogits;
     }
 
@@ -1379,7 +1588,7 @@ pub fn sample_topk_candidates_with_adjustments(
     } else {
         1.0
     };
-    if top_p <= 0.0 {
+    if top_p <= 0.0 && !params.has_xtc() && !params.has_adaptive_p() {
         return TopKAdjustedOutcome::Picked(valid[0].0);
     }
 
@@ -1393,38 +1602,15 @@ pub fn sample_topk_candidates_with_adjustments(
     if sum_exp <= 0.0 || !sum_exp.is_finite() {
         return TopKAdjustedOutcome::Picked(valid[0].0);
     }
-
-    if top_p < 1.0 {
-        let inv_sum = 1.0 / sum_exp;
-        let mut cum = 0.0_f64;
-        let mut keep_len = 0usize;
-        for &(_, e) in &valid {
-            keep_len += 1;
-            cum += e * inv_sum;
-            if cum >= top_p {
-                break;
-            }
-        }
-        valid.truncate(keep_len);
-        sum_exp = valid.iter().map(|&(_, e)| e).sum();
-        if sum_exp <= 0.0 || !sum_exp.is_finite() {
-            return TopKAdjustedOutcome::Picked(valid[0].0);
-        }
+    let inv_sum = 1.0 / sum_exp;
+    for (_, p) in &mut valid {
+        *p *= inv_sum;
     }
-
-    let target = rng.next_f64_unit() * sum_exp;
-    let mut cdf = 0.0_f64;
-    let mut last_nonzero = valid[0].0;
-    for &(tok, p) in &valid {
-        if p > 0.0 {
-            last_nonzero = tok;
-            cdf += p;
-            if cdf > target {
-                return TopKAdjustedOutcome::Picked(tok);
-            }
-        }
-    }
-    TopKAdjustedOutcome::Picked(last_nonzero)
+    apply_xtc_probs(&mut valid, params, rng);
+    apply_top_p_probs(&mut valid, top_p);
+    TopKAdjustedOutcome::Picked(
+        sample_from_normalized_cands(&valid, params, None, rng).unwrap_or(valid[0].0),
+    )
 }
 
 #[cfg(test)]
@@ -2918,5 +3104,128 @@ mod tests {
             assert_eq!(out_c, TopKAdjustedOutcome::Picked(full_c));
             assert_eq!(rc0.next_u64(), rc1.next_u64());
         }
+    }
+
+    #[test]
+    fn xtc_drops_top_choices_after_min_p_and_preserves_disabled_defaults() {
+        // Default params disable XTC and Adaptive-P completely.
+        let def = SamplingParams::default();
+        assert!(!def.has_xtc());
+        assert!(!def.has_adaptive_p());
+
+        // Grammar masks token 0, DRY penalizes token 1, min_p prunes token 4 (tiny logit),
+        // then XTC with prob=1.0 and threshold=0.2 drops top choice(s) among {2, 3} except the
+        // lowest eligible one (token 3).
+        let logits = [10.0_f32, 8.0, 4.0, 3.8, -10.0];
+        let mut mask = TokenBitmask::new(5);
+        mask.allow_token(1);
+        mask.allow_token(2);
+        mask.allow_token(3);
+        mask.allow_token(4);
+
+        let recent = [10u32, 11, 1, 12, 10, 11, 1, 13, 10, 11];
+        let mut params = SamplingParams {
+            temperature: 1.0,
+            min_p: 0.1,
+            dry_multiplier: 10.0,
+            dry_allowed_length: 2,
+            xtc_probability: 1.0,
+            xtc_threshold: 0.2,
+            ..Default::default()
+        };
+        let mut rng = SplitMix64(0x1122_3344_5566_7788);
+        for _ in 0..32 {
+            let tok = sample_logits_with_bias(
+                &logits,
+                Some(&mask),
+                None,
+                &recent,
+                &params,
+                None,
+                &mut rng,
+            )
+            .unwrap();
+            assert_eq!(tok, 3, "Grammar->DRY->min_p->XTC must deterministically isolate token 3");
+        }
+
+        // With xtc_probability = 0.0, token 2 or 3 can appear (predominantly 2).
+        params.xtc_probability = 0.0;
+        let mut saw_tok2 = false;
+        for _ in 0..64 {
+            let tok = sample_logits_with_bias(
+                &logits,
+                Some(&mask),
+                None,
+                &recent,
+                &params,
+                None,
+                &mut rng,
+            )
+            .unwrap();
+            assert!(tok == 2 || tok == 3);
+            if tok == 2 {
+                saw_tok2 = true;
+            }
+        }
+        assert!(saw_tok2);
+    }
+
+    #[test]
+    fn adaptive_p_ema_converges_toward_target_prob_and_respects_order() {
+        // Distribution with probs ~ [0.70, 0.24, 0.06] at temperature 1.0.
+        let logits = [2.456_f32, 1.386, 0.0];
+        let params = SamplingParams {
+            temperature: 1.0,
+            adaptive_target: 0.25,
+            adaptive_decay: 0.85,
+            ..Default::default()
+        };
+        assert!(params.has_adaptive_p());
+
+        let mut st = AdaptivePState::from_params(&params).unwrap();
+        let mut rng = SplitMix64(0xADA9_71FE_0000_0001);
+        let mut counts = [0usize; 3];
+        for _ in 0..400 {
+            let tok = sample_logits_with_state(
+                &logits,
+                None,
+                None,
+                &[],
+                &params,
+                None,
+                Some(&mut st),
+                &mut rng,
+            )
+            .unwrap();
+            counts[tok as usize] += 1;
+        }
+        // Token 1 (p ~= 0.24) is closest to target 0.25 and must dominate selection.
+        assert!(
+            counts[1] > counts[0] && counts[1] > counts[2],
+            "expected token 1 to dominate near target 0.25, got {counts:?}"
+        );
+        assert!(
+            (st.ema_prob() - 0.25).abs() < 0.08,
+            "EMA prob {} did not track target 0.25",
+            st.ema_prob()
+        );
+
+        // Grammar + min_p + XTC before Adaptive-P: when XTC drops token 0, Adaptive-P selects
+        // from remaining surviving tokens cleanly.
+        let mut combined = params.clone();
+        combined.xtc_probability = 1.0;
+        combined.xtc_threshold = 0.20;
+        combined.adaptive_target = 0.70;
+        let tok = sample_logits_with_bias(
+            &[3.0_f32, 2.0, -5.0],
+            None,
+            None,
+            &[],
+            &combined,
+            None,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(tok, 1);
     }
 }

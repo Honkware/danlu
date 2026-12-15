@@ -263,6 +263,265 @@ pub fn ulps_between(a: f32, b: f32) -> i64 {
     (map_ordered(a) - map_ordered(b)).abs()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NeumaierSum {
+    sum: f64,
+    comp: f64,
+}
+
+impl NeumaierSum {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn add(&mut self, x: f64) {
+        let t = self.sum + x;
+        if self.sum.abs() >= x.abs() {
+            self.comp += (self.sum - t) + x;
+        } else {
+            self.comp += (x - t) + self.sum;
+        }
+        self.sum = t;
+    }
+
+    #[inline]
+    pub fn finish(self) -> f64 {
+        self.sum + self.comp
+    }
+}
+
+#[inline]
+pub fn f32_to_bf16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    if x.is_nan() {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7fffu32 + lsb;
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+#[inline]
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+#[inline]
+pub fn bf16_to_f64(bits: u16) -> f64 {
+    bf16_to_f32(bits) as f64
+}
+
+pub fn quantize_logits_bf16(logits: &[f32]) -> Vec<u16> {
+    logits.iter().copied().map(f32_to_bf16).collect()
+}
+
+pub fn log_softmax_f64_from_f32(logits: &[f32]) -> Vec<f64> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let mut max_val = f64::NEG_INFINITY;
+    for &x in logits {
+        let xf = x as f64;
+        if xf.is_nan() {
+            return vec![f64::NAN; logits.len()];
+        }
+        if xf > max_val {
+            max_val = xf;
+        }
+    }
+    if max_val == f64::NEG_INFINITY {
+        return vec![-(logits.len() as f64).ln(); logits.len()];
+    }
+    if max_val == f64::INFINITY {
+        let inf_count = logits.iter().filter(|&&x| x == f32::INFINITY).count() as f64;
+        let inf_lp = -(inf_count.ln());
+        return logits
+            .iter()
+            .map(|&x| {
+                if x == f32::INFINITY {
+                    inf_lp
+                } else {
+                    f64::NEG_INFINITY
+                }
+            })
+            .collect();
+    }
+    let mut exp_sum = NeumaierSum::new();
+    for &x in logits {
+        exp_sum.add(((x as f64) - max_val).exp());
+    }
+    let lse = max_val + exp_sum.finish().ln();
+    logits.iter().map(|&x| (x as f64) - lse).collect()
+}
+
+pub fn log_softmax_f64(logits: &[f64]) -> Vec<f64> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let mut max_val = f64::NEG_INFINITY;
+    for &x in logits {
+        if x.is_nan() {
+            return vec![f64::NAN; logits.len()];
+        }
+        if x > max_val {
+            max_val = x;
+        }
+    }
+    if max_val == f64::NEG_INFINITY {
+        return vec![-(logits.len() as f64).ln(); logits.len()];
+    }
+    if max_val == f64::INFINITY {
+        let inf_count = logits.iter().filter(|&&x| x == f64::INFINITY).count() as f64;
+        let inf_lp = -(inf_count.ln());
+        return logits
+            .iter()
+            .map(|&x| {
+                if x == f64::INFINITY {
+                    inf_lp
+                } else {
+                    f64::NEG_INFINITY
+                }
+            })
+            .collect();
+    }
+    let mut exp_sum = NeumaierSum::new();
+    for &x in logits {
+        exp_sum.add((x - max_val).exp());
+    }
+    let lse = max_val + exp_sum.finish().ln();
+    logits.iter().map(|&x| x - lse).collect()
+}
+
+fn bregman_kl_from_log_probs(log_p: &[f64], log_q: &[f64]) -> f64 {
+    let mut sum = NeumaierSum::new();
+    for (&lp, &lq) in log_p.iter().zip(log_q.iter()) {
+        if lp.is_nan() || lq.is_nan() {
+            return f64::NAN;
+        }
+        if lp == lq {
+            continue;
+        }
+        if lp == f64::NEG_INFINITY {
+            sum.add(lq.exp());
+            continue;
+        }
+        if lq == f64::NEG_INFINITY {
+            return f64::INFINITY;
+        }
+        let p_i = lp.exp();
+        let r = lq - lp;
+        let term = if r.abs() < 1e-4 {
+            let r2 = r * r;
+            let poly = 0.5
+                + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r * (1.0 / 720.0))));
+            p_i * r2 * poly
+        } else {
+            (lq.exp() - p_i - p_i * r).max(0.0)
+        };
+        sum.add(term);
+    }
+    sum.finish().max(0.0)
+}
+
+pub fn kl_divergence_logits_f64(
+    ref_logits: &[f64],
+    cand_logits: &[f64],
+) -> Result<f64, VerifyError> {
+    if ref_logits.is_empty() || ref_logits.len() != cand_logits.len() {
+        return Err(VerifyError::ParityError(format!(
+            "KL logit length mismatch: {} vs {}",
+            ref_logits.len(),
+            cand_logits.len()
+        )));
+    }
+    for (idx, (&r, &c)) in ref_logits.iter().zip(cand_logits.iter()).enumerate() {
+        if r.is_nan() || c.is_nan() {
+            return Err(VerifyError::ParityError(format!(
+                "NaN encountered in KL logits at index {idx}"
+            )));
+        }
+    }
+    let log_p = log_softmax_f64(ref_logits);
+    let log_q = log_softmax_f64(cand_logits);
+    Ok(bregman_kl_from_log_probs(&log_p, &log_q))
+}
+
+pub fn kl_divergence_f32_logits_f64(
+    ref_logits: &[f32],
+    cand_logits: &[f32],
+) -> Result<f64, VerifyError> {
+    if ref_logits.is_empty() || ref_logits.len() != cand_logits.len() {
+        return Err(VerifyError::ParityError(format!(
+            "KL logit length mismatch: {} vs {}",
+            ref_logits.len(),
+            cand_logits.len()
+        )));
+    }
+    for (idx, (&r, &c)) in ref_logits.iter().zip(cand_logits.iter()).enumerate() {
+        if r.is_nan() || c.is_nan() {
+            return Err(VerifyError::ParityError(format!(
+                "NaN encountered in KL logits at index {idx}"
+            )));
+        }
+    }
+    let log_p = log_softmax_f64_from_f32(ref_logits);
+    let log_q = log_softmax_f64_from_f32(cand_logits);
+    Ok(bregman_kl_from_log_probs(&log_p, &log_q))
+}
+
+pub fn kl_divergence_vs_bf16(
+    ref_logits: &[f32],
+    cand_bf16_bits: &[u16],
+) -> Result<f64, VerifyError> {
+    if ref_logits.is_empty() || ref_logits.len() != cand_bf16_bits.len() {
+        return Err(VerifyError::ParityError(format!(
+            "BF16 KL length mismatch: {} vs {}",
+            ref_logits.len(),
+            cand_bf16_bits.len()
+        )));
+    }
+    let mut ref_f64 = Vec::with_capacity(ref_logits.len());
+    let mut cand_f64 = Vec::with_capacity(cand_bf16_bits.len());
+    for (idx, (&r, &b)) in ref_logits.iter().zip(cand_bf16_bits.iter()).enumerate() {
+        let rf = r as f64;
+        let cf = bf16_to_f64(b);
+        if rf.is_nan() || cf.is_nan() {
+            return Err(VerifyError::ParityError(format!(
+                "NaN encountered in BF16 KL logits at index {idx}"
+            )));
+        }
+        ref_f64.push(rf);
+        cand_f64.push(cf);
+    }
+    kl_divergence_logits_f64(&ref_f64, &cand_f64)
+}
+
+pub fn kl_divergence_f64_vs_bf16(
+    ref_logits: &[f64],
+    cand_bf16_bits: &[u16],
+) -> Result<f64, VerifyError> {
+    if ref_logits.is_empty() || ref_logits.len() != cand_bf16_bits.len() {
+        return Err(VerifyError::ParityError(format!(
+            "BF16 KL length mismatch: {} vs {}",
+            ref_logits.len(),
+            cand_bf16_bits.len()
+        )));
+    }
+    let mut cand_f64 = Vec::with_capacity(cand_bf16_bits.len());
+    for (idx, (&r, &b)) in ref_logits.iter().zip(cand_bf16_bits.iter()).enumerate() {
+        let cf = bf16_to_f64(b);
+        if r.is_nan() || cf.is_nan() {
+            return Err(VerifyError::ParityError(format!(
+                "NaN encountered in BF16 KL logits at index {idx}"
+            )));
+        }
+        cand_f64.push(cf);
+    }
+    kl_divergence_logits_f64(ref_logits, &cand_f64)
+}
+
 pub fn softmax_f64(logits: &[f32]) -> Vec<f64> {
     if logits.is_empty() {
         return Vec::new();
@@ -288,13 +547,13 @@ pub fn softmax_f64(logits: &[f32]) -> Vec<f64> {
             .collect();
     }
     let mut out = Vec::with_capacity(logits.len());
-    let mut sum = 0.0f64;
+    let mut sum = NeumaierSum::new();
     for &x in logits {
         let e = ((x as f64) - max_val).exp();
-        sum += e;
+        sum.add(e);
         out.push(e);
     }
-    let inv = 1.0 / sum;
+    let inv = 1.0 / sum.finish();
     for v in &mut out {
         *v *= inv;
     }
@@ -305,17 +564,41 @@ pub fn kl_divergence(p: &[f64], q: &[f64]) -> f64 {
     if p.len() != q.len() || p.is_empty() {
         return f64::NAN;
     }
-    let mut kl = 0.0f64;
+    let mut sum_p = NeumaierSum::new();
+    let mut sum_q = NeumaierSum::new();
+    let mut bregman = NeumaierSum::new();
     for (&pi, &qi) in p.iter().zip(q.iter()) {
         if pi.is_nan() || qi.is_nan() {
             return f64::NAN;
         }
+        sum_p.add(pi);
+        sum_q.add(qi);
+        if pi == qi {
+            continue;
+        }
         if pi > 0.0 {
             let q_safe = qi.max(f64::MIN_POSITIVE);
-            kl += pi * (pi / q_safe).ln();
+            let delta = (q_safe - pi) / pi;
+            let term = if delta.abs() < 1e-4 {
+                let d2 = delta * delta;
+                let poly =
+                    0.5 - delta * (1.0 / 3.0 - delta * (1.0 / 4.0 - delta * (1.0 / 5.0)));
+                pi * d2 * poly
+            } else {
+                (q_safe - pi + pi * (pi / q_safe).ln()).max(0.0)
+            };
+            bregman.add(term);
+        } else if qi > 0.0 {
+            bregman.add(qi);
         }
     }
-    kl.max(0.0)
+    let sp = sum_p.finish();
+    let sq = sum_q.finish();
+    if (sp - 1.0).abs() <= 1e-9 && (sq - 1.0).abs() <= 1e-9 {
+        bregman.finish().max(0.0)
+    } else {
+        (bregman.finish() - (sq - sp)).max(0.0)
+    }
 }
 
 // Returns (0.5 * L1 total variation, max_i |p_i - q_i|).
@@ -560,7 +843,7 @@ pub fn compare_logits(
 
     let p = softmax_f64(ref_logits);
     let q = softmax_f64(cand_logits);
-    let kl_div = kl_divergence(&p, &q);
+    let kl_div = kl_divergence_f32_logits_f64(ref_logits, cand_logits)?;
     let (tv_distance, max_prob_delta) = total_variation(&p, &q);
     let cosine_sim = cosine_similarity(ref_logits, cand_logits);
     let rel_l2_err = rel_l2(ref_logits, cand_logits);
@@ -1065,6 +1348,433 @@ impl Drop for TapGuard<'_> {
             *slot = None;
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Bf16KlReport {
+    pub steps: usize,
+    pub mean_kl: f64,
+    pub max_kl: f64,
+    pub min_kl: f64,
+    pub rms_kl: f64,
+    pub argmax_match_rate: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Bf16KlAccumulator {
+    steps: usize,
+    kl_sum: NeumaierSum,
+    kl_sq_sum: NeumaierSum,
+    max_kl: f64,
+    min_kl: f64,
+    argmax_matches: usize,
+}
+
+impl Default for Bf16KlAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Bf16KlAccumulator {
+    pub fn new() -> Self {
+        Self {
+            steps: 0,
+            kl_sum: NeumaierSum::new(),
+            kl_sq_sum: NeumaierSum::new(),
+            max_kl: 0.0,
+            min_kl: f64::INFINITY,
+            argmax_matches: 0,
+        }
+    }
+
+    pub fn push_step_f32(
+        &mut self,
+        ref_logits: &[f32],
+        cand_bf16_bits: &[u16],
+    ) -> Result<f64, VerifyError> {
+        let kl = kl_divergence_vs_bf16(ref_logits, cand_bf16_bits)?;
+        let ref_argmax = ref_logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let cand_argmax = cand_bf16_bits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| {
+                bf16_to_f32(*a.1)
+                    .total_cmp(&bf16_to_f32(*b.1))
+                    .then_with(|| b.0.cmp(&a.0))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.record_step(kl, ref_argmax == cand_argmax)?;
+        Ok(kl)
+    }
+
+    pub fn push_step_f64(
+        &mut self,
+        ref_logits: &[f64],
+        cand_bf16_bits: &[u16],
+    ) -> Result<f64, VerifyError> {
+        let kl = kl_divergence_f64_vs_bf16(ref_logits, cand_bf16_bits)?;
+        let ref_argmax = ref_logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let cand_argmax = cand_bf16_bits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| {
+                bf16_to_f64(*a.1)
+                    .total_cmp(&bf16_to_f64(*b.1))
+                    .then_with(|| b.0.cmp(&a.0))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.record_step(kl, ref_argmax == cand_argmax)?;
+        Ok(kl)
+    }
+
+    pub fn push_step_logits(
+        &mut self,
+        ref_logits: &[f64],
+        cand_logits: &[f64],
+    ) -> Result<f64, VerifyError> {
+        let kl = kl_divergence_logits_f64(ref_logits, cand_logits)?;
+        let ref_argmax = ref_logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let cand_argmax = cand_logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        self.record_step(kl, ref_argmax == cand_argmax)?;
+        Ok(kl)
+    }
+
+    fn record_step(&mut self, kl: f64, argmax_matched: bool) -> Result<(), VerifyError> {
+        if !kl.is_finite() || kl < 0.0 {
+            return Err(VerifyError::ParityError(format!(
+                "invalid KL divergence sample {kl}"
+            )));
+        }
+        self.steps += 1;
+        self.kl_sum.add(kl);
+        self.kl_sq_sum.add(kl * kl);
+        if kl > self.max_kl {
+            self.max_kl = kl;
+        }
+        if kl < self.min_kl {
+            self.min_kl = kl;
+        }
+        if argmax_matched {
+            self.argmax_matches += 1;
+        }
+        Ok(())
+    }
+
+    pub fn report(&self) -> Result<Bf16KlReport, VerifyError> {
+        if self.steps == 0 {
+            return Err(VerifyError::ParityError(
+                "cannot compute BF16 KL report with zero steps".into(),
+            ));
+        }
+        let n = self.steps as f64;
+        Ok(Bf16KlReport {
+            steps: self.steps,
+            mean_kl: self.kl_sum.finish() / n,
+            max_kl: self.max_kl,
+            min_kl: self.min_kl,
+            rms_kl: (self.kl_sq_sum.finish() / n).sqrt(),
+            argmax_match_rate: self.argmax_matches as f64 / n,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PerplexityReport {
+    pub token_count: usize,
+    pub mean_nll: f64,
+    pub bits_per_token: f64,
+    pub perplexity: f64,
+    pub nll_std_err: f64,
+    pub ppl_std_err: f64,
+    pub top1_accuracy: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PerplexityAccumulator {
+    count: usize,
+    nll_sum: NeumaierSum,
+    welford_mean: f64,
+    welford_m2: f64,
+    top1_hits: usize,
+}
+
+impl Default for PerplexityAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PerplexityAccumulator {
+    pub fn new() -> Self {
+        Self {
+            count: 0,
+            nll_sum: NeumaierSum::new(),
+            welford_mean: 0.0,
+            welford_m2: 0.0,
+            top1_hits: 0,
+        }
+    }
+
+    pub fn push_logits_f32(&mut self, logits: &[f32], target_token: u32) -> Result<f64, VerifyError> {
+        let target = target_token as usize;
+        if logits.is_empty() || target >= logits.len() {
+            return Err(VerifyError::ParityError(format!(
+                "perplexity target token {target} out of bounds for vocab {}",
+                logits.len()
+            )));
+        }
+        let target_val = logits[target] as f64;
+        if !target_val.is_finite() {
+            return Err(VerifyError::ParityError(format!(
+                "non-finite target logit {target_val} at token {target}"
+            )));
+        }
+        let mut max_val = f64::NEG_INFINITY;
+        let mut argmax = 0usize;
+        for (idx, &raw) in logits.iter().enumerate() {
+            let x = raw as f64;
+            if x.is_nan() || x == f64::INFINITY {
+                return Err(VerifyError::ParityError(format!(
+                    "invalid logit {x} at index {idx}"
+                )));
+            }
+            if x > max_val {
+                max_val = x;
+                argmax = idx;
+            }
+        }
+        let mut exp_sum = NeumaierSum::new();
+        for &raw in logits {
+            exp_sum.add(((raw as f64) - max_val).exp());
+        }
+        let lse = max_val + exp_sum.finish().ln();
+        let nll = (lse - target_val).max(0.0);
+        self.push_nll(nll, argmax == target)?;
+        Ok(nll)
+    }
+
+    pub fn push_logits_f64(&mut self, logits: &[f64], target_token: u32) -> Result<f64, VerifyError> {
+        let target = target_token as usize;
+        if logits.is_empty() || target >= logits.len() {
+            return Err(VerifyError::ParityError(format!(
+                "perplexity target token {target} out of bounds for vocab {}",
+                logits.len()
+            )));
+        }
+        let target_val = logits[target];
+        if !target_val.is_finite() {
+            return Err(VerifyError::ParityError(format!(
+                "non-finite target logit {target_val} at token {target}"
+            )));
+        }
+        let mut max_val = f64::NEG_INFINITY;
+        let mut argmax = 0usize;
+        for (idx, &x) in logits.iter().enumerate() {
+            if x.is_nan() || x == f64::INFINITY {
+                return Err(VerifyError::ParityError(format!(
+                    "invalid logit {x} at index {idx}"
+                )));
+            }
+            if x > max_val {
+                max_val = x;
+                argmax = idx;
+            }
+        }
+        let mut exp_sum = NeumaierSum::new();
+        for &x in logits {
+            exp_sum.add((x - max_val).exp());
+        }
+        let lse = max_val + exp_sum.finish().ln();
+        let nll = (lse - target_val).max(0.0);
+        self.push_nll(nll, argmax == target)?;
+        Ok(nll)
+    }
+
+    pub fn push_logits_bf16(
+        &mut self,
+        logits_bf16: &[u16],
+        target_token: u32,
+    ) -> Result<f64, VerifyError> {
+        let target = target_token as usize;
+        if logits_bf16.is_empty() || target >= logits_bf16.len() {
+            return Err(VerifyError::ParityError(format!(
+                "perplexity target token {target} out of bounds for vocab {}",
+                logits_bf16.len()
+            )));
+        }
+        let target_val = bf16_to_f64(logits_bf16[target]);
+        if !target_val.is_finite() {
+            return Err(VerifyError::ParityError(format!(
+                "non-finite BF16 target logit {target_val} at token {target}"
+            )));
+        }
+        let mut max_val = f64::NEG_INFINITY;
+        let mut argmax = 0usize;
+        for (idx, &bits) in logits_bf16.iter().enumerate() {
+            let x = bf16_to_f64(bits);
+            if x.is_nan() || x == f64::INFINITY {
+                return Err(VerifyError::ParityError(format!(
+                    "invalid BF16 logit {x} at index {idx}"
+                )));
+            }
+            if x > max_val {
+                max_val = x;
+                argmax = idx;
+            }
+        }
+        let mut exp_sum = NeumaierSum::new();
+        for &bits in logits_bf16 {
+            exp_sum.add((bf16_to_f64(bits) - max_val).exp());
+        }
+        let lse = max_val + exp_sum.finish().ln();
+        let nll = (lse - target_val).max(0.0);
+        self.push_nll(nll, argmax == target)?;
+        Ok(nll)
+    }
+
+    pub fn push_nll(&mut self, nll_nats: f64, top1_hit: bool) -> Result<(), VerifyError> {
+        if !nll_nats.is_finite() || nll_nats < 0.0 {
+            return Err(VerifyError::ParityError(format!(
+                "invalid NLL value {nll_nats}"
+            )));
+        }
+        self.count += 1;
+        self.nll_sum.add(nll_nats);
+        let delta = nll_nats - self.welford_mean;
+        self.welford_mean += delta / (self.count as f64);
+        let delta2 = nll_nats - self.welford_mean;
+        self.welford_m2 += delta * delta2;
+        if top1_hit {
+            self.top1_hits += 1;
+        }
+        Ok(())
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = other.clone();
+            return;
+        }
+        let n_a = self.count as f64;
+        let n_b = other.count as f64;
+        let n_ab = n_a + n_b;
+        let delta = other.welford_mean - self.welford_mean;
+        self.welford_mean = (n_a * self.welford_mean + n_b * other.welford_mean) / n_ab;
+        self.welford_m2 =
+            self.welford_m2 + other.welford_m2 + delta * delta * (n_a * n_b / n_ab);
+        self.nll_sum.add(other.nll_sum.finish());
+        self.count += other.count;
+        self.top1_hits += other.top1_hits;
+    }
+
+    pub fn token_count(&self) -> usize {
+        self.count
+    }
+
+    pub fn current_perplexity(&self) -> Option<f64> {
+        if self.count == 0 {
+            None
+        } else {
+            Some((self.nll_sum.finish() / self.count as f64).exp())
+        }
+    }
+
+    pub fn report(&self) -> Result<PerplexityReport, VerifyError> {
+        if self.count == 0 {
+            return Err(VerifyError::ParityError(
+                "cannot compute perplexity report with zero tokens".into(),
+            ));
+        }
+        let n = self.count as f64;
+        let mean_nll = self.nll_sum.finish() / n;
+        let perplexity = mean_nll.exp();
+        let var = if self.count > 1 {
+            (self.welford_m2 / (n - 1.0)).max(0.0)
+        } else {
+            0.0
+        };
+        let nll_std_err = (var / n).sqrt();
+        let ppl_std_err = perplexity * nll_std_err;
+        Ok(PerplexityReport {
+            token_count: self.count,
+            mean_nll,
+            bits_per_token: mean_nll / std::f64::consts::LN_2,
+            perplexity,
+            nll_std_err,
+            ppl_std_err,
+            top1_accuracy: self.top1_hits as f64 / n,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WikiTextWindow {
+    pub ctx_start: usize,
+    pub ctx_end: usize,
+    pub eval_start: usize,
+}
+
+pub fn wikitext_eval_windows(
+    total_tokens: usize,
+    ctx_len: usize,
+    stride: usize,
+) -> Result<Vec<WikiTextWindow>, VerifyError> {
+    if ctx_len < 2 || stride == 0 || stride > ctx_len {
+        return Err(VerifyError::ParityError(format!(
+            "invalid WikiText window geometry: ctx_len={ctx_len}, stride={stride}"
+        )));
+    }
+    if total_tokens < 2 {
+        return Err(VerifyError::ParityError(format!(
+            "WikiText evaluation requires at least 2 tokens, got {total_tokens}"
+        )));
+    }
+    let mut windows = Vec::new();
+    let mut prev_end = 0usize;
+    let mut start = 0usize;
+    while start < total_tokens {
+        let end = (start + ctx_len).min(total_tokens);
+        let eval_start = if prev_end == 0 { 1 } else { prev_end };
+        if eval_start < end {
+            windows.push(WikiTextWindow {
+                ctx_start: start,
+                ctx_end: end,
+                eval_start,
+            });
+        }
+        if end == total_tokens {
+            break;
+        }
+        prev_end = end;
+        start += stride;
+    }
+    Ok(windows)
 }
 
 #[cfg(test)]

@@ -56,6 +56,21 @@ pub enum MetalLinear {
         rows: u32,
         cols: u32,
     },
+    Q5K {
+        w: MetalBuffer,
+        rows: u32,
+        cols: u32,
+    },
+    Q6K {
+        w: MetalBuffer,
+        rows: u32,
+        cols: u32,
+    },
+    Q8_0 {
+        w: MetalBuffer,
+        rows: u32,
+        cols: u32,
+    },
 }
 
 impl MetalLinear {
@@ -66,7 +81,10 @@ impl MetalLinear {
             | Self::Nvfp4 { rows, .. }
             | Self::Exl3 { rows, .. }
             | Self::Q4K { rows, .. }
-            | Self::Iq4Xs { rows, .. } => *rows,
+            | Self::Iq4Xs { rows, .. }
+            | Self::Q5K { rows, .. }
+            | Self::Q6K { rows, .. }
+            | Self::Q8_0 { rows, .. } => *rows,
         }
     }
 
@@ -77,13 +95,21 @@ impl MetalLinear {
             | Self::Nvfp4 { cols, .. }
             | Self::Exl3 { cols, .. }
             | Self::Q4K { cols, .. }
-            | Self::Iq4Xs { cols, .. } => *cols,
+            | Self::Iq4Xs { cols, .. }
+            | Self::Q5K { cols, .. }
+            | Self::Q6K { cols, .. }
+            | Self::Q8_0 { cols, .. } => *cols,
         }
     }
 
     pub fn byte_len(&self) -> usize {
         match self {
-            Self::Bf16 { w, .. } | Self::Q4K { w, .. } | Self::Iq4Xs { w, .. } => w.bytes,
+            Self::Bf16 { w, .. }
+            | Self::Q4K { w, .. }
+            | Self::Iq4Xs { w, .. }
+            | Self::Q5K { w, .. }
+            | Self::Q6K { w, .. }
+            | Self::Q8_0 { w, .. } => w.bytes,
             Self::Fp8 { w, scales, .. } => w.bytes + scales.bytes,
             Self::Nvfp4 {
                 packed,
@@ -142,12 +168,32 @@ pub enum MetalGatedPair {
         inter: u32,
         cols: u32,
     },
+    Q5K {
+        w: MetalBuffer,
+        inter: u32,
+        cols: u32,
+    },
+    Q6K {
+        w: MetalBuffer,
+        inter: u32,
+        cols: u32,
+    },
+    Q8_0 {
+        w: MetalBuffer,
+        inter: u32,
+        cols: u32,
+    },
 }
 
 impl MetalGatedPair {
     pub fn byte_len(&self) -> usize {
         match self {
-            Self::Bf16 { w, .. } | Self::Q4K { w, .. } | Self::Iq4Xs { w, .. } => w.bytes,
+            Self::Bf16 { w, .. }
+            | Self::Q4K { w, .. }
+            | Self::Iq4Xs { w, .. }
+            | Self::Q5K { w, .. }
+            | Self::Q6K { w, .. }
+            | Self::Q8_0 { w, .. } => w.bytes,
             Self::Fp8 { w, scales, .. } => w.bytes + scales.bytes,
             Self::Nvfp4 {
                 packed,
@@ -899,6 +945,24 @@ pub(crate) fn upload_metal_linear(
     mode: DenseQuantMode,
     allow_native_exl3: bool,
 ) -> Result<MetalLinear, RuntimeError> {
+    upload_metal_linear_with_gguf(
+        ctx,
+        kernels,
+        mat,
+        mode,
+        allow_native_exl3,
+        allow_native_exl3 && mode != DenseQuantMode::Bf16,
+    )
+}
+
+pub(crate) fn upload_metal_linear_with_gguf(
+    ctx: &MetalContext,
+    kernels: &MetalKernels,
+    mat: DecodedMatrix,
+    mode: DenseQuantMode,
+    allow_native_exl3: bool,
+    allow_native_gguf: bool,
+) -> Result<MetalLinear, RuntimeError> {
     let rows = mat.rows();
     let cols = mat.cols();
     let eff = effective_quant_mode(mode, cols);
@@ -939,21 +1003,45 @@ pub(crate) fn upload_metal_linear(
             dequant_exl3_to_bf16_metal(ctx, kernels, trellis, suh, svh, rows, cols, *k_bits, *cb_id)?;
         return upload_bf16_linear(ctx, &bf16_vec, rows, cols, eff);
     }
-    if allow_native_exl3
-        && mode != DenseQuantMode::Bf16
-        && cols >= 256
-        && cols.is_multiple_of(256)
-        && rows < 32768
-    {
-        if let DecodedMatrix::RawQ4K { bytes, .. } = &mat {
-            return Ok(MetalLinear::Q4K {
-                w: ctx.upload_bytes(bytes)?,
-                rows: rows as u32,
-                cols: cols as u32,
-            });
+    if allow_native_gguf && rows < 32768 {
+        if cols >= 256 && cols.is_multiple_of(256) {
+            match &mat {
+                DecodedMatrix::RawQ4K { bytes, .. } => {
+                    return Ok(MetalLinear::Q4K {
+                        w: ctx.upload_bytes(bytes)?,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                    });
+                }
+                DecodedMatrix::RawIq4Xs { bytes, .. } => {
+                    return Ok(MetalLinear::Iq4Xs {
+                        w: ctx.upload_bytes(bytes)?,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                    });
+                }
+                DecodedMatrix::RawQ5K { bytes, .. } => {
+                    return Ok(MetalLinear::Q5K {
+                        w: ctx.upload_bytes(bytes)?,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                    });
+                }
+                DecodedMatrix::RawQ6K { bytes, .. } => {
+                    return Ok(MetalLinear::Q6K {
+                        w: ctx.upload_bytes(bytes)?,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                    });
+                }
+                _ => {}
+            }
         }
-        if let DecodedMatrix::RawIq4Xs { bytes, .. } = &mat {
-            return Ok(MetalLinear::Iq4Xs {
+        if cols >= 32
+            && cols.is_multiple_of(32)
+            && let DecodedMatrix::RawQ8_0 { bytes, .. } = &mat
+        {
+            return Ok(MetalLinear::Q8_0 {
                 w: ctx.upload_bytes(bytes)?,
                 rows: rows as u32,
                 cols: cols as u32,
@@ -1025,6 +1113,24 @@ pub(crate) fn upload_metal_gated_pair(
     up: DecodedMatrix,
     mode: DenseQuantMode,
 ) -> Result<MetalGatedPair, RuntimeError> {
+    upload_metal_gated_pair_with_gguf(
+        ctx,
+        kernels,
+        gate,
+        up,
+        mode,
+        mode != DenseQuantMode::Bf16,
+    )
+}
+
+pub(crate) fn upload_metal_gated_pair_with_gguf(
+    ctx: &MetalContext,
+    kernels: &MetalKernels,
+    gate: DecodedMatrix,
+    up: DecodedMatrix,
+    mode: DenseQuantMode,
+    allow_native_gguf: bool,
+) -> Result<MetalGatedPair, RuntimeError> {
     let inter = gate.rows();
     let cols = gate.cols();
     if up.rows() != inter || up.cols() != cols {
@@ -1072,10 +1178,7 @@ pub(crate) fn upload_metal_gated_pair(
             up_cb_id: *u_cb,
         });
     }
-    let (gate, up) = if mode != DenseQuantMode::Bf16
-        && cols >= 256
-        && cols.is_multiple_of(256)
-        && inter < 32768
+    let (gate, up) = if allow_native_gguf && inter < 32768 && cols >= 256 && cols.is_multiple_of(256)
     {
         match (gate, up) {
             (
@@ -1099,6 +1202,53 @@ pub(crate) fn upload_metal_gated_pair(
             ) => {
                 g_bytes.extend_from_slice(&u_bytes);
                 return Ok(MetalGatedPair::Iq4Xs {
+                    w: ctx.upload_bytes(&g_bytes)?,
+                    inter: inter as u32,
+                    cols: cols as u32,
+                });
+            }
+            (
+                DecodedMatrix::RawQ5K {
+                    bytes: mut g_bytes, ..
+                },
+                DecodedMatrix::RawQ5K { bytes: u_bytes, .. },
+            ) => {
+                g_bytes.extend_from_slice(&u_bytes);
+                return Ok(MetalGatedPair::Q5K {
+                    w: ctx.upload_bytes(&g_bytes)?,
+                    inter: inter as u32,
+                    cols: cols as u32,
+                });
+            }
+            (
+                DecodedMatrix::RawQ6K {
+                    bytes: mut g_bytes, ..
+                },
+                DecodedMatrix::RawQ6K { bytes: u_bytes, .. },
+            ) => {
+                g_bytes.extend_from_slice(&u_bytes);
+                return Ok(MetalGatedPair::Q6K {
+                    w: ctx.upload_bytes(&g_bytes)?,
+                    inter: inter as u32,
+                    cols: cols as u32,
+                });
+            }
+            other => other,
+        }
+    } else {
+        (gate, up)
+    };
+    let (gate, up) = if allow_native_gguf && inter < 32768 && cols >= 32 && cols.is_multiple_of(32)
+    {
+        match (gate, up) {
+            (
+                DecodedMatrix::RawQ8_0 {
+                    bytes: mut g_bytes, ..
+                },
+                DecodedMatrix::RawQ8_0 { bytes: u_bytes, .. },
+            ) => {
+                g_bytes.extend_from_slice(&u_bytes);
+                return Ok(MetalGatedPair::Q8_0 {
                     w: ctx.upload_bytes(&g_bytes)?,
                     inter: inter as u32,
                     cols: cols as u32,
@@ -1486,6 +1636,7 @@ pub fn load_metal_unified_weights(
     ctx: &MetalContext,
     kernels: &MetalKernels,
     mode: DenseQuantMode,
+    preserve_native_gguf: bool,
 ) -> Result<MetalUnifiedWeights, RuntimeError> {
     let hidden = cfg.hidden_size as usize;
     let num_layers = cfg.layer_kinds.len();
@@ -1524,7 +1675,9 @@ pub fn load_metal_unified_weights(
             "language_model.lm_head.weight".into(),
         ],
     )? {
-        Some((_, mat)) => upload_metal_linear(ctx, kernels, mat, lm_mode, false)?,
+        Some((_, mat)) => {
+            upload_metal_linear_with_gguf(ctx, kernels, mat, lm_mode, false, preserve_native_gguf)?
+        }
         None if cfg.tie_word_embeddings
             || (embed_mat.rows() == cfg.vocab_size as usize
                 && embed_mat.cols() == cfg.hidden_size as usize) =>
@@ -1739,11 +1892,34 @@ pub fn load_metal_unified_weights(
             )?;
 
             let gate_mode = DenseQuantMode::Bf16;
-            let in_proj_qkv = upload_metal_linear(ctx, kernels, qkv_mat, attn_mode, true)?;
-            let in_proj_z = upload_metal_linear(ctx, kernels, z_mat, attn_mode, true)?;
-            let in_proj_a = upload_metal_linear(ctx, kernels, a_mat, gate_mode, false)?;
-            let in_proj_b = upload_metal_linear(ctx, kernels, b_mat, gate_mode, false)?;
-            let out_proj = upload_metal_linear(ctx, kernels, out_mat, attn_mode, true)?;
+            let in_proj_qkv = upload_metal_linear_with_gguf(
+                ctx,
+                kernels,
+                qkv_mat,
+                attn_mode,
+                true,
+                preserve_native_gguf,
+            )?;
+            let in_proj_z = upload_metal_linear_with_gguf(
+                ctx,
+                kernels,
+                z_mat,
+                attn_mode,
+                true,
+                preserve_native_gguf,
+            )?;
+            let in_proj_a =
+                upload_metal_linear_with_gguf(ctx, kernels, a_mat, gate_mode, false, false)?;
+            let in_proj_b =
+                upload_metal_linear_with_gguf(ctx, kernels, b_mat, gate_mode, false, false)?;
+            let out_proj = upload_metal_linear_with_gguf(
+                ctx,
+                kernels,
+                out_mat,
+                attn_mode,
+                true,
+                preserve_native_gguf,
+            )?;
 
             max_ffn_cols = max_ffn_cols
                 .max(in_proj_qkv.cols() as usize)
@@ -1834,15 +2010,54 @@ pub fn load_metal_unified_weights(
                 &layer_candidates(l, &["attn_output.weight"], &["self_attn.o_proj.weight"]),
             )?;
 
-            let q_proj = upload_metal_linear(ctx, kernels, q_mat, attn_mode, true)?;
+            let q_proj = upload_metal_linear_with_gguf(
+                ctx,
+                kernels,
+                q_mat,
+                attn_mode,
+                true,
+                preserve_native_gguf,
+            )?;
             let q_gate_proj = q_gate_mat
-                .map(|gm| upload_metal_linear(ctx, kernels, gm, attn_mode, true))
+                .map(|gm| {
+                    upload_metal_linear_with_gguf(
+                        ctx,
+                        kernels,
+                        gm,
+                        attn_mode,
+                        true,
+                        preserve_native_gguf,
+                    )
+                })
                 .transpose()?;
-            let k_proj = upload_metal_linear(ctx, kernels, k_mat, attn_mode, true)?;
+            let k_proj = upload_metal_linear_with_gguf(
+                ctx,
+                kernels,
+                k_mat,
+                attn_mode,
+                true,
+                preserve_native_gguf,
+            )?;
             let v_proj = v_mat
-                .map(|vm| upload_metal_linear(ctx, kernels, vm, attn_mode, true))
+                .map(|vm| {
+                    upload_metal_linear_with_gguf(
+                        ctx,
+                        kernels,
+                        vm,
+                        attn_mode,
+                        true,
+                        preserve_native_gguf,
+                    )
+                })
                 .transpose()?;
-            let o_proj = upload_metal_linear(ctx, kernels, o_mat, attn_mode, true)?;
+            let o_proj = upload_metal_linear_with_gguf(
+                ctx,
+                kernels,
+                o_mat,
+                attn_mode,
+                true,
+                preserve_native_gguf,
+            )?;
 
             max_ffn_cols = max_ffn_cols
                 .max(q_proj.cols() as usize)
@@ -1915,8 +2130,14 @@ pub fn load_metal_unified_weights(
                     ],
                 ),
             )?;
-            let router_w =
-                upload_metal_linear(ctx, kernels, router_mat, DenseQuantMode::Bf16, false)?;
+            let router_w = upload_metal_linear_with_gguf(
+                ctx,
+                kernels,
+                router_mat,
+                DenseQuantMode::Bf16,
+                false,
+                false,
+            )?;
 
             let experts = if let Some(exl3_exp) =
                 try_upload_metal_experts_raw_exl3(ctx, source, l, ne, hidden, moe_inter)?
@@ -1953,8 +2174,22 @@ pub fn load_metal_unified_weights(
                     ),
                 )?;
                 (
-                    Some(upload_metal_gated_pair(ctx, kernels, sg, su, ffn_mode)?),
-                    Some(upload_metal_linear(ctx, kernels, sd, ffn_mode, true)?),
+                    Some(upload_metal_gated_pair_with_gguf(
+                        ctx,
+                        kernels,
+                        sg,
+                        su,
+                        ffn_mode,
+                        preserve_native_gguf,
+                    )?),
+                    Some(upload_metal_linear_with_gguf(
+                        ctx,
+                        kernels,
+                        sd,
+                        ffn_mode,
+                        true,
+                        preserve_native_gguf,
+                    )?),
                 )
             } else {
                 (None, None)
@@ -2008,8 +2243,22 @@ pub fn load_metal_unified_weights(
                 source,
                 &layer_candidates(l, &["ffn_down.weight"], &["mlp.down_proj.weight"]),
             )?;
-            let gate_up = upload_metal_gated_pair(ctx, kernels, gate_mat, up_mat, ffn_mode)?;
-            let down = upload_metal_linear(ctx, kernels, dn_mat, ffn_mode, true)?;
+            let gate_up = upload_metal_gated_pair_with_gguf(
+                ctx,
+                kernels,
+                gate_mat,
+                up_mat,
+                ffn_mode,
+                preserve_native_gguf,
+            )?;
+            let down = upload_metal_linear_with_gguf(
+                ctx,
+                kernels,
+                dn_mat,
+                ffn_mode,
+                true,
+                preserve_native_gguf,
+            )?;
             max_ffn_cols = max_ffn_cols.max(down.cols() as usize);
             MetalFfnWeights::Dense { gate_up, down }
         };

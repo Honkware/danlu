@@ -5,12 +5,29 @@ use athanor_quant::{
     CudaBuffer, CudaDriverContext, CudaStream, QuantError, TQ_SINK_TOKENS, TQ_WINDOW_TOKENS,
     tq_tables_u32_words,
 };
-use athanor_sched::radix::{
-    KV_PAGE_TOKENS, NodeId, PhysicalPagePool, PrefixToken, RadixState, RetainedPayload,
+pub use athanor_sched::kv_policy::{
+    DuoAttentionMask, DuoHeadClass, KvCacheSalt, StreamingKvSlot, SwaRingIndex,
+    next_salted_page_key, salted_prefix_page_keys, xxhash64,
+};
+pub use athanor_sched::radix::{
+    CacheDiffDiag, CacheMissReason, CachePriority, KV_PAGE_TOKENS, NodeId, PageState,
+    PhysicalPagePool, PrefixToken, RadixState, RetainedPayload,
 };
 use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 pub const UNIFIED_KV_PAGE_TOKENS: usize = KV_PAGE_TOKENS as usize;
+const NVME_PAGE_MAGIC: [u8; 8] = *b"AKVP0001";
+const NVME_HEADER_BYTES: usize = 48;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CowCopyOp {
+    pub src_page: u32,
+    pub dst_page: u32,
+    pub valid_tokens: usize,
+}
 
 #[derive(Clone, Debug, Default)]
 struct SlotPageState {
@@ -21,14 +38,16 @@ struct SlotPageState {
     seq_len: usize,
 }
 
-/// Manages multi-slot physical KV page tables with 64-token radix prefix sharing
-/// and strict private tail page isolation so concurrent slots never overwrite shared prefixes.
+/// Manages multi-slot physical KV page tables with 64-token radix prefix sharing,
+/// zero-copy CoW forks, per-layer SWA ring indexing, and DuoAttention head masks.
 pub struct SlotPageTable {
     pool: PhysicalPagePool,
     radix: RadixState,
     max_slots: usize,
     max_pages_per_slot: usize,
     slots: Vec<SlotPageState>,
+    swa_layers: HashMap<usize, SwaRingIndex>,
+    duo_mask: Option<DuoAttentionMask>,
 }
 
 impl SlotPageTable {
@@ -49,7 +68,47 @@ impl SlotPageTable {
             max_slots,
             max_pages_per_slot,
             slots: vec![SlotPageState::default(); max_slots],
+            swa_layers: HashMap::new(),
+            duo_mask: None,
         })
+    }
+
+    pub fn configure_swa_layer(&mut self, layer: usize, window: usize) -> Result<(), RuntimeError> {
+        let ring = SwaRingIndex::new(self.max_slots, window)?;
+        self.swa_layers.insert(layer, ring);
+        Ok(())
+    }
+
+    pub fn swa_ring_slot(
+        &self,
+        layer: usize,
+        slot: usize,
+        pos: usize,
+    ) -> Result<Option<usize>, RuntimeError> {
+        let Some(ring) = self.swa_layers.get(&layer) else {
+            return Ok(None);
+        };
+        Ok(ring.logical_to_ring(slot, pos)?)
+    }
+
+    pub fn configure_duo_attention(&mut self, mask: DuoAttentionMask) {
+        self.duo_mask = Some(mask);
+    }
+
+    pub fn duo_attention_mask(&self) -> Option<&DuoAttentionMask> {
+        self.duo_mask.as_ref()
+    }
+
+    pub fn diagnose_prefill(&self, prompt: &[u32]) -> CacheDiffDiag {
+        self.radix.diagnose_text_prefix(prompt)
+    }
+
+    pub fn radix_evictable_order(&self) -> Vec<NodeId> {
+        self.radix.lru_evictable_order()
+    }
+
+    pub fn page_state(&self, page: u32) -> Result<PageState, RuntimeError> {
+        Ok(self.pool.state(page)?)
     }
 
     pub fn max_slots(&self) -> usize {
@@ -95,11 +154,16 @@ impl SlotPageTable {
         }
         for pg in st.private_pages.drain(..) {
             self.pool.release_pages(&[pg])?;
-            self.pool.free_written_idle(pg)?;
+            if self.pool.state(pg)? == PageState::WrittenNotInUse {
+                self.pool.free_written_idle(pg)?;
+            }
         }
         st.radix_pages.clear();
         st.all_pages.clear();
         st.seq_len = 0;
+        for ring in self.swa_layers.values_mut() {
+            ring.reset_seq(slot)?;
+        }
         Ok(())
     }
 
@@ -127,6 +191,16 @@ impl SlotPageTable {
         &mut self,
         slot: usize,
         prompt: &[u32],
+    ) -> Result<usize, RuntimeError> {
+        self.prepare_prefill_with_policy(slot, prompt, CachePriority::Normal, None)
+    }
+
+    pub fn prepare_prefill_with_policy(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        priority: CachePriority,
+        session_id: Option<&str>,
     ) -> Result<usize, RuntimeError> {
         if prompt.is_empty() {
             return Err(RuntimeError::InvalidArgument(
@@ -187,11 +261,13 @@ impl SlotPageTable {
                 self.radix.unpin(&mut self.pool, nid)?;
             }
 
-            let ins = self.radix.insert_text_tokens(
+            let ins = self.radix.insert_text_with_priority(
                 &mut self.pool,
                 share_slice,
                 RetainedPayload::KvPagesOnly,
                 true,
+                priority,
+                session_id,
             )?;
             matched_tokens = ins.matched_tokens;
             pinned_node = Some(ins.node);
@@ -212,7 +288,9 @@ impl SlotPageTable {
                 Err(err) => {
                     for p in private_pages {
                         let _ = self.pool.release_pages(&[p]); // ignore: rollback best-effort
-                        let _ = self.pool.free_written_idle(p); // ignore: rollback best-effort
+                        if matches!(self.pool.state(p), Ok(PageState::WrittenNotInUse)) {
+                            let _ = self.pool.free_written_idle(p); // ignore: rollback best-effort
+                        }
                     }
                     if let Some(nid) = pinned_node {
                         let _ = self.radix.unpin(&mut self.pool, nid); // ignore: rollback best-effort
@@ -233,12 +311,110 @@ impl SlotPageTable {
             all_pages,
             seq_len: matched_tokens,
         };
+        for ring in self.swa_layers.values_mut() {
+            ring.set_seq_len(slot, matched_tokens)?;
+        }
         Ok(matched_tokens)
+    }
+
+    /// Zero-copy CoW radix fork from `src_slot` into `dst_slot` for best-of-N branching.
+    /// Increments refcounts on both shared radix pages and any committed private pages with
+    /// zero physical page allocation at fork time.
+    pub fn fork_slot(&mut self, src_slot: usize, dst_slot: usize) -> Result<usize, RuntimeError> {
+        if src_slot >= self.max_slots || dst_slot >= self.max_slots {
+            return Err(RuntimeError::InvalidPlan(format!(
+                "fork_slot out of range: src={src_slot}, dst={dst_slot}, max={}",
+                self.max_slots
+            )));
+        }
+        if src_slot == dst_slot {
+            return Err(RuntimeError::InvalidArgument(
+                "fork_slot requires distinct src_slot and dst_slot".into(),
+            ));
+        }
+
+        self.reset_slot(dst_slot)?;
+        let src = self.slots[src_slot].clone();
+        if let Some(nid) = src.pinned_node {
+            self.radix.pin(&mut self.pool, nid)?;
+        }
+        if !src.private_pages.is_empty()
+            && let Err(err) = self.pool.retain_pages_or_rollback(&src.private_pages)
+        {
+            if let Some(nid) = src.pinned_node {
+                let _ = self.radix.unpin(&mut self.pool, nid); // ignore: rollback best-effort
+            }
+            return Err(err.into());
+        }
+
+        for ring in self.swa_layers.values_mut() {
+            ring.set_seq_len(dst_slot, src.seq_len)?;
+        }
+        let shared_len = src.seq_len;
+        self.slots[dst_slot] = src;
+        Ok(shared_len)
+    }
+
+    /// Zero-copy forks `src_slot` across all `dst_slots` for best-of-N generation.
+    pub fn fork_best_of_n(
+        &mut self,
+        src_slot: usize,
+        dst_slots: &[usize],
+    ) -> Result<Vec<usize>, RuntimeError> {
+        let mut out = Vec::with_capacity(dst_slots.len());
+        for &dst in dst_slots {
+            out.push(self.fork_slot(src_slot, dst)?);
+        }
+        Ok(out)
+    }
+
+    /// Detaches a shared CoW partial tail page before appending new tokens to `slot`.
+    pub fn ensure_tail_writable(&mut self, slot: usize) -> Result<Option<CowCopyOp>, RuntimeError> {
+        if slot >= self.max_slots {
+            return Err(RuntimeError::InvalidPlan(format!(
+                "slot {slot} >= {}",
+                self.max_slots
+            )));
+        }
+        let seq_len = self.slots[slot].seq_len;
+        let valid_tokens = seq_len % UNIFIED_KV_PAGE_TOKENS;
+        if valid_tokens == 0 {
+            return Ok(None);
+        }
+        let Some(&tail_pg) = self.slots[slot].private_pages.last() else {
+            return Ok(None);
+        };
+        match self.pool.state(tail_pg)? {
+            PageState::WrittenInUse { reader_count } if reader_count > 1 => {
+                let new_pg = self.alloc_one_private_page()?;
+                self.pool.release_pages(&[tail_pg])?;
+                if let Some(last) = self.slots[slot].private_pages.last_mut() {
+                    *last = new_pg;
+                }
+                if let Some(last) = self.slots[slot].all_pages.last_mut() {
+                    *last = new_pg;
+                }
+                Ok(Some(CowCopyOp {
+                    src_page: tail_pg,
+                    dst_page: new_pg,
+                    valid_tokens,
+                }))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Ensures physical pages exist up to `new_len` tokens and updates `seq_len`.
     /// Returns `true` when at least one new physical page was added to the slot page table.
     pub fn advance_seq_len(&mut self, slot: usize, new_len: usize) -> Result<bool, RuntimeError> {
+        Ok(self.advance_seq_len_cow(slot, new_len)?.0)
+    }
+
+    pub fn advance_seq_len_cow(
+        &mut self,
+        slot: usize,
+        new_len: usize,
+    ) -> Result<(bool, Option<CowCopyOp>), RuntimeError> {
         if slot >= self.max_slots {
             return Err(RuntimeError::InvalidPlan(format!(
                 "slot {slot} >= {}",
@@ -253,6 +429,12 @@ impl SlotPageTable {
             )));
         }
 
+        let cow_op = if new_len > self.slots[slot].seq_len {
+            self.ensure_tail_writable(slot)?
+        } else {
+            None
+        };
+
         let mut grew = false;
         while self.slots[slot].all_pages.len() < need_pages {
             let pg = self.alloc_one_private_page()?;
@@ -262,7 +444,10 @@ impl SlotPageTable {
             grew = true;
         }
         self.slots[slot].seq_len = new_len;
-        Ok(grew)
+        for ring in self.swa_layers.values_mut() {
+            ring.set_seq_len(slot, new_len)?;
+        }
+        Ok((grew, cow_op))
     }
 
     /// Rewinds `slot` back to `new_len` tokens, freeing trailing private pages while rejecting
@@ -293,16 +478,22 @@ impl SlotPageTable {
         while self.slots[slot].private_pages.len() > keep_private {
             if let Some(pg) = self.slots[slot].private_pages.pop() {
                 self.pool.release_pages(&[pg])?;
-                self.pool.free_written_idle(pg)?;
+                if self.pool.state(pg)? == PageState::WrittenNotInUse {
+                    self.pool.free_written_idle(pg)?;
+                }
             }
         }
         let total_keep = radix_len + self.slots[slot].private_pages.len();
         self.slots[slot].all_pages.truncate(total_keep);
         self.slots[slot].seq_len = new_len;
+        for ring in self.swa_layers.values_mut() {
+            ring.set_seq_len(slot, new_len)?;
+        }
         Ok(())
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostKvPage {
     pub tokens: Vec<u32>,
     pub k_layers: Vec<Vec<u8>>,
@@ -310,6 +501,143 @@ pub struct HostKvPage {
     pub k_scale_layers: Vec<Vec<u8>>,
     pub v_scale_layers: Vec<Vec<u8>>,
     pub total_bytes: usize,
+}
+
+impl HostKvPage {
+    pub fn encode_binary(&self, page_key: u64, salt_hash: u64) -> Result<Vec<u8>, RuntimeError> {
+        let n_layers = self.k_layers.len();
+        if self.v_layers.len() != n_layers {
+            return Err(RuntimeError::InvalidArgument(
+                "HostKvPage k_layers and v_layers length mismatch".into(),
+            ));
+        }
+        let mut payload = Vec::with_capacity(self.total_bytes + 64);
+        for &tok in &self.tokens {
+            payload.extend_from_slice(&tok.to_le_bytes());
+        }
+        for l in 0..n_layers {
+            write_len_prefixed(&mut payload, &self.k_layers[l]);
+            write_len_prefixed(&mut payload, &self.v_layers[l]);
+            let ks = self.k_scale_layers.get(l).map_or(&[][..], Vec::as_slice);
+            let vs = self.v_scale_layers.get(l).map_or(&[][..], Vec::as_slice);
+            write_len_prefixed(&mut payload, ks);
+            write_len_prefixed(&mut payload, vs);
+        }
+
+        let checksum = xxhash64(&payload, page_key ^ salt_hash);
+        let mut out = Vec::with_capacity(NVME_HEADER_BYTES + payload.len());
+        out.extend_from_slice(&NVME_PAGE_MAGIC);
+        out.extend_from_slice(&page_key.to_le_bytes());
+        out.extend_from_slice(&salt_hash.to_le_bytes());
+        out.extend_from_slice(&(self.tokens.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(n_layers as u32).to_le_bytes());
+        out.extend_from_slice(&checksum.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(&payload);
+        Ok(out)
+    }
+
+    pub fn decode_binary(
+        bytes: &[u8],
+        expected_key: u64,
+        expected_salt: u64,
+    ) -> Result<Self, RuntimeError> {
+        if bytes.len() < NVME_HEADER_BYTES {
+            return Err(RuntimeError::StateError("truncated NVMe KV page header".into()));
+        }
+        if bytes[..8] != NVME_PAGE_MAGIC {
+            return Err(RuntimeError::StateError("invalid NVMe KV page magic".into()));
+        }
+        let page_key = read_u64_le(&bytes[8..16]);
+        let salt_hash = read_u64_le(&bytes[16..24]);
+        let num_tokens = read_u32_le(&bytes[24..28]) as usize;
+        let num_layers = read_u32_le(&bytes[28..32]) as usize;
+        let checksum = read_u64_le(&bytes[32..40]);
+        let payload_len = read_u64_le(&bytes[40..48]) as usize;
+
+        if page_key != expected_key || salt_hash != expected_salt {
+            return Err(RuntimeError::StateError(
+                "NVMe KV page salt/key mismatch".into(),
+            ));
+        }
+        let end = NVME_HEADER_BYTES
+            .checked_add(payload_len)
+            .ok_or_else(|| RuntimeError::StateError("NVMe KV payload size overflow".into()))?;
+        if bytes.len() < end {
+            return Err(RuntimeError::StateError("truncated NVMe KV payload".into()));
+        }
+        let payload = &bytes[NVME_HEADER_BYTES..end];
+        if xxhash64(payload, page_key ^ salt_hash) != checksum {
+            return Err(RuntimeError::StateError("NVMe KV page checksum mismatch".into()));
+        }
+
+        let mut cursor = 0usize;
+        let tok_bytes = num_tokens * 4;
+        if cursor + tok_bytes > payload.len() {
+            return Err(RuntimeError::StateError("truncated NVMe KV tokens".into()));
+        }
+        let mut tokens = Vec::with_capacity(num_tokens);
+        for _ in 0..num_tokens {
+            tokens.push(read_u32_le(&payload[cursor..cursor + 4]));
+            cursor += 4;
+        }
+        let mut total_bytes = tok_bytes;
+        let mut k_layers = Vec::with_capacity(num_layers);
+        let mut v_layers = Vec::with_capacity(num_layers);
+        let mut k_scale_layers = Vec::new();
+        let mut v_scale_layers = Vec::new();
+        for _ in 0..num_layers {
+            let k = read_len_prefixed(payload, &mut cursor)?;
+            let v = read_len_prefixed(payload, &mut cursor)?;
+            let ks = read_len_prefixed(payload, &mut cursor)?;
+            let vs = read_len_prefixed(payload, &mut cursor)?;
+            total_bytes += k.len() + v.len() + ks.len() + vs.len();
+            k_layers.push(k);
+            v_layers.push(v);
+            if !ks.is_empty() || !vs.is_empty() {
+                k_scale_layers.push(ks);
+                v_scale_layers.push(vs);
+            }
+        }
+        Ok(Self {
+            tokens,
+            k_layers,
+            v_layers,
+            k_scale_layers,
+            v_scale_layers,
+            total_bytes,
+        })
+    }
+}
+
+#[inline]
+fn write_len_prefixed(out: &mut Vec<u8>, data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+}
+
+fn read_len_prefixed(buf: &[u8], cursor: &mut usize) -> Result<Vec<u8>, RuntimeError> {
+    if *cursor + 4 > buf.len() {
+        return Err(RuntimeError::StateError("truncated NVMe KV slice len".into()));
+    }
+    let len = read_u32_le(&buf[*cursor..*cursor + 4]) as usize;
+    *cursor += 4;
+    if *cursor + len > buf.len() {
+        return Err(RuntimeError::StateError("truncated NVMe KV slice data".into()));
+    }
+    let slice = buf[*cursor..*cursor + len].to_vec();
+    *cursor += len;
+    Ok(slice)
+}
+
+#[inline]
+fn read_u32_le(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[inline]
+fn read_u64_le(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 /// LRU-bounded Host RAM tier for 64-token radix KV pages evicted from or published out of VRAM.
@@ -386,6 +714,375 @@ impl HostKvPageTier {
         self.entries.insert(key, page);
         self.order.push_back(key);
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct NvmeKvConfig {
+    pub root_dir: PathBuf,
+    pub max_bytes: usize,
+    pub write_through_min_hits: u32,
+    pub use_direct_io: bool,
+}
+
+impl NvmeKvConfig {
+    pub fn new(root_dir: impl Into<PathBuf>, max_bytes: usize) -> Self {
+        Self {
+            root_dir: root_dir.into(),
+            max_bytes,
+            write_through_min_hits: 2,
+            use_direct_io: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NvmeKvStats {
+    pub writes: u64,
+    pub write_skips_below_threshold: u64,
+    pub demand_reads: u64,
+    pub prefetch_issued: u64,
+    pub checksum_failures: u64,
+    pub evictions: u64,
+}
+
+/// Page-first Tier-3 NVMe persistent KV store:
+/// - `write_through_selective` persists only after `write_through_min_hits` (default 2) hits
+/// - Keys use salted prefix-chained xxHash64 (`model_id + quant_id + session`)
+/// - Strictly demand-driven single-page restore with zero speculative prefetch (`arXiv:2609.16215`).
+pub struct NvmeKvStore {
+    config: NvmeKvConfig,
+    salt: KvCacheSalt,
+    salt_hash: u64,
+    entries: HashMap<u64, usize>,
+    order: VecDeque<u64>,
+    hit_counts: HashMap<u64, u32>,
+    bytes_used: usize,
+    stats: NvmeKvStats,
+}
+
+impl NvmeKvStore {
+    pub fn open(config: NvmeKvConfig, salt: KvCacheSalt) -> Result<Self, RuntimeError> {
+        fs::create_dir_all(&config.root_dir)?;
+        let salt_hash = salt.salt_hash();
+        Ok(Self {
+            config,
+            salt,
+            salt_hash,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            hit_counts: HashMap::new(),
+            bytes_used: 0,
+            stats: NvmeKvStats::default(),
+        })
+    }
+
+    pub fn salt(&self) -> &KvCacheSalt {
+        &self.salt
+    }
+
+    pub fn salt_hash(&self) -> u64 {
+        self.salt_hash
+    }
+
+    pub fn stats(&self) -> NvmeKvStats {
+        self.stats
+    }
+
+    pub fn bytes_used(&self) -> usize {
+        self.bytes_used
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn hit_count(&self, page_key: u64) -> u32 {
+        self.hit_counts.get(&page_key).copied().unwrap_or(0)
+    }
+
+    pub fn contains_on_disk(&self, page_key: u64) -> bool {
+        self.entries.contains_key(&page_key)
+    }
+
+    pub fn page_path(&self, page_key: u64) -> PathBuf {
+        self.config.root_dir.join(format!("{page_key:016x}.akvp"))
+    }
+
+    fn touch_lru(&mut self, page_key: u64) {
+        self.order.retain(|&k| k != page_key);
+        self.order.push_back(page_key);
+    }
+
+    fn evict_lru_one(&mut self) -> Result<bool, RuntimeError> {
+        let Some(victim) = self.order.pop_front() else {
+            return Ok(false);
+        };
+        if let Some(bytes) = self.entries.remove(&victim) {
+            self.bytes_used = self.bytes_used.saturating_sub(bytes);
+            let path = self.page_path(victim);
+            if let Err(err) = fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
+            self.stats.evictions += 1;
+        }
+        Ok(true)
+    }
+
+    /// Selectively writes `page` through to NVMe only once it reaches `write_through_min_hits`
+    /// (default 2 hits), preventing one-shot scan pollution.
+    pub fn write_through_selective(
+        &mut self,
+        page_key: u64,
+        page: &HostKvPage,
+    ) -> Result<bool, RuntimeError> {
+        let count = self.hit_counts.entry(page_key).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count < self.config.write_through_min_hits {
+            self.stats.write_skips_below_threshold += 1;
+            return Ok(false);
+        }
+        if self.entries.contains_key(&page_key) {
+            self.touch_lru(page_key);
+            return Ok(false);
+        }
+
+        let encoded = page.encode_binary(page_key, self.salt_hash)?;
+        if self.config.max_bytes == 0 || encoded.len() > self.config.max_bytes {
+            return Ok(false);
+        }
+        while self.bytes_used.saturating_add(encoded.len()) > self.config.max_bytes {
+            if !self.evict_lru_one()? {
+                break;
+            }
+        }
+
+        let target = self.page_path(page_key);
+        let tmp = self.config.root_dir.join(format!("{page_key:016x}.tmp"));
+        write_page_file(&tmp, &encoded, self.config.use_direct_io)?;
+        fs::rename(&tmp, &target)?;
+
+        self.bytes_used = self.bytes_used.saturating_add(encoded.len());
+        self.entries.insert(page_key, encoded.len());
+        self.order.push_back(page_key);
+        self.stats.writes += 1;
+        Ok(true)
+    }
+
+    /// Demand-driven restore of a single NVMe KV page; never issues speculative prefetch.
+    pub fn restore_page_demand(
+        &mut self,
+        page_key: u64,
+        expected_tokens: &[u32],
+    ) -> Result<Option<HostKvPage>, RuntimeError> {
+        if !self.entries.contains_key(&page_key) {
+            return Ok(None);
+        }
+        let path = self.page_path(page_key);
+        let raw = match read_page_file(&path, self.config.use_direct_io) {
+            Ok(data) => data,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(b) = self.entries.remove(&page_key) {
+                    self.bytes_used = self.bytes_used.saturating_sub(b);
+                }
+                self.order.retain(|&k| k != page_key);
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        let page = match HostKvPage::decode_binary(&raw, page_key, self.salt_hash) {
+            Ok(p) if p.tokens.as_slice() == expected_tokens => p,
+            Ok(_) | Err(_) => {
+                self.stats.checksum_failures += 1;
+                if let Some(b) = self.entries.remove(&page_key) {
+                    self.bytes_used = self.bytes_used.saturating_sub(b);
+                }
+                self.order.retain(|&k| k != page_key);
+                return Err(RuntimeError::StateError(
+                    "NVMe KV page integrity check failed".into(),
+                ));
+            }
+        };
+
+        self.stats.demand_reads += 1;
+        self.touch_lru(page_key);
+        Ok(Some(page))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvTierHit {
+    HostRam,
+    NvmeDisk,
+}
+
+/// Unified Tier-2 (Host RAM) + Tier-3 (NVMe) persistent KV coordinator.
+pub struct ThreeTierKvStore {
+    pub host: HostKvPageTier,
+    pub nvme: NvmeKvStore,
+}
+
+impl ThreeTierKvStore {
+    pub fn open(
+        host_max_bytes: usize,
+        nvme_config: NvmeKvConfig,
+        salt: KvCacheSalt,
+    ) -> Result<Self, RuntimeError> {
+        Ok(Self {
+            host: HostKvPageTier::new(host_max_bytes),
+            nvme: NvmeKvStore::open(nvme_config, salt)?,
+        })
+    }
+
+    pub fn initial_salt_key(&self) -> u64 {
+        self.nvme.salt_hash()
+    }
+
+    pub fn chain_page_key(&self, prev_key: u64, page_tokens: &[u32]) -> u64 {
+        next_salted_page_key(prev_key, page_tokens)
+    }
+
+    /// Records `page` in Tier-2 Host RAM and selectively writes through to Tier-3 NVMe after 2 hits.
+    pub fn record_page(&mut self, page_key: u64, page: HostKvPage) -> Result<bool, RuntimeError> {
+        let persisted = self.nvme.write_through_selective(page_key, &page)?;
+        self.host.insert(page);
+        Ok(persisted)
+    }
+
+    /// Restores a missing page on demand from Tier-2 Host RAM or Tier-3 NVMe (zero prefetch).
+    pub fn restore_page_on_demand(
+        &mut self,
+        page_key: u64,
+        expected_tokens: &[u32],
+    ) -> Result<Option<(KvTierHit, HostKvPage)>, RuntimeError> {
+        if let Some(hit) = self.host.get(expected_tokens) {
+            return Ok(Some((KvTierHit::HostRam, hit.clone())));
+        }
+        if let Some(page) = self.nvme.restore_page_demand(page_key, expected_tokens)? {
+            self.host.insert(page.clone());
+            return Ok(Some((KvTierHit::NvmeDisk, page)));
+        }
+        Ok(None)
+    }
+}
+
+fn write_page_file(path: &Path, data: &[u8], use_direct_io: bool) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if use_direct_io && try_write_direct_linux(path, data).is_ok() {
+        return Ok(());
+    }
+    let _ = use_direct_io;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(data)?;
+    file.flush()
+}
+
+fn read_page_file(path: &Path, use_direct_io: bool) -> std::io::Result<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    if use_direct_io
+        && let Ok(bytes) = try_read_direct_linux(path)
+    {
+        return Ok(bytes);
+    }
+    let _ = use_direct_io;
+    let mut file = File::open(path)?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+#[cfg(target_os = "linux")]
+fn try_write_direct_linux(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(target_arch = "x86_64")]
+    const O_DIRECT: i32 = 0x4000;
+    #[cfg(target_arch = "aarch64")]
+    const O_DIRECT: i32 = 0x10000;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const O_DIRECT: i32 = 0;
+
+    if O_DIRECT == 0 || data.is_empty() {
+        return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+    }
+    const ALIGN: usize = 4096;
+    let padded_len = data.len().next_multiple_of(ALIGN);
+    let layout = std::alloc::Layout::from_size_align(padded_len, ALIGN)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    // SAFETY: `padded_len >= ALIGN > 0` and `ALIGN` is a power of two.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    // SAFETY: `ptr` owns `padded_len` bytes and `data.len() <= padded_len`.
+    let aligned_buf = unsafe { std::slice::from_raw_parts_mut(ptr, padded_len) };
+    aligned_buf[..data.len()].copy_from_slice(data);
+
+    let res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .custom_flags(O_DIRECT)
+            .open(path)?;
+        file.write_all(aligned_buf)?;
+        file.set_len(data.len() as u64)?;
+        Ok(())
+    })();
+
+    // SAFETY: `ptr` was allocated with `layout`.
+    unsafe { std::alloc::dealloc(ptr, layout) };
+    res
+}
+
+#[cfg(target_os = "linux")]
+fn try_read_direct_linux(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(target_arch = "x86_64")]
+    const O_DIRECT: i32 = 0x4000;
+    #[cfg(target_arch = "aarch64")]
+    const O_DIRECT: i32 = 0x10000;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const O_DIRECT: i32 = 0;
+
+    if O_DIRECT == 0 {
+        return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+    }
+    let file = OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path)?;
+    let len = usize::try_from(file.metadata()?.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "file too large"))?;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    const ALIGN: usize = 4096;
+    let padded_len = len.next_multiple_of(ALIGN);
+    let layout = std::alloc::Layout::from_size_align(padded_len, ALIGN)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    // SAFETY: `padded_len >= ALIGN > 0` and `ALIGN` is a power of two.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    let mut f = file;
+    // SAFETY: `ptr` owns `padded_len` bytes.
+    let aligned_buf = unsafe { std::slice::from_raw_parts_mut(ptr, padded_len) };
+    let read_res = f.read(aligned_buf);
+    let out = match read_res {
+        Ok(n) => Ok(aligned_buf[..n.min(len)].to_vec()),
+        Err(e) => Err(e),
+    };
+    // SAFETY: `ptr` was allocated with `layout`.
+    unsafe { std::alloc::dealloc(ptr, layout) };
+    out
 }
 
 pub struct GpuPagedKvLayer {
@@ -815,5 +1512,114 @@ mod tests {
         assert_eq!(mgr.slot_seq_len(1).unwrap(), 0);
         assert!(mgr.slot_pages(1).unwrap().is_empty());
         assert_eq!(mgr.free_pages(), total - 2);
+    }
+
+    #[test]
+    fn cow_radix_fork_best_of_n_shares_pages_and_detaches_partial_tail_on_write() {
+        let total = 16usize;
+        let mut mgr = SlotPageTable::new(4, total, 6).unwrap();
+        mgr.configure_swa_layer(0, 8).unwrap();
+
+        // 140 tokens -> 2 shared radix pages (128 tokens) + 1 partial tail page (12 tokens).
+        let prompt: Vec<u32> = (100..240).collect();
+        mgr.prepare_prefill_with_policy(0, &prompt, CachePriority::CacheControl, Some("s-1"))
+            .unwrap();
+        mgr.advance_seq_len(0, prompt.len()).unwrap();
+        assert_eq!(mgr.free_pages(), total - 3);
+
+        // Zero-copy fork into slots 1, 2, 3 consumes 0 physical pages.
+        let forked = mgr.fork_best_of_n(0, &[1, 2, 3]).unwrap();
+        assert_eq!(forked, vec![140, 140, 140]);
+        assert_eq!(mgr.free_pages(), total - 3);
+        let orig_pages = mgr.slot_pages(0).unwrap().to_vec();
+        assert_eq!(mgr.slot_pages(1).unwrap(), orig_pages.as_slice());
+        assert_eq!(mgr.slot_pages(2).unwrap(), orig_pages.as_slice());
+        assert_eq!(mgr.slot_pages(3).unwrap(), orig_pages.as_slice());
+
+        // Advancing branch 1 triggers CoW copy ONLY on the single partial tail page.
+        let (grew, cow) = mgr.advance_seq_len_cow(1, 141).unwrap();
+        assert!(!grew);
+        assert_eq!(
+            cow,
+            Some(CowCopyOp {
+                src_page: orig_pages[2],
+                dst_page: mgr.slot_pages(1).unwrap()[2],
+                valid_tokens: 12,
+            })
+        );
+        assert_eq!(mgr.slot_pages(1).unwrap()[..2], orig_pages[..2]);
+        assert_ne!(mgr.slot_pages(1).unwrap()[2], orig_pages[2]);
+        assert_eq!(mgr.free_pages(), total - 4);
+        assert_eq!(mgr.swa_ring_slot(0, 1, 140).unwrap(), Some(1 * 8 + (140 % 8)));
+
+        // Resetting all branches returns every physical page cleanly.
+        for s in 0..4 {
+            mgr.reset_slot(s).unwrap();
+        }
+        assert_eq!(mgr.free_pages(), total - 2); // 2 radix prefix pages remain cached
+    }
+
+    #[test]
+    fn three_tier_nvme_selective_write_through_demand_restore_and_checksum() {
+        let dir = std::env::temp_dir().join(format!("athanor_nvme_kv_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir); // ignore: clean slate for temp test directory
+
+        let salt = KvCacheSalt::new("qwen4-35b", "nvfp4", Some("sess-42".into()));
+        let cfg = NvmeKvConfig::new(&dir, 64 * 1024);
+        let mut store = ThreeTierKvStore::open(1024, cfg, salt.clone()).unwrap();
+
+        let p0_tokens: Vec<u32> = (10..74).collect();
+        let p1_tokens: Vec<u32> = (74..138).collect();
+        let k0 = store.chain_page_key(store.initial_salt_key(), &p0_tokens);
+        let k1 = store.chain_page_key(k0, &p1_tokens);
+
+        let make_page = |toks: &[u32]| HostKvPage {
+            tokens: toks.to_vec(),
+            k_layers: vec![vec![0xAA; 256]],
+            v_layers: vec![vec![0xBB; 256]],
+            k_scale_layers: vec![vec![0x11; 16]],
+            v_scale_layers: vec![vec![0x22; 16]],
+            total_bytes: toks.len() * 4 + 256 * 2 + 32,
+        };
+
+        // 1st hit: stays in Host RAM only (write_through_selective skips NVMe write).
+        assert!(!store.record_page(k0, make_page(&p0_tokens)).unwrap());
+        assert_eq!(store.nvme.stats().writes, 0);
+        assert_eq!(store.nvme.stats().write_skips_below_threshold, 1);
+
+        // 2nd hit on page 0 -> written through to NVMe! Page 1 only seen once -> skipped.
+        assert!(store.record_page(k0, make_page(&p0_tokens)).unwrap());
+        assert!(!store.record_page(k1, make_page(&p1_tokens)).unwrap());
+        assert_eq!(store.nvme.stats().writes, 1);
+        assert!(store.nvme.contains_on_disk(k0));
+        assert!(!store.nvme.contains_on_disk(k1));
+
+        // Evict Host RAM tier by inserting unrelated oversized entry -> demand-restore from NVMe.
+        store.host = HostKvPageTier::new(1024);
+        let (tier, restored) = store
+            .restore_page_on_demand(k0, &p0_tokens)
+            .unwrap()
+            .expect("page 0 must restore from NVMe");
+        assert_eq!(tier, KvTierHit::NvmeDisk);
+        assert_eq!(restored, make_page(&p0_tokens));
+        assert_eq!(store.nvme.stats().demand_reads, 1);
+        assert_eq!(store.nvme.stats().prefetch_issued, 0);
+
+        // Wrong salt / session must fail isolation check.
+        let other_salt = KvCacheSalt::new("qwen4-35b", "nvfp4", Some("other".into()));
+        let other_keys = salted_prefix_page_keys(&other_salt, &p0_tokens, 64);
+        assert_ne!(other_keys[0], k0);
+
+        // Corrupt on-disk payload must trigger checksum failure and never return corrupted KV.
+        store.host = HostKvPageTier::new(1024);
+        let p0_path = store.nvme.page_path(k0);
+        let mut raw = fs::read(&p0_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x55;
+        fs::write(&p0_path, &raw).unwrap();
+        assert!(store.restore_page_on_demand(k0, &p0_tokens).is_err());
+        assert_eq!(store.nvme.stats().checksum_failures, 1);
+
+        let _ = fs::remove_dir_all(&dir); // ignore: temporary test directory cleanup
     }
 }
