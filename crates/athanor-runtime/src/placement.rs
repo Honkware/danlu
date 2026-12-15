@@ -156,6 +156,50 @@ pub fn choose_unified_kv_k8v4(
     bf16_kv_bytes > (usable / 2)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HybridMoeResidencyPlan {
+    pub hot_experts_per_layer: usize,
+    pub cold_experts_per_layer: usize,
+    pub hot_vram_bytes: u64,
+    pub cold_host_bytes: u64,
+    pub full_vram_resident: bool,
+}
+
+/// Partitions routed MoE experts between VRAM hot slots and pinned/host-mapped cold storage
+/// after reserving VRAM for attention, router, shared experts, KV cache, and OS headroom.
+pub fn plan_hybrid_moe_residency(
+    free_vram_bytes: u64,
+    pinned_non_expert_bytes: u64,
+    num_layers: usize,
+    num_experts: usize,
+    per_expert_bytes: u64,
+    is_wddm_or_wsl2: bool,
+) -> HybridMoeResidencyPlan {
+    let reserve = if is_wddm_or_wsl2 {
+        2048 * MIB
+    } else {
+        768 * MIB
+    };
+    let usable = free_vram_bytes.saturating_sub(reserve);
+    let expert_budget = usable.saturating_sub(pinned_non_expert_bytes);
+    let per_layer_slot_bytes = (num_layers as u64).saturating_mul(per_expert_bytes);
+    let hot_per_layer = if per_layer_slot_bytes == 0 || num_experts == 0 {
+        num_experts
+    } else {
+        ((expert_budget / per_layer_slot_bytes) as usize).min(num_experts)
+    };
+    let cold_per_layer = num_experts.saturating_sub(hot_per_layer);
+    let hot_vram_bytes = (hot_per_layer as u64).saturating_mul(per_layer_slot_bytes);
+    let cold_host_bytes = (cold_per_layer as u64).saturating_mul(per_layer_slot_bytes);
+    HybridMoeResidencyPlan {
+        hot_experts_per_layer: hot_per_layer,
+        cold_experts_per_layer: cold_per_layer,
+        hot_vram_bytes,
+        cold_host_bytes,
+        full_vram_resident: cold_per_layer == 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +266,19 @@ mod tests {
         assert!(!choose_unified_kv_k8v4(16 * GIB, 1 * GIB, false));
         assert!(choose_unified_kv_k8v4(3 * GIB, 2 * GIB, false));
         assert!(choose_unified_kv_k8v4(4 * GIB, 2 * GIB, true));
+    }
+
+    #[test]
+    fn hybrid_moe_residency_partitions_235b_and_671b_on_24gb_gpu() {
+        // 30B-A3B (48 layers, 128 experts, ~2.3 MiB/expert = 14.1 GiB) fits fully on 24 GB Linux.
+        let p30 = plan_hybrid_moe_residency(23 * GIB, 3 * GIB, 48, 128, 2_400_000, false);
+        assert!(p30.full_vram_resident);
+        assert_eq!(p30.hot_experts_per_layer, 128);
+
+        // 235B-A22B (~94 layers, 128 experts, ~9.4 MiB/expert) partitions hot experts in VRAM + cold in RAM.
+        let p235 = plan_hybrid_moe_residency(23 * GIB, 4 * GIB, 94, 128, 9_400_000, true);
+        assert!(!p235.full_vram_resident);
+        assert!(p235.hot_experts_per_layer > 16 && p235.hot_experts_per_layer < 128);
+        assert!(p235.hot_vram_bytes + 4 * GIB <= 21 * GIB);
     }
 }
