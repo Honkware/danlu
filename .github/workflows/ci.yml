@@ -10,6 +10,7 @@ env:
 
 jobs:
   check:
+    name: Linux Rust & Oracles
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,11 +22,49 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo check --workspace --all-targets
+      - name: Run Clippy across all workspace targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace tests
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo test --workspace
-      - name: Run PTX oracle tests
-        run: cargo test -p athanor-quant --test ptx_oracle
-      - name: Run Clippy correctness and warning gate
-        run: cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::correctness -D warnings
+      - name: Run PTX, MSL, and Vulkan static oracle tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo test -p athanor-quant --test ptx_oracle
+          cargo test -p athanor-quant --test msl_oracle
+          cargo test -p athanor-quant --test vulkan_oracle
+
+  macos-metal:
+    name: macOS Apple Silicon Metal & Oracles
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace targets with warnings denied
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --workspace --all-targets
+      - name: Run Clippy across all workspace targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace
+      - name: Run PTX, MSL, and Vulkan oracle tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo test -p athanor-quant --test ptx_oracle
+          cargo test -p athanor-quant --test msl_oracle
+          cargo test -p athanor-quant --test vulkan_oracle
+      - name: Build release CLI and run Metal kernel checks
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo build --release -p athanor
+          ./target/release/athanor kernel-check --only msl,metal

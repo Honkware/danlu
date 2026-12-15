@@ -114,6 +114,7 @@ impl StackUtf8 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pick_single_step_token(
     logits: &[f32],
     sampling: &SamplingParams,
@@ -208,6 +209,7 @@ fn pick_single_step_token(
     Ok(Some((tok, false)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_target_only_fallback<F>(
     target: &mut LoadedModel,
     slot: u32,
@@ -233,7 +235,7 @@ where
         defer_schema_until_answer,
         guard.as_deref_mut(),
         cancel,
-        |t| on_token(t),
+        &mut on_token,
     )? {
         return Ok((
             toks,
@@ -846,7 +848,7 @@ where
                 DraftPolicyKind::Static => max_block.max(1),
                 DraftPolicyKind::Voi => {
                     if voi_rounds == 0 {
-                        max_block.min(4).max(1)
+                        max_block.clamp(1, 4)
                     } else {
                         voi_arbiter.recommended_draft_k(1, max_block)
                     }
@@ -1246,7 +1248,7 @@ impl SpecDepthArbiter {
         }
         if self.probe_due {
             self.probe_due = false;
-            return self.best_nonzero_k(cap).0.min(2).max(1);
+            return self.best_nonzero_k(cap).0.clamp(1, 2);
         }
         if !self.has_draft_obs || !self.has_verify_obs {
             return cap.min(2);

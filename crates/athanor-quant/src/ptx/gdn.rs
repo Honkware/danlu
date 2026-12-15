@@ -425,6 +425,7 @@ fn emit_gdn_gating(k: &mut PtxKernel) {
 
 /// ChronoState-L2 DeltaNet recurrence with Scaled FP16 L2-resident state and ChronoFork SMEM snapshots:
 /// - `state` `[v_heads, 128, 128]` in `[dk][dv=tid]` order (`f16` or `f32`).
+///
 /// ChronoState-L2 recurrence (`q[kh, 0..128], k[kh, 0..128], v[vh, 0..128]`), updating `state` in-place
 /// (only when `write_in_place != 0`) or recording per-step traces for ChronoGraph-Verify exact rollback.
 /// Split-GDN-16 tiles `dv in 0..128` across `ctaid.y in 0..16` (`8` columns/tile x `4` `dk` quarters = 32 lanes)

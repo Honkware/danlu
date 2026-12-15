@@ -3640,6 +3640,7 @@ fn pack_f32x4_to_s8x4(k: &mut PtxKernel, vals: [PtxReg; 4], inv_scale: PtxReg) -
 /// - `PV`: 660.6 TFLOP/s FP8-F16 Tensor Core (`m16n8k32.f16.e4m3.e4m3.f16`)
 /// - `SpargeAttn` Stage-2: skips `PV` MMA whenever `max_warp(tile_row_max - m_old) < -11.0`
 /// - `k8v4`: zero-SMEM in-register 128-point inverse FWHT (`H_128`) before BF16 store
+///
 /// Grid: `(num_heads, ceil(t_count / 64), 1)`, Block: `128` (4 warps x 16 query rows = 64 Q rows/CTA).
 fn emit_sage2pp_prefill_causal(k: &mut PtxKernel, k8v4: bool) {
     let q = k.param_u64("q");
@@ -3767,8 +3768,8 @@ fn emit_sage2pp_prefill_causal(k: &mut PtxKernel, k8v4: bool) {
         let amax = k.reg(PtxType::F32);
         k.emit(format!("mov.f32 {amax}, 0f00000000;"));
         let mut q_vals = [[[PtxReg { id: 0, ty: PtxType::F32 }; 4]; 2]; 4];
-        for ks in 0..4usize {
-            for half in 0..2usize {
+        for (ks, q_ks) in q_vals.iter_mut().enumerate() {
+            for (half, q_half) in q_ks.iter_mut().enumerate() {
                 let d_off = k.reg(PtxType::U32);
                 k.emit(format!("add.u32 {d_off}, {t4_x4}, {};", ks * 32 + half * 16));
                 let addr = k.addr_add_u32_elem(q_ptr, d_off, 2);
@@ -3779,8 +3780,8 @@ fn emit_sage2pp_prefill_causal(k: &mut PtxKernel, k8v4: bool) {
                 k.emit(format!("@{} ld.global.nc.v2.b32 {{{v0}, {v1}}}, [{addr}];", p_q_ok[r]));
                 let (f0, f1) = k.bf16x2_to_f32_pair(v0);
                 let (f2, f3) = k.bf16x2_to_f32_pair(v1);
-                q_vals[ks][half] = [f0, f1, f2, f3];
-                for &fv in &q_vals[ks][half] {
+                *q_half = [f0, f1, f2, f3];
+                for &fv in q_half.iter() {
                     let av = k.reg(PtxType::F32);
                     k.emit(format!("abs.f32 {av}, {fv};"));
                     k.emit(format!("max.f32 {amax}, {amax}, {av};"));
@@ -3814,11 +3815,11 @@ fn emit_sage2pp_prefill_causal(k: &mut PtxKernel, k8v4: bool) {
         k.emit(format!("mov.f32 {}, 0f00000000;", l_st[r]));
     }
     let mut o_acc = [[PtxReg { id: 0, ty: PtxType::F32 }; 4]; 16];
-    for d_blk in 0..16 {
-        for c in 0..4 {
+    for row in &mut o_acc {
+        for slot in row {
             let reg = k.reg(PtxType::F32);
             k.emit(format!("mov.f32 {reg}, 0f00000000;"));
-            o_acc[d_blk][c] = reg;
+            *slot = reg;
         }
     }
 
@@ -4096,7 +4097,8 @@ fn emit_sage2pp_prefill_causal(k: &mut PtxKernel, k8v4: bool) {
     k.emit(format!("mul.f32 {}, {}, {scale};", qs_sc[0], q_scale[0]));
     k.emit(format!("mul.f32 {}, {}, {scale};", qs_sc[1], q_scale[1]));
 
-    for nt in 0..4usize {
+    let (sf0, sf1) = s_f.split_at_mut(1);
+    for (nt, (s_nt0, s_nt1)) in sf0[0].iter_mut().zip(sf1[0].iter_mut()).enumerate() {
         let mut s_i = [PtxReg { id: 0, ty: PtxType::S32 }; 4];
         for r in &mut s_i {
             *r = k.reg(PtxType::S32);
@@ -4110,14 +4112,14 @@ fn emit_sage2pp_prefill_causal(k: &mut PtxKernel, k8v4: bool) {
         k.emit(format!("add.u32 {k_row_base}, {smem}, {k_row_off};"));
         k.emit(format!("add.u32 {k_row_base}, {k_row_base}, {t4_x4};"));
 
-        for ks in 0..4usize {
+        for (ks, &q_k) in q_s8.iter().enumerate() {
             let b0 = k.reg(PtxType::B32);
             let b1 = k.reg(PtxType::B32);
             let off0 = ks * 32;
             let off1 = ks * 32 + 16;
             k.emit(format!("ld.shared.b32 {b0}, [{k_row_base}+{off0}];"));
             k.emit(format!("ld.shared.b32 {b1}, [{k_row_base}+{off1}];"));
-            k.mma_m16n8k32_s8_s32(q_s8[ks], [b0, b1], s_i, s_i);
+            k.mma_m16n8k32_s8_s32(q_k, [b0, b1], s_i, s_i);
         }
 
         let col0 = k.reg(PtxType::U32);
@@ -4177,17 +4179,21 @@ fn emit_sage2pp_prefill_causal(k: &mut PtxKernel, k8v4: bool) {
 
                 let s_masked = k.reg(PtxType::F32);
                 k.emit(format!("selp.f32 {s_masked}, {sf_cap}, 0fff800000, {p_ok};"));
-                s_f[r][nt][c] = s_masked;
+                if r == 0 {
+                    s_nt0[c] = s_masked;
+                } else {
+                    s_nt1[c] = s_masked;
+                }
                 k.emit(format!("max.f32 {}, {}, {s_masked};", tile_max[r], tile_max[r]));
             }
         }
     }
 
-    for r in 0..2 {
+    for &tm in &tile_max {
         for mask in [1u32, 2] {
             let peer = k.reg(PtxType::F32);
-            k.emit(format!("shfl.sync.bfly.b32 {peer}, {}, {mask}, 31, 0xffffffff;", tile_max[r]));
-            k.emit(format!("max.f32 {}, {}, {peer};", tile_max[r], tile_max[r]));
+            k.emit(format!("shfl.sync.bfly.b32 {peer}, {tm}, {mask}, 31, 0xffffffff;"));
+            k.emit(format!("max.f32 {tm}, {tm}, {peer};"));
         }
     }
 
@@ -4240,12 +4246,12 @@ fn emit_sage2pp_prefill_causal(k: &mut PtxKernel, k8v4: bool) {
         let alpha = k.reg(PtxType::F32);
         k.emit(format!("selp.f32 {alpha}, {a_exp}, 0f00000000, {p_do_alpha};"));
         k.emit(format!("mul.f32 {}, {}, {alpha};", l_st[r], l_st[r]));
-        for d_blk in 0..16 {
-            k.emit(format!("mul.f32 {}, {}, {alpha};", o_acc[d_blk][r * 2], o_acc[d_blk][r * 2]));
+        for row in &mut o_acc {
+            k.emit(format!("mul.f32 {}, {}, {alpha};", row[r * 2], row[r * 2]));
             k.emit(format!(
                 "mul.f32 {}, {}, {alpha};",
-                o_acc[d_blk][r * 2 + 1],
-                o_acc[d_blk][r * 2 + 1]
+                row[r * 2 + 1],
+                row[r * 2 + 1]
             ));
         }
         k.emit(format!("mov.f32 {}, {m_new};", m_st[r]));
@@ -4329,7 +4335,7 @@ fn emit_sage2pp_prefill_causal(k: &mut PtxKernel, k8v4: bool) {
     k.emit(format!("mul.f32 {v_out_scale}, {v_tile_max}, 0f3d800000;"));
     let zero_b32 = k.reg(PtxType::B32);
     k.emit(format!("mov.b32 {zero_b32}, 0;"));
-    for d_blk in 0..16usize {
+    for (d_blk, acc_row) in o_acc.iter().enumerate() {
         let v_row = k.reg(PtxType::U32);
         let v_ptr = k.reg(PtxType::U32);
         k.emit(format!("add.u32 {v_row}, {g}, {};", d_blk * 8));
@@ -4344,10 +4350,10 @@ fn emit_sage2pp_prefill_causal(k: &mut PtxKernel, k8v4: bool) {
         k.mma_m16n8k32_e4m3_f16(p_a, [b0, b1], [zero_b32, zero_b32], [pv0, pv1]);
         let (f0, f1) = k.f16x2_to_f32_pair(pv0);
         let (f2, f3) = k.f16x2_to_f32_pair(pv1);
-        k.emit(format!("fma.rn.f32 {}, {f0}, {v_out_scale}, {};", o_acc[d_blk][0], o_acc[d_blk][0]));
-        k.emit(format!("fma.rn.f32 {}, {f1}, {v_out_scale}, {};", o_acc[d_blk][1], o_acc[d_blk][1]));
-        k.emit(format!("fma.rn.f32 {}, {f2}, {v_out_scale}, {};", o_acc[d_blk][2], o_acc[d_blk][2]));
-        k.emit(format!("fma.rn.f32 {}, {f3}, {v_out_scale}, {};", o_acc[d_blk][3], o_acc[d_blk][3]));
+        k.emit(format!("fma.rn.f32 {}, {f0}, {v_out_scale}, {};", acc_row[0], acc_row[0]));
+        k.emit(format!("fma.rn.f32 {}, {f1}, {v_out_scale}, {};", acc_row[1], acc_row[1]));
+        k.emit(format!("fma.rn.f32 {}, {f2}, {v_out_scale}, {};", acc_row[2], acc_row[2]));
+        k.emit(format!("fma.rn.f32 {}, {f3}, {v_out_scale}, {};", acc_row[3], acc_row[3]));
     }
 
     k.emit_label(&l_skip_tile);
@@ -4375,22 +4381,22 @@ fn emit_sage2pp_prefill_causal(k: &mut PtxKernel, k8v4: bool) {
         }
 
         if k8v4 {
-            for d_blk in 0..16 {
+            for pair in &mut row_v {
                 let s = k.reg(PtxType::F32);
                 let d = k.reg(PtxType::F32);
-                k.emit(format!("add.f32 {s}, {}, {};", row_v[d_blk][0], row_v[d_blk][1]));
-                k.emit(format!("sub.f32 {d}, {}, {};", row_v[d_blk][0], row_v[d_blk][1]));
-                row_v[d_blk][0] = s;
-                row_v[d_blk][1] = d;
+                k.emit(format!("add.f32 {s}, {}, {};", pair[0], pair[1]));
+                k.emit(format!("sub.f32 {d}, {}, {};", pair[0], pair[1]));
+                pair[0] = s;
+                pair[1] = d;
             }
             for mask in [1u32, 2] {
                 let bit = k.reg(PtxType::U32);
                 let p_hi = k.reg(PtxType::Pred);
                 k.emit(format!("and.b32 {bit}, {lane}, {mask};"));
                 k.emit(format!("setp.ne.u32 {p_hi}, {bit}, 0;"));
-                for d_blk in 0..16 {
-                    for c in 0..2 {
-                        let cur = row_v[d_blk][c];
+                for row in &mut row_v {
+                    for slot in row {
+                        let cur = *slot;
                         let peer = k.reg(PtxType::F32);
                         let s = k.reg(PtxType::F32);
                         let d = k.reg(PtxType::F32);
@@ -4399,7 +4405,7 @@ fn emit_sage2pp_prefill_causal(k: &mut PtxKernel, k8v4: bool) {
                         k.emit(format!("add.f32 {s}, {cur}, {peer};"));
                         k.emit(format!("sub.f32 {d}, {peer}, {cur};"));
                         k.emit(format!("selp.f32 {nxt}, {d}, {s}, {p_hi};"));
-                        row_v[d_blk][c] = nxt;
+                        *slot = nxt;
                     }
                 }
             }
@@ -4419,9 +4425,9 @@ fn emit_sage2pp_prefill_causal(k: &mut PtxKernel, k8v4: bool) {
                     }
                 }
             }
-            for d_blk in 0..16 {
-                for c in 0..2 {
-                    k.emit(format!("mul.f32 {}, {}, 0f3db504f3;", row_v[d_blk][c], row_v[d_blk][c]));
+            for row in &row_v {
+                for &rv in row {
+                    k.emit(format!("mul.f32 {rv}, {rv}, 0f3db504f3;"));
                 }
             }
         }
@@ -4437,8 +4443,8 @@ fn emit_sage2pp_prefill_causal(k: &mut PtxKernel, k8v4: bool) {
 
         let t4_x2 = k.reg(PtxType::U32);
         k.emit(format!("shl.b32 {t4_x2}, {t4}, 1;"));
-        for d_blk in 0..16usize {
-            let pair = k.f32_pair_to_bf16x2(row_v[d_blk][0], row_v[d_blk][1]);
+        for (d_blk, row_pair) in row_v.iter().enumerate() {
+            let pair = k.f32_pair_to_bf16x2(row_pair[0], row_pair[1]);
             let d_off = k.reg(PtxType::U32);
             k.emit(format!("add.u32 {d_off}, {t4_x2}, {};", d_blk * 8));
             let op = k.addr_add_u32_elem(o_base, d_off, 2);

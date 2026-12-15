@@ -1528,17 +1528,17 @@ fn apply_activation_f32(act: ActivationKind, x: f32) -> f32 {
     match act {
         ActivationKind::SiLu => silu_f32(x),
         ActivationKind::GeLuTanh => {
-            let inner = 0.7978845608_f32 * (x + 0.044715_f32 * x * x * x);
+            let inner = 0.7978846_f32 * (x + 0.044715_f32 * x * x * x);
             0.5_f32 * x * (1.0_f32 + inner.tanh())
         }
         ActivationKind::GeLu => {
             let z = x * std::f32::consts::FRAC_1_SQRT_2;
             let az = z.abs();
             let t = 1.0_f32 / (1.0_f32 + 0.3275911_f32 * az);
-            let poly = ((((1.061405429_f32 * t - 1.453152027_f32) * t + 1.421413741_f32) * t
-                - 0.284496736_f32)
+            let poly = ((((1.0614054_f32 * t - 1.453152_f32) * t + 1.4214138_f32) * t
+                - 0.28449674_f32)
                 * t
-                + 0.254829592_f32)
+                + 0.2548296_f32)
                 * t;
             let erf_abs = 1.0_f32 - poly * (-az * az).exp();
             let erf = if z < 0.0 { -erf_abs } else { erf_abs };

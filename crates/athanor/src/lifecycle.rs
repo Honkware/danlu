@@ -415,7 +415,7 @@ impl ActiveModel {
                     };
                     match batch_res {
                         Ok(toks) => {
-                            for (item, tok) in batch.into_iter().zip(toks.into_iter()) {
+                            for (item, tok) in batch.into_iter().zip(toks) {
                                 let _ = item.reply.send(Ok(BatchDecodeReply::Greedy(tok))); // ignore: receiver may have dropped
                             }
                         }
@@ -434,7 +434,7 @@ impl ActiveModel {
                     };
                     match batch_res {
                         Ok(rows) => {
-                            for (item, (scores, ids)) in batch.into_iter().zip(rows.into_iter()) {
+                            for (item, (scores, ids)) in batch.into_iter().zip(rows) {
                                 let reply = if item.want_topk == 0 {
                                     BatchDecodeReply::Greedy(ids.first().copied().unwrap_or(0))
                                 } else {

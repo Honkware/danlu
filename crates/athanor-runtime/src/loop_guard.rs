@@ -729,64 +729,64 @@ impl LoopGuard {
                 if self.cfg.thinking_novelty_enabled {
                     let window = self.cfg.thinking_novelty_window.max(2);
                     let min_tokens = self.cfg.thinking_novelty_min_tokens.max(window);
-                    if self.thinking_tokens >= min_tokens {
-                        if let Some(novelty) = rolling_bigram_novelty(&self.thinking_buf, window) {
-                            let bias_thresh = self.cfg.thinking_novelty_bias_threshold;
-                            let force_thresh =
-                                self.cfg.thinking_novelty_force_threshold.min(bias_thresh);
-                            let sustain = self.cfg.thinking_novelty_sustain_steps.max(1);
+                    if self.thinking_tokens >= min_tokens
+                        && let Some(novelty) = rolling_bigram_novelty(&self.thinking_buf, window)
+                    {
+                        let bias_thresh = self.cfg.thinking_novelty_bias_threshold;
+                        let force_thresh =
+                            self.cfg.thinking_novelty_force_threshold.min(bias_thresh);
+                        let sustain = self.cfg.thinking_novelty_sustain_steps.max(1);
 
-                            if novelty < bias_thresh {
-                                self.low_novelty_streak += 1;
-                                if novelty < force_thresh {
-                                    self.collapsed_novelty_streak += 1;
-                                } else {
-                                    self.collapsed_novelty_streak = 0;
-                                }
+                        if novelty < bias_thresh {
+                            self.low_novelty_streak += 1;
+                            if novelty < force_thresh {
+                                self.collapsed_novelty_streak += 1;
                             } else {
-                                self.low_novelty_streak = 0;
                                 self.collapsed_novelty_streak = 0;
                             }
+                        } else {
+                            self.low_novelty_streak = 0;
+                            self.collapsed_novelty_streak = 0;
+                        }
 
-                            let force_steps = sustain.saturating_add(self.cfg.ramp_steps);
-                            if self.collapsed_novelty_streak >= force_steps {
-                                self.record_event(LoopEvent::ThinkingLoopBroken);
+                        let force_steps = sustain.saturating_add(self.cfg.ramp_steps);
+                        if self.collapsed_novelty_streak >= force_steps {
+                            self.record_event(LoopEvent::ThinkingLoopBroken);
+                            self.force_close_immediately();
+                            return self.next_action;
+                        }
+
+                        if self.low_novelty_streak >= sustain {
+                            self.record_event(LoopEvent::ThinkingLoopBroken);
+                            if self.tags.close_tokens.len() == 1 {
+                                if self.cfg.ramp_steps == 0 {
+                                    self.force_close_immediately();
+                                } else {
+                                    let close_tok = self.tags.close_tokens[0];
+                                    let ramp_idx = self.low_novelty_streak - sustain;
+                                    let base = if self.cfg.ramp_base_bias.is_finite()
+                                        && self.cfg.ramp_base_bias > 0.0
+                                    {
+                                        self.cfg.ramp_base_bias
+                                    } else {
+                                        2.0
+                                    };
+                                    let span = (bias_thresh - force_thresh).max(0.05);
+                                    let deficit =
+                                        ((bias_thresh - novelty) / span).clamp(0.0, 1.0);
+                                    let bias = (base
+                                        * (1.0 + 0.25 * deficit)
+                                        * 1.5_f64.powi(ramp_idx.min(12) as i32))
+                                    .min(64.0);
+                                    self.next_action = GuardAction::BiasToken {
+                                        token: close_tok,
+                                        bias,
+                                    };
+                                }
+                                return self.next_action;
+                            } else if self.low_novelty_streak >= force_steps {
                                 self.force_close_immediately();
                                 return self.next_action;
-                            }
-
-                            if self.low_novelty_streak >= sustain {
-                                self.record_event(LoopEvent::ThinkingLoopBroken);
-                                if self.tags.close_tokens.len() == 1 {
-                                    if self.cfg.ramp_steps == 0 {
-                                        self.force_close_immediately();
-                                    } else {
-                                        let close_tok = self.tags.close_tokens[0];
-                                        let ramp_idx = self.low_novelty_streak - sustain;
-                                        let base = if self.cfg.ramp_base_bias.is_finite()
-                                            && self.cfg.ramp_base_bias > 0.0
-                                        {
-                                            self.cfg.ramp_base_bias
-                                        } else {
-                                            2.0
-                                        };
-                                        let span = (bias_thresh - force_thresh).max(0.05);
-                                        let deficit =
-                                            ((bias_thresh - novelty) / span).clamp(0.0, 1.0);
-                                        let bias = (base
-                                            * (1.0 + 0.25 * deficit)
-                                            * 1.5_f64.powi(ramp_idx.min(12) as i32))
-                                        .min(64.0);
-                                        self.next_action = GuardAction::BiasToken {
-                                            token: close_tok,
-                                            bias,
-                                        };
-                                    }
-                                    return self.next_action;
-                                } else if self.low_novelty_streak >= force_steps {
-                                    self.force_close_immediately();
-                                    return self.next_action;
-                                }
                             }
                         }
                     }

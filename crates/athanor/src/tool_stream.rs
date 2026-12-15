@@ -156,10 +156,10 @@ impl ToolStreamEmitter {
                 continue;
             };
             for (param_name, prop_schema) in props {
-                let is_non_string = match prop_schema.get("type").and_then(Value::as_str) {
-                    Some("integer" | "number" | "boolean" | "array" | "object" | "null") => true,
-                    _ => false,
-                };
+                let is_non_string = matches!(
+                    prop_schema.get("type").and_then(Value::as_str),
+                    Some("integer" | "number" | "boolean" | "array" | "object" | "null")
+                );
                 if is_non_string {
                     self.typed_params
                         .insert((tool_name.to_string(), param_name.clone()), true);
@@ -1209,11 +1209,10 @@ pub fn parse_json_with_salvage(raw: &str, close_truncated: bool) -> Option<Value
 
     // Pass 2: strip trailing commas immediately preceding `}` or `]` outside strings.
     let mut cleaned = String::with_capacity(escaped_pass.len());
-    let mut iter = escaped_pass.char_indices().peekable();
     in_string = false;
     escaped = false;
     let mut open_stack: Vec<char> = Vec::new();
-    while let Some((idx, ch)) = iter.next() {
+    for (idx, ch) in escaped_pass.char_indices() {
         if in_string {
             cleaned.push(ch);
             if escaped {
@@ -1241,10 +1240,8 @@ pub fn parse_json_with_salvage(raw: &str, close_truncated: bool) -> Option<Value
         match ch {
             '{' => open_stack.push('}'),
             '[' => open_stack.push(']'),
-            '}' | ']' => {
-                if open_stack.last() == Some(&ch) {
-                    open_stack.pop();
-                }
+            '}' | ']' if open_stack.last() == Some(&ch) => {
+                open_stack.pop();
             }
             _ => {}
         }

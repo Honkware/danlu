@@ -155,9 +155,10 @@ impl MtpEagleHead {
 
         let d2t = if is_eagle3 && source.tensor_meta("d2t").is_some() {
             let raw = source.read_tensor_cow("d2t")?;
-            let vals: Vec<i32> = raw
-                .chunks_exact(4)
-                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            let (chunks, _) = raw.as_chunks::<4>();
+            let vals: Vec<i32> = chunks
+                .iter()
+                .map(|b| i32::from_le_bytes(*b))
                 .collect();
             Some(vals)
         } else {
@@ -387,7 +388,7 @@ impl MtpEagleHead {
 mod tests {
     #[test]
     fn eagle3_d2t_offset_mapping_handles_positive_negative_and_passthrough() {
-        let d2t = vec![0i32, 10, -1, 500];
+        let d2t = [0i32, 10, -1, 500];
         let map = |id: u32| -> u32 {
             d2t.get(id as usize)
                 .map_or(id, |&delta| (id as i64 + delta as i64).max(0) as u32)

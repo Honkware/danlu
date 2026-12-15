@@ -174,10 +174,8 @@ pub fn parse_keep_alive_secs(val: Option<&Value>) -> Option<i64> {
                 (num, 1i64)
             } else if let Some(num) = t.strip_suffix('m') {
                 (num, 60i64)
-            } else if let Some(num) = t.strip_suffix('h') {
-                (num, 3600i64)
             } else {
-                return None;
+                (t.strip_suffix('h')?, 3600i64)
             };
             digits.trim().parse::<i64>().ok().map(|n| n.saturating_mul(mul))
         }

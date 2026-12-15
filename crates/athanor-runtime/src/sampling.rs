@@ -863,6 +863,7 @@ fn build_filtered_nucleus(
     cands
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn sample_logits_with_state(
     logits: &[f32],
     bitmask: Option<&TokenBitmask>,
@@ -2926,11 +2927,15 @@ mod tests {
         assert!(!dry_p.greedy_argmax_unaffected(5, &dry_hist, None));
         assert!(!dry_p.greedy_argmax_unaffected(7, &dry_hist, None));
 
-        let mut rev_rep = SamplingParams::default();
-        rev_rep.repetition_penalty = 0.8;
+        let rev_rep = SamplingParams {
+            repetition_penalty: 0.8,
+            ..Default::default()
+        };
         assert!(!rev_rep.greedy_argmax_unaffected(1, &[2, 3], None));
-        let mut neg_freq = SamplingParams::default();
-        neg_freq.frequency_penalty = -0.1;
+        let neg_freq = SamplingParams {
+            frequency_penalty: -0.1,
+            ..Default::default()
+        };
         assert!(!neg_freq.greedy_argmax_unaffected(1, &[2, 3], None));
     }
 
@@ -3057,9 +3062,11 @@ mod tests {
         );
 
         let all_penalized: Vec<u32> = ids_b.clone();
-        let mut heavy_p = SamplingParams::default();
-        heavy_p.repetition_penalty = 2.0;
-        heavy_p.presence_penalty = 50.0;
+        let heavy_p = SamplingParams {
+            repetition_penalty: 2.0,
+            presence_penalty: 50.0,
+            ..Default::default()
+        };
         assert_eq!(
             sample_topk_candidates_with_adjustments(
                 &scores_b,
@@ -3074,11 +3081,13 @@ mod tests {
         );
 
         // (c) vocab = 1024, k = 128 sampled with top_k = 32 and min_p = 0.05.
-        let mut params_c = SamplingParams::default();
-        params_c.temperature = 0.6;
-        params_c.top_k = 32;
-        params_c.min_p = 0.05;
-        params_c.top_p = 0.95;
+        let params_c = SamplingParams {
+            temperature: 0.6,
+            top_k: 32,
+            min_p: 0.05,
+            top_p: 0.95,
+            ..Default::default()
+        };
         for seed in 1..=32u64 {
             let mut rc0 = SplitMix64(seed);
             let mut rc1 = SplitMix64(seed);

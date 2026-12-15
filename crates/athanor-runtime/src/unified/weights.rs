@@ -953,8 +953,9 @@ fn unpack_exl3_sign_to_f16_bytes(
             )));
         }
         let mut out = Vec::with_capacity(f16_bytes);
-        for chunk in raw.chunks_exact(2) {
-            let word = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let (chunks, _) = raw.as_chunks::<2>();
+        for &word_bytes in chunks {
+            let word = u16::from_le_bytes(word_bytes);
             for bit in 0..16u32 {
                 let bits = if (word >> bit) & 1 != 0 { 0xBC00u16 } else { 0x3C00u16 };
                 out.extend_from_slice(&bits.to_le_bytes());
@@ -981,8 +982,9 @@ fn unpack_exl3_sign_to_f16_bytes(
                 )));
             }
             let mut out = Vec::with_capacity(f16_bytes);
-            for chunk in raw.chunks_exact(2) {
-                let v = bf16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f32();
+            let (chunks, _) = raw.as_chunks::<2>();
+            for &chunk in chunks {
+                let v = bf16::from_bits(u16::from_le_bytes(chunk)).to_f32();
                 out.extend_from_slice(&f16::from_f32(v).to_bits().to_le_bytes());
             }
             Ok(out)
@@ -996,8 +998,9 @@ fn unpack_exl3_sign_to_f16_bytes(
                 )));
             }
             let mut out = Vec::with_capacity(f16_bytes);
-            for chunk in raw.chunks_exact(4) {
-                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let (chunks, _) = raw.as_chunks::<4>();
+            for &chunk in chunks {
+                let v = f32::from_le_bytes(chunk);
                 out.extend_from_slice(&f16::from_f32(v).to_bits().to_le_bytes());
             }
             Ok(out)
@@ -2322,7 +2325,8 @@ fn upload_experts(
 /// without dequantizing nibbles or synchronizing the GPU per expert.
 fn q4k_raw_absmax_bound(raw: &[u8]) -> f32 {
     let mut best = 0.0f32;
-    for chunk in raw.chunks_exact(144) {
+    let (chunks, _) = raw.as_chunks::<144>();
+    for chunk in chunks {
         let d = f16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f32().abs();
         let dmin = f16::from_bits(u16::from_le_bytes([chunk[2], chunk[3]])).to_f32().abs();
         if !d.is_finite() || !dmin.is_finite() {

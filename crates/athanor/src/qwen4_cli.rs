@@ -938,7 +938,7 @@ pub fn parity_qwen4_metal(model_path: &Path, qwen4: &Qwen4CliArgs) -> Result<()>
         "Write a concise Rust implementation of binary search over a sorted slice of i64 values:\n```rust\n",
     );
     let prompt_ids = encode_qwen4_metal_prompt(&engine, prompt);
-    let n_tokens = qwen4.bench_tokens.min(32).max(1);
+    let n_tokens = qwen4.bench_tokens.clamp(1, 32);
 
     let (full_bf16_toks, full_bf16_stats) =
         engine.generate_greedy_mode(&prompt_ids, n_tokens, false, true)?;

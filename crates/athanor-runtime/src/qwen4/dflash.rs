@@ -248,6 +248,7 @@ impl DFlash2Module {
         total
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_rmsnorm(
         &self,
         stream: &CudaStream,

@@ -385,9 +385,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
         }
         qwen4_total_kernels += src.matches("kernel void ").count();
     }
-    if qwen4_total_kernels != 146 {
+    if qwen4_total_kernels != 147 {
         return Err(format!(
-            "expected 146 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
+            "expected 147 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
         ));
     }
     Ok(())
@@ -1142,6 +1142,7 @@ fn cpu_rmsnorm_rows(x: &[f32], weight: &[f32], t_count: usize, h_dim: usize, eps
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cpu_apply_neox_rope_and_norm(
     head_vecs: &mut [f32],
     norm_w: &[f32],
@@ -1508,7 +1509,7 @@ fn cell_transformer_parity() -> Result<(), String> {
         let mut pt_all = vec![0u32; max_slots * pt_stride];
         for s in 0..max_slots {
             for p_i in 0..pages_per_slot {
-                pt_all[s * pt_stride + p_i] = ((s * pages_per_slot + p_i) as u32) ^ 0u32;
+                pt_all[s * pt_stride + p_i] = (s * pages_per_slot + p_i) as u32;
             }
         }
         let max_p = 132usize;
@@ -2729,6 +2730,7 @@ fn check_qwen4_gdn_parity(
     let z_dev = ctx.upload_pod(&z_in).map_err(|e| e.to_string())?;
     let norm_dev = ctx.upload_pod(&norm_w).map_err(|e| e.to_string())?;
     let out_norm_dev = ctx.alloc_zeroed(t_count * v_heads * head_dim * 2).map_err(|e| e.to_string())?;
+    let out_silu_dev = ctx.alloc_zeroed(t_count * v_heads * head_dim * 2).map_err(|e| e.to_string())?;
 
     let conv_p = MslQwen4GdnConvParams {
         t_count: t_count as u32,
@@ -2791,6 +2793,14 @@ fn check_qwen4_gdn_parity(
         enc.set_buffer(1, &z_dev, 0);
         enc.set_buffer(2, &norm_dev, 0);
         enc.set_buffer(3, &out_norm_dev, 0);
+        enc.set_bytes(4, &onorm_p);
+        enc.dispatch_threadgroups(MtlSize::grid_1d(t_count * v_heads), MtlSize::grid_1d(256));
+
+        enc.set_pipeline(&kernels.gdn_out_norm_silu);
+        enc.set_buffer(0, &y_batch_dev, 0);
+        enc.set_buffer(1, &z_dev, 0);
+        enc.set_buffer(2, &norm_dev, 0);
+        enc.set_buffer(3, &out_silu_dev, 0);
         enc.set_bytes(4, &onorm_p);
         enc.dispatch_threadgroups(MtlSize::grid_1d(t_count * v_heads), MtlSize::grid_1d(256));
         enc.end();
@@ -2862,6 +2872,7 @@ fn check_qwen4_gdn_parity(
     }
 
     let mut out_norm_ref = vec![0.0f64; t_count * v_heads * head_dim];
+    let mut out_silu_ref = vec![0.0f64; t_count * v_heads * head_dim];
     for t in 0..t_count {
         for vh in 0..v_heads {
             let base = (t * v_heads + vh) * head_dim;
@@ -2870,6 +2881,8 @@ fn check_qwen4_gdn_parity(
             for d in 0..head_dim {
                 let zv = bf16_bits_to_f32(z_in[base + d]) as f64;
                 out_norm_ref[base + d] =
+                    bf16_roundtrip_f64(y_ref[base + d] * inv * (norm_w[d] as f64) * sigmoid_f64(zv));
+                out_silu_ref[base + d] =
                     bf16_roundtrip_f64(y_ref[base + d] * inv * (norm_w[d] as f64) * silu_f64(zv));
             }
         }
@@ -2879,12 +2892,14 @@ fn check_qwen4_gdn_parity(
     let mut y_batch_b = vec![0u16; t_count * v_heads * head_dim];
     let mut y_step_b = vec![0u16; t_count * v_heads * head_dim];
     let mut onorm_b = vec![0u16; t_count * v_heads * head_dim];
+    let mut osilu_b = vec![0u16; t_count * v_heads * head_dim];
     let mut st_batch_got = vec![0.0f32; v_heads * head_dim * head_dim];
     let mut st_step_got = vec![0.0f32; v_heads * head_dim * head_dim];
     qkv_dev.read_pod(0, &mut qkv_got_b).map_err(|e| e.to_string())?;
     y_batch_dev.read_pod(0, &mut y_batch_b).map_err(|e| e.to_string())?;
     y_step_dev.read_pod(0, &mut y_step_b).map_err(|e| e.to_string())?;
     out_norm_dev.read_pod(0, &mut onorm_b).map_err(|e| e.to_string())?;
+    out_silu_dev.read_pod(0, &mut osilu_b).map_err(|e| e.to_string())?;
     st_batch_dev.read_pod(0, &mut st_batch_got).map_err(|e| e.to_string())?;
     st_step_dev.read_pod(0, &mut st_step_got).map_err(|e| e.to_string())?;
 
@@ -2899,6 +2914,7 @@ fn check_qwen4_gdn_parity(
     compare_vectors("qwen4_gdn_recurrent_fp32(state)", &st_batch_got, &exp_f32(st_ref), 0.9999, Some(0.01))?;
     compare_vectors("qwen4_gdn_recurrent_fp32(state_batch_vs_step)", &st_step_got, &st_batch_got, 0.99999, Some(1e-4))?;
     compare_vectors("qwen4_gdn_out_norm_sigmoid", &to_f32_vec(onorm_b), &exp_f32(out_norm_ref), 0.9995, Some(0.03))?;
+    compare_vectors("qwen4_gdn_out_norm_silu", &to_f32_vec(osilu_b), &exp_f32(out_silu_ref), 0.9995, Some(0.03))?;
     Ok(())
 }
 
@@ -3161,7 +3177,7 @@ fn check_qwen4_qsa_parity(
             }
         }
         let mut pooled_k_f64 = vec![vec![0.0f64; idx_head_dim]; max_blocks];
-        for b in 0..max_blocks {
+        for (b, pooled_k) in pooled_k_f64.iter_mut().enumerate() {
             let mut mean4 = vec![0.0f64; idx_head_dim];
             for sub in 0..4 {
                 let pos = b * 4 + sub;
@@ -3170,7 +3186,7 @@ fn check_qwen4_qsa_parity(
                     mean4[d] += (bf16_bits_to_f32(iqk_all[base + d]) as f64) * 0.25;
                 }
             }
-            pooled_k_f64[b] = norm_rope(&mean4, &k_ln_p1, idx_head_dim, b * 4);
+            *pooled_k = norm_rope(&mean4, &k_ln_p1, idx_head_dim, b * 4);
         }
 
         let mut y2_ref = vec![0.0f64; split2 * n_q * head_dim];
@@ -3922,7 +3938,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                         let act = if epilogue == 2 {
                             gv / (1.0 + (-gv).exp())
                         } else {
-                            let inner = 0.79788456f32 * (gv + 0.044715f32 * gv * gv * gv);
+                            let inner = 0.7978846f32 * (gv + 0.044715f32 * gv * gv * gv);
                             0.5 * gv * (1.0 + inner.tanh())
                         };
                         act * uv
@@ -4116,14 +4132,14 @@ fn cell_exl3_parity() -> Result<(), String> {
                         let act = match act_kind {
                             0 => gv / (1.0 + (-gv).exp()),
                             1 => {
-                                let inner = 0.79788456f32 * (gv + 0.044715f32 * gv * gv * gv);
+                                let inner = 0.7978846f32 * (gv + 0.044715f32 * gv * gv * gv);
                                 0.5 * gv * (1.0 + inner.tanh())
                             }
                             _ => {
                                 let z = gv * std::f32::consts::FRAC_1_SQRT_2;
                                 let az = z.abs();
                                 let tv = 1.0 / (1.0 + 0.3275911 * az);
-                                let pv = (((((1.0614054 * tv - 1.4531520) * tv) + 1.4214137) * tv
+                                let pv = (((((1.0614054 * tv - 1.453152) * tv) + 1.4214137) * tv
                                     - 0.28449674)
                                     * tv
                                     + 0.2548296)
@@ -4361,8 +4377,8 @@ fn cell_tq_kv_parity() -> Result<(), String> {
 
                 let mut scores = Vec::with_capacity(seq_len);
                 let mut max_s = f32::NEG_INFINITY;
-                for pos in 0..seq_len {
-                    let dot: f32 = q_raw.iter().zip(k_hist[pos].iter()).map(|(&a, &b)| a * b).sum();
+                for k_row in k_hist.iter().take(seq_len) {
+                    let dot: f32 = q_raw.iter().zip(k_row.iter()).map(|(&a, &b)| a * b).sum();
                     let sc = dot * attn_scale;
                     max_s = max_s.max(sc);
                     scores.push(sc);
@@ -4455,12 +4471,11 @@ fn cell_tq_kv_parity() -> Result<(), String> {
             let (kp_b, vp_b, ks_b, vs_b, ovk_b, ovv_b, ovt_b) = build_pair()?;
 
             // Populate identical history in both pools via single-slot append.
-            for &(ref kp, ref vp, ref ks, ref vs, ref ovk, ref ovv, ref ovt) in &[
+            for (kp, vp, ks, vs, ovk, ovv, ovt) in [
                 (&kp_a, &vp_a, &ks_a, &vs_a, &ovk_a, &ovv_a, &ovt_a),
                 (&kp_b, &vp_b, &ks_b, &vs_b, &ovk_b, &ovv_b, &ovt_b),
             ] {
-                for s in 0..max_slots {
-                    let hlen = slot_hist_lens[s];
+                for (s, &hlen) in slot_hist_lens.iter().enumerate().take(max_slots) {
                     let qh = make_bf16_vec(hlen * num_heads * head_dim, 9400 + s as u64, 0.7);
                     let kh = make_bf16_vec(hlen * num_kv_heads * head_dim, 9500 + s as u64, 0.75);
                     let vh = make_bf16_vec(hlen * num_kv_heads * head_dim, 9600 + s as u64, 0.75);
@@ -5868,8 +5883,8 @@ fn cell_mla_quest_parity() -> Result<(), String> {
         let v_pool_f32: Vec<f32> = v_pool_u16.iter().copied().map(bf16_bits_to_f32).collect();
 
         let mut quest_idx = QuestPageIndex::new(num_pages, num_kv_heads, head_dim);
-        for lp in 0..num_pages {
-            let phys = page_table[lp] as usize;
+        for (lp, &phys_u32) in page_table.iter().enumerate().take(num_pages) {
+            let phys = phys_u32 as usize;
             let start_tok = lp * page_tokens;
             let valid = page_tokens.min(seq_len.saturating_sub(start_tok));
             for kv_h in 0..num_kv_heads {

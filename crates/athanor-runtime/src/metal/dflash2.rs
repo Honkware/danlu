@@ -151,6 +151,7 @@ struct MetalDFlash2Scratch {
 }
 
 impl MetalDFlash2Scratch {
+    #[allow(clippy::too_many_arguments)]
     fn allocate(
         ctx: &MetalContext,
         hidden: usize,
@@ -1992,8 +1993,8 @@ mod tests {
 
         let pred_cb = vec![bf16::from_f32(1.0).to_bits(); 3 * 2];
         let mut succ_cb = vec![bf16::from_f32(0.0).to_bits(); 3 * 2];
-        succ_cb[1 * 2] = bf16::from_f32(3.0).to_bits();
-        succ_cb[1 * 2 + 1] = bf16::from_f32(3.0).to_bits();
+        succ_cb[2] = bf16::from_f32(3.0).to_bits();
+        succ_cb[3] = bf16::from_f32(3.0).to_bits();
         let proj = vec![bf16::from_f32(1.0).to_bits(); 2 * 2];
         let (toks, confs) = select_candidates_with_codebooks(
             0,

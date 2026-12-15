@@ -1195,8 +1195,8 @@ fn gguf_skip_or_read_kv(
             let fixed_elem_bytes: Option<i64> = match elem_ty {
                 0 | 1 | 7 => Some(1),
                 2 | 3 => Some(2),
-                4 | 5 | 6 => Some(4),
-                10 | 11 | 12 => Some(8),
+                4..=6 => Some(4),
+                10..=12 => Some(8),
                 _ => None,
             };
             if let Some(stride) = fixed_elem_bytes {
@@ -1433,7 +1433,9 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn quantize_test_q4_0(src: &[f32]) -> Vec<BlockQ4_0> {
-        src.chunks_exact(32)
+        let (chunks, _) = src.as_chunks::<32>();
+        chunks
+            .iter()
             .map(|blk| {
                 let mut amax = 0.0f32;
                 let mut max_val = 0.0f32;
@@ -1489,10 +1491,9 @@ mod tests {
 
     #[test]
     fn ple_mid_tread_int4_codec_parity_and_shrinkage() {
-        assert_eq!(PLE_INT4_ROW_BYTES, 72);
-        assert_eq!(PLE_ROW_BYTES, 128);
+        const _: () = assert!(PLE_INT4_ROW_BYTES == 72 && PLE_ROW_BYTES == 128);
         assert!((PLE_INT4_SHRINKAGE_RATIO - (128.0 / 72.0)).abs() < 1e-12);
-        assert!(PLE_INT4_SHRINKAGE_RATIO > 1.77);
+        assert!(std::hint::black_box(PLE_INT4_SHRINKAGE_RATIO) > 1.77);
 
         let mut src = [0.0f32; PLE_ROW_BYTES];
         for (i, v) in src.iter_mut().enumerate() {
@@ -1728,10 +1729,9 @@ mod tests {
         let mut f32_from_raw = vec![0.0f32; 3 * PLE_ROW_BYTES];
         st_mmap.read_rows_f32(&[1, 14, 29], 0.25, &mut f32_from_st).unwrap();
         raw_reader.read_rows_f32(&[1, 14, 29], 0.25, &mut f32_from_raw).unwrap();
-        for (sub_a, sub_b) in f32_from_st
-            .chunks_exact(PLE_INT4_SUBBLOCK_ELEMS)
-            .zip(f32_from_raw.chunks_exact(PLE_INT4_SUBBLOCK_ELEMS))
-        {
+        let (st_subs, _) = f32_from_st.as_chunks::<PLE_INT4_SUBBLOCK_ELEMS>();
+        let (raw_subs, _) = f32_from_raw.as_chunks::<PLE_INT4_SUBBLOCK_ELEMS>();
+        for (sub_a, sub_b) in st_subs.iter().zip(raw_subs.iter()) {
             let sub_amax = sub_a.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
             let bound = 0.5 * (sub_amax / 7.0) + 0.01;
             for (&a, &b) in sub_a.iter().zip(sub_b.iter()) {

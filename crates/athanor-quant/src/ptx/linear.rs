@@ -266,6 +266,7 @@ fn emit_e2m1_pair_sel(k: &mut PtxKernel, tig: PtxReg) -> PtxReg {
     sel
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_e2m1_quad_byte_to_f16x2(
     k: &mut PtxKernel,
     w0_lo: PtxReg,
@@ -772,6 +773,7 @@ fn emit_gemv_bf16_t1_bf16(k: &mut PtxKernel) {
     k.ret();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_linear_epilogue_store(
     k: &mut PtxKernel,
     epi: LinearEpilogue,
@@ -3025,9 +3027,10 @@ fn emit_linear_nvfp4_body(
         k.emit(format!("mad.lo.u32 {base_red}, {smem_idx}, 4, {act_smem};"));
         k.emit(format!("add.u32 {base_red}, {base_red}, {tile_smem};"));
         let mut vs = [PtxReg { id: 0, ty: PtxType::F32 }; 8];
-        for w in 0..8usize {
-            vs[w] = k.reg(PtxType::F32);
-            k.emit(format!("ld.shared.f32 {}, [{base_red}+{}];", vs[w], (w as u32) * 512));
+        for (w, slot) in vs.iter_mut().enumerate() {
+            let v = k.reg(PtxType::F32);
+            k.emit(format!("ld.shared.f32 {v}, [{base_red}+{}];", (w as u32) * 512));
+            *slot = v;
         }
         let s01 = k.reg(PtxType::F32);
         let s23 = k.reg(PtxType::F32);
@@ -5253,9 +5256,10 @@ fn emit_linear_nvfp4_splitk_f32(k: &mut PtxKernel) {
     k.emit(format!("mad.lo.u32 {smem_idx}, {r_loc}, 8, {t_loc};"));
     k.emit(format!("mad.lo.u32 {base_red}, {smem_idx}, 4, {act_smem};"));
     let mut vs = [PtxReg { id: 0, ty: PtxType::F32 }; 4];
-    for w in 0..4usize {
-        vs[w] = k.reg(PtxType::F32);
-        k.emit(format!("ld.shared.f32 {}, [{base_red}+{}];", vs[w], (w as u32) * 512));
+    for (w, slot) in vs.iter_mut().enumerate() {
+        let v = k.reg(PtxType::F32);
+        k.emit(format!("ld.shared.f32 {v}, [{base_red}+{}];", (w as u32) * 512));
+        *slot = v;
     }
     let s01 = k.reg(PtxType::F32);
     let s23 = k.reg(PtxType::F32);
@@ -5730,9 +5734,10 @@ fn emit_linear_fp8_splitk_f32(k: &mut PtxKernel) {
     k.emit(format!("mad.lo.u32 {smem_idx}, {r_loc}, 8, {t_loc};"));
     k.emit(format!("mad.lo.u32 {base_red}, {smem_idx}, 4, {act_smem};"));
     let mut vs = [PtxReg { id: 0, ty: PtxType::F32 }; 4];
-    for w in 0..4usize {
-        vs[w] = k.reg(PtxType::F32);
-        k.emit(format!("ld.shared.f32 {}, [{base_red}+{}];", vs[w], (w as u32) * 512));
+    for (w, slot) in vs.iter_mut().enumerate() {
+        let v = k.reg(PtxType::F32);
+        k.emit(format!("ld.shared.f32 {v}, [{base_red}+{}];", (w as u32) * 512));
+        *slot = v;
     }
     let s01 = k.reg(PtxType::F32);
     let s23 = k.reg(PtxType::F32);

@@ -805,7 +805,6 @@ pub fn upload_slice<T>(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn quantize_staged_bf16_fns(
     ctx: &CudaDriverContext,
     stream: &CudaStream,
@@ -930,6 +929,7 @@ pub(crate) fn quantize_staged_bf16_fns(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn quantize_bf16_matrix_fns(
     ctx: &CudaDriverContext,
     stream: &CudaStream,
@@ -1000,6 +1000,7 @@ pub fn quantize_bf16_matrix_gpu(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn quantize_swiglu_pair_gpu(
     ctx: &CudaDriverContext,
     stream: &CudaStream,
@@ -1904,9 +1905,10 @@ pub fn load_qwen4_and_dflash(
                 let mut cb_ref: Option<u32> = None;
                 let mut all_ok = true;
 
+                type Exl3Triplet = (Vec<u8>, Vec<u8>, Vec<u8>, u32);
                 for e in 0..dims.num_experts {
                     let ep = format!("{lp}.mlp.experts.{e}");
-                    let read_exl3_proj = |proj: &str, expect_tr: usize| -> Result<Option<(Vec<u8>, Vec<u8>, Vec<u8>, u32)>, RuntimeError> {
+                    let read_exl3_proj = |proj: &str, expect_tr: usize| -> Result<Option<Exl3Triplet>, RuntimeError> {
                         let stem = format!("{ep}.{proj}");
                         let tr_name = format!("{stem}.trellis");
                         let suh_name = format!("{stem}.suh");
@@ -2131,9 +2133,7 @@ pub fn load_qwen4_and_dflash(
         });
     }
 
-    let ple_store = if has_ple && opts.ple_host {
-        Some(HostPleStore::open(dir, &archive, dims.eos_token_id as i32)?)
-    } else if has_ple {
+    let ple_store = if has_ple {
         Some(HostPleStore::open(dir, &archive, dims.eos_token_id as i32)?)
     } else {
         None

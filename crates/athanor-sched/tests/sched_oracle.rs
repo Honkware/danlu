@@ -1185,7 +1185,7 @@ fn oracle_swa_ring_and_duo_attention_mask() {
     // ik_llama.cpp#2171: seq * W + (pos % W)
     let mut swa = SwaRingIndex::new(3, 8).unwrap();
     assert_eq!(swa.total_ring_slots(), 24);
-    assert_eq!(SwaRingIndex::slot_for_pos(1, 13, 8), 1 * 8 + (13 % 8));
+    assert_eq!(SwaRingIndex::slot_for_pos(1, 13, 8), 8 + (13 % 8));
 
     for pos in 0..12usize {
         let slot = swa.append_pos(0, pos).unwrap();

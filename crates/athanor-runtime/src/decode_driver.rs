@@ -737,13 +737,15 @@ mod tests {
     use athanor_verify::automaton::{JsonSchemaAutomaton, JsonSchemaOptions, TokTrie};
     use std::collections::HashMap;
 
+    type ScriptedNextFn = Box<dyn FnMut(&[u32]) -> usize>;
+
     struct MockDriverBackend {
         vocab_size: usize,
         slot_tokens: HashMap<usize, Vec<u32>>,
         snapshots: HashMap<u64, Vec<u32>>,
         next_snap_id: u64,
         mtp_proposal: Vec<u32>,
-        scripted_next: Box<dyn FnMut(&[u32]) -> usize>,
+        scripted_next: ScriptedNextFn,
         verify_calls: usize,
         rewinds: usize,
     }

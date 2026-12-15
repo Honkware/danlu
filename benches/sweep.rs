@@ -287,7 +287,7 @@ fn main() -> Result<()> {
     let mut radix = RadixState::new(32, false)?;
     let vocab_cap = model.config().vocab_size.max(8);
     let shared_prefix: Vec<u32> = (0..(KV_PAGE_TOKENS * 2))
-        .map(|i| (i as u32) % vocab_cap)
+        .map(|i| i % vocab_cap)
         .collect();
     let mut total_turn_tokens = 0usize;
     let mut total_matched_tokens = 0usize;

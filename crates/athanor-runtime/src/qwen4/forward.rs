@@ -4126,7 +4126,7 @@ impl Qwen4Engine {
         ple_store: Option<&HostPleStore>,
         dims: &Qwen4Dims,
         opts: &Qwen4Options,
-        mut prof: Option<&mut Qwen4Profile>,
+        prof: Option<&mut Qwen4Profile>,
     ) -> Result<(), RuntimeError> {
         let pdl = opts.use_pdl && ctx.info.cc_major >= 9;
         if ple_store.is_some() {
@@ -4156,7 +4156,7 @@ impl Qwen4Engine {
             state.scb_pos.dev_ptr(),
             false,
             true,
-            prof.as_deref_mut(),
+            prof,
         )?;
         if let Some(df) = dflash
             && opts.spec_mode != SpecMode::Off
@@ -4386,7 +4386,7 @@ impl Qwen4Engine {
             0,
             nvfp4_scale,
             pdl,
-            prof.as_deref_mut(),
+            prof,
         )?;
         Self::launch_verify_greedy_and_roll(
             stream,
@@ -4912,17 +4912,21 @@ impl Qwen4Engine {
             .state
             .topk_scores_pinned
             .as_slice()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(k_eff)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .map(|&b| f32::from_le_bytes(b))
             .collect();
         let ids = self
             .state
             .topk_ids_pinned
             .as_slice()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(k_eff)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .map(|&b| u32::from_le_bytes(b))
             .collect();
         Ok((scores, ids))
     }
@@ -5085,17 +5089,21 @@ impl Qwen4Engine {
             .state
             .topk_scores_pinned
             .as_slice()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(k_eff)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .map(|&b| f32::from_le_bytes(b))
             .collect();
         let ids: Vec<u32> = self
             .state
             .topk_ids_pinned
             .as_slice()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(k_eff)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .map(|&b| u32::from_le_bytes(b))
             .collect();
         self.scb_next_tok_cached = ids.first().copied();
         if let Some(ref mut p) = prof {

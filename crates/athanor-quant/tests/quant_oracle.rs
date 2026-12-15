@@ -207,17 +207,17 @@ fn oracle_exl3_mul1_and_had128() {
     let raw = lcg_f32_vec(128, 404, 1.5);
     let inv_sqrt = (128.0f32).sqrt().recip();
     let mut naive = [0.0f32; 128];
-    for i in 0..128usize {
+    for (i, dst) in naive.iter_mut().enumerate() {
         let mut acc = 0.0f32;
-        for j in 0..128usize {
+        for (j, &raw_j) in raw.iter().enumerate() {
             let sign = if ((i & j).count_ones() & 1) == 0 {
                 1.0f32
             } else {
                 -1.0f32
             };
-            acc += sign * raw[j];
+            acc += sign * raw_j;
         }
-        naive[i] = acc * inv_sqrt;
+        *dst = acc * inv_sqrt;
     }
 
     let mut fast: [f32; 128] = raw.clone().try_into().unwrap();
@@ -276,10 +276,7 @@ fn oracle_isoquant_orthogonality_and_qjl_unbiased() {
         let m = codec.so4_block_matrix(b);
         for r in 0..4 {
             for c in 0..4 {
-                let mut dot = 0.0f32;
-                for k in 0..4 {
-                    dot += m[k][r] * m[k][c];
-                }
+                let dot: f32 = m.iter().map(|row| row[r] * row[c]).sum();
                 let target = if r == c { 1.0 } else { 0.0 };
                 assert!(
                     (dot - target).abs() < 1e-5,

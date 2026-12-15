@@ -336,6 +336,7 @@ fn qwen4_msl_module_matches_static_oracle_and_exports_all_kernels() {
         "qwen4_gdn_fused_frontend_bf16",
         "qwen4_gdn_recurrent_fp32_prenorm",
         "qwen4_gdn_out_norm_sigmoid",
+        "qwen4_gdn_out_norm_silu",
         "qwen4_gdn_tree_wy_verify_fp32",
         "qwen4_gdn_ring_commit_fp32",
         "qwen4_gdn_conv_ring_commit_bf16",
@@ -365,7 +366,7 @@ fn qwen4_msl_module_matches_static_oracle_and_exports_all_kernels() {
         assert_eq!(src.matches('(').count(), src.matches(')').count(), "{mod_name} unbalanced parens");
         total_kernels += src.matches("kernel void ").count();
     }
-    assert_eq!(total_kernels, 146);
+    assert_eq!(total_kernels, 147);
 }
 
 #[test]

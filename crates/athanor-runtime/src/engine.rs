@@ -26,6 +26,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 use thiserror::Error;
 
+pub type TopKResult = (Vec<f32>, Vec<u32>);
+
 #[derive(Debug, Error)]
 pub enum RuntimeError {
     #[error("i/o error: {0}")]
@@ -1453,7 +1455,7 @@ impl LoadedModel {
         &mut self,
         batch: &[(u32, u32)],
         k_top: usize,
-    ) -> Result<Vec<(Vec<f32>, Vec<u32>)>, RuntimeError> {
+    ) -> Result<Vec<TopKResult>, RuntimeError> {
         if batch.is_empty() {
             return Ok(Vec::new());
         }

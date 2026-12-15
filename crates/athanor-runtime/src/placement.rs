@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn choose_unified_kv_k8v4_activates_when_vram_is_tight() {
-        assert!(!choose_unified_kv_k8v4(16 * GIB, 1 * GIB, false));
+        assert!(!choose_unified_kv_k8v4(16 * GIB, GIB, false));
         assert!(choose_unified_kv_k8v4(3 * GIB, 2 * GIB, false));
         assert!(choose_unified_kv_k8v4(4 * GIB, 2 * GIB, true));
     }

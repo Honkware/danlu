@@ -922,7 +922,7 @@ impl PtxKernel {
         self.emit(format!("mov.b32 {lut_lo}, 0x3e3c3800;"));
         self.emit(format!("mov.b32 {lut_hi}, 0x46444240;"));
         let mut out = [PtxReg { id: 0, ty: PtxType::B32 }; 4];
-        for i in 0..4 {
+        for (i, slot) in out.iter_mut().enumerate() {
             let b_u = if i == 0 {
                 w_u
             } else {
@@ -950,7 +950,7 @@ impl PtxKernel {
             self.emit(format!("and.b32 {sm_u}, {sm_raw}, 0x80008000;"));
             self.emit(format!("mov.b32 {sm_b}, {sm_u};"));
             self.emit(format!("or.b32 {d_out}, {abs_h2}, {sm_b};"));
-            out[i] = d_out;
+            *slot = d_out;
         }
         out
     }
@@ -1198,7 +1198,7 @@ impl PtxKernel {
         let half_x = self.reg(PtxType::F32);
         let res = self.reg(PtxType::F32);
         let c_cubic = format!("0f{:08x}", 0.044715_f32.to_bits());
-        let c_k = format!("0f{:08x}", 0.79788456_f32.to_bits());
+        let c_k = format!("0f{:08x}", 0.7978846_f32.to_bits());
         self.emit(format!("mul.f32 {x2}, {x}, {x};"));
         self.emit(format!("mul.f32 {x3}, {x2}, {x};"));
         self.emit(format!("fma.rn.f32 {poly}, {x3}, {c_cubic}, {x};"));

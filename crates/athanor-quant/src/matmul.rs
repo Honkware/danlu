@@ -19,6 +19,7 @@ pub struct MatmulScratch {
 pub trait QuantizedMatmul: Send + Sync {
     fn name(&self) -> &'static str;
 
+    #[allow(clippy::too_many_arguments)]
     fn gemm_f32(
         &self,
         a: &[f32],
@@ -66,6 +67,7 @@ impl QuantizedMatmul for ScalarMatmul {
         "scalar"
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gemm_f32(
         &self,
         a: &[f32],
@@ -165,7 +167,7 @@ impl QuantizedMatmul for ScalarMatmul {
             )));
         }
         let mut acc = 0.0f32;
-        for (blk, x_chunk) in q8.iter().zip(x.chunks_exact(QK_8_0)) {
+        for (blk, x_chunk) in q8.iter().zip(x.as_chunks::<QK_8_0>().0) {
             let d = f16::from_bits(blk.d).to_f32();
             let mut sum = 0.0f32;
             for (&q, &xv) in blk.qs.iter().zip(x_chunk) {
@@ -190,7 +192,7 @@ impl QuantizedMatmul for ScalarMatmul {
             )));
         }
         let mut acc = 0.0f32;
-        for (blk, x_blk) in nv.iter().zip(x.chunks_exact(QK_NVFP4)) {
+        for (blk, x_blk) in nv.iter().zip(x.as_chunks::<QK_NVFP4>().0) {
             for sb in 0..4 {
                 let d = decode_ue4m3(blk.d[sb])? * 0.5;
                 let qs_sb = &blk.qs[sb * 8..(sb + 1) * 8];
@@ -238,6 +240,7 @@ impl QuantizedMatmul for Avx2Matmul {
         if self.avx2_fma { "avx2+fma" } else { "scalar-fallback" }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gemm_f32(
         &self,
         a: &[f32],
@@ -399,6 +402,7 @@ impl QuantizedMatmul for NeonMatmul {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gemm_f32(
         &self,
         a: &[f32],
@@ -429,7 +433,7 @@ impl QuantizedMatmul for NeonMatmul {
                     c[row * n + col] = unsafe { neon_dot_f32(a_row, b_col) };
                 }
             }
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(target_arch = "aarch64"))]
         ScalarMatmul.gemm_f32(a, b, c, m, n, k, scratch)
@@ -452,7 +456,7 @@ impl QuantizedMatmul for NeonMatmul {
                 )));
             }
             // SAFETY: baseline NEON is always available on aarch64 and slices have equal length.
-            return Ok(unsafe { neon_dot_f32(a, b) });
+            Ok(unsafe { neon_dot_f32(a, b) })
         }
         #[cfg(not(target_arch = "aarch64"))]
         ScalarMatmul.dot_f32(a, b, scratch)
@@ -503,7 +507,7 @@ impl QuantizedMatmul for NeonMatmul {
                 )));
             }
             // SAFETY: baseline NEON is always available on aarch64 and length matches q8.len() * 32.
-            return Ok(unsafe { neon_dot_q8_0_f32(q8, x) });
+            Ok(unsafe { neon_dot_q8_0_f32(q8, x) })
         }
         #[cfg(not(target_arch = "aarch64"))]
         ScalarMatmul.dot_q8_0_f32(q8, x, scratch)
@@ -526,7 +530,7 @@ impl QuantizedMatmul for NeonMatmul {
                 )));
             }
             // SAFETY: baseline NEON is always available on aarch64 and length matches nv.len() * 64.
-            return unsafe { neon_vtbl_dot_nvfp4_f32(nv, x) };
+            unsafe { neon_vtbl_dot_nvfp4_f32(nv, x) }
         }
         #[cfg(not(target_arch = "aarch64"))]
         ScalarMatmul.dot_nvfp4_f32(nv, x, scratch)
@@ -536,7 +540,7 @@ impl QuantizedMatmul for NeonMatmul {
 pub fn default_matmul() -> Box<dyn QuantizedMatmul> {
     #[cfg(target_arch = "aarch64")]
     {
-        return Box::new(NeonMatmul::new());
+        Box::new(NeonMatmul::new())
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -590,7 +594,7 @@ pub fn dequant_e4m3fn_slice_branchless(src: &[u8], dst: &mut [f32]) -> Result<()
     {
         // SAFETY: baseline NEON is always available on aarch64 and src/dst lengths match.
         unsafe { neon_dequant_e4m3fn_branchless(src, dst) };
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -993,7 +997,7 @@ unsafe fn avx2_dot_q4k_q8k(q4: &[BlockQ4K], q8: &[BlockQ8K]) -> f32 {
 unsafe fn avx2_dot_q8_0_f32(q8: &[BlockQ8_0], x: &[f32]) -> f32 {
     use core::arch::x86_64::*;
     let mut acc = 0.0f32;
-    for (blk, x_chunk) in q8.iter().zip(x.chunks_exact(QK_8_0)) {
+    for (blk, x_chunk) in q8.iter().zip(x.as_chunks::<QK_8_0>().0) {
         let d = f16::from_bits(blk.d).to_f32();
         let mut blk_sum = _mm256_setzero_ps();
         for group in 0..4 {
@@ -1223,7 +1227,7 @@ unsafe fn neon_i8mm_dot_q4k_q8k(q4: &[BlockQ4K], q8: &[BlockQ8K]) -> f32 {
 unsafe fn neon_dot_q8_0_f32(q8: &[BlockQ8_0], x: &[f32]) -> f32 {
     use core::arch::aarch64::*;
     let mut acc = 0.0_f32;
-    for (blk, x_chunk) in q8.iter().zip(x.chunks_exact(QK_8_0)) {
+    for (blk, x_chunk) in q8.iter().zip(x.as_chunks::<QK_8_0>().0) {
         let d = f16::from_bits(blk.d).to_f32();
         // SAFETY: `blk.qs` has 32 `i8` values and `x_chunk` has 32 `f32` values.
         let sum = unsafe {
@@ -1257,7 +1261,7 @@ unsafe fn neon_vtbl_dot_nvfp4_f32(nv: &[BlockNvfp4Gguf], x: &[f32]) -> Result<f3
         let mask_0f = vdupq_n_u8(0x0F);
         let mut acc = 0.0_f32;
 
-        for (blk, x_blk) in nv.iter().zip(x.chunks_exact(QK_NVFP4)) {
+        for (blk, x_blk) in nv.iter().zip(x.as_chunks::<QK_NVFP4>().0) {
             for sb in 0..4 {
                 let d = decode_ue4m3(blk.d[sb])? * 0.5;
                 let x_sb = &x_blk[sb * 16..(sb + 1) * 16];

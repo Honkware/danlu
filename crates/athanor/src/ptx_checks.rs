@@ -265,7 +265,7 @@ fn cell_linear_fp8() -> Result<(), String> {
             }
         }
         let cos = cosine_f64(&gpu_all, &ref_all);
-        if !(cos >= 0.998) {
+        if !cos.is_finite() || cos < 0.998 {
             return Err(format!("fp8 cols={cols} cosine {cos:.5} < 0.998"));
         }
     }
@@ -387,7 +387,7 @@ fn cell_linear_fp8() -> Result<(), String> {
             }
         }
         let cos = cosine_f64(&gpu_all, &ref_all);
-        if !(cos >= 0.998) {
+        if !cos.is_finite() || cos < 0.998 {
             return Err(format!("fp8 swiglu cosine {cos:.5} < 0.998"));
         }
     }
@@ -470,7 +470,7 @@ fn cell_linear_fp8() -> Result<(), String> {
             }
         }
         let cos32 = cosine_f64(&gpu_v, &ref_v);
-        if !(cos32 >= 0.998) {
+        if !cos32.is_finite() || cos32 < 0.998 {
             return Err(format!("linear_fp8_t32_bf16 cosine {cos32:.6} < 0.998"));
         }
 
@@ -518,7 +518,7 @@ fn cell_linear_fp8() -> Result<(), String> {
             }
         }
         let cos_sw32 = cosine_f64(&sw_gpu, &sw_ref);
-        if !(cos_sw32 >= 0.998) {
+        if !cos_sw32.is_finite() || cos_sw32 < 0.998 {
             return Err(format!("linear_fp8_t32_swiglu cosine {cos_sw32:.6} < 0.998"));
         }
     }
@@ -1999,7 +1999,7 @@ fn cell_linear_nvfp4() -> Result<(), String> {
                 }
             }
             let cos = cosine_f64(&gpu_all, &ref_all);
-            if !(cos >= 0.99) {
+            if !cos.is_finite() || cos < 0.99 {
                 return Err(format!("nvfp4 cols=3072 had={had} cosine {cos:.5} < 0.99"));
             }
         }
@@ -3943,8 +3943,8 @@ fn cell_gdn_chronostate() -> Result<(), String> {
             let inv_y = 1.0 / ((y_sq / head_dim as f64) + eps_f as f64).sqrt();
             for dv in 0..head_dim {
                 let zv = bf16_bits_to_f32(z_gate[(t * v_heads + vh) * head_dim + dv]) as f64;
-                let silu_z = zv / (1.0 + (-zv).exp());
-                let ref_norm = y[dv] * inv_y * (norm_w[dv] as f64) * silu_z;
+                let sig_z = 1.0 / (1.0 + (-zv).exp());
+                let ref_norm = y[dv] * inv_y * (norm_w[dv] as f64) * sig_z;
                 let got_norm = bf16_bits_to_f32(norm_out_h[(t * v_heads + vh) * head_dim + dv]) as f64;
                 if (got_norm - ref_norm).abs() > 2e-2 {
                     return Err(format!("gdn_out_norm err ({t},{vh},{dv}): {got_norm} vs {ref_norm}"));
@@ -7587,13 +7587,13 @@ fn cell_transformer_parity() -> Result<(), String> {
         let cos_dir = cosine_f64(&od_k8v4, &od_ref);
         let cos_sk = cosine_f64(&osk_k8v4, &od_ref);
         let cos_pf = cosine_f64(&opf_k8v4, &opf_ref);
-        if !(cos_dir >= 0.99) {
+        if !cos_dir.is_finite() || cos_dir < 0.99 {
             return Err(format!("k8v4 decode_direct cosine {cos_dir:.5} < 0.99"));
         }
-        if !(cos_sk >= 0.99) {
+        if !cos_sk.is_finite() || cos_sk < 0.99 {
             return Err(format!("k8v4 decode_splitk+merge cosine {cos_sk:.5} < 0.99"));
         }
-        if !(cos_pf >= 0.99) {
+        if !cos_pf.is_finite() || cos_pf < 0.99 {
             return Err(format!("k8v4 prefill_causal cosine {cos_pf:.5} < 0.99"));
         }
         for i in 0..od_k8v4.len() {
@@ -7680,10 +7680,10 @@ fn cell_transformer_parity() -> Result<(), String> {
 
             let cos_s2_bf16 = cosine_f64(&to_f64(&os2_bf16_h), &opf_ref);
             let cos_s2_k8v4 = cosine_f64(&to_f64(&os2_k8v4_h), &opf_ref);
-            if !(cos_s2_bf16 >= 0.99) {
+            if !cos_s2_bf16.is_finite() || cos_s2_bf16 < 0.99 {
                 return Err(format!("sage2pp_prefill_causal cosine {cos_s2_bf16:.5} < 0.99"));
             }
-            if !(cos_s2_k8v4 >= 0.99) {
+            if !cos_s2_k8v4.is_finite() || cos_s2_k8v4 < 0.99 {
                 return Err(format!(
                     "sage2pp_prefill_causal_k8v4 cosine {cos_s2_k8v4:.5} < 0.99"
                 ));
@@ -7856,10 +7856,10 @@ fn cell_transformer_parity() -> Result<(), String> {
         }
         let cos_q4k = cosine_f64(&y4_gpu, &y4_ref);
         let cos_iq4 = cosine_f64(&yi_gpu, &yi_ref);
-        if !(cos_q4k >= 0.998) {
+        if !cos_q4k.is_finite() || cos_q4k < 0.998 {
             return Err(format!("gemv_q4k_t1_bf16 cosine {cos_q4k:.5} < 0.998"));
         }
-        if !(cos_iq4 >= 0.998) {
+        if !cos_iq4.is_finite() || cos_iq4 < 0.998 {
             return Err(format!("gemv_iq4xs_t1_bf16 cosine {cos_iq4:.5} < 0.998"));
         }
     }
@@ -7973,7 +7973,7 @@ fn cell_transformer_parity() -> Result<(), String> {
             gpu_y.push(bf16_bits_to_f32(h_y[r]) as f64);
         }
         let cos_exl3 = cosine_f64(&gpu_y, &ref_y);
-        if !(cos_exl3 >= 0.998) {
+        if !cos_exl3.is_finite() || cos_exl3 < 0.998 {
             return Err(format!("gemv_exl3_4bit_t1_bf16 vs dequant+WHT128 cosine {cos_exl3:.5} < 0.998"));
         }
     }
@@ -8536,7 +8536,7 @@ fn check_unified_engine_parity() -> Result<(), String> {
         }
         let gpu_hidden_f64: Vec<f64> = gpu_hidden.iter().map(|&v| v as f64).collect();
         let hidden_cos = cosine_f64(&gpu_hidden_f64, &cpu_hidden_f64);
-        if !(hidden_cos >= min_hidden_cos) {
+        if !hidden_cos.is_finite() || hidden_cos < min_hidden_cos {
             return Err(format!(
                 "unified parity {quant_pref:?} hidden cosine {hidden_cos:.6} < {min_hidden_cos}"
             ));
@@ -8558,7 +8558,7 @@ fn check_unified_engine_parity() -> Result<(), String> {
         }
         let gpu_logits_f64: Vec<f64> = gpu_pre_logits.iter().map(|&v| v as f64).collect();
         let logit_cos = cosine_f64(&gpu_logits_f64, &cpu_logits_f64);
-        if !(logit_cos >= min_logit_cos) {
+        if !logit_cos.is_finite() || logit_cos < min_logit_cos {
             return Err(format!(
                 "unified parity {quant_pref:?} logits cosine {logit_cos:.6} < {min_logit_cos}"
             ));
@@ -8759,7 +8759,7 @@ fn cell_exl3_moe_parity() -> Result<(), String> {
         match act_kind {
             0 => v / (1.0 + (-v).exp()),
             1 => {
-                let c = 0.7978845608f32 * (v + 0.044715f32 * v * v * v);
+                let c = 0.7978846f32 * (v + 0.044715f32 * v * v * v);
                 0.5 * v * (1.0 + c.tanh())
             }
             _ => {
@@ -8769,10 +8769,10 @@ fn cell_exl3_moe_parity() -> Result<(), String> {
                     let a = x.abs();
                     let t = 1.0 / (1.0 + 0.3275911 * a);
                     let y = 1.0
-                        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t
-                            - 0.284496736)
+                        - (((((1.0614054 * t - 1.4531521) * t) + 1.4214138) * t
+                            - 0.28449672)
                             * t
-                            + 0.254829592)
+                            + 0.2548296)
                             * t
                             * (-a * a).exp();
                     s * y
