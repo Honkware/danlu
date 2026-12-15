@@ -877,6 +877,22 @@ fn oracle_dflash_gguf_and_hf_metadata() {
     );
     assert_eq!(cfg_ids.dflash.as_ref().unwrap().target_layers_count, 5);
 
+    // Unsloth DFlash GGUF style: U32Array target_layers, tokenizer.ggml.mask_token_id fallback,
+    // and dflash.attention.causal flag.
+    kv.remove("dflash.mask_token_id");
+    kv.insert("tokenizer.ggml.mask_token_id".into(), GgufMetaValue::U32(248077));
+    kv.insert(
+        "dflash.target_layers".into(),
+        GgufMetaValue::U32Array(vec![20, 24, 28, 32, 36]),
+    );
+    kv.insert("dflash.attention.causal".into(), GgufMetaValue::Bool(false));
+    let cfg_u32_arr = ModelConfig::from_gguf_kv(&kv).unwrap();
+    let df_u32 = cfg_u32_arr.dflash.as_ref().unwrap();
+    assert_eq!(df_u32.target_layer_ids, vec![20, 24, 28, 32, 36]);
+    assert_eq!(df_u32.target_layers_count, 5);
+    assert_eq!(df_u32.mask_token_id, Some(248077));
+    assert!(!df_u32.is_causal);
+
     let df_json = r#"{
         "model_type": "dflash",
         "hidden_size": 2048,

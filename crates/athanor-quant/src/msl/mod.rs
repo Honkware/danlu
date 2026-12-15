@@ -1117,7 +1117,7 @@ struct MslSpecVerifyParams {
 "#;
 
 pub use exl3::build_msl_exl3_module;
-pub use gguf_native::build_msl_gguf_native_module;
+pub use gguf_native::{MslGgufGroupedMoeParams, build_msl_gguf_native_module};
 pub use linear::{build_msl_linear_module, build_msl_nax_module};
 pub use mla_quest::build_msl_mla_quest_module;
 pub use qwen4::build_msl_qwen4_module;

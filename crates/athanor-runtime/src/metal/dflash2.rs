@@ -1097,20 +1097,41 @@ pub fn resolve_metal_dflash_paths(
             return Ok(Some(found));
         }
     }
-    if search_root.is_dir() {
-        for entry in std::fs::read_dir(search_root)? {
-            let p = entry?.path();
-            if p.is_file()
-                && let Some(name) = p.file_name().and_then(|n| n.to_str())
+    if let Some(found) = probe_dflash_gguf_dir(search_root)? {
+        return Ok(Some(found));
+    }
+    let mtp_roots = [Some(search_root), search_root.parent()];
+    for root in mtp_roots.into_iter().flatten() {
+        for mtp_name in ["MTP", "mtp"] {
+            let sub = root.join(mtp_name);
+            if sub.is_dir()
+                && let Some(found) = probe_dflash_gguf_dir(&sub)?
             {
-                let lower = name.to_ascii_lowercase();
-                if lower.ends_with(".gguf") && lower.contains("dflash") {
-                    return Ok(Some(MetalDFlashSourcePaths::Gguf(p)));
-                }
+                return Ok(Some(found));
             }
         }
     }
     Ok(None)
+}
+
+fn probe_dflash_gguf_dir(dir: &Path) -> Result<Option<MetalDFlashSourcePaths>, RuntimeError> {
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let mut ggufs = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let p = entry?.path();
+        if p.is_file()
+            && let Some(name) = p.file_name().and_then(|n| n.to_str())
+        {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".gguf") && lower.contains("dflash") {
+                ggufs.push(p);
+            }
+        }
+    }
+    ggufs.sort();
+    Ok(ggufs.into_iter().next().map(MetalDFlashSourcePaths::Gguf))
 }
 
 fn probe_dflash_dir(dir: &Path) -> Result<Option<MetalDFlashSourcePaths>, RuntimeError> {
@@ -1319,7 +1340,10 @@ fn build_metal_dflash2_from_source(
         true,
         preserve_native_gguf,
     )?;
-    let hidden_norm_v = load_f32_candidates(source, &["hidden_norm.weight".into()])?;
+    let hidden_norm_v = load_f32_candidates(
+        source,
+        &["hidden_norm.weight".into(), "enc.output_norm.weight".into()],
+    )?;
     let hidden_norm = ctx.upload_pod(&hidden_norm_v)?;
     let final_norm_v =
         load_f32_candidates(source, &["norm.weight".into(), "output_norm.weight".into()])?;
@@ -1327,7 +1351,10 @@ fn build_metal_dflash2_from_source(
 
     let selector = if let Some((_, proj_mat)) = try_load_matrix_candidates(
         source,
-        &["candidate_selector.hidden_projection.weight".into()],
+        &[
+            "candidate_selector.hidden_projection.weight".into(),
+            "selector_hidden.weight".into(),
+        ],
     )? {
         let rank = proj_mat.rows();
         let hidden_projection = upload_metal_linear_with_gguf(
@@ -1338,10 +1365,20 @@ fn build_metal_dflash2_from_source(
             true,
             preserve_native_gguf,
         )?;
-        let (_, pred_mat) =
-            load_matrix_candidates(source, &["candidate_selector.predecessor_codebook".into()])?;
-        let (_, succ_mat) =
-            load_matrix_candidates(source, &["candidate_selector.successor_codebook".into()])?;
+        let (_, pred_mat) = load_matrix_candidates(
+            source,
+            &[
+                "candidate_selector.predecessor_codebook".into(),
+                "selector_predecessor.weight".into(),
+            ],
+        )?;
+        let (_, succ_mat) = load_matrix_candidates(
+            source,
+            &[
+                "candidate_selector.successor_codebook".into(),
+                "selector_successor.weight".into(),
+            ],
+        )?;
         Some(MetalDFlash2SelectorWeights {
             hidden_projection,
             pred_codebook_bf16: pred_mat.to_bf16(),
@@ -1576,17 +1613,28 @@ fn try_load_dyn_conv(
     quant_mode: DenseQuantMode,
     preserve_native_gguf: bool,
 ) -> Result<Option<MetalDFlash2DynConvWeights>, RuntimeError> {
-    let base_cands = [
+    let gguf_stem = match stem {
+        "attention_conv" => Some("attn_conv"),
+        "mlp_conv" => Some("ffn_conv"),
+        _ => None,
+    };
+    let mut base_cands = vec![
         format!("layers.{layer_idx}.{stem}.base_kernel"),
         format!("blk.{layer_idx}.{stem}.base_kernel"),
     ];
-    let Some((_, base_mat)) = try_load_matrix_candidates(source, &base_cands)? else {
-        return Ok(None);
-    };
-    let proj_cands = [
+    let mut proj_cands = vec![
         format!("layers.{layer_idx}.{stem}.kernel_projection.weight"),
         format!("blk.{layer_idx}.{stem}.kernel_projection.weight"),
     ];
+    if let Some(gs) = gguf_stem {
+        base_cands.push(format!("blk.{layer_idx}.{gs}_base"));
+        base_cands.push(format!("blk.{layer_idx}.{gs}.base_kernel"));
+        proj_cands.push(format!("blk.{layer_idx}.{gs}_proj.weight"));
+        proj_cands.push(format!("blk.{layer_idx}.{gs}.kernel_projection.weight"));
+    }
+    let Some((_, base_mat)) = try_load_matrix_candidates(source, &base_cands)? else {
+        return Ok(None);
+    };
     let (_, proj_mat) = load_matrix_candidates(source, &proj_cands)?;
     let kernel_proj = upload_metal_linear_with_gguf(
         ctx,
@@ -1977,7 +2025,167 @@ mod tests {
                 weights_path: st_dir.join("model.safetensors"),
             })
         );
+
+        // MTP/*dflash*.gguf discovery from both model root and nested quant subdir (ignoring non-dflash MTP files).
+        let quant_root = root.join("qwen4_gguf");
+        let quant_sub = quant_root.join("UD-Q4_K_M");
+        let mtp_dir = quant_root.join("MTP");
+        std::fs::create_dir_all(&quant_sub).unwrap();
+        std::fs::create_dir_all(&mtp_dir).unwrap();
+        let dummy_model = quant_sub.join("Qwen4-35B-A3B-UD-Q4_K_M.gguf");
+        std::fs::write(&dummy_model, b"GGUF").unwrap();
+        std::fs::write(mtp_dir.join("model-mtp-bf16.gguf"), b"GGUF").unwrap();
+        let mtp_dflash = mtp_dir.join("dflash-Qwen4-35B-A3B-Q8_0.gguf");
+        std::fs::write(&mtp_dflash, b"GGUF").unwrap();
+        assert_eq!(
+            resolve_metal_dflash_paths(&dummy_model, None).unwrap(),
+            Some(MetalDFlashSourcePaths::Gguf(mtp_dflash.clone()))
+        );
+        assert_eq!(
+            resolve_metal_dflash_paths(&quant_root, None).unwrap(),
+            Some(MetalDFlashSourcePaths::Gguf(mtp_dflash))
+        );
         let _ = std::fs::remove_dir_all(&root); // ignore: cleanup temporary test directory
+    }
+
+    #[test]
+    fn dflash2_unsloth_gguf_tensor_aliases_resolve_cleanly() {
+        use crate::metal::MetalKernels;
+        use crate::qwen4::DenseQuantMode;
+        use athanor_ir::quant::WeightFormat;
+        use athanor_quant::{
+            FileByteRange, GgmlType, MetalContext, QuantError, TensorMeta, TensorSource,
+        };
+        use std::borrow::Cow;
+        use std::collections::HashMap;
+
+        if athanor_quant::probe_metal_device(0).is_none() {
+            return;
+        }
+
+        struct MockDFlashSource {
+            tensors: HashMap<String, (TensorMeta, Vec<u8>)>,
+        }
+        impl MockDFlashSource {
+            fn add_f32(&mut self, name: &str, gguf_shape: Vec<u64>, vals: &[f32]) {
+                let mut bytes = Vec::with_capacity(vals.len() * 4);
+                for &v in vals {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                let meta = TensorMeta {
+                    name: name.to_string(),
+                    shape: gguf_shape,
+                    format: WeightFormat::F32,
+                    dtype: None,
+                    ggml_type: Some(GgmlType::F32),
+                    range: FileByteRange {
+                        file_index: 0,
+                        offset: 0,
+                        len: bytes.len() as u64,
+                    },
+                };
+                self.tensors.insert(name.to_string(), (meta, bytes));
+            }
+            fn add_q8_0_zero(&mut self, name: &str, cols: usize, rows: usize) {
+                let n_blocks = rows * (cols / 32);
+                let bytes = vec![0u8; n_blocks * 34];
+                let meta = TensorMeta {
+                    name: name.to_string(),
+                    shape: vec![cols as u64, rows as u64],
+                    format: WeightFormat::Q8_0,
+                    dtype: None,
+                    ggml_type: Some(GgmlType::Q8_0),
+                    range: FileByteRange {
+                        file_index: 0,
+                        offset: 0,
+                        len: bytes.len() as u64,
+                    },
+                };
+                self.tensors.insert(name.to_string(), (meta, bytes));
+            }
+        }
+        impl TensorSource for MockDFlashSource {
+            fn model_config(&self) -> Option<&athanor_ir::model::ModelConfig> {
+                None
+            }
+            fn tensor_names(&self) -> Vec<&str> {
+                self.tensors.keys().map(String::as_str).collect()
+            }
+            fn tensor_meta(&self, name: &str) -> Option<&TensorMeta> {
+                self.tensors.get(name).map(|(m, _)| m)
+            }
+            fn tensor_bytes(&self, name: &str) -> Result<&[u8], QuantError> {
+                self.tensors
+                    .get(name)
+                    .map(|(_, b)| b.as_slice())
+                    .ok_or_else(|| QuantError::MissingTensor(name.to_string()))
+            }
+            fn read_tensor_cow<'a>(&'a self, name: &str) -> Result<Cow<'a, [u8]>, QuantError> {
+                self.tensor_bytes(name).map(Cow::Borrowed)
+            }
+        }
+
+        let ctx = MetalContext::open(0).expect("MetalContext");
+        let kernels = MetalKernels::compile_and_load(&ctx).expect("MetalKernels");
+        let h = 32usize;
+        let inter = 32usize;
+        let hd = 32usize;
+        let rank = 16usize;
+        let vocab = 32usize;
+        let gs = 16usize;
+        let mut src = MockDFlashSource {
+            tensors: HashMap::new(),
+        };
+        src.add_q8_0_zero("fc.weight", h * 2, h);
+        src.add_f32("enc.output_norm.weight", vec![h as u64], &vec![1.0f32; h]);
+        src.add_f32("output_norm.weight", vec![h as u64], &vec![1.0f32; h]);
+        src.add_q8_0_zero("selector_hidden.weight", h, rank);
+        src.add_q8_0_zero("selector_predecessor.weight", 32, vocab);
+        src.add_q8_0_zero("selector_successor.weight", 32, vocab);
+        src.add_f32("blk.0.attn_norm.weight", vec![h as u64], &vec![1.0f32; h]);
+        src.add_f32("blk.0.ffn_norm.weight", vec![h as u64], &vec![1.0f32; h]);
+        src.add_f32("blk.0.attn_conv_base", vec![h as u64, 2, 2], &vec![0.5f32; 4 * h]);
+        src.add_q8_0_zero("blk.0.attn_conv_proj.weight", h, 4 * (h / gs));
+        src.add_f32("blk.0.ffn_conv_base", vec![h as u64, 2, 2], &vec![0.5f32; 4 * h]);
+        src.add_q8_0_zero("blk.0.ffn_conv_proj.weight", h, 4 * (h / gs));
+        src.add_q8_0_zero("blk.0.attn_q.weight", h, hd);
+        src.add_q8_0_zero("blk.0.attn_k.weight", h, hd);
+        src.add_q8_0_zero("blk.0.attn_v.weight", h, hd);
+        src.add_q8_0_zero("blk.0.attn_output.weight", hd, h);
+        src.add_f32("blk.0.attn_q_norm.weight", vec![hd as u64], &vec![1.0f32; hd]);
+        src.add_f32("blk.0.attn_k_norm.weight", vec![hd as u64], &vec![1.0f32; hd]);
+        src.add_q8_0_zero("blk.0.ffn_gate.weight", h, inter);
+        src.add_q8_0_zero("blk.0.ffn_up.weight", h, inter);
+        src.add_q8_0_zero("blk.0.ffn_down.weight", inter, h);
+
+        let df = super::build_metal_dflash2_from_source(
+            &src,
+            &ctx,
+            &kernels,
+            1,
+            h,
+            inter,
+            1,
+            1,
+            hd,
+            64,
+            true,
+            1e-6,
+            10000.0,
+            8,
+            0,
+            gs,
+            4,
+            vocab,
+            vec![0, 1],
+            DenseQuantMode::Bf16,
+            true,
+        )
+        .expect("Unsloth DFlash GGUF tensor aliases must load cleanly");
+        assert!(df.selector.is_some());
+        assert_eq!(df.layers.len(), 1);
+        assert!(df.layers[0].attn_conv.is_some());
+        assert!(df.layers[0].mlp_conv.is_some());
     }
 
     #[test]

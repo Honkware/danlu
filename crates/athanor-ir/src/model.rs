@@ -1819,16 +1819,22 @@ impl ModelConfig {
             || kv.contains_key(&key("target_layers"))
             || kv.contains_key("dflash.target_layers")
         {
-            let target_val = kv
-                .get(&key("target_layers"))
-                .or_else(|| kv.get("dflash.target_layers"))
-                .or_else(|| kv.get(&key("target_layer_ids")));
+            let df_kv = |suffix: &str| {
+                kv.get(&key(suffix))
+                    .or_else(|| kv.get(&format!("dflash.{suffix}")))
+            };
+            let target_val = df_kv("target_layers")
+                .or_else(|| df_kv("target_layer_ids"));
+            // GGUF exports integer arrays (U8/U16/U32/I32/U64) as U32Array; also keep string fallback.
             let target_layer_ids = target_val
-                .and_then(GgufMetaValue::as_str)
-                .map(|s| {
-                    s.split(',')
-                        .filter_map(|p| p.trim().parse::<u32>().ok())
-                        .collect::<Vec<u32>>()
+                .and_then(|v| {
+                    v.as_u32_slice().map(|s| s.to_vec()).or_else(|| {
+                        v.as_str().map(|s| {
+                            s.split(',')
+                                .filter_map(|p| p.trim().parse::<u32>().ok())
+                                .collect::<Vec<u32>>()
+                        })
+                    })
                 })
                 .unwrap_or_default();
             let target_layers_count = if !target_layer_ids.is_empty() {
@@ -1841,27 +1847,26 @@ impl ModelConfig {
             Some(DFlashConfig {
                 target_layers_count,
                 target_layer_ids,
-                block_size: kv
-                    .get(&key("block_size"))
+                block_size: df_kv("block_size")
                     .and_then(GgufMetaValue::as_u32)
                     .unwrap_or(8),
-                mask_token_id: kv
-                    .get(&key("mask_token_id"))
-                    .and_then(GgufMetaValue::as_u32),
-                conv_group_size: kv
-                    .get(&key("conv_group_size"))
+                mask_token_id: df_kv("mask_token_id")
+                    .and_then(GgufMetaValue::as_u32)
+                    .or_else(|| {
+                        kv.get("tokenizer.ggml.mask_token_id")
+                            .and_then(GgufMetaValue::as_u32)
+                    }),
+                conv_group_size: df_kv("conv_group_size")
                     .and_then(GgufMetaValue::as_u32)
                     .unwrap_or(16),
-                selector_rank: kv
-                    .get(&key("selector_rank"))
+                selector_rank: df_kv("selector_rank")
                     .and_then(GgufMetaValue::as_u32)
                     .unwrap_or(256),
-                selector_top_k: kv
-                    .get(&key("selector_top_k"))
+                selector_top_k: df_kv("selector_top_k")
                     .and_then(GgufMetaValue::as_u32)
                     .unwrap_or(16),
-                is_causal: kv
-                    .get(&key("is_causal"))
+                is_causal: df_kv("is_causal")
+                    .or_else(|| df_kv("attention.causal"))
                     .and_then(GgufMetaValue::as_bool)
                     .unwrap_or(true),
             })

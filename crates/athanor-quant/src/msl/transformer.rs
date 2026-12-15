@@ -1976,6 +1976,78 @@ kernel void moe_route_and_shared_gate(
     }
 }
 
+// Groups (token, topk_slot) pairs by expert_id on GPU for grouped multi-token GGUF MoE.
+// Uses MslMoeRouteParams { t_count, num_experts, top_k, ... }.
+// Writes active expert_ids[0..n_act], prefix pair_offsets[0..=max_buckets] (trailing empty
+// buckets have p_start == p_end so grouped kernels early-exit without weight reads),
+// and flat slot indices pair_slots[0..total_slots].
+// Grid: (1, 1, 1), Threadgroup: (256, 1, 1). Supports num_experts <= 512.
+kernel void moe_group_active_experts(
+    device const uint* topk_ids [[buffer(0)]],
+    device uint* expert_ids [[buffer(1)]],
+    device uint* pair_offsets [[buffer(2)]],
+    device uint* pair_slots [[buffer(3)]],
+    constant MslMoeRouteParams& p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup atomic_uint counts[512];
+    threadgroup atomic_uint cursors[512];
+    threadgroup uint active_rank[512];
+
+    uint n_exp = min(p.num_experts, 512u);
+    uint total_slots = p.t_count * p.top_k;
+    uint max_buckets = min(total_slots, n_exp);
+
+    for (uint e = tid; e < n_exp; e += 256u) {
+        atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = tid; s < total_slots; s += 256u) {
+        uint e = topk_ids[s];
+        if (e < n_exp) {
+            atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint n_act = 0u;
+        uint offset = 0u;
+        for (uint e = 0u; e < n_exp; ++e) {
+            uint c = atomic_load_explicit(&counts[e], memory_order_relaxed);
+            if (c > 0u && n_act < max_buckets) {
+                expert_ids[n_act] = e;
+                pair_offsets[n_act] = offset;
+                active_rank[e] = n_act;
+                atomic_store_explicit(&cursors[n_act], offset, memory_order_relaxed);
+                offset += c;
+                n_act++;
+            } else {
+                active_rank[e] = 0xffffffffu;
+            }
+        }
+        for (uint k = n_act; k <= max_buckets; ++k) {
+            if (k < max_buckets) {
+                expert_ids[k] = 0u;
+            }
+            pair_offsets[k] = offset;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = tid; s < total_slots; s += 256u) {
+        uint e = topk_ids[s];
+        if (e < n_exp) {
+            uint b = active_rank[e];
+            if (b < max_buckets) {
+                uint pos = atomic_fetch_add_explicit(&cursors[b], 1u, memory_order_relaxed);
+                pair_slots[pos] = s;
+            }
+        }
+    }
+}
+
 // Sigmoid/softmax router with optional expert score bias (`exp_probs_b.bias`),
 // top-K selection (tie-break on smaller ID), routed scaling factor, and shared expert gate.
 // Grid: (t_count, 1, 1), Threadgroup: (256, 1, 1). Supports num_experts <= 512.
