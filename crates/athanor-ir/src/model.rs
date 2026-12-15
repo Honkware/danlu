@@ -822,7 +822,11 @@ impl ModelConfig {
             _ if is_any_gemma => ActivationKind::GeLuTanh,
             _ => ActivationKind::SiLu,
         };
-        let rms_norm_add_one = is_gemma123;
+        let is_qwen3_next_or_35 = matches!(
+            arch_norm,
+            "qwen3_next" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text"
+        );
+        let rms_norm_add_one = is_gemma123 || is_qwen3_next_or_35;
         let has_post_attn_norm = matches!(
             arch_norm,
             "gemma2"

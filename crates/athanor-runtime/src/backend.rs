@@ -1024,11 +1024,13 @@ fn load_model_weights(
                     source,
                     &layer_candidates(l, &["ssm_conv1d.weight"], &["linear_attn.conv1d.weight"]),
                 )?;
-                let mut a_log = load_f32_vec_candidates(
+                let (a_meta, a_mat) = load_tensor_candidates(
                     source,
-                    &layer_candidates(l, &["ssm_a"], &["linear_attn.a_log"]),
+                    &layer_candidates(l, &["ssm_a"], &["linear_attn.A_log", "linear_attn.a_log"]),
                 )?;
-                if matches!(cfg.model_type.as_str(), "qwen35" | "qwen35moe")
+                let mut a_log = a_mat.to_f32_vec()?;
+                if a_meta.ggml_type.is_some()
+                    && matches!(cfg.model_type.as_str(), "qwen35" | "qwen35moe")
                     && a_log.iter().all(|&v| v < 0.0)
                 {
                     for v in &mut a_log {

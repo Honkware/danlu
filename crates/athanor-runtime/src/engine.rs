@@ -1793,7 +1793,13 @@ fn generate_synthetic_tensors(
 ) -> Vec<SyntheticTensor> {
     let h = cfg.hidden_size as u64;
     let v = cfg.vocab_size as u64;
-    let norm_bias = if !for_gguf && cfg.rms_norm_add_one {
+    let norm_bias = if !for_gguf
+        && (cfg.rms_norm_add_one
+            || matches!(
+                cfg.model_type.as_str(),
+                "qwen3_next" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text"
+            ))
+    {
         0.0
     } else {
         1.0
@@ -1964,15 +1970,23 @@ fn generate_synthetic_tensors(
                     hf_shape: vec![conv_ch, 1, kernel_dim],
                     data: conv_data,
                 });
-                push_1d_tensor(
-                    &mut list,
-                    format!("blk.{l}.ssm_a"),
-                    format!("model.layers.{l}.linear_attn.a_log"),
-                    value_heads as u64,
-                    next_seed(&mut s),
-                    0.3,
-                    -0.8,
-                );
+                let a_seed = next_seed(&mut s);
+                let mut a_data = synth_fill(value_heads as usize, a_seed, 0.3, -0.8);
+                if !for_gguf
+                    && matches!(cfg.model_type.as_str(), "qwen35" | "qwen35moe")
+                    && a_data.iter().all(|&v| v < 0.0)
+                {
+                    for v in &mut a_data {
+                        *v = (-*v).max(1e-30).ln();
+                    }
+                }
+                list.push(SyntheticTensor {
+                    gguf_name: format!("blk.{l}.ssm_a"),
+                    hf_name: format!("model.layers.{l}.linear_attn.A_log"),
+                    gguf_shape: vec![value_heads as u64],
+                    hf_shape: vec![value_heads as u64],
+                    data: a_data,
+                });
                 push_1d_tensor(
                     &mut list,
                     format!("blk.{l}.ssm_dt.bias"),
