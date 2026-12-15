@@ -166,37 +166,30 @@ kernel void post_norm_residual_pre_norm_bf16(
     }
 }
 
-// Fuses QKV bias + per-head Q/K RMSNorm + weightless V RMSNorm + k_eq_v + NeoX/interleaved/proportional RoPE + paged KV append.
-// flags: bit0 = neox_rope, bit1 = v_norm, bit2 = k_eq_v, bit3 = proportional_rope.
-// Paged KV layout: [phys_page, num_kv_heads, 64, head_dim] BF16.
-// Grid: (num_heads + 2 * num_kv_heads, t_count, 1), Threadgroup: (256, 1, 1).
-kernel void qk_norm_rope_paged_kv_append(
-    device ushort* q_buf [[buffer(0)]],
-    device const ushort* k_in [[buffer(1)]],
-    device const ushort* v_in [[buffer(2)]],
-    device const float* q_bias [[buffer(3)]],
-    device const float* k_bias [[buffer(4)]],
-    device const float* v_bias [[buffer(5)]],
-    device const float* q_norm_w [[buffer(6)]],
-    device const float* k_norm_w [[buffer(7)]],
-    device const float* inv_freq [[buffer(8)]],
-    device const uint* page_table [[buffer(9)]],
-    device ushort* k_pool [[buffer(10)]],
-    device ushort* v_pool [[buffer(11)]],
-    constant MslQkNormRopeParams& p [[buffer(12)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint2 tg_id [[threadgroup_position_in_grid]],
-    uint simd_id [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+inline void qk_norm_rope_paged_kv_append_impl(
+    device ushort* q_buf,
+    device const ushort* k_in,
+    device const ushort* v_in,
+    device const float* q_bias,
+    device const float* k_bias,
+    device const float* v_bias,
+    device const float* q_norm_w,
+    device const float* k_norm_w,
+    device const float* inv_freq,
+    device const uint* slot_pt,
+    device ushort* k_pool,
+    device ushort* v_pool,
+    constant MslQkNormRopeParams& p,
+    uint pos,
+    threadgroup float* sm_vec,
+    threadgroup float* sm_red,
+    uint tid,
+    uint2 tg_id,
+    uint simd_id,
+    uint lane
 ) {
-    threadgroup float sm_vec[512];
-    threadgroup float sm_red[8];
-
     uint head_slot = tg_id.x;
     uint t_idx = tg_id.y;
-    if (t_idx >= p.t_count || head_slot >= (p.num_heads + 2u * p.num_kv_heads)) {
-        return;
-    }
 
     bool is_q = head_slot < p.num_heads;
     bool is_k = (!is_q) && (head_slot < p.num_heads + p.num_kv_heads);
@@ -249,7 +242,6 @@ kernel void qk_norm_rope_paged_kv_append(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    uint pos = p.pos_start + t_idx;
     if (!is_v) {
         uint half_d = p.head_dim >> 1;
         uint pairs = min(p.rotary_dim >> 1, half_d);
@@ -277,7 +269,7 @@ kernel void qk_norm_rope_paged_kv_append(
     } else {
         uint page_idx = pos >> 6;
         uint slot_in_page = pos & 63u;
-        uint phys_page = page_table[page_idx];
+        uint phys_page = slot_pt[page_idx];
         ulong pool_base = ((ulong(phys_page) * ulong(p.num_kv_heads) + ulong(local_h)) * ulong(64)
             + ulong(slot_in_page)) * ulong(p.head_dim);
         if (is_k) {
@@ -292,13 +284,88 @@ kernel void qk_norm_rope_paged_kv_append(
     }
 }
 
+// Fuses QKV bias + per-head Q/K RMSNorm + weightless V RMSNorm + k_eq_v + NeoX/interleaved/proportional RoPE + paged KV append.
+// flags: bit0 = neox_rope, bit1 = v_norm, bit2 = k_eq_v, bit3 = proportional_rope.
+// Paged KV layout: [phys_page, num_kv_heads, 64, head_dim] BF16.
+// Grid: (num_heads + 2 * num_kv_heads, t_count, 1), Threadgroup: (256, 1, 1).
+kernel void qk_norm_rope_paged_kv_append(
+    device ushort* q_buf [[buffer(0)]],
+    device const ushort* k_in [[buffer(1)]],
+    device const ushort* v_in [[buffer(2)]],
+    device const float* q_bias [[buffer(3)]],
+    device const float* k_bias [[buffer(4)]],
+    device const float* v_bias [[buffer(5)]],
+    device const float* q_norm_w [[buffer(6)]],
+    device const float* k_norm_w [[buffer(7)]],
+    device const float* inv_freq [[buffer(8)]],
+    device const uint* page_table [[buffer(9)]],
+    device ushort* k_pool [[buffer(10)]],
+    device ushort* v_pool [[buffer(11)]],
+    constant MslQkNormRopeParams& p [[buffer(12)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_vec[512];
+    threadgroup float sm_red[8];
+    if (tg_id.y >= p.t_count || tg_id.x >= (p.num_heads + 2u * p.num_kv_heads)) {
+        return;
+    }
+    uint pos = p.pos_start + tg_id.y;
+    qk_norm_rope_paged_kv_append_impl(
+        q_buf, k_in, v_in, q_bias, k_bias, v_bias, q_norm_w, k_norm_w, inv_freq,
+        page_table, k_pool, v_pool, p, pos,
+        sm_vec, sm_red, tid, tg_id, simd_id, lane
+    );
+}
+
+// Batched multi-slot QKV bias + Q/K/V RMSNorm + RoPE + paged KV append (p.pos_start = slot_pt_stride_u32).
+// Grid: (num_heads + 2 * num_kv_heads, batch_size, 1), Threadgroup: (256, 1, 1).
+kernel void qk_norm_rope_paged_kv_append_batch(
+    device ushort* q_buf [[buffer(0)]],
+    device const ushort* k_in [[buffer(1)]],
+    device const ushort* v_in [[buffer(2)]],
+    device const float* q_bias [[buffer(3)]],
+    device const float* k_bias [[buffer(4)]],
+    device const float* v_bias [[buffer(5)]],
+    device const float* q_norm_w [[buffer(6)]],
+    device const float* k_norm_w [[buffer(7)]],
+    device const float* inv_freq [[buffer(8)]],
+    device const uint* page_table [[buffer(9)]],
+    device ushort* k_pool [[buffer(10)]],
+    device ushort* v_pool [[buffer(11)]],
+    device const uint* batch_slots [[buffer(12)]],
+    device const uint* batch_pos [[buffer(13)]],
+    constant MslQkNormRopeParams& p [[buffer(14)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_vec[512];
+    threadgroup float sm_red[8];
+    if (tg_id.y >= p.t_count || tg_id.x >= (p.num_heads + 2u * p.num_kv_heads)) {
+        return;
+    }
+    uint slot_id = batch_slots[tg_id.y];
+    uint pos = batch_pos[tg_id.y];
+    device const uint* slot_pt = page_table + ulong(slot_id) * ulong(p.pos_start);
+    qk_norm_rope_paged_kv_append_impl(
+        q_buf, k_in, v_in, q_bias, k_bias, v_bias, q_norm_w, k_norm_w, inv_freq,
+        slot_pt, k_pool, v_pool, p, pos,
+        sm_vec, sm_red, tid, tg_id, simd_id, lane
+    );
+}
+
 inline void paged_gqa_attn_impl(
     device const ushort* q_buf,
     device const ushort* k_pool,
     device const ushort* v_pool,
-    device const uint* page_table,
+    device const uint* slot_pt,
     device ushort* out_buf,
     constant MslAttnParams& p,
+    uint q_pos,
     threadgroup float* sm_q,
     threadgroup float* sm_m,
     threadgroup float* sm_l,
@@ -310,9 +377,6 @@ inline void paged_gqa_attn_impl(
 ) {
     uint qh = tg_id.x;
     uint t_idx = tg_id.y;
-    if (qh >= p.num_heads || t_idx >= p.t_count) {
-        return;
-    }
 
     uint gqa_group = p.num_heads / max(p.num_kv_heads, 1u);
     uint kvh = qh / max(gqa_group, 1u);
@@ -323,7 +387,6 @@ inline void paged_gqa_attn_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint q_pos = p.pos_start + t_idx;
     uint k_end = q_pos + 1u;
     uint k_start = (p.sliding_window > 0u && k_end > p.sliding_window)
         ? (k_end - p.sliding_window)
@@ -340,7 +403,7 @@ inline void paged_gqa_attn_impl(
     for (uint k_pos = k_start + simd_id; k_pos < k_end; k_pos += 8u) {
         uint page_idx = k_pos >> 6;
         uint slot = k_pos & 63u;
-        uint phys = page_table[page_idx];
+        uint phys = slot_pt[page_idx];
         ulong kv_base = ((ulong(phys) * ulong(p.num_kv_heads) + ulong(kvh)) * ulong(64)
             + ulong(slot)) * ulong(p.head_dim);
 
@@ -429,8 +492,12 @@ kernel void paged_gqa_flash_decode(
     threadgroup float sm_m[8];
     threadgroup float sm_l[8];
     threadgroup float sm_o[256];
+    if (tg_id.x >= p.num_heads || tg_id.y >= p.t_count) {
+        return;
+    }
+    uint q_pos = p.pos_start + tg_id.y;
     paged_gqa_attn_impl(
-        q_buf, k_pool, v_pool, page_table, out_buf, p,
+        q_buf, k_pool, v_pool, page_table, out_buf, p, q_pos,
         sm_q, sm_m, sm_l, sm_o,
         tid, tg_id, simd_id, lane
     );
@@ -454,8 +521,45 @@ kernel void paged_gqa_prefill_causal(
     threadgroup float sm_m[8];
     threadgroup float sm_l[8];
     threadgroup float sm_o[256];
+    if (tg_id.x >= p.num_heads || tg_id.y >= p.t_count) {
+        return;
+    }
+    uint q_pos = p.pos_start + tg_id.y;
     paged_gqa_attn_impl(
-        q_buf, k_pool, v_pool, page_table, out_buf, p,
+        q_buf, k_pool, v_pool, page_table, out_buf, p, q_pos,
+        sm_q, sm_m, sm_l, sm_o,
+        tid, tg_id, simd_id, lane
+    );
+}
+
+// Multi-slot batched decode paged GQA (p.pos_start = slot_pt_stride_u32).
+// Grid: (num_heads, batch_size, 1), Threadgroup: (256, 1, 1).
+kernel void paged_gqa_flash_decode_batch(
+    device const ushort* q_buf [[buffer(0)]],
+    device const ushort* k_pool [[buffer(1)]],
+    device const ushort* v_pool [[buffer(2)]],
+    device const uint* page_table [[buffer(3)]],
+    device ushort* out_buf [[buffer(4)]],
+    device const uint* batch_slots [[buffer(5)]],
+    device const uint* batch_pos [[buffer(6)]],
+    constant MslAttnParams& p [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_q[512];
+    threadgroup float sm_m[8];
+    threadgroup float sm_l[8];
+    threadgroup float sm_o[256];
+    if (tg_id.x >= p.num_heads || tg_id.y >= p.t_count) {
+        return;
+    }
+    uint slot_id = batch_slots[tg_id.y];
+    uint q_pos = batch_pos[tg_id.y];
+    device const uint* slot_pt = page_table + ulong(slot_id) * ulong(p.pos_start);
+    paged_gqa_attn_impl(
+        q_buf, k_pool, v_pool, slot_pt, out_buf, p, q_pos,
         sm_q, sm_m, sm_l, sm_o,
         tid, tg_id, simd_id, lane
     );
@@ -542,40 +646,36 @@ inline void tq_fwht_256(threadgroup float* vec, uint tid, uint head_dim) {
     }
 }
 
-// TurboQuant QK-norm + RoPE + orthonormal rotation R + paged bit-plane KV append + 4-sink/128-win overlay.
-// Grid: (num_heads + 2 * num_kv_heads, t_count, 1), Threadgroup: (256, 1, 1).
-kernel void qk_norm_rope_tq_kv_append(
-    device ushort* q_buf [[buffer(0)]],
-    device const ushort* k_in [[buffer(1)]],
-    device const ushort* v_in [[buffer(2)]],
-    device const float* q_bias [[buffer(3)]],
-    device const float* k_bias [[buffer(4)]],
-    device const float* v_bias [[buffer(5)]],
-    device const float* q_norm_w [[buffer(6)]],
-    device const float* k_norm_w [[buffer(7)]],
-    device const float* inv_freq [[buffer(8)]],
-    device const uint* page_table [[buffer(9)]],
-    device uint* k_pool [[buffer(10)]],
-    device uint* v_pool [[buffer(11)]],
-    device ushort* k_scales [[buffer(12)]],
-    device ushort* v_scales [[buffer(13)]],
-    device ushort* ov_k [[buffer(14)]],
-    device ushort* ov_v [[buffer(15)]],
-    device uint* ov_tags [[buffer(16)]],
-    constant MslQkNormRopeTqParams& p [[buffer(17)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint2 tg_id [[threadgroup_position_in_grid]],
-    uint simd_id [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+inline void qk_norm_rope_tq_kv_append_impl(
+    device ushort* q_buf,
+    device const ushort* k_in,
+    device const ushort* v_in,
+    device const float* q_bias,
+    device const float* k_bias,
+    device const float* v_bias,
+    device const float* q_norm_w,
+    device const float* k_norm_w,
+    device const float* inv_freq,
+    device const uint* slot_pt,
+    device uint* k_pool,
+    device uint* v_pool,
+    device ushort* k_scales,
+    device ushort* v_scales,
+    device ushort* ov_k,
+    device ushort* ov_v,
+    device uint* ov_tags,
+    constant MslQkNormRopeTqParams& p,
+    uint pos,
+    uint slot_id,
+    threadgroup float* sm_vec,
+    threadgroup float* sm_red,
+    uint tid,
+    uint2 tg_id,
+    uint simd_id,
+    uint lane
 ) {
-    threadgroup float sm_vec[256];
-    threadgroup float sm_red[8];
-
     uint head_slot = tg_id.x;
     uint t_idx = tg_id.y;
-    if (t_idx >= p.t_count || head_slot >= (p.num_heads + 2u * p.num_kv_heads) || p.head_dim > 256u) {
-        return;
-    }
 
     bool is_q = head_slot < p.num_heads;
     bool is_k = (!is_q) && (head_slot < p.num_heads + p.num_kv_heads);
@@ -630,7 +730,6 @@ kernel void qk_norm_rope_tq_kv_append(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    uint pos = p.pos_start + t_idx;
     if (!is_v) {
         uint half_d = p.head_dim >> 1u;
         uint pairs = min(p.rotary_dim >> 1u, half_d);
@@ -669,7 +768,7 @@ kernel void qk_norm_rope_tq_kv_append(
 
     // Store exact rotated vector into sink (pos < 4) or 128-token ring overlay.
     uint ov_slot = (pos < 4u) ? pos : (4u + (pos & 127u));
-    ulong ov_head_idx = ((ulong(p.slot_id) * 132ul + ulong(ov_slot)) * ulong(p.num_kv_heads) + ulong(local_h));
+    ulong ov_head_idx = ((ulong(slot_id) * 132ul + ulong(ov_slot)) * ulong(p.num_kv_heads) + ulong(local_h));
     ulong ov_elem_base = ov_head_idx * ulong(p.head_dim);
     device ushort* ov_dst = is_k ? ov_k : ov_v;
     if (tid < p.head_dim) {
@@ -706,7 +805,7 @@ kernel void qk_norm_rope_tq_kv_append(
 
     uint page_idx = pos >> 6;
     uint slot_in_page = pos & 63u;
-    uint phys_page = page_table[page_idx];
+    uint phys_page = slot_pt[page_idx];
     ulong vec_idx = ((ulong(phys_page) * ulong(p.num_kv_heads) + ulong(local_h)) << 6u) + ulong(slot_in_page);
 
     device uint* pool_dst = is_k ? k_pool : v_pool;
@@ -748,18 +847,104 @@ kernel void qk_norm_rope_tq_kv_append(
     }
 }
 
+// TurboQuant QK-norm + RoPE + orthonormal rotation R + paged bit-plane KV append + 4-sink/128-win overlay.
+// Grid: (num_heads + 2 * num_kv_heads, t_count, 1), Threadgroup: (256, 1, 1).
+kernel void qk_norm_rope_tq_kv_append(
+    device ushort* q_buf [[buffer(0)]],
+    device const ushort* k_in [[buffer(1)]],
+    device const ushort* v_in [[buffer(2)]],
+    device const float* q_bias [[buffer(3)]],
+    device const float* k_bias [[buffer(4)]],
+    device const float* v_bias [[buffer(5)]],
+    device const float* q_norm_w [[buffer(6)]],
+    device const float* k_norm_w [[buffer(7)]],
+    device const float* inv_freq [[buffer(8)]],
+    device const uint* page_table [[buffer(9)]],
+    device uint* k_pool [[buffer(10)]],
+    device uint* v_pool [[buffer(11)]],
+    device ushort* k_scales [[buffer(12)]],
+    device ushort* v_scales [[buffer(13)]],
+    device ushort* ov_k [[buffer(14)]],
+    device ushort* ov_v [[buffer(15)]],
+    device uint* ov_tags [[buffer(16)]],
+    constant MslQkNormRopeTqParams& p [[buffer(17)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_vec[256];
+    threadgroup float sm_red[8];
+    if (tg_id.y >= p.t_count || tg_id.x >= (p.num_heads + 2u * p.num_kv_heads) || p.head_dim > 256u) {
+        return;
+    }
+    uint pos = p.pos_start + tg_id.y;
+    qk_norm_rope_tq_kv_append_impl(
+        q_buf, k_in, v_in, q_bias, k_bias, v_bias, q_norm_w, k_norm_w, inv_freq,
+        page_table, k_pool, v_pool, k_scales, v_scales, ov_k, ov_v, ov_tags,
+        p, pos, p.slot_id,
+        sm_vec, sm_red, tid, tg_id, simd_id, lane
+    );
+}
+
+// Batched multi-slot TurboQuant QK-norm + RoPE + paged KV append (p.pos_start = slot_pt_stride_u32).
+// Grid: (num_heads + 2 * num_kv_heads, batch_size, 1), Threadgroup: (256, 1, 1).
+kernel void qk_norm_rope_tq_kv_append_batch(
+    device ushort* q_buf [[buffer(0)]],
+    device const ushort* k_in [[buffer(1)]],
+    device const ushort* v_in [[buffer(2)]],
+    device const float* q_bias [[buffer(3)]],
+    device const float* k_bias [[buffer(4)]],
+    device const float* v_bias [[buffer(5)]],
+    device const float* q_norm_w [[buffer(6)]],
+    device const float* k_norm_w [[buffer(7)]],
+    device const float* inv_freq [[buffer(8)]],
+    device const uint* page_table [[buffer(9)]],
+    device uint* k_pool [[buffer(10)]],
+    device uint* v_pool [[buffer(11)]],
+    device ushort* k_scales [[buffer(12)]],
+    device ushort* v_scales [[buffer(13)]],
+    device ushort* ov_k [[buffer(14)]],
+    device ushort* ov_v [[buffer(15)]],
+    device uint* ov_tags [[buffer(16)]],
+    device const uint* batch_slots [[buffer(17)]],
+    device const uint* batch_pos [[buffer(18)]],
+    constant MslQkNormRopeTqParams& p [[buffer(19)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_vec[256];
+    threadgroup float sm_red[8];
+    if (tg_id.y >= p.t_count || tg_id.x >= (p.num_heads + 2u * p.num_kv_heads) || p.head_dim > 256u) {
+        return;
+    }
+    uint slot_id = batch_slots[tg_id.y];
+    uint pos = batch_pos[tg_id.y];
+    device const uint* slot_pt = page_table + ulong(slot_id) * ulong(p.pos_start);
+    qk_norm_rope_tq_kv_append_impl(
+        q_buf, k_in, v_in, q_bias, k_bias, v_bias, q_norm_w, k_norm_w, inv_freq,
+        slot_pt, k_pool, v_pool, k_scales, v_scales, ov_k, ov_v, ov_tags,
+        p, pos, slot_id,
+        sm_vec, sm_red, tid, tg_id, simd_id, lane
+    );
+}
+
 inline void paged_gqa_tq_attn_impl(
     device const ushort* q_buf,
     device const uint* k_pool,
     device const uint* v_pool,
     device const ushort* k_scales,
     device const ushort* v_scales,
-    device const uint* page_table,
+    device const uint* slot_pt,
     device const ushort* ov_k,
     device const ushort* ov_v,
     device const uint* ov_tags,
     device ushort* out_buf,
     constant MslTqAttnParams& p,
+    uint q_pos,
+    uint slot_id,
     threadgroup float* sm_q,
     threadgroup float* sm_m,
     threadgroup float* sm_l,
@@ -771,9 +956,6 @@ inline void paged_gqa_tq_attn_impl(
 ) {
     uint qh = tg_id.x;
     uint t_idx = tg_id.y;
-    if (qh >= p.num_heads || t_idx >= p.t_count || p.head_dim > 256u) {
-        return;
-    }
 
     uint gqa_group = p.num_heads / max(p.num_kv_heads, 1u);
     uint kvh = qh / max(gqa_group, 1u);
@@ -786,7 +968,6 @@ inline void paged_gqa_tq_attn_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint q_pos = p.pos_start + t_idx;
     uint k_end = q_pos + 1u;
     uint k_start = (p.sliding_window > 0u && k_end > p.sliding_window)
         ? (k_end - p.sliding_window)
@@ -803,11 +984,11 @@ inline void paged_gqa_tq_attn_impl(
     for (uint k_pos = k_start + simd_id; k_pos < k_end; k_pos += 8u) {
         uint page_idx = k_pos >> 6;
         uint slot = k_pos & 63u;
-        uint phys = page_table[page_idx];
+        uint phys = slot_pt[page_idx];
         ulong vec_idx = ((ulong(phys) * ulong(p.num_kv_heads) + ulong(kvh)) << 6u) + ulong(slot);
 
         uint ov_slot = (k_pos < 4u) ? k_pos : (4u + (k_pos & 127u));
-        ulong ov_head_idx = ((ulong(p.slot_id) * 132ul + ulong(ov_slot)) * ulong(p.num_kv_heads) + ulong(kvh));
+        ulong ov_head_idx = ((ulong(slot_id) * 132ul + ulong(ov_slot)) * ulong(p.num_kv_heads) + ulong(kvh));
         bool use_ov_k = (ov_tags[ov_head_idx * 2ul] == k_pos);
         bool use_ov_v = (ov_tags[ov_head_idx * 2ul + 1ul] == k_pos);
 
@@ -938,9 +1119,13 @@ kernel void paged_gqa_tq_decode(
     threadgroup float sm_m[8];
     threadgroup float sm_l[8];
     threadgroup float sm_o[256];
+    if (tg_id.x >= p.num_heads || tg_id.y >= p.t_count || p.head_dim > 256u) {
+        return;
+    }
+    uint q_pos = p.pos_start + tg_id.y;
     paged_gqa_tq_attn_impl(
         q_buf, k_pool, v_pool, k_scales, v_scales, page_table,
-        ov_k, ov_v, ov_tags, out_buf, p,
+        ov_k, ov_v, ov_tags, out_buf, p, q_pos, p.slot_id,
         sm_q, sm_m, sm_l, sm_o,
         tid, tg_id, simd_id, lane
     );
@@ -967,9 +1152,52 @@ kernel void paged_gqa_tq_prefill(
     threadgroup float sm_m[8];
     threadgroup float sm_l[8];
     threadgroup float sm_o[256];
+    if (tg_id.x >= p.num_heads || tg_id.y >= p.t_count || p.head_dim > 256u) {
+        return;
+    }
+    uint q_pos = p.pos_start + tg_id.y;
     paged_gqa_tq_attn_impl(
         q_buf, k_pool, v_pool, k_scales, v_scales, page_table,
-        ov_k, ov_v, ov_tags, out_buf, p,
+        ov_k, ov_v, ov_tags, out_buf, p, q_pos, p.slot_id,
+        sm_q, sm_m, sm_l, sm_o,
+        tid, tg_id, simd_id, lane
+    );
+}
+
+// Multi-slot batched decode paged GQA over TurboQuant KV (p.pos_start = slot_pt_stride_u32).
+// Grid: (num_heads, batch_size, 1), Threadgroup: (256, 1, 1).
+kernel void paged_gqa_tq_decode_batch(
+    device const ushort* q_buf [[buffer(0)]],
+    device const uint* k_pool [[buffer(1)]],
+    device const uint* v_pool [[buffer(2)]],
+    device const ushort* k_scales [[buffer(3)]],
+    device const ushort* v_scales [[buffer(4)]],
+    device const uint* page_table [[buffer(5)]],
+    device const ushort* ov_k [[buffer(6)]],
+    device const ushort* ov_v [[buffer(7)]],
+    device const uint* ov_tags [[buffer(8)]],
+    device ushort* out_buf [[buffer(9)]],
+    device const uint* batch_slots [[buffer(10)]],
+    device const uint* batch_pos [[buffer(11)]],
+    constant MslTqAttnParams& p [[buffer(12)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_q[256];
+    threadgroup float sm_m[8];
+    threadgroup float sm_l[8];
+    threadgroup float sm_o[256];
+    if (tg_id.x >= p.num_heads || tg_id.y >= p.t_count || p.head_dim > 256u) {
+        return;
+    }
+    uint slot_id = batch_slots[tg_id.y];
+    uint q_pos = batch_pos[tg_id.y];
+    device const uint* slot_pt = page_table + ulong(slot_id) * ulong(p.pos_start);
+    paged_gqa_tq_attn_impl(
+        q_buf, k_pool, v_pool, k_scales, v_scales, slot_pt,
+        ov_k, ov_v, ov_tags, out_buf, p, q_pos, slot_id,
         sm_q, sm_m, sm_l, sm_o,
         tid, tg_id, simd_id, lane
     );

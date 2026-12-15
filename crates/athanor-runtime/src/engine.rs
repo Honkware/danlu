@@ -1425,7 +1425,10 @@ impl LoadedModel {
     }
 
     pub fn supports_batch_decode(&self) -> bool {
-        matches!(self.backend, ExecutionBackend::Ptx(_)) && self.max_slots() > 1
+        matches!(
+            self.backend,
+            ExecutionBackend::Ptx(_) | ExecutionBackend::Metal(_)
+        ) && self.max_slots() > 1
     }
 
     pub fn decode_batch_greedy(
@@ -1437,6 +1440,11 @@ impl LoadedModel {
         }
         match &mut self.backend {
             ExecutionBackend::Ptx(eng) => {
+                let pairs: Vec<(usize, u32)> =
+                    batch.iter().map(|&(slot, tok)| (slot as usize, tok)).collect();
+                eng.decode_batch_greedy(&pairs)
+            }
+            ExecutionBackend::Metal(eng) => {
                 let pairs: Vec<(usize, u32)> =
                     batch.iter().map(|&(slot, tok)| (slot as usize, tok)).collect();
                 eng.decode_batch_greedy(&pairs)
@@ -1463,6 +1471,11 @@ impl LoadedModel {
         let k = k_top.clamp(1, 128);
         match &mut self.backend {
             ExecutionBackend::Ptx(eng) => {
+                let pairs: Vec<(usize, u32)> =
+                    batch.iter().map(|&(slot, tok)| (slot as usize, tok)).collect();
+                eng.decode_batch_topk(&pairs, k)
+            }
+            ExecutionBackend::Metal(eng) => {
                 let pairs: Vec<(usize, u32)> =
                     batch.iter().map(|&(slot, tok)| (slot as usize, tok)).collect();
                 eng.decode_batch_topk(&pairs, k)
@@ -1510,6 +1523,7 @@ impl LoadedModel {
         let k = k_top.clamp(1, 128);
         let res = match &mut self.backend {
             ExecutionBackend::Ptx(eng) => eng.prefill_topk(slot as usize, tokens, k)?,
+            ExecutionBackend::Metal(eng) => eng.prefill_topk(slot as usize, tokens, k)?,
             _ => {
                 let pre = self.prefill(slot, tokens)?;
                 return Ok(Self::extract_top_k_host(&pre.logits, k));
@@ -1526,6 +1540,7 @@ impl LoadedModel {
     ) -> Result<Option<usize>, RuntimeError> {
         match &mut self.backend {
             ExecutionBackend::Ptx(eng) => Ok(Some(eng.prefill_prepare_range(slot as usize, tokens)?)),
+            ExecutionBackend::Metal(eng) => Ok(Some(eng.prefill_prepare_range(slot as usize, tokens)?)),
             _ => Ok(None),
         }
     }
@@ -1541,8 +1556,11 @@ impl LoadedModel {
             ExecutionBackend::Ptx(eng) => {
                 eng.prefill_slice_hidden(slot as usize, full_prompt, start_pos, end_pos)
             }
+            ExecutionBackend::Metal(eng) => {
+                eng.prefill_slice_hidden(slot as usize, full_prompt, start_pos, end_pos)
+            }
             _ => Err(RuntimeError::InvalidArgument(
-                "prefill_slice_hidden is only supported on PTX backend".into(),
+                "prefill_slice_hidden is only supported on PTX and Metal backends".into(),
             )),
         }
     }
@@ -1555,9 +1573,10 @@ impl LoadedModel {
     ) -> Result<u32, RuntimeError> {
         let tok = match &mut self.backend {
             ExecutionBackend::Ptx(eng) => eng.finish_prefill_greedy(last_row)?,
+            ExecutionBackend::Metal(eng) => eng.finish_prefill_greedy(last_row)?,
             _ => {
                 return Err(RuntimeError::InvalidArgument(
-                    "finish_prefill_greedy is only supported on PTX backend".into(),
+                    "finish_prefill_greedy is only supported on PTX and Metal backends".into(),
                 ));
             }
         };
@@ -1574,9 +1593,10 @@ impl LoadedModel {
     ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
         let res = match &mut self.backend {
             ExecutionBackend::Ptx(eng) => eng.finish_prefill_topk(last_row, k_top)?,
+            ExecutionBackend::Metal(eng) => eng.finish_prefill_topk(last_row, k_top)?,
             _ => {
                 return Err(RuntimeError::InvalidArgument(
-                    "finish_prefill_topk is only supported on PTX backend".into(),
+                    "finish_prefill_topk is only supported on PTX and Metal backends".into(),
                 ));
             }
         };
@@ -1592,9 +1612,10 @@ impl LoadedModel {
     ) -> Result<(u32, Vec<f32>), RuntimeError> {
         let res = match &mut self.backend {
             ExecutionBackend::Ptx(eng) => eng.finish_prefill_logits(last_row)?,
+            ExecutionBackend::Metal(eng) => eng.finish_prefill_logits(last_row)?,
             _ => {
                 return Err(RuntimeError::InvalidArgument(
-                    "finish_prefill_logits is only supported on PTX backend".into(),
+                    "finish_prefill_logits is only supported on PTX and Metal backends".into(),
                 ));
             }
         };
