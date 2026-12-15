@@ -157,6 +157,22 @@ fn default_rope_neox() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MlaConfig {
+    pub kv_lora_rank: u32,
+    pub q_lora_rank: Option<u32>,
+    pub qk_nope_head_dim: u32,
+    pub qk_rope_head_dim: u32,
+    pub v_head_dim: u32,
+}
+
+impl MlaConfig {
+    /// Total compressed latent elements stored per token per layer (`kv_lora_rank + qk_rope_head_dim`).
+    pub const fn latent_kv_dim(&self) -> u32 {
+        self.kv_lora_rank + self.qk_rope_head_dim
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub arch: ArchitectureKind,
@@ -223,6 +239,8 @@ pub struct ModelConfig {
     pub attn_output_gate: Option<AttnOutputGateKind>,
     #[serde(default)]
     pub mtp_num_hidden_layers: u32,
+    #[serde(default)]
+    pub mla: Option<MlaConfig>,
 }
 
 impl Default for ModelConfig {
@@ -269,6 +287,7 @@ impl Default for ModelConfig {
             global_partial_rotary_factor: None,
             attn_output_gate: None,
             mtp_num_hidden_layers: 0,
+            mla: None,
         }
     }
 }
@@ -839,6 +858,44 @@ impl ModelConfig {
             .and_then(Value::as_u64)
             .map(|v| v as u32)
             .unwrap_or(0);
+        let mla = text
+            .get("kv_lora_rank")
+            .or_else(|| root.get("kv_lora_rank"))
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+            .map(|kv_lora| {
+                let q_lora_rank = text
+                    .get("q_lora_rank")
+                    .or_else(|| root.get("q_lora_rank"))
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0)
+                    .map(|v| v as u32);
+                let qk_nope_head_dim = text
+                    .get("qk_nope_head_dim")
+                    .or_else(|| root.get("qk_nope_head_dim"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(128);
+                let qk_rope_head_dim = text
+                    .get("qk_rope_head_dim")
+                    .or_else(|| root.get("qk_rope_head_dim"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(64);
+                let v_head_dim = text
+                    .get("v_head_dim")
+                    .or_else(|| root.get("v_head_dim"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(128);
+                MlaConfig {
+                    kv_lora_rank: kv_lora as u32,
+                    q_lora_rank,
+                    qk_nope_head_dim,
+                    qk_rope_head_dim,
+                    v_head_dim,
+                }
+            });
 
         let mut rope_scaling = parse_hf_rope_scaling(rope_scaling_obj);
         if is_gemma4
@@ -892,6 +949,7 @@ impl ModelConfig {
             global_partial_rotary_factor,
             attn_output_gate,
             mtp_num_hidden_layers,
+            mla,
         })
     }
 
@@ -1376,6 +1434,30 @@ impl ModelConfig {
             None
         };
 
+        let mla = kv
+            .get(&key("attention.kv_lora_rank"))
+            .and_then(GgufMetaValue::as_u32)
+            .filter(|&v| v > 0)
+            .map(|kv_lora| MlaConfig {
+                kv_lora_rank: kv_lora,
+                q_lora_rank: kv
+                    .get(&key("attention.q_lora_rank"))
+                    .and_then(GgufMetaValue::as_u32)
+                    .filter(|&v| v > 0),
+                qk_nope_head_dim: kv
+                    .get(&key("attention.key_length_mla"))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(128),
+                qk_rope_head_dim: kv
+                    .get(&key("rope.dimension_count"))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(64),
+                v_head_dim: kv
+                    .get(&key("attention.value_length_mla"))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or(128),
+            });
+
         Ok(Self {
             arch,
             model_type: arch_str,
@@ -1418,6 +1500,7 @@ impl ModelConfig {
             global_partial_rotary_factor,
             attn_output_gate,
             mtp_num_hidden_layers,
+            mla,
         })
     }
 
