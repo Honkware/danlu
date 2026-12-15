@@ -46,6 +46,16 @@ pub enum MetalLinear {
         k_bits: u32,
         cb_id: u32,
     },
+    Q4K {
+        w: MetalBuffer,
+        rows: u32,
+        cols: u32,
+    },
+    Iq4Xs {
+        w: MetalBuffer,
+        rows: u32,
+        cols: u32,
+    },
 }
 
 impl MetalLinear {
@@ -54,7 +64,9 @@ impl MetalLinear {
             Self::Bf16 { rows, .. }
             | Self::Fp8 { rows, .. }
             | Self::Nvfp4 { rows, .. }
-            | Self::Exl3 { rows, .. } => *rows,
+            | Self::Exl3 { rows, .. }
+            | Self::Q4K { rows, .. }
+            | Self::Iq4Xs { rows, .. } => *rows,
         }
     }
 
@@ -63,13 +75,15 @@ impl MetalLinear {
             Self::Bf16 { cols, .. }
             | Self::Fp8 { cols, .. }
             | Self::Nvfp4 { cols, .. }
-            | Self::Exl3 { cols, .. } => *cols,
+            | Self::Exl3 { cols, .. }
+            | Self::Q4K { cols, .. }
+            | Self::Iq4Xs { cols, .. } => *cols,
         }
     }
 
     pub fn byte_len(&self) -> usize {
         match self {
-            Self::Bf16 { w, .. } => w.bytes,
+            Self::Bf16 { w, .. } | Self::Q4K { w, .. } | Self::Iq4Xs { w, .. } => w.bytes,
             Self::Fp8 { w, scales, .. } => w.bytes + scales.bytes,
             Self::Nvfp4 {
                 packed,
@@ -914,6 +928,27 @@ pub(crate) fn upload_metal_linear(
         let bf16_vec =
             dequant_exl3_to_bf16_metal(ctx, kernels, trellis, suh, svh, rows, cols, *k_bits, *cb_id)?;
         return upload_bf16_linear(ctx, &bf16_vec, rows, cols, eff);
+    }
+    if allow_native_exl3
+        && mode != DenseQuantMode::Bf16
+        && cols >= 256
+        && cols.is_multiple_of(256)
+        && rows < 32768
+    {
+        if let DecodedMatrix::RawQ4K { bytes, .. } = &mat {
+            return Ok(MetalLinear::Q4K {
+                w: ctx.upload_bytes(bytes)?,
+                rows: rows as u32,
+                cols: cols as u32,
+            });
+        }
+        if let DecodedMatrix::RawIq4Xs { bytes, .. } = &mat {
+            return Ok(MetalLinear::Iq4Xs {
+                w: ctx.upload_bytes(bytes)?,
+                rows: rows as u32,
+                cols: cols as u32,
+            });
+        }
     }
     let bf16_vec = mat.into_bf16();
     upload_bf16_linear(ctx, &bf16_vec, rows, cols, eff)

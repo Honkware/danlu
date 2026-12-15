@@ -1,12 +1,13 @@
-use athanor_quant::blocks::had_128_inplace;
+use athanor_quant::blocks::{BlockIq4Xs, BlockQ4K, QuantFormat, had_128_inplace};
 use athanor_quant::msl::{
     MslAttnParams, MslEmbedParams, MslExl3GatedParams, MslExl3LinearParams, MslExl3MoeParams,
     MslLinearParams, MslLmHeadParams, MslNormParams, MslQkNormRopeParams, MslQkNormRopeTqParams,
-    MslQwen4EmbedParams, MslQwen4GdnConvParams, MslQwen4GdnOutNormParams, MslQwen4GdnRecParams,
-    MslQwen4GrDownParams, MslQwen4GrInjectParams, MslQwen4GrNormParams, MslQwen4GrUpParams,
-    MslQwen4PleConvParams, MslQwen4PleDequantParams, MslQwen4PleGateParams, MslQwen4QsaAttnParams,
-    MslQwen4QsaIdxParams, MslQwen4QsaMergeParams, MslQwen4QsaPrepParams, MslQwen4QsaTopkParams,
-    MslSoftcapParams, MslTqAttnParams, build_all_qwen4_msl_modules, build_all_unified_msl_modules,
+    MslQwen4EmbedParams, MslQwen4GdnConvParams, MslQwen4GdnFrontendParams, MslQwen4GdnOutNormParams,
+    MslQwen4GdnRecParams, MslQwen4GrDownParams, MslQwen4GrInjectParams, MslQwen4GrNormParams,
+    MslQwen4GrUpParams, MslQwen4PleConvParams, MslQwen4PleDequantParams, MslQwen4PleGateParams,
+    MslQwen4QsaAttnParams, MslQwen4QsaIdxParams, MslQwen4QsaMergeParams, MslQwen4QsaPrepParams,
+    MslQwen4QsaTopkParams, MslSoftcapParams, MslTqAttnParams, build_all_qwen4_msl_modules,
+    build_all_unified_msl_modules,
 };
 use athanor_quant::tq::tq_packed_words_per_vec;
 use athanor_quant::{
@@ -137,6 +138,9 @@ pub fn run_metal_checks(
         if matches_filter("metal.linear_parity") {
             tracker.run_cell("metal.linear_parity", cell_linear_parity)?;
         }
+        if matches_filter("metal.gguf_native_parity") {
+            tracker.run_cell("metal.gguf_native_parity", cell_gguf_native_parity)?;
+        }
         if matches_filter("metal.exl3_parity") {
             tracker.run_cell("metal.exl3_parity", cell_exl3_parity)?;
         }
@@ -145,6 +149,9 @@ pub fn run_metal_checks(
         }
         if matches_filter("metal.tq_kv_parity") {
             tracker.run_cell("metal.tq_kv_parity", cell_tq_kv_parity)?;
+        }
+        if matches_filter("metal.gdn_fused_parity") {
+            tracker.run_cell("metal.gdn_fused_parity", cell_gdn_fused_parity)?;
         }
         if matches_filter("metal.qwen4_parity") {
             tracker.run_cell("metal.qwen4_parity", cell_qwen4_parity)?;
@@ -156,8 +163,8 @@ pub fn run_metal_checks(
 
 fn cell_msl_static_oracle() -> Result<(), String> {
     let modules = build_all_unified_msl_modules();
-    if modules.len() != 4 {
-        return Err(format!("expected 4 unified MSL modules, got {}", modules.len()));
+    if modules.len() != 5 {
+        return Err(format!("expected 5 unified MSL modules, got {}", modules.len()));
     }
     let expected = [
         (
@@ -170,6 +177,16 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "gemv_nvfp4",
                 "gemv_nvfp4_had",
                 "linear_nvfp4",
+            ]
+            .as_slice(),
+        ),
+        (
+            "msl_gguf_native",
+            [
+                "gemv_q4k_t1_bf16",
+                "linear_q4k_bf16",
+                "gemv_iq4xs_t1_bf16",
+                "linear_iq4xs_bf16",
             ]
             .as_slice(),
         ),
@@ -274,13 +291,13 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             total_kernels += 1;
         }
     }
-    if total_kernels != 63 {
-        return Err(format!("expected 63 MSL kernels, verified {total_kernels}"));
+    if total_kernels != 67 {
+        return Err(format!("expected 67 MSL kernels, verified {total_kernels}"));
     }
 
     let qwen4_modules = build_all_qwen4_msl_modules();
-    if qwen4_modules.len() != 5 {
-        return Err(format!("expected 5 Qwen4 MSL modules, got {}", qwen4_modules.len()));
+    if qwen4_modules.len() != 6 {
+        return Err(format!("expected 6 Qwen4 MSL modules, got {}", qwen4_modules.len()));
     }
     let mut qwen4_total_kernels = 0usize;
     for (name, src) in &qwen4_modules {
@@ -292,9 +309,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
         }
         qwen4_total_kernels += src.matches("kernel void ").count();
     }
-    if qwen4_total_kernels != 82 {
+    if qwen4_total_kernels != 88 {
         return Err(format!(
-            "expected 82 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
+            "expected 88 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
         ));
     }
     Ok(())
@@ -3350,6 +3367,302 @@ fn cell_tq_kv_parity() -> Result<(), String> {
                 &decode_f32,
                 &exact_out,
                 exact_min,
+                None,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn cell_gdn_fused_parity() -> Result<(), String> {
+    let ctx = MetalContext::open(0).map_err(|e| e.to_string())?;
+    let kernels = Qwen4MetalKernels::compile_and_load(&ctx).map_err(|e| e.to_string())?;
+
+    let qk_heads = 2usize;
+    let v_heads = 4usize;
+    let head_dim = 128usize;
+    let d_tot = (2 * qk_heads + v_heads) * head_dim;
+
+    for t_count in [1usize, 5usize] {
+        let qkv_init = make_bf16_vec(t_count * d_tot, 9601 + t_count as u64, 0.35);
+        let conv_w = make_f32_vec(d_tot * 4, 9602 + t_count as u64, 0.25, 0.05);
+        let conv_st_init = make_bf16_vec(3 * d_tot, 9603 + t_count as u64, 0.25);
+        let a_in = make_bf16_vec(t_count * v_heads, 9604 + t_count as u64, 0.3);
+        let b_in = make_bf16_vec(t_count * v_heads, 9605 + t_count as u64, 0.35);
+        let dt_bias = make_f32_vec(v_heads, 9606 + t_count as u64, 0.15, 0.1);
+        let a_log = make_f32_vec(v_heads, 9607 + t_count as u64, 0.2, -1.2);
+        let st_init = make_f32_vec(v_heads * head_dim * head_dim, 9608 + t_count as u64, 0.05, 0.01);
+
+        let conv_w_dev = ctx.upload_pod(&conv_w).map_err(|e| e.to_string())?;
+        let a_dev = ctx.upload_pod(&a_in).map_err(|e| e.to_string())?;
+        let b_dev = ctx.upload_pod(&b_in).map_err(|e| e.to_string())?;
+        let dt_dev = ctx.upload_pod(&dt_bias).map_err(|e| e.to_string())?;
+        let alog_dev = ctx.upload_pod(&a_log).map_err(|e| e.to_string())?;
+
+        // Reference path: conv4_silu + gdn_recurrent_fp32
+        let qkv_ref_dev = ctx.upload_pod(&qkv_init).map_err(|e| e.to_string())?;
+        let cst_ref_dev = ctx.upload_pod(&conv_st_init).map_err(|e| e.to_string())?;
+        let st_ref_dev = ctx.upload_pod(&st_init).map_err(|e| e.to_string())?;
+        let y_ref_dev = ctx.alloc_zeroed(t_count * v_heads * head_dim * 2).map_err(|e| e.to_string())?;
+
+        // Fused path: gdn_fused_frontend_bf16 + gdn_recurrent_fp32_prenorm
+        let qkv_fused_dev = ctx.upload_pod(&qkv_init).map_err(|e| e.to_string())?;
+        let cst_fused_dev = ctx.upload_pod(&conv_st_init).map_err(|e| e.to_string())?;
+        let st_fused_dev = ctx.upload_pod(&st_init).map_err(|e| e.to_string())?;
+        let decay_dev = ctx.alloc_zeroed(t_count * v_heads * 4).map_err(|e| e.to_string())?;
+        let beta_dev = ctx.alloc_zeroed(t_count * v_heads * 4).map_err(|e| e.to_string())?;
+        let y_fused_dev = ctx.alloc_zeroed(t_count * v_heads * head_dim * 2).map_err(|e| e.to_string())?;
+
+        let conv_p = MslQwen4GdnConvParams {
+            t_count: t_count as u32,
+            d_tot: d_tot as u32,
+            write_in_place: 1,
+            _pad0: 0,
+        };
+        let fe_p = MslQwen4GdnFrontendParams {
+            t_count: t_count as u32,
+            qk_heads: qk_heads as u32,
+            v_heads: v_heads as u32,
+            head_dim: head_dim as u32,
+            write_in_place: 1,
+            _pad0: 0,
+        };
+        let rec_p = MslQwen4GdnRecParams {
+            t_count: t_count as u32,
+            qk_heads: qk_heads as u32,
+            v_heads: v_heads as u32,
+            head_dim: head_dim as u32,
+            write_in_place: 1,
+            tiled_heads: 0,
+        };
+
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.gdn_conv4_silu);
+            enc.set_buffer(0, &qkv_ref_dev, 0);
+            enc.set_buffer(1, &conv_w_dev, 0);
+            enc.set_buffer(2, &cst_ref_dev, 0);
+            enc.set_bytes(3, &conv_p);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(d_tot.div_ceil(256)), MtlSize::grid_1d(256));
+
+            enc.set_pipeline(&kernels.gdn_recurrent_fp32);
+            enc.set_buffer(0, &qkv_ref_dev, 0);
+            enc.set_buffer(1, &a_dev, 0);
+            enc.set_buffer(2, &b_dev, 0);
+            enc.set_buffer(3, &dt_dev, 0);
+            enc.set_buffer(4, &alog_dev, 0);
+            enc.set_buffer(5, &st_ref_dev, 0);
+            enc.set_buffer(6, &y_ref_dev, 0);
+            enc.set_bytes(7, &rec_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(v_heads, head_dim), MtlSize::grid_1d(32));
+
+            enc.set_pipeline(&kernels.gdn_fused_frontend_bf16);
+            enc.set_buffer(0, &qkv_fused_dev, 0);
+            enc.set_buffer(1, &conv_w_dev, 0);
+            enc.set_buffer(2, &cst_fused_dev, 0);
+            enc.set_buffer(3, &a_dev, 0);
+            enc.set_buffer(4, &b_dev, 0);
+            enc.set_buffer(5, &dt_dev, 0);
+            enc.set_buffer(6, &alog_dev, 0);
+            enc.set_buffer(7, &decay_dev, 0);
+            enc.set_buffer(8, &beta_dev, 0);
+            enc.set_bytes(9, &fe_p);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_1d(2 * qk_heads + v_heads),
+                MtlSize::grid_1d(256),
+            );
+
+            enc.set_pipeline(&kernels.gdn_recurrent_fp32_prenorm);
+            enc.set_buffer(0, &qkv_fused_dev, 0);
+            enc.set_buffer(1, &decay_dev, 0);
+            enc.set_buffer(2, &beta_dev, 0);
+            enc.set_buffer(3, &st_fused_dev, 0);
+            enc.set_buffer(4, &y_fused_dev, 0);
+            enc.set_bytes(5, &rec_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(v_heads, head_dim), MtlSize::grid_1d(32));
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+        let mut y_ref_u16 = vec![0u16; t_count * v_heads * head_dim];
+        let mut y_fused_u16 = vec![0u16; t_count * v_heads * head_dim];
+        y_ref_dev.read_pod(0, &mut y_ref_u16).map_err(|e| e.to_string())?;
+        y_fused_dev.read_pod(0, &mut y_fused_u16).map_err(|e| e.to_string())?;
+        let y_ref: Vec<f32> = y_ref_u16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        let y_fused: Vec<f32> = y_fused_u16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        compare_vectors(&format!("gdn_fused_y(t={t_count})"), &y_fused, &y_ref, 0.9999, Some(0.02))?;
+
+        let mut cst_ref_u16 = vec![0u16; 3 * d_tot];
+        let mut cst_fused_u16 = vec![0u16; 3 * d_tot];
+        cst_ref_dev.read_pod(0, &mut cst_ref_u16).map_err(|e| e.to_string())?;
+        cst_fused_dev.read_pod(0, &mut cst_fused_u16).map_err(|e| e.to_string())?;
+        let cst_ref: Vec<f32> = cst_ref_u16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        let cst_fused: Vec<f32> = cst_fused_u16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        compare_vectors(
+            &format!("gdn_fused_conv_state(t={t_count})"),
+            &cst_fused,
+            &cst_ref,
+            0.99999,
+            Some(1e-4),
+        )?;
+
+        let mut st_ref = vec![0.0f32; v_heads * head_dim * head_dim];
+        let mut st_fused = vec![0.0f32; v_heads * head_dim * head_dim];
+        st_ref_dev.read_pod(0, &mut st_ref).map_err(|e| e.to_string())?;
+        st_fused_dev.read_pod(0, &mut st_fused).map_err(|e| e.to_string())?;
+        compare_vectors(&format!("gdn_fused_state(t={t_count})"), &st_fused, &st_ref, 0.9999, Some(0.02))?;
+    }
+
+    Ok(())
+}
+
+fn cell_gguf_native_parity() -> Result<(), String> {
+    let ctx = MetalContext::open(0).map_err(|e| e.to_string())?;
+    let kernels = MetalKernels::compile_and_load(&ctx).map_err(|e| e.to_string())?;
+
+    let rows = 65usize;
+    let cols = 512usize;
+    let n_blk = cols / 256;
+
+    let mut q4k_bytes = vec![0u8; rows * n_blk * 144];
+    let mut w_q4k_f32 = vec![0.0f32; rows * cols];
+    let mut iq4_bytes = vec![0u8; rows * n_blk * 136];
+    let mut w_iq4_f32 = vec![0.0f32; rows * cols];
+
+    let mut rng = 0x517c_c1b7_2722_0a95u64;
+    let mut next_u8 = || -> u8 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng >> 56) as u8
+    };
+    let d_h: u16 = 0x2C00; // f16(0.0625) = 2^-4
+    let dm_h: u16 = 0x2800; // f16(0.03125) = 2^-5
+
+    for r in 0..rows {
+        for b in 0..n_blk {
+            let mut scales = [0u8; 12];
+            for s in &mut scales {
+                *s = next_u8();
+            }
+            let mut qs = [0u8; 128];
+            for q in &mut qs {
+                *q = next_u8();
+            }
+            let q4 = BlockQ4K {
+                d: d_h,
+                dmin: dm_h,
+                scales,
+                qs,
+            };
+            let q4_off = (r * n_blk + b) * 144;
+            q4k_bytes[q4_off..q4_off + 144].copy_from_slice(bytemuck::bytes_of(&q4));
+            q4.dequantize_block(&mut w_q4k_f32[r * cols + b * 256..r * cols + (b + 1) * 256])
+                .map_err(|e| e.to_string())?;
+
+            let iq4 = BlockIq4Xs {
+                d: d_h,
+                scales_h: u16::from(next_u8()) | (u16::from(next_u8()) << 8),
+                scales_l: [next_u8(), next_u8(), next_u8(), next_u8()],
+                qs,
+            };
+            let iq_off = (r * n_blk + b) * 136;
+            iq4_bytes[iq_off..iq_off + 136].copy_from_slice(bytemuck::bytes_of(&iq4));
+            iq4.dequantize_block(&mut w_iq4_f32[r * cols + b * 256..r * cols + (b + 1) * 256])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let w_q4k_dev = ctx.upload_bytes(&q4k_bytes).map_err(|e| e.to_string())?;
+    let w_iq4_dev = ctx.upload_bytes(&iq4_bytes).map_err(|e| e.to_string())?;
+
+    for t_count in [1usize, 4usize] {
+        let x_u16 = make_bf16_vec(t_count * cols, 9800 + t_count as u64, 0.5);
+        let x_f32: Vec<f32> = x_u16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        let x_dev = ctx.upload_pod(&x_u16).map_err(|e| e.to_string())?;
+
+        let y_q4k_ref = cpu_linear_ref(&x_f32, &w_q4k_f32, t_count, rows, cols);
+        let y_iq4_ref = cpu_linear_ref(&x_f32, &w_iq4_f32, t_count, rows, cols);
+
+        for epilogue in [0u32, 1u32] {
+            let out_bf16_dev = ctx.alloc_zeroed(t_count * rows * 2).map_err(|e| e.to_string())?;
+            let out_f32_dev = ctx.alloc_zeroed(t_count * rows * 4).map_err(|e| e.to_string())?;
+            let iq_bf16_dev = ctx.alloc_zeroed(t_count * rows * 2).map_err(|e| e.to_string())?;
+            let iq_f32_dev = ctx.alloc_zeroed(t_count * rows * 4).map_err(|e| e.to_string())?;
+
+            let params = MslLinearParams {
+                t_count: t_count as u32,
+                rows: rows as u32,
+                cols: cols as u32,
+                epilogue,
+                use_hadamard: 0,
+                _pad0: 0,
+            };
+
+            let (q4k_pso, iq4_pso, grid) = if t_count == 1 {
+                (
+                    &kernels.gemv_q4k_t1_bf16,
+                    &kernels.gemv_iq4xs_t1_bf16,
+                    MtlSize::grid_1d(rows.div_ceil(4)),
+                )
+            } else {
+                (
+                    &kernels.linear_q4k_bf16,
+                    &kernels.linear_iq4xs_bf16,
+                    MtlSize::grid_2d(rows.div_ceil(4), t_count),
+                )
+            };
+
+            let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+            {
+                let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                enc.set_pipeline(q4k_pso);
+                enc.set_buffer(0, &x_dev, 0);
+                enc.set_buffer(1, &w_q4k_dev, 0);
+                enc.set_buffer(2, &out_bf16_dev, 0);
+                enc.set_buffer(3, &out_f32_dev, 0);
+                enc.set_bytes(4, &params);
+                enc.dispatch_threadgroups(grid, MtlSize::grid_1d(128));
+
+                enc.set_pipeline(iq4_pso);
+                enc.set_buffer(0, &x_dev, 0);
+                enc.set_buffer(1, &w_iq4_dev, 0);
+                enc.set_buffer(2, &iq_bf16_dev, 0);
+                enc.set_buffer(3, &iq_f32_dev, 0);
+                enc.set_bytes(4, &params);
+                enc.dispatch_threadgroups(grid, MtlSize::grid_1d(128));
+                enc.end();
+            }
+            cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+            let read_out = |bf_dev: &athanor_quant::MetalBuffer,
+                            f_dev: &athanor_quant::MetalBuffer|
+             -> Result<Vec<f32>, String> {
+                if epilogue == 0 {
+                    let mut u = vec![0u16; t_count * rows];
+                    bf_dev.read_pod(0, &mut u).map_err(|e| e.to_string())?;
+                    Ok(u.into_iter().map(bf16_bits_to_f32).collect())
+                } else {
+                    let mut f = vec![0.0f32; t_count * rows];
+                    f_dev.read_pod(0, &mut f).map_err(|e| e.to_string())?;
+                    Ok(f)
+                }
+            };
+
+            let got_q4 = read_out(&out_bf16_dev, &out_f32_dev)?;
+            let got_iq4 = read_out(&iq_bf16_dev, &iq_f32_dev)?;
+            compare_vectors(
+                &format!("gguf_q4k(t={t_count},epi={epilogue})"),
+                &got_q4,
+                &y_q4k_ref,
+                0.9995,
+                None,
+            )?;
+            compare_vectors(
+                &format!("gguf_iq4xs(t={t_count},epi={epilogue})"),
+                &got_iq4,
+                &y_iq4_ref,
+                0.9995,
                 None,
             )?;
         }

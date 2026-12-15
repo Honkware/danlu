@@ -56,6 +56,10 @@ pub struct MetalKernels {
     pub gemv_nvfp4: MetalPipeline,
     pub gemv_nvfp4_had: MetalPipeline,
     pub linear_nvfp4: MetalPipeline,
+    pub gemv_q4k_t1_bf16: MetalPipeline,
+    pub linear_q4k_bf16: MetalPipeline,
+    pub gemv_iq4xs_t1_bf16: MetalPipeline,
+    pub linear_iq4xs_bf16: MetalPipeline,
     pub embed_gather_scaled_bf16: MetalPipeline,
     pub rmsnorm_bf16: MetalPipeline,
     pub residual_add_rmsnorm_bf16: MetalPipeline,
@@ -119,7 +123,7 @@ impl MetalKernels {
 
     pub fn compile_and_load(ctx: &Arc<MetalContext>) -> Result<Self, QuantError> {
         let mut by_name: HashMap<&'static str, Arc<MetalLibrary>> = HashMap::new();
-        let mut libs = Vec::with_capacity(4);
+        let mut libs = Vec::with_capacity(5);
         for (name, src) in build_all_unified_msl_modules() {
             let lib = ctx.compile_library(&src)?;
             by_name.insert(name, Arc::clone(&lib));
@@ -129,6 +133,9 @@ impl MetalKernels {
         let m_lin = by_name
             .get("msl_linear")
             .ok_or_else(|| QuantError::CodecError("missing compiled library msl_linear".into()))?;
+        let m_gguf = by_name
+            .get("msl_gguf_native")
+            .ok_or_else(|| QuantError::CodecError("missing compiled library msl_gguf_native".into()))?;
         let m_exl3 = by_name
             .get("msl_exl3")
             .ok_or_else(|| QuantError::CodecError("missing compiled library msl_exl3".into()))?;
@@ -175,6 +182,10 @@ impl MetalKernels {
             gemv_nvfp4: m_lin.pipeline("gemv_nvfp4")?,
             gemv_nvfp4_had: m_lin.pipeline("gemv_nvfp4_had")?,
             linear_nvfp4: m_lin.pipeline("linear_nvfp4")?,
+            gemv_q4k_t1_bf16: m_gguf.pipeline("gemv_q4k_t1_bf16")?,
+            linear_q4k_bf16: m_gguf.pipeline("linear_q4k_bf16")?,
+            gemv_iq4xs_t1_bf16: m_gguf.pipeline("gemv_iq4xs_t1_bf16")?,
+            linear_iq4xs_bf16: m_gguf.pipeline("linear_iq4xs_bf16")?,
             embed_gather_scaled_bf16: m_tr.pipeline("embed_gather_scaled_bf16")?,
             rmsnorm_bf16: m_tr.pipeline("rmsnorm_bf16")?,
             residual_add_rmsnorm_bf16: m_tr.pipeline("residual_add_rmsnorm_bf16")?,

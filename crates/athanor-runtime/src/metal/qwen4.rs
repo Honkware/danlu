@@ -22,10 +22,10 @@ use crate::engine::RuntimeError;
 use athanor_ir::model::ModelConfig;
 use athanor_quant::msl::{
     MslMoeFfnParams, MslMoeRouteParams, MslQwen4EmbedParams, MslQwen4GdnConvParams,
-    MslQwen4GdnOutNormParams, MslQwen4GdnRecParams, MslQwen4GrDownParams, MslQwen4GrInjectParams,
-    MslQwen4GrNormParams, MslQwen4GrUpParams, MslQwen4PleConvParams, MslQwen4PleDequantParams,
-    MslQwen4PleGateParams, MslQwen4QsaAttnParams, MslQwen4QsaIdxParams, MslQwen4QsaMergeParams,
-    MslQwen4QsaPrepParams, MslQwen4QsaTopkParams, build_msl_qwen4_module,
+    MslQwen4GdnFrontendParams, MslQwen4GdnOutNormParams, MslQwen4GdnRecParams, MslQwen4GrDownParams,
+    MslQwen4GrInjectParams, MslQwen4GrNormParams, MslQwen4GrUpParams, MslQwen4PleConvParams,
+    MslQwen4PleDequantParams, MslQwen4PleGateParams, MslQwen4QsaAttnParams, MslQwen4QsaIdxParams,
+    MslQwen4QsaMergeParams, MslQwen4QsaPrepParams, MslQwen4QsaTopkParams, build_msl_qwen4_module,
 };
 use athanor_quant::{
     HostPleStore, MetalBuffer, MetalComputeEncoder, MetalContext, MetalEncodeQosGuard,
@@ -57,7 +57,9 @@ pub struct Qwen4MetalKernels {
     pub ple_gate_gv_conv_norm: MetalPipeline,
     pub ple_dilated_conv_inject: MetalPipeline,
     pub gdn_conv4_silu: MetalPipeline,
+    pub gdn_fused_frontend_bf16: MetalPipeline,
     pub gdn_recurrent_fp32: MetalPipeline,
+    pub gdn_recurrent_fp32_prenorm: MetalPipeline,
     pub gdn_out_norm_sigmoid: MetalPipeline,
     pub qsa_qk_norm_rope_kv_append: MetalPipeline,
     pub qsa_indexer_update_and_score: MetalPipeline,
@@ -84,7 +86,9 @@ impl Qwen4MetalKernels {
             ple_gate_gv_conv_norm: qwen4_lib.pipeline("qwen4_ple_gate_gv_conv_norm")?,
             ple_dilated_conv_inject: qwen4_lib.pipeline("qwen4_ple_dilated_conv_inject")?,
             gdn_conv4_silu: qwen4_lib.pipeline("qwen4_gdn_conv4_silu")?,
+            gdn_fused_frontend_bf16: qwen4_lib.pipeline("qwen4_gdn_fused_frontend_bf16")?,
             gdn_recurrent_fp32: qwen4_lib.pipeline("qwen4_gdn_recurrent_fp32")?,
+            gdn_recurrent_fp32_prenorm: qwen4_lib.pipeline("qwen4_gdn_recurrent_fp32_prenorm")?,
             gdn_out_norm_sigmoid: qwen4_lib.pipeline("qwen4_gdn_out_norm_sigmoid")?,
             qsa_qk_norm_rope_kv_append: qwen4_lib.pipeline("qwen4_qsa_qk_norm_rope_kv_append")?,
             qsa_indexer_update_and_score: qwen4_lib.pipeline("qwen4_qsa_indexer_update_and_score")?,
@@ -876,6 +880,8 @@ pub struct Qwen4MetalState {
     pub z: MetalBuffer,
     pub g_a: MetalBuffer,
     pub g_b: MetalBuffer,
+    pub gdn_decay: MetalBuffer,
+    pub gdn_beta: MetalBuffer,
     pub gdn_y: MetalBuffer,
     pub q_gate: MetalBuffer,
     pub k_in: MetalBuffer,
@@ -960,6 +966,8 @@ impl Qwen4MetalState {
         let z = ctx.alloc_zeroed(t * dims.gdn_v_heads * dims.gdn_head_dim * 2)?;
         let g_a = ctx.alloc_zeroed(t * dims.gdn_v_heads * 2)?;
         let g_b = ctx.alloc_zeroed(t * dims.gdn_v_heads * 2)?;
+        let gdn_decay = ctx.alloc_zeroed(t * dims.gdn_v_heads * 4)?;
+        let gdn_beta = ctx.alloc_zeroed(t * dims.gdn_v_heads * 4)?;
         let gdn_y = ctx.alloc_zeroed(t * dims.gdn_v_heads * dims.gdn_head_dim * 2)?;
 
         let q_gate = ctx.alloc_zeroed(t * dims.num_heads * dims.head_dim * 4)?;
@@ -1063,6 +1071,8 @@ impl Qwen4MetalState {
             z,
             g_a,
             g_b,
+            gdn_decay,
+            gdn_beta,
             gdn_y,
             q_gate,
             k_in,
@@ -1137,6 +1147,8 @@ impl Qwen4MetalState {
             + self.z.bytes
             + self.g_a.bytes
             + self.g_b.bytes
+            + self.gdn_decay.bytes
+            + self.gdn_beta.bytes
             + self.gdn_y.bytes
             + self.q_gate.bytes
             + self.k_in.bytes
@@ -1596,43 +1608,89 @@ impl Qwen4MetalEngine {
             0,
         );
 
-        let conv_p = MslQwen4GdnConvParams {
-            t_count: t_count as u32,
-            d_tot: dims.gdn_d_tot as u32,
-            write_in_place: u32::from(write_in_place),
-            _pad0: 0,
-        };
-        enc.set_pipeline(&kernels.gdn_conv4_silu);
-        enc.set_buffer(0, &state.qkv, 0);
-        enc.set_buffer(1, &gdn.conv_w, 0);
-        enc.set_buffer(2, &state.gdn_conv_states[g_idx], 0);
-        enc.set_bytes(3, &conv_p);
-        enc.dispatch_threadgroups(
-            MtlSize::grid_1d(dims.gdn_d_tot.div_ceil(256)),
-            tg_1d(256),
-        );
+        if dims.gdn_head_dim <= 256 {
+            let fe_p = MslQwen4GdnFrontendParams {
+                t_count: t_count as u32,
+                qk_heads: dims.gdn_qk_heads as u32,
+                v_heads: dims.gdn_v_heads as u32,
+                head_dim: dims.gdn_head_dim as u32,
+                write_in_place: u32::from(write_in_place),
+                _pad0: 0,
+            };
+            enc.set_pipeline(&kernels.gdn_fused_frontend_bf16);
+            enc.set_buffer(0, &state.qkv, 0);
+            enc.set_buffer(1, &gdn.conv_w, 0);
+            enc.set_buffer(2, &state.gdn_conv_states[g_idx], 0);
+            enc.set_buffer(3, &state.g_a, 0);
+            enc.set_buffer(4, &state.g_b, 0);
+            enc.set_buffer(5, &gdn.dt_bias, 0);
+            enc.set_buffer(6, &gdn.a_log, 0);
+            enc.set_buffer(7, &state.gdn_decay, 0);
+            enc.set_buffer(8, &state.gdn_beta, 0);
+            enc.set_bytes(9, &fe_p);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_1d(2 * dims.gdn_qk_heads + dims.gdn_v_heads),
+                tg_1d(256),
+            );
 
-        let rec_p = MslQwen4GdnRecParams {
-            t_count: t_count as u32,
-            qk_heads: dims.gdn_qk_heads as u32,
-            v_heads: dims.gdn_v_heads as u32,
-            head_dim: dims.gdn_head_dim as u32,
-            write_in_place: u32::from(write_in_place),
-            tiled_heads: 0,
-        };
-        enc.set_pipeline(&kernels.gdn_recurrent_fp32);
-        enc.set_buffer(0, &state.qkv, 0);
-        enc.set_buffer(1, &state.g_a, 0);
-        enc.set_buffer(2, &state.g_b, 0);
-        enc.set_buffer(3, &gdn.dt_bias, 0);
-        enc.set_buffer(4, &gdn.a_log, 0);
-        enc.set_buffer(5, &state.gdn_states[g_idx], 0);
-        enc.set_buffer(6, &state.gdn_y, 0);
-        enc.set_bytes(7, &rec_p);
-        enc.dispatch_threadgroups(
-            MtlSize::grid_2d(dims.gdn_v_heads, dims.gdn_head_dim),
-            tg_1d(32),
-        );
+            let rec_p = MslQwen4GdnRecParams {
+                t_count: t_count as u32,
+                qk_heads: dims.gdn_qk_heads as u32,
+                v_heads: dims.gdn_v_heads as u32,
+                head_dim: dims.gdn_head_dim as u32,
+                write_in_place: u32::from(write_in_place),
+                tiled_heads: 0,
+            };
+            enc.set_pipeline(&kernels.gdn_recurrent_fp32_prenorm);
+            enc.set_buffer(0, &state.qkv, 0);
+            enc.set_buffer(1, &state.gdn_decay, 0);
+            enc.set_buffer(2, &state.gdn_beta, 0);
+            enc.set_buffer(3, &state.gdn_states[g_idx], 0);
+            enc.set_buffer(4, &state.gdn_y, 0);
+            enc.set_bytes(5, &rec_p);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_2d(dims.gdn_v_heads, dims.gdn_head_dim),
+                tg_1d(32),
+            );
+        } else {
+            let conv_p = MslQwen4GdnConvParams {
+                t_count: t_count as u32,
+                d_tot: dims.gdn_d_tot as u32,
+                write_in_place: u32::from(write_in_place),
+                _pad0: 0,
+            };
+            enc.set_pipeline(&kernels.gdn_conv4_silu);
+            enc.set_buffer(0, &state.qkv, 0);
+            enc.set_buffer(1, &gdn.conv_w, 0);
+            enc.set_buffer(2, &state.gdn_conv_states[g_idx], 0);
+            enc.set_bytes(3, &conv_p);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_1d(dims.gdn_d_tot.div_ceil(256)),
+                tg_1d(256),
+            );
+
+            let rec_p = MslQwen4GdnRecParams {
+                t_count: t_count as u32,
+                qk_heads: dims.gdn_qk_heads as u32,
+                v_heads: dims.gdn_v_heads as u32,
+                head_dim: dims.gdn_head_dim as u32,
+                write_in_place: u32::from(write_in_place),
+                tiled_heads: 0,
+            };
+            enc.set_pipeline(&kernels.gdn_recurrent_fp32);
+            enc.set_buffer(0, &state.qkv, 0);
+            enc.set_buffer(1, &state.g_a, 0);
+            enc.set_buffer(2, &state.g_b, 0);
+            enc.set_buffer(3, &gdn.dt_bias, 0);
+            enc.set_buffer(4, &gdn.a_log, 0);
+            enc.set_buffer(5, &state.gdn_states[g_idx], 0);
+            enc.set_buffer(6, &state.gdn_y, 0);
+            enc.set_bytes(7, &rec_p);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_2d(dims.gdn_v_heads, dims.gdn_head_dim),
+                tg_1d(32),
+            );
+        }
 
         let norm_p = MslQwen4GdnOutNormParams {
             t_count: t_count as u32,
