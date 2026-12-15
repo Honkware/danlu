@@ -118,6 +118,12 @@ pub struct MetalKernels {
     pub moe_down_combine_exl3_b2: MetalPipeline,
     pub exl3_moe_glu_prep_down: MetalPipeline,
     pub moe_down_combine_exl3_wide: MetalPipeline,
+    pub mla_absorb_q_bf16: MetalPipeline,
+    pub mla_latent_decode_bf16: MetalPipeline,
+    pub mla_project_v_bf16: MetalPipeline,
+    pub quest_update_page_bounds_bf16: MetalPipeline,
+    pub quest_score_pages_bf16: MetalPipeline,
+    pub paged_gqa_quest_decode_bf16: MetalPipeline,
 }
 
 impl MetalKernels {
@@ -136,7 +142,7 @@ impl MetalKernels {
 
     pub fn compile_and_load(ctx: &Arc<MetalContext>) -> Result<Self, QuantError> {
         let mut by_name: HashMap<&'static str, Arc<MetalLibrary>> = HashMap::new();
-        let mut libs = Vec::with_capacity(5);
+        let mut libs = Vec::with_capacity(6);
         for (name, src) in build_all_unified_msl_modules() {
             let lib = ctx.compile_library(&src)?;
             by_name.insert(name, Arc::clone(&lib));
@@ -158,6 +164,9 @@ impl MetalKernels {
         let m_moe = by_name
             .get("msl_moe_lmhead")
             .ok_or_else(|| QuantError::CodecError("missing compiled library msl_moe_lmhead".into()))?;
+        let m_mla_quest = by_name
+            .get("msl_mla_quest")
+            .ok_or_else(|| QuantError::CodecError("missing compiled library msl_mla_quest".into()))?;
 
         let exl3_v12_gemv = [
             [
@@ -261,6 +270,12 @@ impl MetalKernels {
             moe_down_combine_exl3_b2: m_exl3.pipeline("moe_down_combine_exl3_b2")?,
             exl3_moe_glu_prep_down: m_exl3.pipeline("exl3_moe_glu_prep_down")?,
             moe_down_combine_exl3_wide: m_exl3.pipeline("moe_down_combine_exl3_wide")?,
+            mla_absorb_q_bf16: m_mla_quest.pipeline("mla_absorb_q_bf16")?,
+            mla_latent_decode_bf16: m_mla_quest.pipeline("mla_latent_decode_bf16")?,
+            mla_project_v_bf16: m_mla_quest.pipeline("mla_project_v_bf16")?,
+            quest_update_page_bounds_bf16: m_mla_quest.pipeline("quest_update_page_bounds_bf16")?,
+            quest_score_pages_bf16: m_mla_quest.pipeline("quest_score_pages_bf16")?,
+            paged_gqa_quest_decode_bf16: m_mla_quest.pipeline("paged_gqa_quest_decode_bf16")?,
         })
     }
 }

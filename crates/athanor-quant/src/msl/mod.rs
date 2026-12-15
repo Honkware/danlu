@@ -1,6 +1,7 @@
 pub mod exl3;
 pub mod gguf_native;
 pub mod linear;
+pub mod mla_quest;
 pub mod qwen4;
 pub mod transformer;
 
@@ -377,6 +378,32 @@ pub struct MslQwen4QsaMergeParams {
     pub n_q: u32,
     pub head_dim: u32,
     pub num_splits: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslMlaParams {
+    pub num_heads: u32,
+    pub seq_len: u32,
+    pub d_nope: u32,
+    pub d_rope: u32,
+    pub d_kv_lora: u32,
+    pub d_v: u32,
+    pub scale: f32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslQuestParams {
+    pub num_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub num_pages: u32,
+    pub seq_len: u32,
+    pub top_k_pages: u32,
+    pub page_tokens: u32,
+    pub scale: f32,
 }
 
 pub const MSL_COMMON_HEADER: &str = r#"#include <metal_stdlib>
@@ -853,11 +880,34 @@ struct MslExl3MoeParams {
     uint up_cb_id;
     uint _pad0;
 };
+
+struct MslMlaParams {
+    uint num_heads;
+    uint seq_len;
+    uint d_nope;
+    uint d_rope;
+    uint d_kv_lora;
+    uint d_v;
+    float scale;
+    uint _pad0;
+};
+
+struct MslQuestParams {
+    uint num_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint num_pages;
+    uint seq_len;
+    uint top_k_pages;
+    uint page_tokens;
+    float scale;
+};
 "#;
 
 pub use exl3::build_msl_exl3_module;
 pub use gguf_native::build_msl_gguf_native_module;
 pub use linear::build_msl_linear_module;
+pub use mla_quest::build_msl_mla_quest_module;
 pub use qwen4::build_msl_qwen4_module;
 pub use transformer::{build_msl_moe_lmhead_module, build_msl_transformer_module};
 
@@ -868,6 +918,7 @@ pub fn build_all_unified_msl_modules() -> Vec<(&'static str, String)> {
         ("msl_exl3", build_msl_exl3_module()),
         ("msl_transformer", build_msl_transformer_module()),
         ("msl_moe_lmhead", build_msl_moe_lmhead_module()),
+        ("msl_mla_quest", build_msl_mla_quest_module()),
     ]
 }
 
@@ -879,5 +930,6 @@ pub fn build_all_qwen4_msl_modules() -> Vec<(&'static str, String)> {
         ("msl_transformer", build_msl_transformer_module()),
         ("msl_moe_lmhead", build_msl_moe_lmhead_module()),
         ("msl_qwen4", build_msl_qwen4_module()),
+        ("msl_mla_quest", build_msl_mla_quest_module()),
     ]
 }
