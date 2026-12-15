@@ -178,7 +178,8 @@ impl LoadedModel {
         }
         if pref == BackendPreference::Metal && cfg.is_qwen4_moe() {
             return Err(RuntimeError::MetalUnavailable(
-                "Metal backend requires opening Qwen4 MoE from its safetensors directory".into(),
+                "Metal backend requires opening Qwen4 MoE via open_qwen4_metal or open_path_with_options"
+                    .into(),
             ));
         }
 
@@ -315,16 +316,13 @@ impl LoadedModel {
         })
     }
 
-    pub fn open_qwen4_metal(
-        dir: impl AsRef<Path>,
-        opts: crate::qwen4::Qwen4Options,
+    fn build_qwen4_metal_model(
+        engine: crate::metal::Qwen4MetalEngine,
+        tokenizer: Tokenizer,
+        gguf_chat_template: Option<String>,
         hw: &HostHardwareProfile,
     ) -> Result<Self, RuntimeError> {
-        let dir = dir.as_ref();
-        let engine = crate::metal::Qwen4MetalEngine::open(dir, opts)?;
         let config = engine.config().clone();
-        let tokenizer = Tokenizer::open_model_dir(dir)?
-            .ok_or_else(|| RuntimeError::InvalidArgument("missing tokenizer in model dir".into()))?;
         let mut vram_plan = plan_vram(&config, hw, None)?;
         vram_plan.max_concurrent_slots = 1;
         let page_size = KV_PAGE_TOKENS as usize;
@@ -345,8 +343,41 @@ impl LoadedModel {
             radix_pool,
             radix,
             trace: TraceRecorder::new(),
-            gguf_chat_template: None,
+            gguf_chat_template,
         })
+    }
+
+    pub fn open_qwen4_metal(
+        dir: impl AsRef<Path>,
+        opts: crate::qwen4::Qwen4Options,
+        hw: &HostHardwareProfile,
+    ) -> Result<Self, RuntimeError> {
+        let path = dir.as_ref();
+        let gguf_file = resolve_gguf_path(path);
+        let (tok_from_gguf, chat_tmpl) = if let Some(gguf_path) = &gguf_file {
+            let gguf = GgufArchive::open(gguf_path)?;
+            let tmpl = extract_gguf_chat_template(&gguf);
+            let parent = gguf_path.parent().unwrap_or_else(|| Path::new("."));
+            let tok = Tokenizer::from_gguf(&gguf)
+                .ok()
+                .or_else(|| Tokenizer::open_model_dir(parent).ok().flatten())
+                .or_else(|| {
+                    path.is_dir()
+                        .then(|| Tokenizer::open_model_dir(path).ok().flatten())
+                        .flatten()
+                });
+            (tok, tmpl)
+        } else {
+            (None, None)
+        };
+        let engine_path = gguf_file.as_deref().unwrap_or(path);
+        let engine = crate::metal::Qwen4MetalEngine::open(engine_path, opts)?;
+        let tokenizer = match tok_from_gguf {
+            Some(tok) => tok,
+            None => Tokenizer::open_model_dir(path)?
+                .ok_or_else(|| RuntimeError::InvalidArgument("missing tokenizer in model dir".into()))?,
+        };
+        Self::build_qwen4_metal_model(engine, tokenizer, chat_tmpl, hw)
     }
 
     pub fn open_path(
@@ -376,27 +407,7 @@ impl LoadedModel {
         unified_opts: crate::unified::UnifiedOptions,
     ) -> Result<Self, RuntimeError> {
         let path = path.as_ref();
-        let gguf_file = if path.is_file() {
-            let ext_is_gguf = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-            if ext_is_gguf {
-                Some(path.to_path_buf())
-            } else {
-                let mut magic = [0u8; 4];
-                let mut f = File::open(path)?;
-                if f.read_exact(&mut magic).is_ok() && u32::from_le_bytes(magic) == GGUF_MAGIC {
-                    Some(path.to_path_buf())
-                } else {
-                    None
-                }
-            }
-        } else if path.is_dir() && !dir_has_safetensors(path) {
-            find_gguf_in_dir(path)
-        } else {
-            None
-        };
+        let gguf_file = resolve_gguf_path(path);
 
         if let Some(gguf_path) = gguf_file {
             let gguf = GgufArchive::open(&gguf_path)?;
@@ -410,6 +421,25 @@ impl LoadedModel {
                         .then(|| Tokenizer::open_model_dir(path).ok().flatten())
                         .flatten()
                 });
+            if pref != BackendPreference::Cpu
+                && let Some(cfg) = gguf.model_config()
+                && cfg.is_qwen4_moe()
+            {
+                let (_want_cuda, want_metal_qwen4) =
+                    qwen4_accelerator_routing(hw, pref, unified_opts.device_ordinal)?;
+                if want_metal_qwen4 {
+                    let q_opts = crate::qwen4::Qwen4Options {
+                        device_ordinal: unified_opts.device_ordinal,
+                        max_seq_len: unified_opts.max_seq_len,
+                        ..crate::qwen4::Qwen4Options::default()
+                    };
+                    let engine = crate::metal::Qwen4MetalEngine::open(&gguf_path, q_opts)?;
+                    let tokenizer = tok.unwrap_or_else(|| {
+                        Tokenizer::byte_fallback_default(engine.config().vocab_size as usize)
+                    });
+                    return Self::build_qwen4_metal_model(engine, tokenizer, chat_tmpl, hw);
+                }
+            }
             let mut model =
                 Self::load_from_source_with_options(&gguf, None, tok, hw, pref, unified_opts)?;
             model.gguf_chat_template = chat_tmpl;
@@ -422,30 +452,8 @@ impl LoadedModel {
             path.parent().unwrap_or_else(|| Path::new("."))
         };
         if pref != BackendPreference::Cpu && base_dir.join("config.json").is_file() {
-            let has_metal = usize::try_from(unified_opts.device_ordinal)
-                .ok()
-                .and_then(probe_metal_device)
-                .is_some();
-            if pref == BackendPreference::Metal && !has_metal {
-                return Err(RuntimeError::MetalUnavailable(
-                    "no Metal device available for MSL backend".into(),
-                ));
-            }
-            let want_cuda = match pref {
-                BackendPreference::Cpu | BackendPreference::Metal => false,
-                BackendPreference::Cuda => true,
-                BackendPreference::Auto => {
-                    hw.cards.iter().any(|c| c.total_vram_bytes > 0)
-                        && probe_cuda_device(unified_opts.device_ordinal).is_some()
-                }
-            };
-            let want_metal_qwen4 = match pref {
-                BackendPreference::Cpu | BackendPreference::Cuda => false,
-                BackendPreference::Metal => has_metal,
-                BackendPreference::Auto => {
-                    hw.cards.iter().any(|c| c.total_vram_bytes > 0) && !want_cuda && has_metal
-                }
-            };
+            let (want_cuda, want_metal_qwen4) =
+                qwen4_accelerator_routing(hw, pref, unified_opts.device_ordinal)?;
             if let Ok(cfg) = load_config_from_dir(base_dir) && cfg.is_qwen4_moe() {
                 if want_cuda {
                     return Self::open_qwen4(base_dir, crate::qwen4::Qwen4Options::default(), hw);
@@ -1680,6 +1688,60 @@ fn extract_gguf_chat_template(gguf: &GgufArchive) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn qwen4_accelerator_routing(
+    hw: &HostHardwareProfile,
+    pref: BackendPreference,
+    device_ordinal: i32,
+) -> Result<(bool, bool), RuntimeError> {
+    let has_metal = usize::try_from(device_ordinal)
+        .ok()
+        .and_then(probe_metal_device)
+        .is_some();
+    if pref == BackendPreference::Metal && !has_metal {
+        return Err(RuntimeError::MetalUnavailable(
+            "no Metal device available for MSL backend".into(),
+        ));
+    }
+    let want_cuda = match pref {
+        BackendPreference::Cpu | BackendPreference::Metal => false,
+        BackendPreference::Cuda => true,
+        BackendPreference::Auto => {
+            hw.cards.iter().any(|c| c.total_vram_bytes > 0)
+                && probe_cuda_device(device_ordinal).is_some()
+        }
+    };
+    let want_metal_qwen4 = match pref {
+        BackendPreference::Cpu | BackendPreference::Cuda => false,
+        BackendPreference::Metal => has_metal,
+        BackendPreference::Auto => {
+            hw.cards.iter().any(|c| c.total_vram_bytes > 0) && !want_cuda && has_metal
+        }
+    };
+    Ok((want_cuda, want_metal_qwen4))
+}
+
+fn resolve_gguf_path(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        let ext_is_gguf = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+        if ext_is_gguf {
+            return Some(path.to_path_buf());
+        }
+        let mut magic = [0u8; 4];
+        let mut f = File::open(path).ok()?;
+        if f.read_exact(&mut magic).is_ok() && u32::from_le_bytes(magic) == GGUF_MAGIC {
+            return Some(path.to_path_buf());
+        }
+        None
+    } else if path.is_dir() && !dir_has_safetensors(path) {
+        find_gguf_in_dir(path)
+    } else {
+        None
+    }
+}
+
 fn dir_has_safetensors(dir: &Path) -> bool {
     let Ok(rd) = fs::read_dir(dir) else {
         return false;
@@ -2852,6 +2914,41 @@ mod tests {
             assert!(
                 matches!(err_qwen4_metal, RuntimeError::InvalidArgument(ref m) if m.contains("tokenizer")),
                 "Metal preference on qwen4_moe on Metal host must route to open_qwen4_metal, got: {err_qwen4_metal}"
+            );
+        }
+
+        let gguf_qwen4_path = qwen4_dir.join("qwen4exp_incomplete.gguf");
+        let gguf_kv = [
+            ("general.architecture", GgufMetaValue::String("qwen4exp".into())),
+            ("qwen4exp.embedding_length", GgufMetaValue::U32(2048)),
+            ("qwen4exp.block_count", GgufMetaValue::U32(1)),
+            ("qwen4exp.attention.head_count", GgufMetaValue::U32(16)),
+            ("qwen4exp.attention.head_count_kv", GgufMetaValue::U32(2)),
+            ("qwen4exp.attention.key_length", GgufMetaValue::U32(256)),
+            ("qwen4exp.feed_forward_length", GgufMetaValue::U32(512)),
+            ("qwen4exp.vocab_size", GgufMetaValue::U32(512)),
+            ("qwen4exp.expert_count", GgufMetaValue::U32(4)),
+            ("qwen4exp.expert_used_count", GgufMetaValue::U32(2)),
+            ("qwen4exp.expert_feed_forward_length", GgufMetaValue::U32(512)),
+        ];
+        write_gguf_file_with_arrays(&gguf_qwen4_path, &gguf_kv, &[], &[]).unwrap();
+        let err_gguf_metal = match LoadedModel::open_path_with_backend(
+            &gguf_qwen4_path,
+            &hw_cpu,
+            BackendPreference::Metal,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("expected error opening incomplete Qwen4 GGUF on Metal"),
+        };
+        if athanor_quant::probe_metal_device(0).is_none() {
+            assert!(
+                matches!(err_gguf_metal, RuntimeError::MetalUnavailable(_)),
+                "Metal preference on qwen4_moe GGUF without Metal device must return MetalUnavailable, got: {err_gguf_metal}"
+            );
+        } else {
+            assert!(
+                !matches!(err_gguf_metal, RuntimeError::MetalUnavailable(_)),
+                "Metal preference on qwen4_moe GGUF on Metal host must route to Qwen4MetalEngine instead of MetalUnavailable, got: {err_gguf_metal}"
             );
         }
 

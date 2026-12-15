@@ -7,8 +7,8 @@ use crate::unified::weights::{
     DecodedMatrix, effective_quant_mode, load_expert_triples, load_f32_candidates,
     load_matrix_candidates, matrix_has_super_weight_spike, nvfp4_layer_modes,
     nvfp4_lm_head_mode, resolve_kv_donor_layer, resolve_smart_tensor_mode,
-    split_hf_mla_kv_b_proj_bf16, try_decode_exl3_matrix, try_load_f32_candidates,
-    try_load_matrix_candidates,
+    split_hf_mla_kv_b_proj_bf16, transpose_bf16_rows_cols, try_decode_exl3_matrix,
+    try_load_f32_candidates, try_load_matrix_candidates,
 };
 use athanor_ir::model::{LayerKind, ModelConfig};
 use athanor_ir::quant::SmartQuantPolicy;
@@ -335,7 +335,10 @@ pub struct MetalMoeWeights {
     pub top_k: u32,
     pub expert_inter: u32,
     pub norm_topk_prob: bool,
+    pub sigmoid_router: bool,
+    pub routed_scaling_factor: f32,
     pub router_w: MetalLinear,
+    pub router_bias: Option<MetalBuffer>,
     pub experts: MetalExperts,
     pub shared_gate_up: Option<MetalGatedPair>,
     pub shared_down: Option<MetalLinear>,
@@ -345,6 +348,7 @@ pub struct MetalMoeWeights {
 impl MetalMoeWeights {
     pub fn byte_len(&self) -> usize {
         self.router_w.byte_len()
+            + self.router_bias.as_ref().map_or(0, |b| b.bytes)
             + self.experts.byte_len()
             + self.shared_gate_up.as_ref().map_or(0, MetalGatedPair::byte_len)
             + self.shared_down.as_ref().map_or(0, MetalLinear::byte_len)
@@ -1650,6 +1654,33 @@ fn load_expert_triples_metal(
     load_expert_triples(source, layer, ne, hidden, inter)
 }
 
+fn transpose_head_slices_bf16(
+    src: &[u16],
+    n_heads: usize,
+    src_rows: usize,
+    src_cols: usize,
+) -> Result<Vec<u16>, RuntimeError> {
+    let head_elems = src_rows * src_cols;
+    if src.len() != n_heads * head_elems {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "MLA head slice len {} != {}*{}*{}",
+            src.len(),
+            n_heads,
+            src_rows,
+            src_cols
+        )));
+    }
+    let mut dst = Vec::with_capacity(src.len());
+    for h in 0..n_heads {
+        dst.extend_from_slice(&transpose_bf16_rows_cols(
+            &src[h * head_elems..(h + 1) * head_elems],
+            src_rows,
+            src_cols,
+        ));
+    }
+    Ok(dst)
+}
+
 pub fn load_metal_unified_weights(
     source: &dyn TensorSource,
     cfg: &ModelConfig,
@@ -2097,7 +2128,11 @@ pub fn load_metal_unified_weights_with_policy(
             )?;
             let kv_a_norm = ctx.upload_pod(&kv_a_norm_v)?;
 
-            let (w_uk_bf16, w_uv_bf16) = if let (Some((_, kb_mat)), Some((_, vb_mat))) = (
+            let n_heads = spec.num_heads as usize;
+            let d_nope = mla.qk_nope_head_dim as usize;
+            let d_v = mla.v_head_dim as usize;
+            let d_kv_lora = mla.kv_lora_rank as usize;
+            let (w_uk_bf16, w_uv_bf16) = if let (Some((kb_meta, kb_mat)), Some((_, vb_mat))) = (
                 try_load_matrix_candidates(
                     source,
                     &layer_candidates(l, &["attn_k_b.weight"], &["self_attn.k_b_proj.weight"]),
@@ -2107,19 +2142,31 @@ pub fn load_metal_unified_weights_with_policy(
                     &layer_candidates(l, &["attn_v_b.weight"], &["self_attn.v_b_proj.weight"]),
                 )?,
             ) {
-                (kb_mat.to_bf16(), vb_mat.to_bf16())
+                let mut uk = kb_mat.to_bf16();
+                if kb_meta.ggml_type.is_some()
+                    || (kb_mat.cols() == d_nope
+                        && kb_mat.rows() == n_heads * d_kv_lora
+                        && d_nope != d_kv_lora)
+                {
+                    uk = transpose_head_slices_bf16(&uk, n_heads, d_kv_lora, d_nope)?;
+                }
+                let mut uv = vb_mat.to_bf16();
+                if vb_mat.cols() == d_v
+                    && vb_mat.rows() == n_heads * d_kv_lora
+                    && d_v != d_kv_lora
+                {
+                    uv = transpose_head_slices_bf16(&uv, n_heads, d_kv_lora, d_v)?;
+                }
+                (uk, uv)
             } else {
                 let (_, kv_b_mat) = load_matrix_candidates(
                     source,
                     &layer_candidates(l, &["attn_kv_b.weight"], &["self_attn.kv_b_proj.weight"]),
                 )?;
-                split_hf_mla_kv_b_proj_bf16(
-                    &kv_b_mat,
-                    spec.num_heads as usize,
-                    mla.qk_nope_head_dim as usize,
-                    mla.v_head_dim as usize,
-                    mla.kv_lora_rank as usize,
-                )?
+                let (uk_raw, uv) =
+                    split_hf_mla_kv_b_proj_bf16(&kv_b_mat, n_heads, d_nope, d_v, d_kv_lora)?;
+                let uk = transpose_head_slices_bf16(&uk_raw, n_heads, d_kv_lora, d_nope)?;
+                (uk, uv)
             };
             let w_uk = ctx.upload_pod(&w_uk_bf16)?;
             let w_uv = ctx.upload_pod(&w_uv_bf16)?;
@@ -2365,7 +2412,9 @@ pub fn load_metal_unified_weights_with_policy(
             }
         };
 
-        let ffn = if let Some(moe) = &cfg.moe {
+        let ffn = if let Some(moe) = &cfg.moe
+            && l >= cfg.leading_dense_layers as usize
+        {
             let ne = moe.num_experts as usize;
             let moe_inter = moe.moe_intermediate_size as usize;
             let (_, router_mat) = load_matrix_candidates(
@@ -2475,6 +2524,20 @@ pub fn load_metal_unified_weights_with_policy(
                 None => (None, None),
             };
 
+            let router_bias = try_load_f32_candidates(
+                source,
+                &layer_candidates(
+                    l,
+                    &["exp_probs_b.bias"],
+                    &[
+                        "mlp.gate.e_score_correction_bias",
+                        "gate.e_score_correction_bias",
+                    ],
+                ),
+            )?
+            .map(|v| ctx.upload_pod(&v))
+            .transpose()?;
+
             let shared_gate_w = try_load_f32_candidates(
                 source,
                 &layer_candidates(
@@ -2494,7 +2557,10 @@ pub fn load_metal_unified_weights_with_policy(
                 top_k: moe.num_experts_per_tok,
                 expert_inter: moe.moe_intermediate_size,
                 norm_topk_prob: moe.norm_topk_prob,
+                sigmoid_router: cfg.moe_sigmoid_router,
+                routed_scaling_factor: cfg.moe_routed_scaling_factor,
                 router_w,
+                router_bias,
                 experts,
                 shared_gate_up,
                 shared_down,

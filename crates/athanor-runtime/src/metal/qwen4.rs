@@ -131,6 +131,7 @@ pub struct MetalGrMixerWeights {
     pub down_w: MetalGrMatrix,
     pub up_perm: MetalGrMatrix,
     pub inj_w: Option<MetalBuffer>,
+    pub hc_norm_add_one: f32,
 }
 
 impl MetalGrMixerWeights {
@@ -330,6 +331,7 @@ pub struct Qwen4MetalWeights {
     pub layers: Vec<Qwen4MetalLayerWeights>,
     pub nextn: Option<MetalQwen4NextnWeights>,
     pub qsa_rope_inv_freq: MetalBuffer,
+    pub gdn_tiled_heads: bool,
     pub total_bytes: usize,
 }
 
@@ -460,9 +462,9 @@ fn load_metal_gr_mixer_candidates(
     dims: &Qwen4Dims,
     has_inject: bool,
     gr_quant: DenseQuantMode,
-    norm_add_offset: f32,
+    hc_norm_add_one: f32,
 ) -> Result<MetalGrMixerWeights, RuntimeError> {
-    let hc_norm_vec = load_f32_with_offset(source, norm_names, norm_add_offset)?;
+    let hc_norm_vec = load_f32_with_offset(source, norm_names, 0.0)?;
     let h = dims.hidden_size;
     let s_cnt = dims.hc_count;
     let lr = dims.hc_lowrank;
@@ -538,6 +540,7 @@ fn load_metal_gr_mixer_candidates(
         down_w,
         up_perm,
         inj_w,
+        hc_norm_add_one,
     })
 }
 
@@ -668,48 +671,64 @@ fn open_external_ple_from_gguf(
         Err(QuantError::MissingTensor(_)) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let num_rows = reader.num_rows();
-    let per_head = (num_rows as usize / PLE_NGRAM_HEADS).max(1) as i64;
-    let mut head_sizes = [per_head; PLE_NGRAM_HEADS];
-    let mut head_offsets = [0i64; PLE_NGRAM_HEADS];
-    for (h, off) in head_offsets.iter_mut().enumerate() {
-        *off = (h as i64) * per_head;
-    }
-    if let Some(meta) = archive.tensor_meta("blk.1.ple_embedding.ngram_heads_vocab_sizes") {
-        let raw = archive.read_tensor_cow(&meta.name)?;
-        if raw.len() == PLE_NGRAM_HEADS * 8 {
-            for (h, sz) in head_sizes.iter_mut().enumerate() {
-                *sz = i64::from_le_bytes(raw[h * 8..(h + 1) * 8].try_into().expect("8 bytes"));
+    let has_tensor_override = archive
+        .tensor_meta("blk.1.ple_embedding.ngram_heads_vocab_sizes")
+        .is_some()
+        || archive
+            .tensor_meta("blk.1.ple_embedding.ngram_heads_offsets")
+            .is_some()
+        || archive
+            .tensor_meta("blk.1.ple_embedding.layer_multipliers")
+            .is_some();
+    if reader.params().is_none() || has_tensor_override {
+        let num_rows = reader.num_rows();
+        let per_head = (num_rows as usize / PLE_NGRAM_HEADS).max(1) as i64;
+        let mut head_sizes = [per_head; PLE_NGRAM_HEADS];
+        let mut head_offsets = [0i64; PLE_NGRAM_HEADS];
+        for (h, off) in head_offsets.iter_mut().enumerate() {
+            *off = (h as i64) * per_head;
+        }
+        if let Some(meta) = archive.tensor_meta("blk.1.ple_embedding.ngram_heads_vocab_sizes") {
+            let raw = archive.read_tensor_cow(&meta.name)?;
+            if raw.len() == PLE_NGRAM_HEADS * 8 {
+                for (h, sz) in head_sizes.iter_mut().enumerate() {
+                    *sz = i64::from_le_bytes(raw[h * 8..(h + 1) * 8].try_into().expect("8 bytes"));
+                }
             }
         }
-    }
-    if let Some(meta) = archive.tensor_meta("blk.1.ple_embedding.ngram_heads_offsets") {
-        let raw = archive.read_tensor_cow(&meta.name)?;
-        if raw.len() == PLE_NGRAM_HEADS * 8 {
-            for (h, off) in head_offsets.iter_mut().enumerate() {
-                *off = i64::from_le_bytes(raw[h * 8..(h + 1) * 8].try_into().expect("8 bytes"));
+        if let Some(meta) = archive.tensor_meta("blk.1.ple_embedding.ngram_heads_offsets") {
+            let raw = archive.read_tensor_cow(&meta.name)?;
+            if raw.len() == PLE_NGRAM_HEADS * 8 {
+                for (h, off) in head_offsets.iter_mut().enumerate() {
+                    *off = i64::from_le_bytes(raw[h * 8..(h + 1) * 8].try_into().expect("8 bytes"));
+                }
             }
         }
-    }
-    let mut multipliers = [1i64, 131_071, 524_287];
-    if let Some(meta) = archive.tensor_meta("blk.1.ple_embedding.layer_multipliers") {
-        let raw = archive.read_tensor_cow(&meta.name)?;
-        if raw.len() == 24 {
-            for (i, m) in multipliers.iter_mut().enumerate() {
-                *m = i64::from_le_bytes(raw[i * 8..(i + 1) * 8].try_into().expect("8 bytes"));
+        let mut multipliers = [1i64, 131_071, 524_287];
+        if let Some(meta) = archive.tensor_meta("blk.1.ple_embedding.layer_multipliers") {
+            let raw = archive.read_tensor_cow(&meta.name)?;
+            if raw.len() == 24 {
+                for (i, m) in multipliers.iter_mut().enumerate() {
+                    *m = i64::from_le_bytes(raw[i * 8..(i + 1) * 8].try_into().expect("8 bytes"));
+                }
             }
         }
+        let ple_eos = archive
+            .kv_metadata()
+            .get("qwen4exp.ple.eos_token_id")
+            .and_then(|v| v.as_u32())
+            .unwrap_or(dims.eos_token_id) as i32;
+        let shard_rows = (num_rows / 128).max(1);
+        reader.set_params(PleParams {
+            multipliers,
+            head_sizes,
+            head_offsets,
+            weight_scale: 1.0,
+            shard_rows,
+            total_rows: num_rows,
+            eos: ple_eos,
+        });
     }
-    let shard_rows = (num_rows / 128).max(1);
-    reader.set_params(PleParams {
-        multipliers,
-        head_sizes,
-        head_offsets,
-        weight_scale: 1.0,
-        shard_rows,
-        total_rows: num_rows,
-        eos: dims.eos_token_id as i32,
-    });
     Ok(Some(MetalExternalPleStore {
         reader,
         weight_scale: 1.0,
@@ -835,6 +854,7 @@ pub fn load_qwen4_metal_weights_from_source(
     let is_gguf = gguf_archive_and_path.is_some();
     let preserve_native_gguf = is_gguf;
     let norm_offset = if is_gguf { 0.0 } else { 1.0 };
+    let hc_norm_add_one = if is_gguf { 0.0 } else { 1.0 };
 
     let (_, embed_mat) = load_matrix_candidates(
         source,
@@ -887,7 +907,7 @@ pub fn load_qwen4_metal_weights_from_source(
         dims,
         false,
         opts.gr_quant,
-        0.0,
+        hc_norm_add_one,
     )?;
 
     let mut layers = Vec::with_capacity(dims.num_layers);
@@ -918,7 +938,7 @@ pub fn load_qwen4_metal_weights_from_source(
             dims,
             true,
             opts.gr_quant,
-            0.0,
+            hc_norm_add_one,
         )?;
         let mlp_hc = load_metal_gr_mixer_candidates(
             source,
@@ -943,7 +963,7 @@ pub fn load_qwen4_metal_weights_from_source(
             dims,
             true,
             opts.gr_quant,
-            0.0,
+            hc_norm_add_one,
         )?;
 
         let attn = if dims.is_qsa[l] {
@@ -966,11 +986,17 @@ pub fn load_qwen4_metal_weights_from_source(
             } else {
                 let (_, iq) = load_matrix_candidates(
                     source,
-                    &[format!("{blk}.attn_indexer_q.weight")],
+                    &[
+                        format!("{blk}.indexer.q_proj.weight"),
+                        format!("{blk}.attn_indexer_q.weight"),
+                    ],
                 )?;
                 let (_, ik) = load_matrix_candidates(
                     source,
-                    &[format!("{blk}.attn_indexer_k.weight")],
+                    &[
+                        format!("{blk}.indexer.k_proj.weight"),
+                        format!("{blk}.attn_indexer_k.weight"),
+                    ],
                 )?;
                 let mut joined = iq.to_bf16();
                 joined.extend_from_slice(&ik.to_bf16());
@@ -1054,6 +1080,7 @@ pub fn load_qwen4_metal_weights_from_source(
                 idx_q_norm_p1: ctx.upload_pod(&load_f32_with_offset(
                     source,
                     &[
+                        format!("{blk}.indexer.q_norm.weight"),
                         format!("{blk}.attn_indexer_q_norm.weight"),
                         format!("{sa}.indexer.q_layernorm.weight"),
                     ],
@@ -1062,6 +1089,7 @@ pub fn load_qwen4_metal_weights_from_source(
                 idx_k_norm_p1: ctx.upload_pod(&load_f32_with_offset(
                     source,
                     &[
+                        format!("{blk}.indexer.k_norm.weight"),
                         format!("{blk}.attn_indexer_k_norm.weight"),
                         format!("{sa}.indexer.k_layernorm.weight"),
                     ],
@@ -1176,14 +1204,26 @@ pub fn load_qwen4_metal_weights_from_source(
                         format!("{la}.dt_bias"),
                     ],
                 )?)?,
-                a_log: ctx.upload_pod(&load_f32_candidates(
-                    source,
-                    &[
-                        format!("{blk}.ssm_a"),
-                        format!("{blk}.ssm_a.weight"),
-                        format!("{la}.A_log"),
-                    ],
-                )?)?,
+                a_log: {
+                    let (a_meta, a_mat) = load_matrix_candidates(
+                        source,
+                        &[
+                            format!("{blk}.ssm_a"),
+                            format!("{blk}.ssm_a.weight"),
+                            format!("{la}.A_log"),
+                            format!("{la}.a_log"),
+                        ],
+                    )?;
+                    let mut a_log_vec = a_mat.to_f32();
+                    if (a_meta.ggml_type.is_some() || a_meta.name.ends_with("ssm_a"))
+                        && a_log_vec.iter().all(|&v| v < 0.0)
+                    {
+                        for v in &mut a_log_vec {
+                            *v = (-*v).max(1e-30).ln();
+                        }
+                    }
+                    ctx.upload_pod(&a_log_vec)?
+                },
                 norm_w: ctx.upload_pod(&load_f32_candidates(
                     source,
                     &[
@@ -1284,6 +1324,7 @@ pub fn load_qwen4_metal_weights_from_source(
                 key_proj: load_metal_qwen4_linear_candidates(
                     source,
                     &[
+                        format!("{blk}.ple_key.weight"),
                         format!("{blk}.ple_key_proj.weight"),
                         format!("{ple_prefix}.key_proj.weight"),
                     ],
@@ -1298,6 +1339,7 @@ pub fn load_qwen4_metal_weights_from_source(
                 value_proj: load_metal_qwen4_linear_candidates(
                     source,
                     &[
+                        format!("{blk}.ple_value.weight"),
                         format!("{blk}.ple_value_proj.weight"),
                         format!("{ple_prefix}.value_proj.weight"),
                     ],
@@ -1418,6 +1460,7 @@ pub fn load_qwen4_metal_weights_from_source(
             layers,
             nextn,
             qsa_rope_inv_freq,
+            gdn_tiled_heads: is_gguf,
             total_bytes,
         },
         ple_store,
@@ -2104,7 +2147,14 @@ impl Qwen4MetalEngine {
             opts.draft_quant,
             false,
         )?;
-        let state = Qwen4MetalState::allocate(&ctx, &dims, &opts)?;
+        let mut state = Qwen4MetalState::allocate(&ctx, &dims, &opts)?;
+        if let Some(ple_eos) = external_ple_store
+            .as_ref()
+            .and_then(|ext| ext.reader.params())
+            .map(|p| p.eos)
+        {
+            state.ple_history = NgramHistory::new(ple_eos);
+        }
         let spec_enabled = !matches!(
             std::env::var("ATHANOR_METAL_SPEC").as_deref().map(str::trim),
             Ok("0" | "false" | "FALSE" | "off" | "OFF")
@@ -2179,7 +2229,16 @@ impl Qwen4MetalEngine {
         if let Some(df) = &mut self.dflash {
             df.reset();
         }
-        self.state.reset(&self.dims)
+        self.state.reset(&self.dims)?;
+        if let Some(ple_eos) = self
+            .external_ple_store
+            .as_ref()
+            .and_then(|ext| ext.reader.params())
+            .map(|p| p.eos)
+        {
+            self.state.ple_history = NgramHistory::new(ple_eos);
+        }
+        Ok(())
     }
 
     pub fn reconfigure_kv_cache(&mut self, mode: KvCacheMode) -> Result<(), RuntimeError> {
@@ -2305,7 +2364,7 @@ impl Qwen4MetalEngine {
             s_streams: s_u,
             w_stride: h_u,
             eps: dims.rms_norm_eps,
-            add_one: 1.0,
+            add_one: hc.hc_norm_add_one,
         };
         enc.set_pipeline(&kernels.gr_norm_grouped);
         enc.set_buffer(0, &state.r, 0);
@@ -2472,6 +2531,7 @@ impl Qwen4MetalEngine {
         dims: &Qwen4Dims,
         t_count: usize,
         write_in_place: bool,
+        tiled_heads: bool,
     ) {
         encode_linear(
             enc,
@@ -2557,7 +2617,7 @@ impl Qwen4MetalEngine {
                 v_heads: dims.gdn_v_heads as u32,
                 head_dim: dims.gdn_head_dim as u32,
                 write_in_place: u32::from(write_in_place),
-                tiled_heads: 0,
+                tiled_heads: u32::from(tiled_heads),
             };
             enc.set_pipeline(&kernels.gdn_recurrent_fp32_prenorm);
             enc.set_buffer(0, &state.qkv, 0);
@@ -2593,7 +2653,7 @@ impl Qwen4MetalEngine {
                 v_heads: dims.gdn_v_heads as u32,
                 head_dim: dims.gdn_head_dim as u32,
                 write_in_place: u32::from(write_in_place),
-                tiled_heads: 0,
+                tiled_heads: u32::from(tiled_heads),
             };
             enc.set_pipeline(&kernels.gdn_recurrent_fp32);
             enc.set_buffer(0, &state.qkv, 0);
@@ -3223,6 +3283,7 @@ impl Qwen4MetalEngine {
                                 &self.dims,
                                 t_count,
                                 true,
+                                self.weights.gdn_tiled_heads,
                             );
                         }
                         MetalAttnBranchWeights::Qsa(qsa) => {
@@ -3380,6 +3441,7 @@ impl Qwen4MetalEngine {
                                 &self.dims,
                                 t_count,
                                 true,
+                                self.weights.gdn_tiled_heads,
                             );
                         }
                         MetalAttnBranchWeights::Qsa(qsa) => {
@@ -3522,6 +3584,7 @@ impl Qwen4MetalEngine {
                                 &self.dims,
                                 t_count,
                                 true,
+                                self.weights.gdn_tiled_heads,
                             );
                         }
                         MetalAttnBranchWeights::Qsa(qsa) => {
@@ -5102,13 +5165,13 @@ mod tests {
         // GGUF type 30 = BF16, type 0 = F32, type 1 = F16.
         push_t("token_embd.weight".into(), 30, vec![h as u64, vocab as u64], mk_bf16(vocab * h, 11, 0.2));
         push_t("output.weight".into(), 30, vec![h as u64, vocab as u64], mk_bf16(vocab * h, 12, 0.15));
-        push_t("output_hc_norm.weight".into(), 0, vec![h as u64], mk_f32(h, 0.0));
+        push_t("output_hc_norm.weight".into(), 0, vec![h as u64], mk_f32(h, 1.0));
         push_t("output_hc_down.weight".into(), 30, vec![(hc * h) as u64, lr as u64], mk_bf16(lr * hc * h, 13, 0.1));
         push_t("output_hc_up.weight".into(), 30, vec![lr as u64, (hc * h) as u64], mk_bf16(hc * h * lr, 14, 0.1));
 
         for l in 0..2 {
             let blk = format!("blk.{l}");
-            push_t(format!("{blk}.hc_attn_norm.weight"), 0, vec![h as u64], mk_f32(h, 0.0));
+            push_t(format!("{blk}.hc_attn_norm.weight"), 0, vec![h as u64], mk_f32(h, 1.0));
             push_t(
                 format!("{blk}.hc_attn_down_inject.weight"),
                 30,
@@ -5121,7 +5184,7 @@ mod tests {
                 vec![lr as u64, (hc * h) as u64],
                 mk_bf16(hc * h * lr, 30 + l as u64, 0.1),
             );
-            push_t(format!("{blk}.hc_ffn_norm.weight"), 0, vec![h as u64], mk_f32(h, 0.0));
+            push_t(format!("{blk}.hc_ffn_norm.weight"), 0, vec![h as u64], mk_f32(h, 1.0));
             push_t(
                 format!("{blk}.hc_ffn_down_inject.weight"),
                 30,

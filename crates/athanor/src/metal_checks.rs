@@ -289,6 +289,7 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             "msl_moe_lmhead",
             [
                 "moe_route_and_shared_gate",
+                "moe_route_sigmoid_and_shared_gate",
                 "moe_up_act_bf16",
                 "moe_up_act_fp8",
                 "moe_up_act_nvfp4",
@@ -361,8 +362,8 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             total_kernels += 1;
         }
     }
-    if total_kernels != 121 {
-        return Err(format!("expected 121 MSL kernels, verified {total_kernels}"));
+    if total_kernels != 122 {
+        return Err(format!("expected 122 MSL kernels, verified {total_kernels}"));
     }
 
     let nax_src = build_msl_nax_module();
@@ -385,9 +386,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
         }
         qwen4_total_kernels += src.matches("kernel void ").count();
     }
-    if qwen4_total_kernels != 147 {
+    if qwen4_total_kernels != 148 {
         return Err(format!(
-            "expected 147 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
+            "expected 148 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
         ));
     }
     Ok(())

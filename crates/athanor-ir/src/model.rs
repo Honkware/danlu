@@ -157,6 +157,10 @@ fn default_rope_neox() -> bool {
     true
 }
 
+fn default_moe_routed_scaling_factor() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MlaConfig {
     pub kv_lora_rank: u32,
@@ -260,6 +264,10 @@ pub struct ModelConfig {
     #[serde(default)]
     pub leading_dense_layers: u32,
     #[serde(default)]
+    pub moe_sigmoid_router: bool,
+    #[serde(default = "default_moe_routed_scaling_factor")]
+    pub moe_routed_scaling_factor: f32,
+    #[serde(default)]
     pub dflash: Option<DFlashConfig>,
 }
 
@@ -311,6 +319,8 @@ impl Default for ModelConfig {
             mla: None,
             shared_kv_layers: 0,
             leading_dense_layers: 0,
+            moe_sigmoid_router: false,
+            moe_routed_scaling_factor: 1.0,
             dflash: None,
         }
     }
@@ -972,6 +982,18 @@ impl ModelConfig {
             .and_then(Value::as_u64)
             .map(|v| v as u32)
             .unwrap_or(0);
+        let moe_sigmoid_router = text
+            .get("scoring_func")
+            .or_else(|| root.get("scoring_func"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("sigmoid"));
+        let moe_routed_scaling_factor = text
+            .get("routed_scaling_factor")
+            .or_else(|| root.get("routed_scaling_factor"))
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
         let dflash = if is_dflash {
             let df_cfg = root
                 .get("dflash_config")
@@ -1092,6 +1114,8 @@ impl ModelConfig {
             mla,
             shared_kv_layers,
             leading_dense_layers,
+            moe_sigmoid_router,
+            moe_routed_scaling_factor,
             dflash,
         })
     }
@@ -1684,23 +1708,30 @@ impl ModelConfig {
                     .get(&key("rope.dimension_count"))
                     .and_then(GgufMetaValue::as_u32)
                     .unwrap_or(64);
-                let qk_nope_head_dim = kv
-                    .get(&key("attention.key_length_mla"))
-                    .or_else(|| kv.get(&key("attention.qk_nope_head_dim")))
-                    .and_then(GgufMetaValue::as_u32)
-                    .unwrap_or_else(|| {
-                        if raw_head_dim > qk_rope_head_dim {
-                            raw_head_dim - qk_rope_head_dim
-                        } else {
-                            128
-                        }
-                    });
                 let v_head_dim = kv
                     .get(&key("attention.value_length_mla"))
                     .or_else(|| kv.get(&key("attention.v_head_dim")))
                     .or_else(|| kv.get(&key("attention.value_length")))
                     .and_then(GgufMetaValue::as_u32)
                     .unwrap_or(128);
+                let qk_nope_head_dim = kv
+                    .get(&key("attention.qk_nope_head_dim"))
+                    .and_then(GgufMetaValue::as_u32)
+                    .unwrap_or_else(|| {
+                        match kv
+                            .get(&key("attention.key_length_mla"))
+                            .and_then(GgufMetaValue::as_u32)
+                        {
+                            Some(kl_mla) if kl_mla >= v_head_dim && kl_mla > qk_rope_head_dim => {
+                                kl_mla - qk_rope_head_dim
+                            }
+                            Some(kl_mla) => kl_mla,
+                            None if raw_head_dim > qk_rope_head_dim => {
+                                raw_head_dim - qk_rope_head_dim
+                            }
+                            None => 128,
+                        }
+                    });
                 MlaConfig {
                     kv_lora_rank: kv_lora,
                     q_lora_rank: kv
@@ -1724,6 +1755,15 @@ impl ModelConfig {
             .or_else(|| kv.get(&key("first_k_dense_replace")))
             .and_then(GgufMetaValue::as_u32)
             .unwrap_or(0);
+        let moe_sigmoid_router = kv
+            .get(&key("expert_gating_func"))
+            .and_then(GgufMetaValue::as_u32)
+            .is_some_and(|v| v == 2);
+        let moe_routed_scaling_factor = kv
+            .get(&key("expert_weights_scale"))
+            .and_then(GgufMetaValue::as_f32)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
         let dflash = if arch_str == "dflash"
             || kv.contains_key(&key("target_layers"))
             || kv.contains_key("dflash.target_layers")
@@ -1824,6 +1864,8 @@ impl ModelConfig {
             mla,
             shared_kv_layers,
             leading_dense_layers,
+            moe_sigmoid_router,
+            moe_routed_scaling_factor,
             dflash,
         })
     }
