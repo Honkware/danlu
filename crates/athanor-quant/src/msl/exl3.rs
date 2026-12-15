@@ -918,6 +918,108 @@ kernel void exl3_mma_gemm_8x8(
     }
 }
 
+// Wide Apple Silicon simdgroup_matrix 8x8 EXL3 GEMM (t_count >= 16): BM=32, BN=16, 14 KB TG.
+// Decodes each 16x16 trellis tile once across 32 tokens (4x more weight reuse than 8x8).
+// Grid: (rows / 16, ceil(t_count / 32), 1), Threadgroup: (128, 1, 1).
+kernel void exl3_mma_gemm_mt32(
+    device const float* x_rot_f32 [[buffer(0)]],
+    device const uint* trellis_u32 [[buffer(1)]],
+    device float* y_raw_f32 [[buffer(2)]],
+    constant MslExl3LinearParams& p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint tn = tg_pos.x;
+    uint n_tiles = p.rows >> 4u;
+    uint t_base = tg_pos.y * 32u;
+    if (tn >= n_tiles || t_base >= p.t_count) {
+        return;
+    }
+
+    uint k_tiles = p.cols >> 4u;
+    uint tile_words = p.k_bits << 3u;
+    uint g = lane >> 2u;
+    uint t4 = lane & 3u;
+    uint t4_x2 = t4 << 1u;
+
+    threadgroup half tg_x[4][16][32];
+    threadgroup half tg_w[4][16][16];
+    threadgroup float tg_out[4][16][32];
+
+    simdgroup_matrix<float, 8, 8> acc0[4];
+    simdgroup_matrix<float, 8, 8> acc1[4];
+    for (uint mb = 0u; mb < 4u; ++mb) {
+        acc0[mb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        acc1[mb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    for (uint tk0 = 0u; tk0 < k_tiles; tk0 += 4u) {
+        for (uint idx = tid; idx < 2048u; idx += 128u) {
+            uint sub_k = idx >> 9u;
+            uint rem = idx & 511u;
+            uint k_in = rem >> 5u;
+            uint m = rem & 31u;
+            uint t_idx = t_base + m;
+            uint tk = tk0 + sub_k;
+            float v = 0.0f;
+            if (tk < k_tiles && t_idx < p.t_count) {
+                v = x_rot_f32[ulong(t_idx) * ulong(p.cols) + ulong((tk << 4u) + k_in)];
+            }
+            tg_x[sub_k][k_in][m] = half(clamp(v, -65504.0f, 65504.0f));
+        }
+
+        uint tk = tk0 + sg_id;
+        if (tk < k_tiles) {
+            ulong tidx = ulong(tk) * ulong(n_tiles) + ulong(tn);
+            device const uint* tptr = trellis_u32 + tidx * ulong(tile_words);
+            half2 w[4];
+            exl3_dq8_fast(tptr, lane, p.k_bits, p.cb_id, w);
+            *(reinterpret_cast<threadgroup half2*>(&tg_w[sg_id][g][t4_x2])) = w[0];
+            *(reinterpret_cast<threadgroup half2*>(&tg_w[sg_id][g][t4_x2 + 8u])) = w[1];
+            *(reinterpret_cast<threadgroup half2*>(&tg_w[sg_id][g + 8u][t4_x2])) = w[2];
+            *(reinterpret_cast<threadgroup half2*>(&tg_w[sg_id][g + 8u][t4_x2 + 8u])) = w[3];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tk < k_tiles) {
+            simdgroup_matrix<half, 8, 8> a00, a01, a10, a11, b0, b1;
+            simdgroup_load(a00, &tg_w[sg_id][0][0], 16);
+            simdgroup_load(a01, &tg_w[sg_id][0][8], 16);
+            simdgroup_load(a10, &tg_w[sg_id][8][0], 16);
+            simdgroup_load(a11, &tg_w[sg_id][8][8], 16);
+            for (uint mb = 0u; mb < 4u; ++mb) {
+                uint m0 = mb << 3u;
+                simdgroup_load(b0, &tg_x[sg_id][0][m0], 32);
+                simdgroup_load(b1, &tg_x[sg_id][8][m0], 32);
+                simdgroup_multiply_accumulate(acc0[mb], a00, b0, acc0[mb]);
+                simdgroup_multiply_accumulate(acc0[mb], a01, b1, acc0[mb]);
+                simdgroup_multiply_accumulate(acc1[mb], a10, b0, acc1[mb]);
+                simdgroup_multiply_accumulate(acc1[mb], a11, b1, acc1[mb]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint mb = 0u; mb < 4u; ++mb) {
+        uint m0 = mb << 3u;
+        simdgroup_store(acc0[mb], &tg_out[sg_id][0][m0], 32);
+        simdgroup_store(acc1[mb], &tg_out[sg_id][8][m0], 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 512u; idx += 128u) {
+        uint r = idx >> 5u;
+        uint m = idx & 31u;
+        uint t_idx = t_base + m;
+        if (t_idx < p.t_count) {
+            float sum = tg_out[0][r][m] + tg_out[1][r][m] + tg_out[2][r][m] + tg_out[3][r][m];
+            y_raw_f32[ulong(t_idx) * ulong(p.rows) + ulong(tn * 16u + r)] = sum;
+        }
+    }
+}
+
 // MoE prep: x_rot_f32[(slot * 2 + is_up) * h_dim + ..] = WHT-128(x_bf16[t] * suh[eid]).
 // Grid: (ceil((h_dim / 128) / 4), t_count * top_k * 2, 1), Threadgroup: (128, 1, 1).
 kernel void exl3_moe_prep_wht128(

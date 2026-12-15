@@ -172,11 +172,14 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             [
                 "gemv_bf16",
                 "linear_bf16",
+                "gemm_mma_bf16",
                 "gemv_fp8",
                 "linear_fp8",
+                "gemm_mma_fp8",
                 "gemv_nvfp4",
                 "gemv_nvfp4_had",
                 "linear_nvfp4",
+                "gemm_mma_nvfp4",
             ]
             .as_slice(),
         ),
@@ -216,6 +219,7 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "exl3_v12_gemv_generic",
                 "exl3_gemm_mt8",
                 "exl3_mma_gemm_8x8",
+                "exl3_mma_gemm_mt32",
                 "exl3_moe_prep_wht128",
                 "moe_up_exl3_a2",
                 "moe_down_combine_exl3_b2",
@@ -291,8 +295,8 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             total_kernels += 1;
         }
     }
-    if total_kernels != 67 {
-        return Err(format!("expected 67 MSL kernels, verified {total_kernels}"));
+    if total_kernels != 71 {
+        return Err(format!("expected 71 MSL kernels, verified {total_kernels}"));
     }
 
     let qwen4_modules = build_all_qwen4_msl_modules();
@@ -309,9 +313,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
         }
         qwen4_total_kernels += src.matches("kernel void ").count();
     }
-    if qwen4_total_kernels != 88 {
+    if qwen4_total_kernels != 92 {
         return Err(format!(
-            "expected 88 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
+            "expected 92 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
         ));
     }
     Ok(())
@@ -752,6 +756,194 @@ fn cell_linear_parity() -> Result<(), String> {
         out_n.read_pod(0, &mut got_n).map_err(|e| e.to_string())?;
         let got_g: Vec<f32> = got_n.iter().map(|&b| bf16_bits_to_f32(b)).collect();
         compare_vectors("gemv_nvfp4_e2m1_gated_tail", &got_g, &ref_gat, 0.99999, Some(0.25))?;
+    }
+
+    // BM=32 simdgroup_matrix GEMM parity (BF16, FP8, NVFP4) across t=16,32,47 and non-32-aligned tail geometry.
+    if ctx.info.supports_simdgroup_matrix {
+        let mma_rows = 77usize;
+        let mma_cols = 272usize;
+        let w_mma_bf16 = make_bf16_vec(mma_rows * mma_cols, 1313, 0.18);
+        let w_mma_gated_bf16 = make_bf16_vec(2 * mma_rows * mma_cols, 1414, 0.18);
+        let w_mma_f32: Vec<f32> = w_mma_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        let w_mma_gated_f32: Vec<f32> = w_mma_gated_bf16
+            .iter()
+            .map(|&b| bf16_bits_to_f32(b))
+            .collect();
+        let w_mma_dev = ctx.upload_pod(&w_mma_bf16).map_err(|e| e.to_string())?;
+        let w_mma_g_dev = ctx.upload_pod(&w_mma_gated_bf16).map_err(|e| e.to_string())?;
+        let (w_fp8_m, s_fp8_m) = quantize_bf16_to_fp8_host(&w_mma_bf16, mma_rows, mma_cols);
+        let (w_fp8_g, s_fp8_g) =
+            quantize_bf16_to_fp8_host(&w_mma_gated_bf16, 2 * mma_rows, mma_cols);
+        let w_fp8_m_dev = ctx.upload_bytes(&w_fp8_m).map_err(|e| e.to_string())?;
+        let s_fp8_m_dev = ctx.upload_pod(&s_fp8_m).map_err(|e| e.to_string())?;
+        let w_fp8_g_dev = ctx.upload_bytes(&w_fp8_g).map_err(|e| e.to_string())?;
+        let s_fp8_g_dev = ctx.upload_pod(&s_fp8_g).map_err(|e| e.to_string())?;
+
+        for t_cnt in [16usize, 32usize, 47usize] {
+            let x_m_bf16 = make_bf16_vec(t_cnt * mma_cols, 1515 + t_cnt as u64, 0.22);
+            let x_m_f32: Vec<f32> = x_m_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+            let y_m_ref = cpu_linear_ref(&x_m_f32, &w_mma_f32, t_cnt, mma_rows, mma_cols);
+            let mut y_silu_ref = vec![0.0f32; t_cnt * mma_rows];
+            let mut y_gelu_ref = vec![0.0f32; t_cnt * mma_rows];
+            for t in 0..t_cnt {
+                let xr = &x_m_f32[t * mma_cols..(t + 1) * mma_cols];
+                for r in 0..mma_rows {
+                    let wg = &w_mma_gated_f32[r * mma_cols..(r + 1) * mma_cols];
+                    let wu =
+                        &w_mma_gated_f32[(r + mma_rows) * mma_cols..(r + mma_rows + 1) * mma_cols];
+                    let mut g = 0.0f32;
+                    let mut u = 0.0f32;
+                    for c in 0..mma_cols {
+                        g += xr[c] * wg[c];
+                        u += xr[c] * wu[c];
+                    }
+                    let silu = g / (1.0 + (-g).exp());
+                    let inner = 0.797_884_6f32 * (g + 0.044_715f32 * g * g * g);
+                    let gelu = 0.5f32 * g * (1.0 + inner.tanh());
+                    y_silu_ref[t * mma_rows + r] = silu * u;
+                    y_gelu_ref[t * mma_rows + r] = gelu * u;
+                }
+            }
+
+            let xm_dev = ctx.upload_pod(&x_m_bf16).map_err(|e| e.to_string())?;
+            let om_bf16 = ctx.alloc_zeroed(t_cnt * mma_rows * 2).map_err(|e| e.to_string())?;
+            let om_f32 = ctx.alloc_zeroed(t_cnt * mma_rows * 4).map_err(|e| e.to_string())?;
+            let grid_mma = MtlSize::grid_2d(mma_rows.div_ceil(32), t_cnt.div_ceil(32));
+
+            for ep in [0u32, 1u32, 2u32, 3u32] {
+                let p = MslLinearParams {
+                    t_count: t_cnt as u32,
+                    rows: mma_rows as u32,
+                    cols: mma_cols as u32,
+                    epilogue: ep,
+                    use_hadamard: 0,
+                    _pad0: 0,
+                };
+                let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+                {
+                    let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                    enc.set_pipeline(&kernels.gemm_mma_bf16);
+                    enc.set_buffer(0, &xm_dev, 0);
+                    enc.set_buffer(1, if ep >= 2 { &w_mma_g_dev } else { &w_mma_dev }, 0);
+                    enc.set_buffer(2, &om_bf16, 0);
+                    enc.set_buffer(3, &om_f32, 0);
+                    enc.set_bytes(4, &p);
+                    enc.dispatch_threadgroups(grid_mma, tg_nv);
+                    enc.end();
+                }
+                cmd.commit_and_wait().map_err(|e| e.to_string())?;
+                if ep == 1 {
+                    let mut got = vec![0.0f32; t_cnt * mma_rows];
+                    om_f32.read_pod(0, &mut got).map_err(|e| e.to_string())?;
+                    compare_vectors(&format!("gemm_mma_bf16_ep1(t={t_cnt})"), &got, &y_m_ref, 0.999, Some(0.08))?;
+                } else {
+                    let mut got_b = vec![0u16; t_cnt * mma_rows];
+                    om_bf16.read_pod(0, &mut got_b).map_err(|e| e.to_string())?;
+                    let got: Vec<f32> = got_b.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+                    let exp = match ep {
+                        0 => &y_m_ref,
+                        2 => &y_silu_ref,
+                        _ => &y_gelu_ref,
+                    };
+                    compare_vectors(&format!("gemm_mma_bf16_ep{ep}(t={t_cnt})"), &got, exp, 0.999, Some(0.08))?;
+                }
+            }
+
+            for ep in [0u32, 2u32] {
+                let p = MslLinearParams {
+                    t_count: t_cnt as u32,
+                    rows: mma_rows as u32,
+                    cols: mma_cols as u32,
+                    epilogue: ep,
+                    use_hadamard: 0,
+                    _pad0: 0,
+                };
+                let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+                {
+                    let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                    enc.set_pipeline(&kernels.gemm_mma_fp8);
+                    enc.set_buffer(0, &xm_dev, 0);
+                    enc.set_buffer(1, if ep >= 2 { &w_fp8_g_dev } else { &w_fp8_m_dev }, 0);
+                    enc.set_buffer(2, if ep >= 2 { &s_fp8_g_dev } else { &s_fp8_m_dev }, 0);
+                    enc.set_buffer(3, &om_bf16, 0);
+                    enc.set_buffer(4, &om_f32, 0);
+                    enc.set_bytes(5, &p);
+                    enc.dispatch_threadgroups(grid_mma, tg_nv);
+                    enc.end();
+                }
+                cmd.commit_and_wait().map_err(|e| e.to_string())?;
+                let mut got_b = vec![0u16; t_cnt * mma_rows];
+                om_bf16.read_pod(0, &mut got_b).map_err(|e| e.to_string())?;
+                let got: Vec<f32> = got_b.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+                let exp = if ep == 0 { &y_m_ref } else { &y_silu_ref };
+                compare_vectors(&format!("gemm_mma_fp8_ep{ep}(t={t_cnt})"), &got, exp, 0.995, None)?;
+            }
+
+            for use_had in [false, true] {
+                let (p_m, s_m, s2_m) =
+                    quantize_bf16_to_nvfp4_host(&w_mma_bf16, mma_rows, mma_cols, use_had);
+                let (pg_m, sg_m, sg2_m) = quantize_bf16_to_nvfp4_host(
+                    &w_mma_gated_bf16[..mma_rows * mma_cols],
+                    mma_rows,
+                    mma_cols,
+                    use_had,
+                );
+                let (pu_m, su_m, su2_m) = quantize_bf16_to_nvfp4_host(
+                    &w_mma_gated_bf16[mma_rows * mma_cols..],
+                    mma_rows,
+                    mma_cols,
+                    use_had,
+                );
+                let mut cp_m = pg_m;
+                cp_m.extend_from_slice(&pu_m);
+                let mut cs_m = sg_m;
+                cs_m.extend_from_slice(&su_m);
+
+                let pm_dev = ctx.upload_bytes(&p_m).map_err(|e| e.to_string())?;
+                let sm_dev = ctx.upload_bytes(&s_m).map_err(|e| e.to_string())?;
+                let s2m_dev = ctx.upload_pod(&[s2_m]).map_err(|e| e.to_string())?;
+                let pgm_dev = ctx.upload_bytes(&cp_m).map_err(|e| e.to_string())?;
+                let sgm_dev = ctx.upload_bytes(&cs_m).map_err(|e| e.to_string())?;
+                let s2gm_dev = ctx.upload_pod(&[sg2_m, su2_m]).map_err(|e| e.to_string())?;
+
+                for ep in [0u32, 2u32] {
+                    let p = MslLinearParams {
+                        t_count: t_cnt as u32,
+                        rows: mma_rows as u32,
+                        cols: mma_cols as u32,
+                        epilogue: ep,
+                        use_hadamard: u32::from(use_had),
+                        _pad0: 0,
+                    };
+                    let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+                    {
+                        let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                        enc.set_pipeline(&kernels.gemm_mma_nvfp4);
+                        enc.set_buffer(0, &xm_dev, 0);
+                        enc.set_buffer(1, if ep >= 2 { &pgm_dev } else { &pm_dev }, 0);
+                        enc.set_buffer(2, if ep >= 2 { &sgm_dev } else { &sm_dev }, 0);
+                        enc.set_buffer(3, if ep >= 2 { &s2gm_dev } else { &s2m_dev }, 0);
+                        enc.set_buffer(4, &om_bf16, 0);
+                        enc.set_buffer(5, &om_f32, 0);
+                        enc.set_bytes(6, &p);
+                        enc.dispatch_threadgroups(grid_mma, tg_nv);
+                        enc.end();
+                    }
+                    cmd.commit_and_wait().map_err(|e| e.to_string())?;
+                    let mut got_b = vec![0u16; t_cnt * mma_rows];
+                    om_bf16.read_pod(0, &mut got_b).map_err(|e| e.to_string())?;
+                    let got: Vec<f32> = got_b.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+                    let exp = if ep == 0 { &y_m_ref } else { &y_silu_ref };
+                    compare_vectors(
+                        &format!("gemm_mma_nvfp4_had{}_ep{ep}(t={t_cnt})", u8::from(use_had)),
+                        &got,
+                        exp,
+                        0.97,
+                        None,
+                    )?;
+                }
+            }
+        }
     }
 
     Ok(())
@@ -2554,7 +2746,7 @@ fn cell_exl3_parity() -> Result<(), String> {
             let suh_dev = ctx.upload_pod(&suh).map_err(|e| e.to_string())?;
             let svh_dev = ctx.upload_pod(&svh).map_err(|e| e.to_string())?;
 
-            for t_count in [3usize, 8usize, 13usize] {
+            for t_count in [3usize, 8usize, 13usize, 16usize, 32usize, 47usize] {
                 let x_bf16 = make_bf16_vec(t_count * cols, 8250 + t_count as u64, 0.25);
                 let x_f32: Vec<f32> = x_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
                 let y_ref = cpu_linear_ref(&x_f32, &w_cpu, t_count, rows, cols);
@@ -2607,15 +2799,27 @@ fn cell_exl3_parity() -> Result<(), String> {
                         MtlSize::grid_1d(128),
                     );
 
-                    enc.set_pipeline(&kernels.exl3_mma_gemm_8x8);
-                    enc.set_buffer(0, &x_rot_dev, 0);
-                    enc.set_buffer(1, &tr_dev, 0);
-                    enc.set_buffer(2, &y_raw_mma_dev, 0);
-                    enc.set_bytes(3, &p_bf16);
-                    enc.dispatch_threadgroups(
-                        MtlSize::grid_2d(rows / 16, t_count.div_ceil(8)),
-                        MtlSize::grid_1d(128),
-                    );
+                    if t_count >= 16 {
+                        enc.set_pipeline(&kernels.exl3_mma_gemm_mt32);
+                        enc.set_buffer(0, &x_rot_dev, 0);
+                        enc.set_buffer(1, &tr_dev, 0);
+                        enc.set_buffer(2, &y_raw_mma_dev, 0);
+                        enc.set_bytes(3, &p_bf16);
+                        enc.dispatch_threadgroups(
+                            MtlSize::grid_2d(rows / 16, t_count.div_ceil(32)),
+                            MtlSize::grid_1d(128),
+                        );
+                    } else {
+                        enc.set_pipeline(&kernels.exl3_mma_gemm_8x8);
+                        enc.set_buffer(0, &x_rot_dev, 0);
+                        enc.set_buffer(1, &tr_dev, 0);
+                        enc.set_buffer(2, &y_raw_mma_dev, 0);
+                        enc.set_bytes(3, &p_bf16);
+                        enc.dispatch_threadgroups(
+                            MtlSize::grid_2d(rows / 16, t_count.div_ceil(8)),
+                            MtlSize::grid_1d(128),
+                        );
+                    }
 
                     enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
                     enc.set_buffer(0, &y_raw_dev, 0);
@@ -2664,6 +2868,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                 let mut got_mma_f32 = vec![0.0f32; t_count * rows];
                 out_mma_f32_dev.read_pod(0, &mut got_mma_f32).map_err(|e| e.to_string())?;
 
+                let mma_tag = if t_count >= 16 { "exl3_mma_gemm_mt32" } else { "exl3_mma_gemm_8x8" };
                 compare_vectors(
                     &format!("exl3_gemm_mt8_bf16(t={t_count},k={k_bits},cb={cb_id})"),
                     &got_bf16,
@@ -2679,14 +2884,14 @@ fn cell_exl3_parity() -> Result<(), String> {
                     None,
                 )?;
                 compare_vectors(
-                    &format!("exl3_mma_gemm_8x8_bf16(t={t_count},k={k_bits},cb={cb_id})"),
+                    &format!("{mma_tag}_bf16(t={t_count},k={k_bits},cb={cb_id})"),
                     &got_mma_bf16,
                     &y_ref,
                     0.9985,
                     None,
                 )?;
                 compare_vectors(
-                    &format!("exl3_mma_gemm_8x8_f32(t={t_count},k={k_bits},cb={cb_id})"),
+                    &format!("{mma_tag}_f32(t={t_count},k={k_bits},cb={cb_id})"),
                     &got_mma_f32,
                     &y_ref,
                     0.9985,

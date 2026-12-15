@@ -2,7 +2,7 @@ use crate::engine::RuntimeError;
 use crate::loop_guard::{GuardAction, LoopGuard};
 use crate::metal::{
     MetalExperts, MetalFfnWeights, MetalGatedPair, MetalKernels, MetalLinear, MetalMoeWeights,
-    MetalTokenMixerWeights, MetalUnifiedWeights, load_metal_unified_weights,
+    MetalMtpEagleHead, MetalTokenMixerWeights, MetalUnifiedWeights, load_metal_unified_weights,
     resolve_auto_quant_metal,
 };
 use crate::qwen4::{DenseQuantMode, Qwen4Profile, Qwen4RunStats};
@@ -10,6 +10,7 @@ use crate::sampling::{
     SamplingParams, TopKAdjustedOutcome, sample_logits, sample_logits_with_bias,
     sample_topk_candidates, sample_topk_candidates_with_adjustments,
 };
+use crate::suffix_spec::SuffixDrafter;
 use crate::unified::forward::decode_guard_piece;
 use crate::unified::kv_cache::{SlotPageTable, UNIFIED_KV_PAGE_TOKENS};
 use crate::unified::{
@@ -629,15 +630,31 @@ fn encode_exl3_matvec_only(
             k_splits: 1,
             _pad0: 0,
         };
-        enc.set_pipeline(&kernels.exl3_gemm_mt8);
-        enc.set_buffer(0, x_rot, 0);
-        enc.set_buffer(1, trellis, 0);
-        enc.set_buffer(2, part_out, 0);
-        enc.set_bytes(3, &mma_params);
-        enc.dispatch_threadgroups(
-            MtlSize::grid_2d(n_tiles as usize, t_count.div_ceil(8)),
-            tg_1d(128),
-        );
+        if t_count >= 16
+            && kernels.supports_simdgroup_matrix
+            && rows.is_multiple_of(16)
+            && cols.is_multiple_of(16)
+        {
+            enc.set_pipeline(&kernels.exl3_mma_gemm_mt32);
+            enc.set_buffer(0, x_rot, 0);
+            enc.set_buffer(1, trellis, 0);
+            enc.set_buffer(2, part_out, 0);
+            enc.set_bytes(3, &mma_params);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_2d(n_tiles as usize, t_count.div_ceil(32)),
+                tg_1d(128),
+            );
+        } else {
+            enc.set_pipeline(&kernels.exl3_gemm_mt8);
+            enc.set_buffer(0, x_rot, 0);
+            enc.set_buffer(1, trellis, 0);
+            enc.set_buffer(2, part_out, 0);
+            enc.set_bytes(3, &mma_params);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_2d(n_tiles as usize, t_count.div_ceil(8)),
+                tg_1d(128),
+            );
+        }
         1
     }
 }
@@ -868,10 +885,16 @@ fn encode_linear_prehad(
 
     match mat {
         MetalLinear::Bf16 { w, .. } => {
-            let pso = if t_count == 1 {
-                &kernels.gemv_bf16
+            let (pso, dispatch_grid, tg) = if t_count == 1 {
+                (&kernels.gemv_bf16, grid, tg_1d(256))
+            } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
+                (
+                    &kernels.gemm_mma_bf16,
+                    MtlSize::grid_2d((rows as usize).div_ceil(32), t_count.div_ceil(32)),
+                    tg_1d(128),
+                )
             } else {
-                &kernels.linear_bf16
+                (&kernels.linear_bf16, grid, tg_1d(256))
             };
             let params = MslLinearParams {
                 t_count: t_u,
@@ -887,13 +910,19 @@ fn encode_linear_prehad(
             enc.set_buffer(2, out_bf16, 0);
             enc.set_buffer(3, out_f32, 0);
             enc.set_bytes(4, &params);
-            enc.dispatch_threadgroups(grid, tg_1d(256));
+            enc.dispatch_threadgroups(dispatch_grid, tg);
         }
         MetalLinear::Fp8 { w, scales, .. } => {
-            let pso = if t_count == 1 {
-                &kernels.gemv_fp8
+            let (pso, dispatch_grid, tg) = if t_count == 1 {
+                (&kernels.gemv_fp8, grid, tg_1d(256))
+            } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
+                (
+                    &kernels.gemm_mma_fp8,
+                    MtlSize::grid_2d((rows as usize).div_ceil(32), t_count.div_ceil(32)),
+                    tg_1d(128),
+                )
             } else {
-                &kernels.linear_fp8
+                (&kernels.linear_fp8, grid, tg_1d(256))
             };
             let params = MslLinearParams {
                 t_count: t_u,
@@ -910,7 +939,7 @@ fn encode_linear_prehad(
             enc.set_buffer(3, out_bf16, 0);
             enc.set_buffer(4, out_f32, 0);
             enc.set_bytes(5, &params);
-            enc.dispatch_threadgroups(grid, tg_1d(256));
+            enc.dispatch_threadgroups(dispatch_grid, tg);
         }
         MetalLinear::Nvfp4 {
             packed,
@@ -933,6 +962,12 @@ fn encode_linear_prehad(
                     &kernels.gemv_nvfp4_had
                 };
                 (pso, MtlSize::grid_1d((rows as usize).div_ceil(rpt)), tg_1d(128))
+            } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
+                (
+                    &kernels.gemm_mma_nvfp4,
+                    MtlSize::grid_2d((rows as usize).div_ceil(32), t_count.div_ceil(32)),
+                    tg_1d(128),
+                )
             } else {
                 (&kernels.linear_nvfp4, grid, tg_1d(256))
             };
@@ -1077,7 +1112,7 @@ pub(crate) fn encode_linear(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_gated_pair_prehad(
+pub(crate) fn encode_gated_pair_prehad(
     enc: &mut MetalComputeEncoder<'_>,
     kernels: &MetalKernels,
     dummy: &MetalBuffer,
@@ -1104,10 +1139,16 @@ fn encode_gated_pair_prehad(
 
     match pair {
         MetalGatedPair::Bf16 { w, .. } => {
-            let pso = if t_count == 1 {
-                &kernels.gemv_bf16
+            let (pso, dispatch_grid, tg) = if t_count == 1 {
+                (&kernels.gemv_bf16, grid, tg_1d(256))
+            } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
+                (
+                    &kernels.gemm_mma_bf16,
+                    MtlSize::grid_2d((inter as usize).div_ceil(32), t_count.div_ceil(32)),
+                    tg_1d(128),
+                )
             } else {
-                &kernels.linear_bf16
+                (&kernels.linear_bf16, grid, tg_1d(256))
             };
             let params = MslLinearParams {
                 t_count: t_u,
@@ -1123,13 +1164,19 @@ fn encode_gated_pair_prehad(
             enc.set_buffer(2, out_bf16, 0);
             enc.set_buffer(3, dummy, 0);
             enc.set_bytes(4, &params);
-            enc.dispatch_threadgroups(grid, tg_1d(256));
+            enc.dispatch_threadgroups(dispatch_grid, tg);
         }
         MetalGatedPair::Fp8 { w, scales, .. } => {
-            let pso = if t_count == 1 {
-                &kernels.gemv_fp8
+            let (pso, dispatch_grid, tg) = if t_count == 1 {
+                (&kernels.gemv_fp8, grid, tg_1d(256))
+            } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
+                (
+                    &kernels.gemm_mma_fp8,
+                    MtlSize::grid_2d((inter as usize).div_ceil(32), t_count.div_ceil(32)),
+                    tg_1d(128),
+                )
             } else {
-                &kernels.linear_fp8
+                (&kernels.linear_fp8, grid, tg_1d(256))
             };
             let params = MslLinearParams {
                 t_count: t_u,
@@ -1146,7 +1193,7 @@ fn encode_gated_pair_prehad(
             enc.set_buffer(3, out_bf16, 0);
             enc.set_buffer(4, dummy, 0);
             enc.set_bytes(5, &params);
-            enc.dispatch_threadgroups(grid, tg_1d(256));
+            enc.dispatch_threadgroups(dispatch_grid, tg);
         }
         MetalGatedPair::Nvfp4 {
             packed,
@@ -1168,6 +1215,12 @@ fn encode_gated_pair_prehad(
                     &kernels.gemv_nvfp4_had
                 };
                 (pso, MtlSize::grid_1d((inter as usize).div_ceil(4)), tg_1d(128))
+            } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
+                (
+                    &kernels.gemm_mma_nvfp4,
+                    MtlSize::grid_2d((inter as usize).div_ceil(32), t_count.div_ceil(32)),
+                    tg_1d(128),
+                )
             } else {
                 (&kernels.linear_nvfp4, grid, tg_1d(256))
             };
@@ -1553,6 +1606,8 @@ pub struct UnifiedMetalEngine {
     pub opts: UnifiedOptions,
     pub quant_mode: DenseQuantMode,
     pub weights: MetalUnifiedWeights,
+    pub mtp_head: Option<MetalMtpEagleHead>,
+    pub spec_enabled: bool,
     pub kv_pool: MetalPagedKvPool,
     pub gdn_pool: MetalGdnStatePool,
     pub kv_mgr: SlotPageTable,
@@ -1589,6 +1644,12 @@ impl UnifiedMetalEngine {
         let quant_mode = resolve_auto_quant_metal(&cfg, &opts, working_set);
 
         let weights = load_metal_unified_weights(source, &cfg, &ctx, &kernels, quant_mode)?;
+        let mtp_head = MetalMtpEagleHead::try_load(source, &cfg, &ctx, &kernels, quant_mode)?;
+        let mtp_bytes = mtp_head.as_ref().map_or(0, |m| m.total_vram_bytes);
+        let spec_enabled = !matches!(
+            std::env::var("ATHANOR_METAL_SPEC").as_deref().map(str::trim),
+            Ok("0" | "false" | "FALSE" | "off" | "OFF")
+        );
         let scratch = MetalScratch::allocate(&ctx, &cfg, weights.max_ffn_cols)?;
 
         let max_slots = opts.max_slots.max(1);
@@ -1604,7 +1665,7 @@ impl UnifiedMetalEngine {
         };
         let cap_bytes = budget_bytes.unwrap_or(working_set) as usize;
         let avail_kv_budget = cap_bytes.saturating_sub(
-            weights.total_bytes + scratch.total_bytes + gdn_state_bytes + headroom,
+            weights.total_bytes + mtp_bytes + scratch.total_bytes + gdn_state_bytes + headroom,
         );
         let resolved_kv_mode = opts.kv_cache.resolve_for_metal_budget(
             &cfg,
@@ -1627,7 +1688,7 @@ impl UnifiedMetalEngine {
             resolved_kv_mode,
         ) as usize;
         let min_required_bytes =
-            weights.total_bytes + scratch.total_bytes + gdn_state_bytes + min_kv_bytes;
+            weights.total_bytes + mtp_bytes + scratch.total_bytes + gdn_state_bytes + min_kv_bytes;
         if let Some(budget) = budget_bytes
             && (min_required_bytes as u64) > budget
         {
@@ -1673,11 +1734,17 @@ impl UnifiedMetalEngine {
             opts,
             quant_mode,
             weights,
+            mtp_head,
+            spec_enabled,
             kv_pool,
             gdn_pool,
             kv_mgr,
             scratch,
         })
+    }
+
+    pub fn set_spec_enabled(&mut self, enabled: bool) {
+        self.spec_enabled = enabled;
     }
 
     pub fn config(&self) -> &ModelConfig {
@@ -1748,8 +1815,7 @@ impl UnifiedMetalEngine {
         let mut out = Vec::with_capacity(tokens.len());
         for chunk in tokens.chunks(METAL_LOGITS_CHUNK) {
             let start_pos = self.kv_mgr.slot_seq_len(slot)?;
-            let _last_row = self.run_hidden_forward_chunk(slot, chunk, start_pos)?;
-            let (_scores, ids) = self.compute_topk_rows(chunk.len(), 0, 1)?;
+            let (_scores, ids) = self.run_verify_chunk_with_topk(slot, chunk, start_pos, 1)?;
             out.extend_from_slice(&ids);
         }
         Ok(out)
@@ -1922,11 +1988,24 @@ impl UnifiedMetalEngine {
         let mut repetition_stopped = false;
         let mut ttft_ms: Option<f64> = None;
         let mut decode_start: Option<Instant> = None;
+        let mut suffix_drafter = SuffixDrafter::new(prompt_ids, 6);
+        let suffix_spec_eligible = self.spec_enabled
+            && !self
+                .config
+                .layer_kinds
+                .iter()
+                .any(|k| matches!(k, LayerKind::GatedDeltaNet { .. }))
+            && !matches!(
+                self.weights.lm_head,
+                MetalLinear::Exl3 { .. } | MetalLinear::Q4K { .. } | MetalLinear::Iq4Xs { .. }
+            );
 
         if max_new_tokens > 0 {
             let last_row = self.run_prefill_sequence(slot, prompt_ids)?;
+            let mut last_hidden_row = last_row;
 
-            for step in 0..max_new_tokens {
+            while generated.len() < max_new_tokens {
+                let step = generated.len();
                 if let Some(c) = cancel
                     && c.load(Ordering::Relaxed)
                 {
@@ -1942,6 +2021,147 @@ impl UnifiedMetalEngine {
                 let schema_active = automaton.is_some()
                     && (!defer_schema_until_answer
                         || !guard.as_deref().is_some_and(LoopGuard::in_thinking));
+
+                let logit_bias = match guard_action {
+                    Some(GuardAction::BiasToken { token, bias }) => Some((token, bias)),
+                    _ => None,
+                };
+                let needs_full = sampling.needs_full_logits(&history, logit_bias);
+                let is_greedy = !sampling.temperature.is_finite()
+                    || sampling.temperature <= 0.0
+                    || sampling.top_k == 1;
+
+                // Model-free lossless SuffixDecoding (+ optional MTP draft fallback):
+                // verifies K+1 tokens in one fused Metal command buffer.
+                if step > 0
+                    && suffix_spec_eligible
+                    && is_greedy
+                    && !needs_full
+                    && !schema_active
+                    && matches!(guard_action, None | Some(GuardAction::Continue))
+                {
+                    let ptok = *generated
+                        .last()
+                        .ok_or_else(|| RuntimeError::StateError("missing previous token".into()))?;
+                    let remaining = max_new_tokens - generated.len();
+                    let mut draft = suffix_drafter.propose(remaining.saturating_sub(1).min(6));
+                    if draft.len() < 2
+                        && let Some(ref mtp) = self.mtp_head
+                        && remaining >= 3
+                    {
+                        draft = mtp.draft_tokens(
+                            &self.ctx,
+                            &self.kernels,
+                            &self.weights,
+                            &self.scratch,
+                            &self.config,
+                            ptok,
+                            last_hidden_row,
+                            remaining.saturating_sub(1).min(3),
+                        )?;
+                    }
+                    if draft.len() >= 2 {
+                        let pos_before = self.kv_mgr.slot_seq_len(slot)?;
+                        let mut verify_batch = Vec::with_capacity(draft.len() + 1);
+                        verify_batch.push(ptok);
+                        verify_batch.extend_from_slice(&draft);
+                        let targets = self.verify_tokens_greedy(slot, &verify_batch)?;
+                        let mut accepted = 0usize;
+                        let mut stopped = false;
+                        for (i, &d_tok) in draft.iter().enumerate() {
+                            let t_tok = targets[i];
+                            let matched = t_tok == d_tok;
+                            let is_eos_stop = stop_on_eos
+                                && (self.config.eos_token_ids.contains(&t_tok)
+                                    || tokenizer.is_some_and(|t| t.eos_id() == Some(t_tok)));
+                            generated.push(t_tok);
+                            suffix_drafter.push(t_tok);
+                            if track_history {
+                                history.push(t_tok);
+                            }
+                            let cont = on_token(t_tok);
+                            if matched {
+                                accepted += 1;
+                            }
+                            let mut guard_stop = false;
+                            if let Some(g) = guard.as_deref_mut() {
+                                let piece = decode_guard_piece(
+                                    t_tok,
+                                    tokenizer,
+                                    &mut utf8_tail,
+                                    &mut utf8_len,
+                                    &mut piece_scratch,
+                                );
+                                match g.observe_token(t_tok, piece, false) {
+                                    GuardAction::StopRepetition => {
+                                        repetition_stopped = true;
+                                        guard_stop = true;
+                                    }
+                                    GuardAction::Continue => {}
+                                    GuardAction::ForceToken(_)
+                                    | GuardAction::BiasToken { .. } => {
+                                        break;
+                                    }
+                                }
+                            }
+                            if !cont
+                                || is_eos_stop
+                                || guard_stop
+                                || generated.len() >= max_new_tokens
+                            {
+                                stopped = true;
+                                break;
+                            }
+                            if !matched {
+                                break;
+                            }
+                        }
+                        if !stopped
+                            && accepted == draft.len()
+                            && generated.len() < max_new_tokens
+                            && matches!(
+                                guard.as_deref().map(LoopGuard::next_action),
+                                None | Some(GuardAction::Continue)
+                            )
+                        {
+                            let bonus = targets[draft.len()];
+                            let is_eos_stop = stop_on_eos
+                                && (self.config.eos_token_ids.contains(&bonus)
+                                    || tokenizer.is_some_and(|t| t.eos_id() == Some(bonus)));
+                            generated.push(bonus);
+                            suffix_drafter.push(bonus);
+                            if track_history {
+                                history.push(bonus);
+                            }
+                            let cont = on_token(bonus);
+                            if let Some(g) = guard.as_deref_mut() {
+                                let piece = decode_guard_piece(
+                                    bonus,
+                                    tokenizer,
+                                    &mut utf8_tail,
+                                    &mut utf8_len,
+                                    &mut piece_scratch,
+                                );
+                                if g.observe_token(bonus, piece, false)
+                                    == GuardAction::StopRepetition
+                                {
+                                    repetition_stopped = true;
+                                    stopped = true;
+                                }
+                            }
+                            if !cont || is_eos_stop {
+                                stopped = true;
+                            }
+                        }
+                        self.rewind_slot(slot, pos_before + 1 + accepted)?;
+                        last_hidden_row = accepted.min(verify_batch.len().saturating_sub(1));
+                        suffix_drafter.record_outcome(draft.len(), accepted);
+                        if stopped {
+                            break;
+                        }
+                        continue;
+                    }
+                }
 
                 let prev_tok = if step > 0 {
                     Some(
@@ -1983,12 +2203,6 @@ impl UnifiedMetalEngine {
                         }
                         MaskResult::AllAllowed => {
                             let logits = self.compute_logits_rows(1, row)?;
-                            let logit_bias = match guard_action {
-                                Some(GuardAction::BiasToken { token, bias }) => {
-                                    Some((token, bias))
-                                }
-                                _ => None,
-                            };
                             let tok = sample_logits_with_bias(
                                 &logits,
                                 None,
@@ -2012,12 +2226,6 @@ impl UnifiedMetalEngine {
                         }
                         MaskResult::Bitmask(_) => {
                             let logits = self.compute_logits_rows(1, row)?;
-                            let logit_bias = match guard_action {
-                                Some(GuardAction::BiasToken { token, bias }) => {
-                                    Some((token, bias))
-                                }
-                                _ => None,
-                            };
                             let tok = sample_logits_with_bias(
                                 &logits,
                                 Some(bm_ref),
@@ -2051,16 +2259,6 @@ impl UnifiedMetalEngine {
                             Some((tok, false))
                         }
                         _ => {
-                            let logit_bias = match guard_action {
-                                Some(GuardAction::BiasToken { token, bias }) => {
-                                    Some((token, bias))
-                                }
-                                _ => None,
-                            };
-                            let needs_full = sampling.needs_full_logits(&history, logit_bias);
-                            let is_greedy = !sampling.temperature.is_finite()
-                                || sampling.temperature <= 0.0
-                                || sampling.top_k == 1;
                             let fetch_topk = |engine: &mut Self, k_top: usize| -> Result<(Vec<f32>, Vec<u32>, usize), RuntimeError> {
                                 if let Some(ptok) = prev_tok {
                                     let (scores, ids) = engine.run_decode_step_with_topk(slot, ptok, k_top)?;
@@ -2148,6 +2346,9 @@ impl UnifiedMetalEngine {
                         }
                     }
                 };
+                if prev_tok.is_some() {
+                    last_hidden_row = 0;
+                }
 
                 if ttft_ms.is_none() {
                     ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
@@ -2165,6 +2366,7 @@ impl UnifiedMetalEngine {
                     && (self.config.eos_token_ids.contains(&tok)
                         || tokenizer.is_some_and(|t| t.eos_id() == Some(tok)));
                 generated.push(tok);
+                suffix_drafter.push(tok);
                 if track_history {
                     history.push(tok);
                 }
@@ -2220,6 +2422,7 @@ impl UnifiedMetalEngine {
             0.0
         };
         let vram_used = self.weights.total_bytes
+            + self.mtp_head.as_ref().map_or(0, |m| m.total_vram_bytes)
             + self.kv_pool.total_bytes
             + self.gdn_pool.total_bytes
             + self.scratch.total_bytes;
@@ -2314,15 +2517,16 @@ impl UnifiedMetalEngine {
         Ok(t_count.saturating_sub(1))
     }
 
-    fn run_decode_step_with_topk(
+    fn run_verify_chunk_with_topk(
         &mut self,
         slot: usize,
-        token: u32,
+        tokens: &[u32],
+        start_pos: usize,
         k_top: usize,
     ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
         let _qos = MetalEncodeQosGuard::enter_user_interactive();
-        let pos = self.kv_mgr.slot_seq_len(slot)?;
-        self.prepare_chunk_inputs(slot, &[token], pos)?;
+        let t_count = tokens.len();
+        self.prepare_chunk_inputs(slot, tokens, start_pos)?;
 
         let hidden = self.config.hidden_size as usize;
         let vocab = self.config.vocab_size as usize;
@@ -2333,7 +2537,7 @@ impl UnifiedMetalEngine {
         let mut cmd = self.ctx.command_buffer()?;
         {
             let mut enc = cmd.compute_encoder()?;
-            self.encode_hidden_forward_chunk(&mut enc, slot, 1, pos);
+            self.encode_hidden_forward_chunk(&mut enc, slot, t_count, start_pos);
             encode_lm_head_topk(
                 &mut enc,
                 &self.kernels,
@@ -2344,7 +2548,7 @@ impl UnifiedMetalEngine {
                 &self.scratch.lm_topk_part_ids,
                 &self.scratch.lm_topk_out_scores,
                 &self.scratch.lm_topk_out_ids,
-                1,
+                t_count,
                 vocab,
                 hidden,
                 n_parts,
@@ -2355,11 +2559,21 @@ impl UnifiedMetalEngine {
         }
         cmd.commit_and_wait()?;
 
-        let mut scores = vec![0.0f32; k_top];
-        let mut ids = vec![0u32; k_top];
+        let mut scores = vec![0.0f32; t_count * k_top];
+        let mut ids = vec![0u32; t_count * k_top];
         self.scratch.lm_topk_out_scores.read_pod(0, &mut scores)?;
         self.scratch.lm_topk_out_ids.read_pod(0, &mut ids)?;
         Ok((scores, ids))
+    }
+
+    fn run_decode_step_with_topk(
+        &mut self,
+        slot: usize,
+        token: u32,
+        k_top: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        let pos = self.kv_mgr.slot_seq_len(slot)?;
+        self.run_verify_chunk_with_topk(slot, &[token], pos, k_top)
     }
 
     fn run_decode_step_with_logits(
@@ -3326,6 +3540,20 @@ pub(crate) fn encode_lm_head_logits(
                     MtlSize::grid_2d((*rows / 16) as usize, 1),
                     tg_1d(128),
                 );
+            } else if t_count >= 16
+                && kernels.supports_simdgroup_matrix
+                && rows.is_multiple_of(16)
+                && cols.is_multiple_of(16)
+            {
+                enc.set_pipeline(&kernels.exl3_mma_gemm_mt32);
+                enc.set_buffer(0, exl3_x_rot, 0);
+                enc.set_buffer(1, trellis, 0);
+                enc.set_buffer(2, out_logits, 0);
+                enc.set_bytes(3, &prep_params);
+                enc.dispatch_threadgroups(
+                    MtlSize::grid_2d((*rows / 16) as usize, t_count.div_ceil(32)),
+                    tg_1d(128),
+                );
             } else {
                 enc.set_pipeline(&kernels.exl3_gemm_mt8);
                 enc.set_buffer(0, exl3_x_rot, 0);
@@ -3395,7 +3623,7 @@ pub(crate) fn encode_lm_head_logits(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_lm_head_topk(
+pub(crate) fn encode_lm_head_topk_into_offset(
     enc: &mut MetalComputeEncoder<'_>,
     kernels: &MetalKernels,
     lm_head: &MetalLinear,
@@ -3405,6 +3633,7 @@ pub(crate) fn encode_lm_head_topk(
     part_ids: &MetalBuffer,
     out_scores: &MetalBuffer,
     out_ids: &MetalBuffer,
+    out_offset: usize,
     t_count: usize,
     vocab: usize,
     hidden: usize,
@@ -3500,11 +3729,49 @@ pub(crate) fn encode_lm_head_topk(
     enc.set_pipeline(&kernels.lm_head_topk_reduce);
     enc.set_buffer(0, part_scores, 0);
     enc.set_buffer(1, part_ids, 0);
-    enc.set_buffer(2, out_scores, 0);
-    enc.set_buffer(3, out_ids, 0);
+    enc.set_buffer(2, out_scores, out_offset);
+    enc.set_buffer(3, out_ids, out_offset);
     enc.set_bytes(4, &red_params);
     enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_lm_head_topk(
+    enc: &mut MetalComputeEncoder<'_>,
+    kernels: &MetalKernels,
+    lm_head: &MetalLinear,
+    h_buf: &MetalBuffer,
+    h_off: usize,
+    part_scores: &MetalBuffer,
+    part_ids: &MetalBuffer,
+    out_scores: &MetalBuffer,
+    out_ids: &MetalBuffer,
+    t_count: usize,
+    vocab: usize,
+    hidden: usize,
+    n_parts: usize,
+    k_top: usize,
+    softcap: f32,
+) -> Result<(), RuntimeError> {
+    encode_lm_head_topk_into_offset(
+        enc,
+        kernels,
+        lm_head,
+        h_buf,
+        h_off,
+        part_scores,
+        part_ids,
+        out_scores,
+        out_ids,
+        0,
+        t_count,
+        vocab,
+        hidden,
+        n_parts,
+        k_top,
+        softcap,
+    )
 }
 
 impl UnifiedMetalEngine {
@@ -3949,5 +4216,203 @@ mod tests {
             Err(e) => e,
         };
         assert!(matches!(err, RuntimeError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn suffix_spec_matches_plain_greedy_exact_tokens() {
+        let cfg = ModelConfig::tiny_dense();
+        let dir = std::env::temp_dir().join(format!(
+            "athanor_metal_suffix_spec_{}",
+            std::process::id()
+        ));
+        let gguf_path = dir.with_extension("gguf");
+        crate::engine::write_synthetic_gguf(&gguf_path, &cfg, 707).unwrap();
+        let gguf = GgufArchive::open(&gguf_path).unwrap();
+        std::fs::remove_file(&gguf_path).unwrap();
+
+        let opts = UnifiedOptions {
+            quant: UnifiedQuantPref::Bf16,
+            max_slots: 1,
+            max_seq_len: 128,
+            ..UnifiedOptions::default()
+        };
+        let mut eng_plain =
+            UnifiedMetalEngine::open_from_source(&gguf, cfg.clone(), opts.clone()).unwrap();
+        let mut eng_spec = UnifiedMetalEngine::open_from_source(&gguf, cfg, opts).unwrap();
+        eng_plain.set_spec_enabled(false);
+        eng_spec.set_spec_enabled(true);
+
+        let prompt: Vec<u32> = [5u32, 19, 37, 83, 121]
+            .iter()
+            .copied()
+            .cycle()
+            .take(25)
+            .collect();
+        let greedy = SamplingParams::default();
+
+        let (plain_toks, _) = eng_plain
+            .generate_stream(0, &prompt, 32, false, &greedy, None, None, |_| true)
+            .unwrap();
+        let (spec_toks, _) = eng_spec
+            .generate_stream(0, &prompt, 32, false, &greedy, None, None, |_| true)
+            .unwrap();
+
+        assert_eq!(plain_toks.len(), 32);
+        assert_eq!(plain_toks, spec_toks);
+
+        let verify_batch = [prompt[0], 11, 22, 33, 44, 55, 66];
+        eng_plain.reset_slot(0).unwrap();
+        let batched = eng_plain.verify_tokens_greedy(0, &verify_batch).unwrap();
+        eng_spec.reset_slot(0).unwrap();
+        let mut step_by_step = Vec::with_capacity(verify_batch.len());
+        for &tok in &verify_batch {
+            step_by_step.push(eng_spec.decode_step_greedy(0, tok).unwrap());
+        }
+        assert_eq!(batched, step_by_step);
+    }
+
+    #[test]
+    fn suffix_spec_nvfp4_matches_plain_greedy_exact_tokens() {
+        let cfg = ModelConfig::tiny_dense();
+        let dir = std::env::temp_dir().join(format!(
+            "athanor_metal_nvfp4_suffix_{}",
+            std::process::id()
+        ));
+        let gguf_path = dir.with_extension("gguf");
+        crate::engine::write_synthetic_gguf(&gguf_path, &cfg, 808).unwrap();
+        let gguf = GgufArchive::open(&gguf_path).unwrap();
+        std::fs::remove_file(&gguf_path).unwrap();
+
+        let opts = UnifiedOptions {
+            quant: UnifiedQuantPref::Nvfp4,
+            max_slots: 1,
+            max_seq_len: 128,
+            ..UnifiedOptions::default()
+        };
+        let mut eng_plain =
+            UnifiedMetalEngine::open_from_source(&gguf, cfg.clone(), opts.clone()).unwrap();
+        let mut eng_spec = UnifiedMetalEngine::open_from_source(&gguf, cfg, opts).unwrap();
+        eng_plain.set_spec_enabled(false);
+        eng_spec.set_spec_enabled(true);
+
+        let prompt: Vec<u32> = [5u32, 19, 37, 83, 121]
+            .iter()
+            .copied()
+            .cycle()
+            .take(25)
+            .collect();
+        let greedy = SamplingParams::default();
+
+        let (plain_toks, _) = eng_plain
+            .generate_stream(0, &prompt, 32, false, &greedy, None, None, |_| true)
+            .unwrap();
+        let (spec_toks, _) = eng_spec
+            .generate_stream(0, &prompt, 32, false, &greedy, None, None, |_| true)
+            .unwrap();
+
+        assert_eq!(plain_toks.len(), 32);
+        assert_eq!(plain_toks, spec_toks);
+
+        let verify_batch = [prompt[0], 11, 22, 33, 44, 55, 66];
+        eng_plain.reset_slot(0).unwrap();
+        let batched = eng_plain.verify_tokens_greedy(0, &verify_batch).unwrap();
+        eng_spec.reset_slot(0).unwrap();
+        let mut step_by_step = Vec::with_capacity(verify_batch.len());
+        for &tok in &verify_batch {
+            step_by_step.push(eng_spec.decode_step_greedy(0, tok).unwrap());
+        }
+        assert_eq!(batched, step_by_step);
+    }
+
+    #[test]
+    fn metal_mtp_eagle_head_draft_and_verify_lossless_parity() {
+        let cfg = ModelConfig::tiny_dense();
+        let dir = std::env::temp_dir().join(format!(
+            "athanor_metal_mtp_head_{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        crate::engine::write_synthetic_safetensors_dir(&dir, &cfg, 909).unwrap();
+
+        let st_path = dir.join("model.safetensors");
+        let st = athanor_quant::SafetensorsArchive::open(&st_path).unwrap();
+        let mut owned: Vec<(String, athanor_ir::model::DType, Vec<u64>, Vec<u8>)> = Vec::new();
+        for name in st.tensor_names() {
+            let meta = st.tensor_meta(&name).unwrap();
+            let raw = st.read_tensor_cow(&name).unwrap().into_owned();
+            owned.push((
+                name.to_string(),
+                meta.dtype.unwrap(),
+                meta.shape.clone(),
+                raw,
+            ));
+        }
+
+        let hidden = cfg.hidden_size as usize;
+        let inter = cfg.intermediate_size as usize;
+        let q_dim = (cfg.num_heads * cfg.head_dim) as usize;
+        let kv_dim = (cfg.num_kv_heads * cfg.head_dim) as usize;
+        let mut seed = 4242u64;
+        let mut add_f32 = |name: &str, shape: Vec<u64>, scale: f32, bias: f32| {
+            let len: usize = shape.iter().map(|&d| d as usize).product();
+            let vals = det_f32_vec(len, &mut seed, scale, bias);
+            let mut bytes = Vec::with_capacity(len * 4);
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            owned.push((
+                name.to_string(),
+                athanor_ir::model::DType::F32,
+                shape,
+                bytes,
+            ));
+        };
+        add_f32("mtp.layers.0.eh_proj.weight", vec![hidden as u64, (2 * hidden) as u64], 0.15, 0.0);
+        add_f32("mtp.layers.0.self_attn.q_proj.weight", vec![q_dim as u64, hidden as u64], 0.15, 0.0);
+        add_f32("mtp.layers.0.self_attn.k_proj.weight", vec![kv_dim as u64, hidden as u64], 0.15, 0.0);
+        add_f32("mtp.layers.0.self_attn.v_proj.weight", vec![kv_dim as u64, hidden as u64], 0.15, 0.0);
+        add_f32("mtp.layers.0.self_attn.o_proj.weight", vec![hidden as u64, q_dim as u64], 0.15, 0.0);
+        add_f32("mtp.layers.0.mlp.gate_proj.weight", vec![inter as u64, hidden as u64], 0.15, 0.0);
+        add_f32("mtp.layers.0.mlp.up_proj.weight", vec![inter as u64, hidden as u64], 0.15, 0.0);
+        add_f32("mtp.layers.0.mlp.down_proj.weight", vec![hidden as u64, inter as u64], 0.15, 0.0);
+        add_f32("mtp.layers.0.enorm.weight", vec![hidden as u64], 0.05, 1.0);
+        add_f32("mtp.layers.0.hnorm.weight", vec![hidden as u64], 0.05, 1.0);
+        add_f32("mtp.layers.0.input_layernorm.weight", vec![hidden as u64], 0.05, 1.0);
+        add_f32("mtp.layers.0.post_attention_layernorm.weight", vec![hidden as u64], 0.05, 1.0);
+        add_f32("mtp.layers.0.shared_head.norm.weight", vec![hidden as u64], 0.05, 1.0);
+
+        let refs: Vec<(&str, athanor_ir::model::DType, &[u64], &[u8])> = owned
+            .iter()
+            .map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.as_slice(), b.as_slice()))
+            .collect();
+        athanor_quant::write_safetensors_file(&st_path, &refs, None).unwrap();
+        let st_with_mtp = athanor_quant::SafetensorsArchive::open(&st_path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let opts = UnifiedOptions {
+            quant: UnifiedQuantPref::Bf16,
+            max_slots: 1,
+            max_seq_len: 128,
+            ..UnifiedOptions::default()
+        };
+        let mut eng_mtp =
+            UnifiedMetalEngine::open_from_source(&st_with_mtp, cfg.clone(), opts.clone()).unwrap();
+        assert!(eng_mtp.mtp_head.is_some(), "expected MetalMtpEagleHead to load");
+        let mut eng_plain = UnifiedMetalEngine::open_from_source(&st_with_mtp, cfg, opts).unwrap();
+        eng_plain.set_spec_enabled(false);
+        eng_mtp.set_spec_enabled(true);
+
+        let prompt = [2u32, 7, 13, 23, 41, 67, 89, 101];
+        let greedy = SamplingParams::default();
+        let (plain_toks, _) = eng_plain
+            .generate_stream(0, &prompt, 20, false, &greedy, None, None, |_| true)
+            .unwrap();
+        let (mtp_toks, _) = eng_mtp
+            .generate_stream(0, &prompt, 20, false, &greedy, None, None, |_| true)
+            .unwrap();
+        assert_eq!(plain_toks.len(), 20);
+        assert_eq!(plain_toks, mtp_toks);
     }
 }
