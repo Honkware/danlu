@@ -1,4 +1,5 @@
 pub mod forward;
+pub mod mtp;
 pub mod qwen4;
 pub mod weights;
 
@@ -11,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub use forward::{MetalScratch, UnifiedMetalEngine};
+pub use mtp::MetalMtpEagleHead;
 pub use qwen4::{Qwen4MetalEngine, Qwen4MetalKernels};
 pub use weights::{
     MetalExperts, MetalFfnWeights, MetalGatedPair, MetalGdnWeights, MetalLayerWeights, MetalLinear,
@@ -49,13 +51,17 @@ pub fn resolve_auto_quant_metal(
 
 pub struct MetalKernels {
     _libs: Vec<Arc<MetalLibrary>>,
+    pub supports_simdgroup_matrix: bool,
     pub gemv_bf16: MetalPipeline,
     pub linear_bf16: MetalPipeline,
+    pub gemm_mma_bf16: MetalPipeline,
     pub gemv_fp8: MetalPipeline,
     pub linear_fp8: MetalPipeline,
+    pub gemm_mma_fp8: MetalPipeline,
     pub gemv_nvfp4: MetalPipeline,
     pub gemv_nvfp4_had: MetalPipeline,
     pub linear_nvfp4: MetalPipeline,
+    pub gemm_mma_nvfp4: MetalPipeline,
     pub gemv_q4k_t1_bf16: MetalPipeline,
     pub linear_q4k_bf16: MetalPipeline,
     pub gemv_iq4xs_t1_bf16: MetalPipeline,
@@ -100,6 +106,7 @@ pub struct MetalKernels {
     pub exl3_v12_gemv_generic: MetalPipeline,
     pub exl3_gemm_mt8: MetalPipeline,
     pub exl3_mma_gemm_8x8: MetalPipeline,
+    pub exl3_mma_gemm_mt32: MetalPipeline,
     pub exl3_moe_prep_wht128: MetalPipeline,
     pub moe_up_exl3_a2: MetalPipeline,
     pub moe_down_combine_exl3_b2: MetalPipeline,
@@ -173,15 +180,25 @@ impl MetalKernels {
             ],
         ];
 
+        let mma_enabled = ctx.info.supports_simdgroup_matrix
+            && !matches!(
+                std::env::var("ATHANOR_METAL_MMA").as_deref().map(str::trim),
+                Ok("0" | "false" | "FALSE" | "off" | "OFF")
+            );
+
         Ok(Self {
             _libs: libs,
+            supports_simdgroup_matrix: mma_enabled,
             gemv_bf16: m_lin.pipeline("gemv_bf16")?,
             linear_bf16: m_lin.pipeline("linear_bf16")?,
+            gemm_mma_bf16: m_lin.pipeline("gemm_mma_bf16")?,
             gemv_fp8: m_lin.pipeline("gemv_fp8")?,
             linear_fp8: m_lin.pipeline("linear_fp8")?,
+            gemm_mma_fp8: m_lin.pipeline("gemm_mma_fp8")?,
             gemv_nvfp4: m_lin.pipeline("gemv_nvfp4")?,
             gemv_nvfp4_had: m_lin.pipeline("gemv_nvfp4_had")?,
             linear_nvfp4: m_lin.pipeline("linear_nvfp4")?,
+            gemm_mma_nvfp4: m_lin.pipeline("gemm_mma_nvfp4")?,
             gemv_q4k_t1_bf16: m_gguf.pipeline("gemv_q4k_t1_bf16")?,
             linear_q4k_bf16: m_gguf.pipeline("linear_q4k_bf16")?,
             gemv_iq4xs_t1_bf16: m_gguf.pipeline("gemv_iq4xs_t1_bf16")?,
@@ -226,6 +243,7 @@ impl MetalKernels {
             exl3_v12_gemv_generic: m_exl3.pipeline("exl3_v12_gemv_generic")?,
             exl3_gemm_mt8: m_exl3.pipeline("exl3_gemm_mt8")?,
             exl3_mma_gemm_8x8: m_exl3.pipeline("exl3_mma_gemm_8x8")?,
+            exl3_mma_gemm_mt32: m_exl3.pipeline("exl3_mma_gemm_mt32")?,
             exl3_moe_prep_wht128: m_exl3.pipeline("exl3_moe_prep_wht128")?,
             moe_up_exl3_a2: m_exl3.pipeline("moe_up_exl3_a2")?,
             moe_down_combine_exl3_b2: m_exl3.pipeline("moe_down_combine_exl3_b2")?,

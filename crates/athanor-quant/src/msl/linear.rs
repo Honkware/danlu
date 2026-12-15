@@ -1,10 +1,15 @@
 use super::MSL_COMMON_HEADER;
 
 pub fn build_msl_linear_module() -> String {
-    let mut s = String::with_capacity(16384);
+    let mut s = String::with_capacity(32768);
     s.push_str(MSL_COMMON_HEADER);
+    s.push_str("#include <metal_simdgroup_matrix>\n");
     s.push_str(
         r#"
+inline half clamp_f32_to_half(float v) {
+    return half(clamp(v, -65504.0f, 65504.0f));
+}
+
 inline void write_linear_epilogue(
     uint epilogue,
     uint out_idx,
@@ -569,6 +574,9 @@ kernel void linear_nvfp4(
             }
             if (p.use_hadamard != 0u) {
                 hadamard16_inplace(xv);
+                for (uint j = 0u; j < 16u; ++j) {
+                    xv[j] = bf16_to_f32(f32_to_bf16(xv[j]));
+                }
             }
             uint s_off = ti * 256u + (bi << 4);
             for (uint j = 0u; j < 16u; ++j) {
@@ -578,39 +586,24 @@ kernel void linear_nvfp4(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (active) {
+            device const uint2* wp_g = reinterpret_cast<device const uint2*>(w_packed + w_base);
+            device const uint2* wp_u = reinterpret_cast<device const uint2*>(w_packed + w_up_base);
             uint blk0 = k0 >> 4;
             for (uint b = lane; b < n_blks; b += 32u) {
                 uint gb = blk0 + b;
-                ulong pb = gb * ulong(8);
-                float bs0 = ue4m3_to_f32(w_scales[s_base + gb]);
-                float wv0[16];
-                for (uint i = 0u; i < 8u; ++i) {
-                    uchar byte = w_packed[w_base + pb + i];
-                    wv0[i * 2u] = E2M1_LUT[byte & 0xFu] * bs0;
-                    wv0[i * 2u + 1u] = E2M1_LUT[byte >> 4] * bs0;
-                }
-                float wvu[16];
-                if (gated) {
-                    float bs1 = ue4m3_to_f32(w_scales[s_up_base + gb]);
-                    for (uint i = 0u; i < 8u; ++i) {
-                        uchar byte = w_packed[w_up_base + pb + i];
-                        wvu[i * 2u] = E2M1_LUT[byte & 0xFu] * bs1;
-                        wvu[i * 2u + 1u] = E2M1_LUT[byte >> 4] * bs1;
-                    }
-                }
+                uint2 wg_blk = wp_g[gb];
+                uchar sg_blk = w_scales[s_base + gb];
+                uint2 wu_blk = gated ? wp_u[gb] : uint2(0u);
+                uchar su_blk = gated ? w_scales[s_up_base + gb] : uchar(0);
                 for (uint ti = 0u; ti < t_n; ++ti) {
                     uint s_off = ti * 256u + (b << 4);
-                    float dot0 = 0.0f;
-                    for (uint j = 0u; j < 16u; ++j) {
-                        dot0 += wv0[j] * sx[s_off + j];
-                    }
-                    acc[ti] += dot0;
+                    float4 fx0 = *(reinterpret_cast<threadgroup const float4*>(sx + s_off));
+                    float4 fx1 = *(reinterpret_cast<threadgroup const float4*>(sx + s_off + 4u));
+                    float4 fx2 = *(reinterpret_cast<threadgroup const float4*>(sx + s_off + 8u));
+                    float4 fx3 = *(reinterpret_cast<threadgroup const float4*>(sx + s_off + 12u));
+                    acc[ti] += dot_nvfp4_blk_f32x4(wg_blk, sg_blk, fx0, fx1, fx2, fx3);
                     if (gated) {
-                        float dot1 = 0.0f;
-                        for (uint j = 0u; j < 16u; ++j) {
-                            dot1 += wvu[j] * sx[s_off + j];
-                        }
-                        acc_up[ti] += dot1;
+                        acc_up[ti] += dot_nvfp4_blk_f32x4(wu_blk, su_blk, fx0, fx1, fx2, fx3);
                     }
                 }
             }
@@ -628,6 +621,426 @@ kernel void linear_nvfp4(
                 uint out_idx = (t0 + ti) * p.rows + row;
                 write_linear_epilogue(p.epilogue, out_idx, sum0, sum1, out_bf16, out_f32);
             }
+        }
+    }
+}
+
+// BF16 simdgroup_matrix 8x8 batched GEMM (t_count >= 16): BM=32, BN=32, BK=32 (12 KB TG tile).
+// Grid: (ceil(rows / 32), ceil(t_count / 32), 1), Threadgroup: (128, 1, 1).
+kernel void gemm_mma_bf16(
+    device const ushort* x [[buffer(0)]],
+    device const ushort* w [[buffer(1)]],
+    device ushort* out_bf16 [[buffer(2)]],
+    device float* out_f32 [[buffer(3)]],
+    constant MslLinearParams& p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half tg_x[32][32];
+    threadgroup half tg_w[32][32];
+    threadgroup float tg_out_g[32][32];
+    threadgroup float tg_out_u[32][32];
+
+    uint r0 = tg_id.x * 32u;
+    uint t0 = tg_id.y * 32u;
+    if (r0 >= p.rows || t0 >= p.t_count) {
+        return;
+    }
+
+    bool gated = p.epilogue >= 2u;
+    uint sg_t = (simd_id >> 1u) * 16u;
+    uint sg_r = (simd_id & 1u) * 16u;
+
+    simdgroup_matrix<float, 8, 8> c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
+        for (uint i = 0u; i < 8u; ++i) {
+            uint idx = tid + i * 128u;
+            uint a = idx >> 5u;
+            uint b = idx & 31u;
+            uint gt = t0 + a;
+            uint gk = k0 + b;
+            half xv = (gt < p.t_count && gk < p.cols)
+                ? clamp_f32_to_half(bf16_to_f32(x[ulong(gt) * ulong(p.cols) + ulong(gk)]))
+                : half(0.0f);
+            tg_x[a][b] = xv;
+
+            uint gr = r0 + a;
+            half wv = (gr < p.rows && gk < p.cols)
+                ? clamp_f32_to_half(bf16_to_f32(w[ulong(gr) * ulong(p.cols) + ulong(gk)]))
+                : half(0.0f);
+            tg_w[b][a] = wv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_matrix<half, 8, 8> a0, a1, b0, b1;
+            simdgroup_load(a0, &tg_x[sg_t][kk], 32);
+            simdgroup_load(a1, &tg_x[sg_t + 8u][kk], 32);
+            simdgroup_load(b0, &tg_w[kk][sg_r], 32);
+            simdgroup_load(b1, &tg_w[kk][sg_r + 8u], 32);
+            simdgroup_multiply_accumulate(c00, a0, b0, c00);
+            simdgroup_multiply_accumulate(c01, a0, b1, c01);
+            simdgroup_multiply_accumulate(c10, a1, b0, c10);
+            simdgroup_multiply_accumulate(c11, a1, b1, c11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (gated) {
+            for (uint i = 0u; i < 8u; ++i) {
+                uint idx = tid + i * 128u;
+                uint ri = idx >> 5u;
+                uint ki = idx & 31u;
+                uint gr = r0 + ri;
+                uint gk = k0 + ki;
+                half wuv = (gr < p.rows && gk < p.cols)
+                    ? clamp_f32_to_half(bf16_to_f32(w[ulong(gr + p.rows) * ulong(p.cols) + ulong(gk)]))
+                    : half(0.0f);
+                tg_w[ki][ri] = wuv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_matrix<half, 8, 8> a0, a1, b0, b1;
+                simdgroup_load(a0, &tg_x[sg_t][kk], 32);
+                simdgroup_load(a1, &tg_x[sg_t + 8u][kk], 32);
+                simdgroup_load(b0, &tg_w[kk][sg_r], 32);
+                simdgroup_load(b1, &tg_w[kk][sg_r + 8u], 32);
+                simdgroup_multiply_accumulate(u00, a0, b0, u00);
+                simdgroup_multiply_accumulate(u01, a0, b1, u01);
+                simdgroup_multiply_accumulate(u10, a1, b0, u10);
+                simdgroup_multiply_accumulate(u11, a1, b1, u11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    simdgroup_store(c00, &tg_out_g[sg_t][sg_r], 32);
+    simdgroup_store(c01, &tg_out_g[sg_t][sg_r + 8u], 32);
+    simdgroup_store(c10, &tg_out_g[sg_t + 8u][sg_r], 32);
+    simdgroup_store(c11, &tg_out_g[sg_t + 8u][sg_r + 8u], 32);
+    if (gated) {
+        simdgroup_store(u00, &tg_out_u[sg_t][sg_r], 32);
+        simdgroup_store(u01, &tg_out_u[sg_t][sg_r + 8u], 32);
+        simdgroup_store(u10, &tg_out_u[sg_t + 8u][sg_r], 32);
+        simdgroup_store(u11, &tg_out_u[sg_t + 8u][sg_r + 8u], 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = 0u; i < 8u; ++i) {
+        uint idx = tid + i * 128u;
+        uint ti = idx >> 5u;
+        uint ri = idx & 31u;
+        uint gt = t0 + ti;
+        uint gr = r0 + ri;
+        if (gt < p.t_count && gr < p.rows) {
+            uint out_idx = gt * p.rows + gr;
+            float g_val = tg_out_g[ti][ri];
+            float u_val = gated ? tg_out_u[ti][ri] : 0.0f;
+            write_linear_epilogue(p.epilogue, out_idx, g_val, u_val, out_bf16, out_f32);
+        }
+    }
+}
+
+// FP8 E4M3FN simdgroup_matrix 8x8 batched GEMM (t_count >= 16): BM=32, BN=32, BK=32 (12 KB TG tile).
+// Grid: (ceil(rows / 32), ceil(t_count / 32), 1), Threadgroup: (128, 1, 1).
+kernel void gemm_mma_fp8(
+    device const ushort* x [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device ushort* out_bf16 [[buffer(3)]],
+    device float* out_f32 [[buffer(4)]],
+    constant MslLinearParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half tg_x[32][32];
+    threadgroup half tg_w[32][32];
+    threadgroup float tg_out_g[32][32];
+    threadgroup float tg_out_u[32][32];
+
+    uint r0 = tg_id.x * 32u;
+    uint t0 = tg_id.y * 32u;
+    if (r0 >= p.rows || t0 >= p.t_count) {
+        return;
+    }
+
+    bool gated = p.epilogue >= 2u;
+    uint sg_t = (simd_id >> 1u) * 16u;
+    uint sg_r = (simd_id & 1u) * 16u;
+
+    simdgroup_matrix<float, 8, 8> c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
+        for (uint i = 0u; i < 8u; ++i) {
+            uint idx = tid + i * 128u;
+            uint a = idx >> 5u;
+            uint b = idx & 31u;
+            uint gt = t0 + a;
+            uint gk = k0 + b;
+            half xv = (gt < p.t_count && gk < p.cols)
+                ? clamp_f32_to_half(bf16_to_f32(x[ulong(gt) * ulong(p.cols) + ulong(gk)]))
+                : half(0.0f);
+            tg_x[a][b] = xv;
+
+            uint gr = r0 + a;
+            half wv = (gr < p.rows && gk < p.cols)
+                ? half(e4m3_to_f32(w[ulong(gr) * ulong(p.cols) + ulong(gk)]))
+                : half(0.0f);
+            tg_w[b][a] = wv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_matrix<half, 8, 8> a0, a1, b0, b1;
+            simdgroup_load(a0, &tg_x[sg_t][kk], 32);
+            simdgroup_load(a1, &tg_x[sg_t + 8u][kk], 32);
+            simdgroup_load(b0, &tg_w[kk][sg_r], 32);
+            simdgroup_load(b1, &tg_w[kk][sg_r + 8u], 32);
+            simdgroup_multiply_accumulate(c00, a0, b0, c00);
+            simdgroup_multiply_accumulate(c01, a0, b1, c01);
+            simdgroup_multiply_accumulate(c10, a1, b0, c10);
+            simdgroup_multiply_accumulate(c11, a1, b1, c11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (gated) {
+            for (uint i = 0u; i < 8u; ++i) {
+                uint idx = tid + i * 128u;
+                uint ri = idx >> 5u;
+                uint ki = idx & 31u;
+                uint gr = r0 + ri;
+                uint gk = k0 + ki;
+                half wuv = (gr < p.rows && gk < p.cols)
+                    ? half(e4m3_to_f32(w[ulong(gr + p.rows) * ulong(p.cols) + ulong(gk)]))
+                    : half(0.0f);
+                tg_w[ki][ri] = wuv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_matrix<half, 8, 8> a0, a1, b0, b1;
+                simdgroup_load(a0, &tg_x[sg_t][kk], 32);
+                simdgroup_load(a1, &tg_x[sg_t + 8u][kk], 32);
+                simdgroup_load(b0, &tg_w[kk][sg_r], 32);
+                simdgroup_load(b1, &tg_w[kk][sg_r + 8u], 32);
+                simdgroup_multiply_accumulate(u00, a0, b0, u00);
+                simdgroup_multiply_accumulate(u01, a0, b1, u01);
+                simdgroup_multiply_accumulate(u10, a1, b0, u10);
+                simdgroup_multiply_accumulate(u11, a1, b1, u11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    simdgroup_store(c00, &tg_out_g[sg_t][sg_r], 32);
+    simdgroup_store(c01, &tg_out_g[sg_t][sg_r + 8u], 32);
+    simdgroup_store(c10, &tg_out_g[sg_t + 8u][sg_r], 32);
+    simdgroup_store(c11, &tg_out_g[sg_t + 8u][sg_r + 8u], 32);
+    if (gated) {
+        simdgroup_store(u00, &tg_out_u[sg_t][sg_r], 32);
+        simdgroup_store(u01, &tg_out_u[sg_t][sg_r + 8u], 32);
+        simdgroup_store(u10, &tg_out_u[sg_t + 8u][sg_r], 32);
+        simdgroup_store(u11, &tg_out_u[sg_t + 8u][sg_r + 8u], 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = 0u; i < 8u; ++i) {
+        uint idx = tid + i * 128u;
+        uint ti = idx >> 5u;
+        uint ri = idx & 31u;
+        uint gt = t0 + ti;
+        uint gr = r0 + ri;
+        if (gt < p.t_count && gr < p.rows) {
+            uint out_idx = gt * p.rows + gr;
+            float g_val = tg_out_g[ti][ri] * scales[gr];
+            float u_val = gated ? (tg_out_u[ti][ri] * scales[gr + p.rows]) : 0.0f;
+            write_linear_epilogue(p.epilogue, out_idx, g_val, u_val, out_bf16, out_f32);
+        }
+    }
+}
+
+// NVFP4 simdgroup_matrix 8x8 batched GEMM (t_count >= 16): BM=32, BN=32, BK=32 (12 KB TG tile).
+// Grid: (ceil(rows / 32), ceil(t_count / 32), 1), Threadgroup: (128, 1, 1).
+kernel void gemm_mma_nvfp4(
+    device const ushort* x [[buffer(0)]],
+    device const uchar* w_packed [[buffer(1)]],
+    device const uchar* w_scales [[buffer(2)]],
+    device const float* scale2 [[buffer(3)]],
+    device ushort* out_bf16 [[buffer(4)]],
+    device float* out_f32 [[buffer(5)]],
+    constant MslLinearParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half tg_x[32][32];
+    threadgroup half tg_w[32][32];
+    threadgroup float tg_out_g[32][32];
+    threadgroup float tg_out_u[32][32];
+
+    uint r0 = tg_id.x * 32u;
+    uint t0 = tg_id.y * 32u;
+    if (r0 >= p.rows || t0 >= p.t_count) {
+        return;
+    }
+
+    bool gated = p.epilogue >= 2u;
+    uint half_cols = p.cols >> 1;
+    uint blk_cols = p.cols >> 4;
+    uint sg_t = (simd_id >> 1u) * 16u;
+    uint sg_r = (simd_id & 1u) * 16u;
+
+    simdgroup_matrix<float, 8, 8> c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
+        uint blk0 = k0 >> 4u;
+        if (tid < 64u) {
+            uint ti = tid >> 1u;
+            uint bi = tid & 1u;
+            uint gt = t0 + ti;
+            uint gb = blk0 + bi;
+            uint k_off = bi << 4u;
+            if (gt < p.t_count && gb < blk_cols) {
+                float xv[16];
+                ulong x_off = ulong(gt) * ulong(p.cols) + ulong(gb << 4u);
+                for (uint j = 0u; j < 16u; ++j) {
+                    xv[j] = bf16_to_f32(x[x_off + j]);
+                }
+                if (p.use_hadamard != 0u) {
+                    hadamard16_inplace(xv);
+                }
+                for (uint j = 0u; j < 16u; ++j) {
+                    tg_x[ti][k_off + j] = clamp_f32_to_half(xv[j]);
+                }
+            } else {
+                for (uint j = 0u; j < 16u; ++j) {
+                    tg_x[ti][k_off + j] = half(0.0f);
+                }
+            }
+        } else {
+            uint wid = tid - 64u;
+            uint ri = wid >> 1u;
+            uint bi = wid & 1u;
+            uint gr = r0 + ri;
+            uint gb = blk0 + bi;
+            uint k_off = bi << 4u;
+            if (gr < p.rows && gb < blk_cols) {
+                float bs = ue4m3_to_f32(w_scales[ulong(gr) * ulong(blk_cols) + ulong(gb)]);
+                ulong pb = ulong(gr) * ulong(half_cols) + ulong(gb) * ulong(8);
+                for (uint i = 0u; i < 8u; ++i) {
+                    uchar byte = w_packed[pb + i];
+                    tg_w[k_off + i * 2u][ri] = clamp_f32_to_half(E2M1_LUT[byte & 0xFu] * bs);
+                    tg_w[k_off + i * 2u + 1u][ri] = clamp_f32_to_half(E2M1_LUT[byte >> 4] * bs);
+                }
+            } else {
+                for (uint j = 0u; j < 16u; ++j) {
+                    tg_w[k_off + j][ri] = half(0.0f);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_matrix<half, 8, 8> a0, a1, b0, b1;
+            simdgroup_load(a0, &tg_x[sg_t][kk], 32);
+            simdgroup_load(a1, &tg_x[sg_t + 8u][kk], 32);
+            simdgroup_load(b0, &tg_w[kk][sg_r], 32);
+            simdgroup_load(b1, &tg_w[kk][sg_r + 8u], 32);
+            simdgroup_multiply_accumulate(c00, a0, b0, c00);
+            simdgroup_multiply_accumulate(c01, a0, b1, c01);
+            simdgroup_multiply_accumulate(c10, a1, b0, c10);
+            simdgroup_multiply_accumulate(c11, a1, b1, c11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (gated) {
+            if (tid < 64u) {
+                uint ri = tid >> 1u;
+                uint bi = tid & 1u;
+                uint gr = r0 + ri;
+                uint gb = blk0 + bi;
+                uint k_off = bi << 4u;
+                if (gr < p.rows && gb < blk_cols) {
+                    uint gr_up = gr + p.rows;
+                    float bs = ue4m3_to_f32(w_scales[ulong(gr_up) * ulong(blk_cols) + ulong(gb)]);
+                    ulong pb = ulong(gr_up) * ulong(half_cols) + ulong(gb) * ulong(8);
+                    for (uint i = 0u; i < 8u; ++i) {
+                        uchar byte = w_packed[pb + i];
+                        tg_w[k_off + i * 2u][ri] = clamp_f32_to_half(E2M1_LUT[byte & 0xFu] * bs);
+                        tg_w[k_off + i * 2u + 1u][ri] = clamp_f32_to_half(E2M1_LUT[byte >> 4] * bs);
+                    }
+                } else {
+                    for (uint j = 0u; j < 16u; ++j) {
+                        tg_w[k_off + j][ri] = half(0.0f);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_matrix<half, 8, 8> a0, a1, b0, b1;
+                simdgroup_load(a0, &tg_x[sg_t][kk], 32);
+                simdgroup_load(a1, &tg_x[sg_t + 8u][kk], 32);
+                simdgroup_load(b0, &tg_w[kk][sg_r], 32);
+                simdgroup_load(b1, &tg_w[kk][sg_r + 8u], 32);
+                simdgroup_multiply_accumulate(u00, a0, b0, u00);
+                simdgroup_multiply_accumulate(u01, a0, b1, u01);
+                simdgroup_multiply_accumulate(u10, a1, b0, u10);
+                simdgroup_multiply_accumulate(u11, a1, b1, u11);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    simdgroup_store(c00, &tg_out_g[sg_t][sg_r], 32);
+    simdgroup_store(c01, &tg_out_g[sg_t][sg_r + 8u], 32);
+    simdgroup_store(c10, &tg_out_g[sg_t + 8u][sg_r], 32);
+    simdgroup_store(c11, &tg_out_g[sg_t + 8u][sg_r + 8u], 32);
+    if (gated) {
+        simdgroup_store(u00, &tg_out_u[sg_t][sg_r], 32);
+        simdgroup_store(u01, &tg_out_u[sg_t][sg_r + 8u], 32);
+        simdgroup_store(u10, &tg_out_u[sg_t + 8u][sg_r], 32);
+        simdgroup_store(u11, &tg_out_u[sg_t + 8u][sg_r + 8u], 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float sc2_0 = scale2[0];
+    float sc2_1 = gated ? scale2[1] : 1.0f;
+    for (uint i = 0u; i < 8u; ++i) {
+        uint idx = tid + i * 128u;
+        uint ti = idx >> 5u;
+        uint ri = idx & 31u;
+        uint gt = t0 + ti;
+        uint gr = r0 + ri;
+        if (gt < p.t_count && gr < p.rows) {
+            uint out_idx = gt * p.rows + gr;
+            float g_val = tg_out_g[ti][ri] * sc2_0;
+            float u_val = gated ? (tg_out_u[ti][ri] * sc2_1) : 0.0f;
+            write_linear_epilogue(p.epilogue, out_idx, g_val, u_val, out_bf16, out_f32);
         }
     }
 }

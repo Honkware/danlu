@@ -1008,7 +1008,7 @@ pub(crate) fn upload_bf16_gated_pair(
     }
 }
 
-fn upload_metal_gated_pair(
+pub(crate) fn upload_metal_gated_pair(
     ctx: &MetalContext,
     kernels: &MetalKernels,
     gate: DecodedMatrix,
