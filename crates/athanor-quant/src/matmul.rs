@@ -1041,7 +1041,7 @@ unsafe fn avx2_dot_nvfp4_f32(nv: &[BlockNvfp4Gguf], x: &[f32]) -> Result<f32, Qu
     let mask_0f = _mm_set1_epi8(0x0F);
     let mut acc = 0.0f32;
 
-    for (blk, x_blk) in nv.iter().zip(x.chunks_exact(QK_NVFP4)) {
+    for (blk, x_blk) in nv.iter().zip(x.as_chunks::<QK_NVFP4>().0) {
         for sb in 0..4 {
             let d = decode_ue4m3(blk.d[sb])? * 0.5;
             let x_sb = &x_blk[sb * 16..(sb + 1) * 16];

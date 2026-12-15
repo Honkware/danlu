@@ -87,7 +87,7 @@ unsafe fn probe_ibv_device_count_via_dlopen() -> usize {
 unsafe fn probe_ibv_device_count_via_dlopen() -> usize {
     #[cfg(unix)]
     {
-        use core::ffi::{c_char, c_void};
+        use core::ffi::c_void;
         type FnIbvGetDeviceList = unsafe extern "C" fn(*mut core::ffi::c_int) -> *mut *mut c_void;
         type FnIbvFreeDeviceList = unsafe extern "C" fn(*mut *mut c_void);
         for path in ["libibverbs.so.1", "libibverbs.so"] {
@@ -99,12 +99,8 @@ unsafe fn probe_ibv_device_count_via_dlopen() -> usize {
             if handle.is_null() {
                 continue;
             }
-            let get_ptr = unsafe {
-                libc::dlsym(handle, b"ibv_get_device_list\0".as_ptr().cast::<c_char>())
-            };
-            let free_ptr = unsafe {
-                libc::dlsym(handle, b"ibv_free_device_list\0".as_ptr().cast::<c_char>())
-            };
+            let get_ptr = unsafe { libc::dlsym(handle, c"ibv_get_device_list".as_ptr()) };
+            let free_ptr = unsafe { libc::dlsym(handle, c"ibv_free_device_list".as_ptr()) };
             let mut count = 0usize;
             if !get_ptr.is_null() {
                 let get_fn: FnIbvGetDeviceList =
