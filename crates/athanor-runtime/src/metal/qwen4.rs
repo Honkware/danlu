@@ -901,6 +901,7 @@ pub struct Qwen4MetalState {
     pub moe_h: MetalBuffer,
     pub y_accum: MetalBuffer,
     pub exl3_x_rot: MetalBuffer,
+    pub exl3_x_rot_b: MetalBuffer,
     pub exl3_part_a: MetalBuffer,
     pub exl3_part_b: MetalBuffer,
     pub exl3_moe_x_rot: MetalBuffer,
@@ -1000,6 +1001,7 @@ impl Qwen4MetalState {
             .max(h)
             .max(128);
         let exl3_x_rot = ctx.alloc_zeroed(t * max_exl3_cols * 4)?;
+        let exl3_x_rot_b = ctx.alloc_zeroed(t * max_exl3_cols * 4)?;
         let exl3_part_a = ctx.alloc_zeroed(8.max(t) * max_exl3_rows * 4)?;
         let exl3_part_b = ctx.alloc_zeroed(8.max(t) * dims.shared_inter.max(128) * 4)?;
         let exl3_moe_x_rot = ctx.alloc_zeroed(t * dims.top_k * 2 * h.max(dims.moe_inter) * 4)?;
@@ -1086,6 +1088,7 @@ impl Qwen4MetalState {
             moe_h,
             y_accum,
             exl3_x_rot,
+            exl3_x_rot_b,
             exl3_part_a,
             exl3_part_b,
             exl3_moe_x_rot,
@@ -1159,6 +1162,7 @@ impl Qwen4MetalState {
             + self.moe_h.bytes
             + self.y_accum.bytes
             + self.exl3_x_rot.bytes
+            + self.exl3_x_rot_b.bytes
             + self.exl3_part_a.bytes
             + self.exl3_part_b.bytes
             + self.exl3_moe_x_rot.bytes
@@ -1194,6 +1198,7 @@ impl Qwen4MetalState {
     fn exl3_refs(&self) -> Exl3ScratchRefs<'_> {
         Exl3ScratchRefs {
             x_rot: &self.exl3_x_rot,
+            x_rot_b: &self.exl3_x_rot_b,
             part_a: &self.exl3_part_a,
             part_b: &self.exl3_part_b,
         }

@@ -3,8 +3,9 @@ use std::fmt::Write;
 use super::MSL_COMMON_HEADER;
 
 pub fn build_msl_exl3_module() -> String {
-    let mut s = String::with_capacity(40960);
+    let mut s = String::with_capacity(48128);
     s.push_str(MSL_COMMON_HEADER);
+    s.push_str("#include <metal_simdgroup_matrix>\n");
     s.push_str(
         r#"
 inline uint funnel_r_wrap(uint lo, uint hi, uint shift) {
@@ -12,18 +13,21 @@ inline uint funnel_r_wrap(uint lo, uint hi, uint shift) {
     return (s == 0u) ? lo : ((lo >> s) | (hi << (32u - s)));
 }
 
-template <bool IS_MUL1>
+template <bool IS_MUL1, bool AFFINE_FOLD = false>
 inline half2 exl3_decode_pair_tpl(uint w0, uint w1, uint cb_id) {
     uint m0 = w0 & 0xFFFFu;
     uint m1 = w1 & 0xFFFFu;
     if (IS_MUL1) {
         uint x0 = m0 * 0x83DCD12Du;
         uint x1 = m1 * 0x83DCD12Du;
-        ushort s0 = ushort(0x6400u + (x0 & 0xFFu) + ((x0 >> 8u) & 0xFFu)
-            + ((x0 >> 16u) & 0xFFu) + (x0 >> 24u));
-        ushort s1 = ushort(0x6400u + (x1 & 0xFFu) + ((x1 >> 8u) & 0xFFu)
-            + ((x1 >> 16u) & 0xFFu) + (x1 >> 24u));
+        uint t0 = (x0 & 0x00ff00ffu) + ((x0 >> 8u) & 0x00ff00ffu);
+        uint t1 = (x1 & 0x00ff00ffu) + ((x1 >> 8u) & 0x00ff00ffu);
+        ushort s0 = ushort(ushort(t0) + ushort(t0 >> 16u) + ushort(0x6400u));
+        ushort s1 = ushort(ushort(t1) + ushort(t1 >> 16u) + ushort(0x6400u));
         half2 h01 = half2(as_type<half>(s0), as_type<half>(s1));
+        if (AFFINE_FOLD) {
+            return h01;
+        }
         half2 ki = half2(as_type<half>(ushort(0x1eeeu)), as_type<half>(ushort(0x1eeeu)));
         half2 kb = half2(as_type<half>(ushort(0xc931u)), as_type<half>(ushort(0xc931u)));
         return fma(h01, ki, kb);
@@ -39,31 +43,30 @@ inline half2 exl3_decode_pair_tpl(uint w0, uint w1, uint cb_id) {
 
 inline half2 exl3_decode_pair_h2(uint w0, uint w1, uint cb_id) {
     if (cb_id == 2u) {
-        return exl3_decode_pair_tpl<true>(w0, w1, cb_id);
+        return exl3_decode_pair_tpl<true, false>(w0, w1, cb_id);
     }
-    return exl3_decode_pair_tpl<false>(w0, w1, cb_id);
+    return exl3_decode_pair_tpl<false, false>(w0, w1, cb_id);
 }
 
-template <bool IS_MUL1>
+template <bool IS_MUL1, bool AFFINE_FOLD = false>
 inline void exl3_dq8_4bit_tpl(uint b, uint lane, uint cb_id, thread half2 out[4]) {
     uint a = simd_shuffle(b, ushort((lane + 31u) & 31u));
-    uint s = funnel_r_wrap(b, a, 20u);
-    uint b4 = b >> 4u;
+    uint s = insert_bits(b >> 20u, a, 12u, 20u);
     uint w7 = b;
-    uint w6 = b4;
-    uint w5 = (b >> 8u) & 0xFFFFu;
-    uint w4 = (b4 >> 8u) & 0xFFFFu;
+    uint w6 = extract_bits(b, 4u, 16u);
+    uint w5 = extract_bits(b, 8u, 16u);
+    uint w4 = extract_bits(b, 12u, 16u);
     uint w3 = b >> 16u;
     uint w2 = s;
-    uint w1 = (s >> 4u) & 0xFFFFu;
-    uint w0 = (s >> 8u) & 0xFFFFu;
-    out[0] = exl3_decode_pair_tpl<IS_MUL1>(w0, w1, cb_id);
-    out[1] = exl3_decode_pair_tpl<IS_MUL1>(w2, w3, cb_id);
-    out[2] = exl3_decode_pair_tpl<IS_MUL1>(w4, w5, cb_id);
-    out[3] = exl3_decode_pair_tpl<IS_MUL1>(w6, w7, cb_id);
+    uint w1 = extract_bits(s, 4u, 16u);
+    uint w0 = extract_bits(s, 8u, 16u);
+    out[0] = exl3_decode_pair_tpl<IS_MUL1, AFFINE_FOLD>(w0, w1, cb_id);
+    out[1] = exl3_decode_pair_tpl<IS_MUL1, AFFINE_FOLD>(w2, w3, cb_id);
+    out[2] = exl3_decode_pair_tpl<IS_MUL1, AFFINE_FOLD>(w4, w5, cb_id);
+    out[3] = exl3_decode_pair_tpl<IS_MUL1, AFFINE_FOLD>(w6, w7, cb_id);
 }
 
-template <uint K_BITS, bool IS_MUL1>
+template <uint K_BITS, bool IS_MUL1, bool AFFINE_FOLD = false>
 inline void exl3_dq8_dq4_tpl(
     device const uint* tile_u32,
     uint lane,
@@ -71,7 +74,7 @@ inline void exl3_dq8_dq4_tpl(
     thread half2 out[4]
 ) {
     if (K_BITS == 4u) {
-        exl3_dq8_4bit_tpl<IS_MUL1>(tile_u32[lane], lane, cb_id, out);
+        exl3_dq8_4bit_tpl<IS_MUL1, AFFINE_FOLD>(tile_u32[lane], lane, cb_id, out);
         return;
     }
     constexpr uint tile_words = K_BITS << 3u;
@@ -88,8 +91,8 @@ inline void exl3_dq8_dq4_tpl(
     uint w6 = uint(merged0 >> (b0 + K_BITS));
     uint w5 = uint(merged0 >> (b0 + 2u * K_BITS));
     uint w4 = uint(merged0 >> (b0 + 3u * K_BITS));
-    out[3] = exl3_decode_pair_tpl<IS_MUL1>(w6, w7, cb_id);
-    out[2] = exl3_decode_pair_tpl<IS_MUL1>(w4, w5, cb_id);
+    out[3] = exl3_decode_pair_tpl<IS_MUL1, AFFINE_FOLD>(w6, w7, cb_id);
+    out[2] = exl3_decode_pair_tpl<IS_MUL1, AFFINE_FOLD>(w4, w5, cb_id);
 
     uint c1 = c_base + 4u * K_BITS;
     uint rev1 = c1 >> 5u;
@@ -101,8 +104,8 @@ inline void exl3_dq8_dq4_tpl(
     uint w2 = uint(merged1 >> (b1 + K_BITS));
     uint w1 = uint(merged1 >> (b1 + 2u * K_BITS));
     uint w0 = uint(merged1 >> (b1 + 3u * K_BITS));
-    out[1] = exl3_decode_pair_tpl<IS_MUL1>(w2, w3, cb_id);
-    out[0] = exl3_decode_pair_tpl<IS_MUL1>(w0, w1, cb_id);
+    out[1] = exl3_decode_pair_tpl<IS_MUL1, AFFINE_FOLD>(w2, w3, cb_id);
+    out[0] = exl3_decode_pair_tpl<IS_MUL1, AFFINE_FOLD>(w0, w1, cb_id);
 }
 
 inline void exl3_dq8_kbit(
@@ -356,6 +359,80 @@ kernel void exl3_prep_wht128_bf16(
     *(reinterpret_cast<device float4*>(x_rot_f32 + el)) = prod;
 }
 
+// Kernel 4b: Decoupled dual-suh input transform reading x_bf16 once and writing two rotated buffers.
+// Grid: (ceil((cols / 128) / 4), t_count, 1), Threadgroup: (128, 1, 1).
+kernel void exl3_prep_wht128_pair_bf16(
+    device const ushort* x_bf16 [[buffer(0)]],
+    device const ushort* suh_a [[buffer(1)]],
+    device const ushort* suh_b [[buffer(2)]],
+    device float* x_rot_a [[buffer(3)]],
+    device float* x_rot_b [[buffer(4)]],
+    constant MslExl3LinearParams& p [[buffer(5)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint c_blks = p.cols >> 7u;
+    uint cb = tg_pos.x * 4u + sg_id;
+    uint t_idx = tg_pos.y;
+    if (cb >= c_blks || t_idx >= p.t_count) {
+        return;
+    }
+
+    uint c_off = (cb << 7u) + (lane << 2u);
+    ulong el = ulong(t_idx) * ulong(p.cols) + ulong(c_off);
+    float4 fx = bf16x4_to_f32x4(*(reinterpret_cast<device const ushort4*>(x_bf16 + el)));
+
+    float4 sa = float4(as_type<half4>(*(reinterpret_cast<device const ushort4*>(suh_a + c_off))));
+    float4 sb = float4(as_type<half4>(*(reinterpret_cast<device const ushort4*>(suh_b + c_off))));
+    float4 pa = fx * sa;
+    float4 pb = fx * sb;
+    warp_fwht128_4x(lane, pa);
+    warp_fwht128_4x(lane, pb);
+    *(reinterpret_cast<device float4*>(x_rot_a + el)) = pa;
+    *(reinterpret_cast<device float4*>(x_rot_b + el)) = pb;
+}
+
+// Kernel 4c: Decoupled triple-suh input transform reading x_bf16 once for Q/K/V siblings.
+// Grid: (ceil((cols / 128) / 4), t_count, 1), Threadgroup: (128, 1, 1).
+kernel void exl3_prep_wht128_triple_bf16(
+    device const ushort* x_bf16 [[buffer(0)]],
+    device const ushort* suh_a [[buffer(1)]],
+    device const ushort* suh_b [[buffer(2)]],
+    device const ushort* suh_c [[buffer(3)]],
+    device float* x_rot_a [[buffer(4)]],
+    device float* x_rot_b [[buffer(5)]],
+    device float* x_rot_c [[buffer(6)]],
+    constant MslExl3LinearParams& p [[buffer(7)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint c_blks = p.cols >> 7u;
+    uint cb = tg_pos.x * 4u + sg_id;
+    uint t_idx = tg_pos.y;
+    if (cb >= c_blks || t_idx >= p.t_count) {
+        return;
+    }
+
+    uint c_off = (cb << 7u) + (lane << 2u);
+    ulong el = ulong(t_idx) * ulong(p.cols) + ulong(c_off);
+    float4 fx = bf16x4_to_f32x4(*(reinterpret_cast<device const ushort4*>(x_bf16 + el)));
+
+    float4 sa = float4(as_type<half4>(*(reinterpret_cast<device const ushort4*>(suh_a + c_off))));
+    float4 sb = float4(as_type<half4>(*(reinterpret_cast<device const ushort4*>(suh_b + c_off))));
+    float4 sc = float4(as_type<half4>(*(reinterpret_cast<device const ushort4*>(suh_c + c_off))));
+    float4 pa = fx * sa;
+    float4 pb = fx * sb;
+    float4 pc = fx * sc;
+    warp_fwht128_4x(lane, pa);
+    warp_fwht128_4x(lane, pb);
+    warp_fwht128_4x(lane, pc);
+    *(reinterpret_cast<device float4*>(x_rot_a + el)) = pa;
+    *(reinterpret_cast<device float4*>(x_rot_b + el)) = pb;
+    *(reinterpret_cast<device float4*>(x_rot_c + el)) = pc;
+}
+
 // Kernel 5: Split-K / multi-token WHT-128 + svh finish kernel.
 // Reads part_f32[t_count, k_splits, rows] and writes BF16 (epilogue == 0) or F32 (epilogue == 1).
 // Grid: (rows / 128, t_count, 1), Threadgroup: (32, 1, 1).
@@ -483,6 +560,7 @@ inline void exl3_v12_gemv_impl(
 
     float acc0 = 0.0f;
     float acc1 = 0.0f;
+    float x_sum = 0.0f;
     for (uint tk = tk_begin + sg_id; tk < tk_end; tk += 4u) {
         device const float* xp = x_rot_f32 + ulong(tk << 4u) + ulong(t4_x2);
         float2 xl = *(reinterpret_cast<device const float2*>(xp));
@@ -491,7 +569,7 @@ inline void exl3_v12_gemv_impl(
         ulong tidx = ulong(tk) * ulong(n_tiles) + ulong(tn);
         device const uint* tptr = trellis_u32 + tidx * ulong(tile_words);
         half2 w[4];
-        exl3_dq8_dq4_tpl<K_BITS, IS_MUL1>(tptr, lane, p.cb_id, w);
+        exl3_dq8_dq4_tpl<K_BITS, IS_MUL1, IS_MUL1>(tptr, lane, p.cb_id, w);
 
         float2 w00 = float2(w[0]);
         float2 w01 = float2(w[1]);
@@ -505,6 +583,16 @@ inline void exl3_v12_gemv_impl(
         acc1 = fma(w10.y, xl.y, acc1);
         acc1 = fma(w11.x, xh.x, acc1);
         acc1 = fma(w11.y, xh.y, acc1);
+        if (IS_MUL1) {
+            x_sum += (xl.x + xl.y) + (xh.x + xh.y);
+        }
+    }
+
+    if (IS_MUL1) {
+        const float mul1_a = float(as_type<half>(ushort(0x1eeeu)));
+        const float mul1_b = float(as_type<half>(ushort(0xc931u)));
+        acc0 = fma(acc0, mul1_a, mul1_b * x_sum);
+        acc1 = fma(acc1, mul1_a, mul1_b * x_sum);
     }
 
     acc0 += simd_shuffle_xor(acc0, ushort(1u));
@@ -736,6 +824,96 @@ kernel void exl3_gemm_mt8(
     uint t_idx = t_base + m;
     if (t_idx < p.t_count) {
         float sum = tg_x[0][r][m] + tg_x[1][r][m] + tg_x[2][r][m] + tg_x[3][r][m];
+        y_raw_f32[ulong(t_idx) * ulong(p.rows) + ulong(tn * 16u + r)] = sum;
+    }
+}
+
+// Universal Apple Silicon simdgroup_matrix 8x8 EXL3 GEMM for multi-token batches (M1-M5).
+// Reads x_rot_f32[t_count, cols] and writes y_raw_f32[t_count, rows] (pre-WHT-128).
+// Grid: (rows / 16, ceil(t_count / 8), 1), Threadgroup: (128, 1, 1).
+kernel void exl3_mma_gemm_8x8(
+    device const float* x_rot_f32 [[buffer(0)]],
+    device const uint* trellis_u32 [[buffer(1)]],
+    device float* y_raw_f32 [[buffer(2)]],
+    constant MslExl3LinearParams& p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint tn = tg_pos.x;
+    uint n_tiles = p.rows >> 4u;
+    uint t_base = tg_pos.y * 8u;
+    if (tn >= n_tiles || t_base >= p.t_count) {
+        return;
+    }
+
+    uint k_tiles = p.cols >> 4u;
+    uint tile_words = p.k_bits << 3u;
+    uint g = lane >> 2u;
+    uint t4 = lane & 3u;
+    uint t4_x2 = t4 << 1u;
+
+    threadgroup half tg_x[4][16][8];
+    threadgroup half tg_w[4][16][16];
+    threadgroup float tg_out[4][16][8];
+
+    simdgroup_matrix<float, 8, 8> acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint tk0 = 0u; tk0 < k_tiles; tk0 += 4u) {
+        for (uint idx = tid; idx < 512u; idx += 128u) {
+            uint sub_k = idx >> 7u;
+            uint rem = idx & 127u;
+            uint k_in = rem >> 3u;
+            uint m = rem & 7u;
+            uint t_idx = t_base + m;
+            uint tk = tk0 + sub_k;
+            float v = 0.0f;
+            if (tk < k_tiles && t_idx < p.t_count) {
+                v = x_rot_f32[ulong(t_idx) * ulong(p.cols) + ulong((tk << 4u) + k_in)];
+            }
+            tg_x[sub_k][k_in][m] = half(v);
+        }
+
+        uint tk = tk0 + sg_id;
+        if (tk < k_tiles) {
+            ulong tidx = ulong(tk) * ulong(n_tiles) + ulong(tn);
+            device const uint* tptr = trellis_u32 + tidx * ulong(tile_words);
+            half2 w[4];
+            exl3_dq8_fast(tptr, lane, p.k_bits, p.cb_id, w);
+            *(reinterpret_cast<threadgroup half2*>(&tg_w[sg_id][g][t4_x2])) = w[0];
+            *(reinterpret_cast<threadgroup half2*>(&tg_w[sg_id][g][t4_x2 + 8u])) = w[1];
+            *(reinterpret_cast<threadgroup half2*>(&tg_w[sg_id][g + 8u][t4_x2])) = w[2];
+            *(reinterpret_cast<threadgroup half2*>(&tg_w[sg_id][g + 8u][t4_x2 + 8u])) = w[3];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tk < k_tiles) {
+            simdgroup_matrix<half, 8, 8> a00, a01, a10, a11, b0, b1;
+            simdgroup_load(a00, &tg_w[sg_id][0][0], 16);
+            simdgroup_load(a01, &tg_w[sg_id][0][8], 16);
+            simdgroup_load(a10, &tg_w[sg_id][8][0], 16);
+            simdgroup_load(a11, &tg_w[sg_id][8][8], 16);
+            simdgroup_load(b0, &tg_x[sg_id][0][0], 8);
+            simdgroup_load(b1, &tg_x[sg_id][8][0], 8);
+            simdgroup_multiply_accumulate(acc0, a00, b0, acc0);
+            simdgroup_multiply_accumulate(acc0, a01, b1, acc0);
+            simdgroup_multiply_accumulate(acc1, a10, b0, acc1);
+            simdgroup_multiply_accumulate(acc1, a11, b1, acc1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc0, &tg_out[sg_id][0][0], 8);
+    simdgroup_store(acc1, &tg_out[sg_id][8][0], 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint r = tid >> 3u;
+    uint m = tid & 7u;
+    uint t_idx = t_base + m;
+    if (t_idx < p.t_count) {
+        float sum = tg_out[0][r][m] + tg_out[1][r][m] + tg_out[2][r][m] + tg_out[3][r][m];
         y_raw_f32[ulong(t_idx) * ulong(p.rows) + ulong(tn * 16u + r)] = sum;
     }
 }

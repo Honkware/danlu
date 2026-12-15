@@ -19,6 +19,24 @@ pub fn build_exl3_module(target: PtxTarget) -> String {
     m.finish()
 }
 
+fn emit_decode_exl3_mul1_raw_f16x2(k: &mut PtxKernel, w0: PtxReg, w1: PtxReg) -> PtxReg {
+    let m0 = k.reg(PtxType::U32);
+    let m1 = k.reg(PtxType::U32);
+    let x0 = k.reg(PtxType::U32);
+    let x1 = k.reg(PtxType::U32);
+    let s0 = k.reg(PtxType::U32);
+    let s1 = k.reg(PtxType::U32);
+    let h01 = k.reg(PtxType::B32);
+    k.emit(format!("and.b32 {m0}, {w0}, 0xffff;"));
+    k.emit(format!("and.b32 {m1}, {w1}, 0xffff;"));
+    k.emit(format!("mul.lo.u32 {x0}, {m0}, 0x83DCD12D;"));
+    k.emit(format!("mul.lo.u32 {x1}, {m1}, 0x83DCD12D;"));
+    k.emit(format!("dp4a.u32.u32 {s0}, {x0}, 0x01010101, 0x6400;"));
+    k.emit(format!("dp4a.u32.u32 {s1}, {x1}, 0x01010101, 0x6400;"));
+    k.emit(format!("prmt.b32 {h01}, {s0}, {s1}, 0x5410;"));
+    h01
+}
+
 /// Decodes two 16-bit EXL3 trellis states `(w0, w1)` into a packed `f16x2` (`b32`).
 /// Supports all three official ExLlamaV3 codebooks via runtime `cb_id` (0=3inst, 1=mcg, 2=mul1).
 fn emit_decode_exl3_pair_f16x2(k: &mut PtxKernel, w0: PtxReg, w1: PtxReg, cb_id: PtxReg) -> PtxReg {
@@ -116,10 +134,43 @@ fn emit_dq8_exl3_4bit(k: &mut PtxKernel, b: PtxReg, lane: PtxReg, cb_id: PtxReg)
     [f00, f01, f10, f11]
 }
 
-fn emit_dq8_mul1_4bit(k: &mut PtxKernel, b: PtxReg, lane: PtxReg) -> [PtxReg; 4] {
-    let cb2 = k.reg(PtxType::U32);
-    k.emit(format!("mov.u32 {cb2}, 2;"));
-    emit_dq8_exl3_4bit(k, b, lane, cb2)
+fn emit_dq8_mul1_4bit_raw(k: &mut PtxKernel, b: PtxReg, lane: PtxReg) -> [PtxReg; 4] {
+    let prev_l = k.reg(PtxType::U32);
+    let a = k.reg(PtxType::U32);
+    k.emit(format!("add.u32 {prev_l}, {lane}, 31;"));
+    k.emit(format!("and.b32 {prev_l}, {prev_l}, 31;"));
+    k.emit(format!(
+        "shfl.sync.idx.b32 {a}, {b}, {prev_l}, 31, 0xffffffff;"
+    ));
+
+    let s = k.reg(PtxType::U32);
+    let b_hi20 = k.reg(PtxType::U32);
+    let a_lo12 = k.reg(PtxType::U32);
+    k.emit(format!("shr.u32 {b_hi20}, {b}, 20;"));
+    k.emit(format!("shl.b32 {a_lo12}, {a}, 12;"));
+    k.emit(format!("or.b32 {s}, {b_hi20}, {a_lo12};"));
+
+    let b_sh4 = k.reg(PtxType::U32);
+    k.emit(format!("shr.u32 {b_sh4}, {b}, 4;"));
+    let w7 = b;
+    let w6 = b_sh4;
+    let w5 = k.reg(PtxType::U32);
+    let w4 = k.reg(PtxType::U32);
+    let w3 = k.reg(PtxType::U32);
+    let w2 = s;
+    let w1 = k.reg(PtxType::U32);
+    let w0 = k.reg(PtxType::U32);
+    k.emit(format!("prmt.b32 {w5}, {b}, 0, 0x7721;"));
+    k.emit(format!("prmt.b32 {w4}, {b_sh4}, 0, 0x7721;"));
+    k.emit(format!("shr.u32 {w3}, {b}, 16;"));
+    k.emit(format!("bfe.u32 {w1}, {s}, 4, 16;"));
+    k.emit(format!("prmt.b32 {w0}, {s}, 0, 0x7721;"));
+
+    let f00 = emit_decode_exl3_mul1_raw_f16x2(k, w0, w1);
+    let f01 = emit_decode_exl3_mul1_raw_f16x2(k, w2, w3);
+    let f10 = emit_decode_exl3_mul1_raw_f16x2(k, w4, w5);
+    let f11 = emit_decode_exl3_mul1_raw_f16x2(k, w6, w7);
+    [f00, f01, f10, f11]
 }
 
 /// Decodes 8 weights of a 16x16 6-bit EXL3 tile (`48 x u32` = 192 B) for `lane`.
@@ -672,8 +723,10 @@ fn emit_gemv_exl3_4bit_t1_bf16(k: &mut PtxKernel) {
 
         let acc0 = k.reg(PtxType::F32);
         let acc1 = k.reg(PtxType::F32);
+        let x_sum = k.reg(PtxType::F32);
         k.emit(format!("mov.f32 {acc0}, 0f00000000;"));
         k.emit(format!("mov.f32 {acc1}, 0f00000000;"));
+        k.emit(format!("mov.f32 {x_sum}, 0f00000000;"));
 
         let tk = k.reg(PtxType::U32);
         k.emit(format!("mov.u32 {tk}, 0;"));
@@ -694,7 +747,7 @@ fn emit_gemv_exl3_4bit_t1_bf16(k: &mut PtxKernel) {
         let lp = k.addr_add_u32_elem(tptr, lane, 4);
         let b = k.reg(PtxType::U32);
         k.emit(format!("ld.global.nc.u32 {b}, [{lp}];"));
-        let [f00, f01, f10, f11] = emit_dq8_mul1_4bit(k, b, lane);
+        let [f00, f01, f10, f11] = emit_dq8_mul1_4bit_raw(k, b, lane);
 
         let k_base = k.reg(PtxType::U32);
         let k_lo = k.reg(PtxType::U32);
@@ -713,6 +766,14 @@ fn emit_gemv_exl3_4bit_t1_bf16(k: &mut PtxKernel) {
         k.emit(format!("ld.shared.v2.f32 {{{xl0}, {xl1}}}, [{xp_lo}];"));
         k.emit(format!("ld.shared.v2.f32 {{{xh0}, {xh1}}}, [{xp_hi}];"));
 
+        let s_lo = k.reg(PtxType::F32);
+        let s_hi = k.reg(PtxType::F32);
+        let s_tot = k.reg(PtxType::F32);
+        k.emit(format!("add.f32 {s_lo}, {xl0}, {xl1};"));
+        k.emit(format!("add.f32 {s_hi}, {xh0}, {xh1};"));
+        k.emit(format!("add.f32 {s_tot}, {s_lo}, {s_hi};"));
+        k.emit(format!("add.f32 {x_sum}, {x_sum}, {s_tot};"));
+
         let (w00, w01) = k.f16x2_to_f32_pair(f00);
         let (w02, w03) = k.f16x2_to_f32_pair(f01);
         let (w10, w11) = k.f16x2_to_f32_pair(f10);
@@ -729,6 +790,12 @@ fn emit_gemv_exl3_4bit_t1_bf16(k: &mut PtxKernel) {
         k.emit(format!("add.u32 {tk}, {tk}, 1;"));
         k.bra(&l_klp);
         k.emit_label(&l_kend);
+
+        // Apply mul1 codebook affine constants once per output accumulator.
+        let bias = k.reg(PtxType::F32);
+        k.emit(format!("mul.f32 {bias}, {x_sum}, 0fc1262000;"));
+        k.emit(format!("fma.rn.f32 {acc0}, {acc0}, 0f3bddc000, {bias};"));
+        k.emit(format!("fma.rn.f32 {acc1}, {acc1}, 0f3bddc000, {bias};"));
 
         // Reduce across the 4 lanes t4 in [0..3].
         for mask in [1u32, 2] {
