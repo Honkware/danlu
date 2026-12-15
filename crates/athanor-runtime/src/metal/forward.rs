@@ -586,6 +586,8 @@ pub struct MetalScratch {
     pub gdn_beta: MetalBuffer,
     pub gdn_y: MetalBuffer,
     pub branch_out: MetalBuffer,
+    pub parallel_h: MetalBuffer,
+    pub router_in: MetalBuffer,
     pub ffn_h: MetalBuffer,
     pub router_logits: MetalBuffer,
     pub topk_ids: MetalBuffer,
@@ -767,6 +769,16 @@ impl MetalScratch {
             16
         })?;
         let branch_out = ctx.alloc_zeroed(t * hidden * 2)?;
+        let parallel_h = ctx.alloc_zeroed(if cfg.parallel_dense_and_moe {
+            t * hidden * 2
+        } else {
+            16
+        })?;
+        let router_in = ctx.alloc_zeroed(if cfg.parallel_dense_and_moe {
+            t * hidden * 2
+        } else {
+            16
+        })?;
         let ffn_h = ctx.alloc_zeroed(t * max_inter * 2)?;
         let router_logits = ctx.alloc_zeroed(t * max_experts * 4)?;
         let topk_ids = ctx.alloc_zeroed(t * max_topk * 4)?;
@@ -837,6 +849,8 @@ impl MetalScratch {
             + gdn_beta.bytes
             + gdn_y.bytes
             + branch_out.bytes
+            + parallel_h.bytes
+            + router_in.bytes
             + ffn_h.bytes
             + router_logits.bytes
             + topk_ids.bytes
@@ -887,6 +901,8 @@ impl MetalScratch {
             gdn_beta,
             gdn_y,
             branch_out,
+            parallel_h,
+            router_in,
             ffn_h,
             router_logits,
             topk_ids,
@@ -2400,10 +2416,77 @@ pub(crate) fn encode_gated_pair(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn encode_dense_ffn(
+    enc: &mut MetalComputeEncoder<'_>,
+    kernels: &MetalKernels,
+    scratch: &MetalScratch,
+    gate_up: &MetalGatedPair,
+    down: &MetalLinear,
+    out_buf: &MetalBuffer,
+    hidden: usize,
+    t_count: usize,
+    gated_epilogue: u32,
+    concurrent: bool,
+) {
+    let gu_had = (t_count == 1 && gated_pair_uses_hadamard(gate_up)).then(|| {
+        encode_hadamard16_bf16(enc, kernels, &scratch.x_norm, &scratch.x_had, hidden);
+        if concurrent {
+            enc.memory_barrier_buffers();
+        }
+        &scratch.x_had
+    });
+    encode_gated_pair_prehad(
+        enc,
+        kernels,
+        &scratch.dummy,
+        scratch.exl3_refs(),
+        gate_up,
+        &scratch.x_norm,
+        gu_had,
+        &scratch.ffn_h,
+        t_count,
+        gated_epilogue,
+    );
+    if concurrent {
+        enc.memory_barrier_buffers();
+    }
+    let dn_had = (t_count == 1 && linear_uses_hadamard(down)).then(|| {
+        encode_hadamard16_bf16(
+            enc,
+            kernels,
+            &scratch.ffn_h,
+            &scratch.x_had,
+            down.cols() as usize,
+        );
+        if concurrent {
+            enc.memory_barrier_buffers();
+        }
+        &scratch.x_had
+    });
+    encode_linear_prehad_opts(
+        enc,
+        kernels,
+        &scratch.dummy,
+        scratch.exl3_refs(),
+        down,
+        &scratch.ffn_h,
+        dn_had,
+        0,
+        out_buf,
+        &scratch.dummy,
+        t_count,
+        0,
+        true,
+        concurrent,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn encode_moe_ffn(
     enc: &mut MetalComputeEncoder<'_>,
     kernels: &MetalKernels,
     moe: &MetalMoeWeights,
+    router_x: &MetalBuffer,
     scratch: &MetalScratch,
     hidden: usize,
     t_count: usize,
@@ -2422,7 +2505,7 @@ fn encode_moe_ffn(
         &scratch.dummy,
         scratch.exl3_refs(),
         &moe.router_w,
-        &scratch.x_norm,
+        router_x,
         None,
         0,
         &scratch.dummy,
@@ -2446,13 +2529,15 @@ fn encode_moe_ffn(
     };
     if moe.sigmoid_router
         || moe.router_bias.is_some()
+        || moe.expert_out_scale.is_some()
         || (moe.routed_scaling_factor - 1.0).abs() > 1e-6
     {
         let has_bias = u32::from(moe.router_bias.is_some());
         let use_sigmoid = u32::from(moe.sigmoid_router);
+        let has_exp_scale = u32::from(moe.expert_out_scale.is_some());
         enc.set_pipeline(&kernels.moe_route_sigmoid_and_shared_gate);
         enc.set_buffer(0, &scratch.router_logits, 0);
-        enc.set_buffer(1, &scratch.x_norm, 0);
+        enc.set_buffer(1, router_x, 0);
         enc.set_buffer(
             2,
             moe.shared_gate_w.as_ref().unwrap_or(&scratch.dummy),
@@ -2466,10 +2551,16 @@ fn encode_moe_ffn(
         enc.set_bytes(8, &moe.routed_scaling_factor);
         enc.set_bytes(9, &has_bias);
         enc.set_bytes(10, &use_sigmoid);
+        enc.set_buffer(
+            11,
+            moe.expert_out_scale.as_ref().unwrap_or(&scratch.dummy),
+            0,
+        );
+        enc.set_bytes(12, &has_exp_scale);
     } else {
         enc.set_pipeline(&kernels.moe_route_and_shared_gate);
         enc.set_buffer(0, &scratch.router_logits, 0);
-        enc.set_buffer(1, &scratch.x_norm, 0);
+        enc.set_buffer(1, router_x, 0);
         enc.set_buffer(
             2,
             moe.shared_gate_w.as_ref().unwrap_or(&scratch.dummy),
@@ -2846,6 +2937,56 @@ pub(crate) fn push_metal_experts_bufs<'a>(
     }
 }
 
+fn push_metal_moe_bufs<'a>(moe: &'a MetalMoeWeights, bufs: &mut Vec<&'a MetalBuffer>) {
+    push_metal_linear_bufs(&moe.router_w, bufs);
+    if let Some(ref rb) = moe.router_bias {
+        bufs.push(rb);
+    }
+    if let Some(ref rnw) = moe.router_norm_w {
+        bufs.push(rnw);
+    }
+    if let Some(ref eos) = moe.expert_out_scale {
+        bufs.push(eos);
+    }
+    push_metal_experts_bufs(&moe.experts, bufs);
+    if let Some(ref gu) = moe.shared_gate_up {
+        push_metal_gated_pair_bufs(gu, bufs);
+    }
+    if let Some(ref dn) = moe.shared_down {
+        push_metal_linear_bufs(dn, bufs);
+    }
+    if let Some(ref sg) = moe.shared_gate_w {
+        bufs.push(sg);
+    }
+}
+
+fn push_metal_ffn_bufs<'a>(ffn: &'a MetalFfnWeights, bufs: &mut Vec<&'a MetalBuffer>) {
+    match ffn {
+        MetalFfnWeights::Dense { gate_up, down } => {
+            push_metal_gated_pair_bufs(gate_up, bufs);
+            push_metal_linear_bufs(down, bufs);
+        }
+        MetalFfnWeights::Moe(moe) => {
+            push_metal_moe_bufs(moe, bufs);
+        }
+        MetalFfnWeights::ParallelDenseAndMoe {
+            gate_up,
+            down,
+            post_ffn_norm_1,
+            pre_ffn_norm_2,
+            moe,
+            post_ffn_norm_2,
+        } => {
+            push_metal_gated_pair_bufs(gate_up, bufs);
+            push_metal_linear_bufs(down, bufs);
+            bufs.push(post_ffn_norm_1);
+            bufs.push(pre_ffn_norm_2);
+            push_metal_moe_bufs(moe, bufs);
+            bufs.push(post_ffn_norm_2);
+        }
+    }
+}
+
 fn collect_unified_residency_bufs<'a>(
     weights: &'a MetalUnifiedWeights,
     mtp_head: Option<&'a MetalMtpEagleHead>,
@@ -2927,28 +3068,7 @@ fn collect_unified_residency_bufs<'a>(
                 push_metal_linear_bufs(&mla.o_proj, &mut bufs);
             }
         }
-        match &layer.ffn {
-            MetalFfnWeights::Dense { gate_up, down } => {
-                push_metal_gated_pair_bufs(gate_up, &mut bufs);
-                push_metal_linear_bufs(down, &mut bufs);
-            }
-            MetalFfnWeights::Moe(moe) => {
-                push_metal_linear_bufs(&moe.router_w, &mut bufs);
-                if let Some(ref rb) = moe.router_bias {
-                    bufs.push(rb);
-                }
-                push_metal_experts_bufs(&moe.experts, &mut bufs);
-                if let Some(ref gu) = moe.shared_gate_up {
-                    push_metal_gated_pair_bufs(gu, &mut bufs);
-                }
-                if let Some(ref dn) = moe.shared_down {
-                    push_metal_linear_bufs(dn, &mut bufs);
-                }
-                if let Some(ref sg) = moe.shared_gate_w {
-                    bufs.push(sg);
-                }
-            }
-        }
+        push_metal_ffn_bufs(&layer.ffn, &mut bufs);
     }
     if let Some(mtp) = mtp_head {
         if let Some(ref b) = mtp.enorm {
@@ -2964,19 +3084,7 @@ fn collect_unified_residency_bufs<'a>(
         push_metal_linear_bufs(&mtp.v_proj, &mut bufs);
         push_metal_linear_bufs(&mtp.o_proj, &mut bufs);
         bufs.push(&mtp.ffn_norm);
-        match &mtp.ffn {
-            MetalFfnWeights::Dense { gate_up, down } => {
-                push_metal_gated_pair_bufs(gate_up, &mut bufs);
-                push_metal_linear_bufs(down, &mut bufs);
-            }
-            MetalFfnWeights::Moe(moe) => {
-                push_metal_linear_bufs(&moe.router_w, &mut bufs);
-                if let Some(ref rb) = moe.router_bias {
-                    bufs.push(rb);
-                }
-                push_metal_experts_bufs(&moe.experts, &mut bufs);
-            }
-        }
+        push_metal_ffn_bufs(&mtp.ffn, &mut bufs);
         bufs.push(&mtp.final_norm);
         bufs.push(&mtp.emb_buf);
         bufs.push(&mtp.cat_buf);
@@ -3046,6 +3154,8 @@ fn collect_unified_residency_bufs<'a>(
         &scratch.gdn_beta,
         &scratch.gdn_y,
         &scratch.branch_out,
+        &scratch.parallel_h,
+        &scratch.router_in,
         &scratch.ffn_h,
         &scratch.router_logits,
         &scratch.topk_ids,
@@ -6459,80 +6569,134 @@ impl UnifiedMetalEngine {
                 enc.memory_barrier_buffers();
             }
 
-            match &lw.ffn {
+            let ffn_delta_buf = match &lw.ffn {
                 MetalFfnWeights::Dense { gate_up, down } => {
-                    let gu_had = (t_count == 1 && gated_pair_uses_hadamard(gate_up)).then(|| {
-                        encode_hadamard16_bf16(
-                            enc,
-                            &self.kernels,
-                            &self.scratch.x_norm,
-                            &self.scratch.x_had,
-                            hidden,
-                        );
-                        if concurrent {
-                            enc.memory_barrier_buffers();
-                        }
-                        &self.scratch.x_had
-                    });
-                    encode_gated_pair_prehad(
+                    encode_dense_ffn(
                         enc,
                         &self.kernels,
-                        &self.scratch.dummy,
-                        self.scratch.exl3_refs(),
+                        &self.scratch,
                         gate_up,
-                        &self.scratch.x_norm,
-                        gu_had,
-                        &self.scratch.ffn_h,
+                        down,
+                        &self.scratch.branch_out,
+                        hidden,
                         t_count,
                         gated_epilogue,
-                    );
-                    if concurrent {
-                        enc.memory_barrier_buffers();
-                    }
-                    let dn_had = (t_count == 1 && linear_uses_hadamard(down)).then(|| {
-                        let cols = down.cols() as usize;
-                        encode_hadamard16_bf16(
-                            enc,
-                            &self.kernels,
-                            &self.scratch.ffn_h,
-                            &self.scratch.x_had,
-                            cols,
-                        );
-                        if concurrent {
-                            enc.memory_barrier_buffers();
-                        }
-                        &self.scratch.x_had
-                    });
-                    encode_linear_prehad_opts(
-                        enc,
-                        &self.kernels,
-                        &self.scratch.dummy,
-                        self.scratch.exl3_refs(),
-                        down,
-                        &self.scratch.ffn_h,
-                        dn_had,
-                        0,
-                        &self.scratch.branch_out,
-                        &self.scratch.dummy,
-                        t_count,
-                        0,
-                        true,
                         concurrent,
                     );
+                    &self.scratch.branch_out
                 }
                 MetalFfnWeights::Moe(moe) => {
                     encode_moe_ffn(
                         enc,
                         &self.kernels,
                         moe,
+                        &self.scratch.x_norm,
                         &self.scratch,
                         hidden,
                         t_count,
                         act_kind,
                         concurrent,
                     );
+                    &self.scratch.branch_out
                 }
-            }
+                MetalFfnWeights::ParallelDenseAndMoe {
+                    gate_up,
+                    down,
+                    post_ffn_norm_1,
+                    pre_ffn_norm_2,
+                    moe,
+                    post_ffn_norm_2,
+                } => {
+                    encode_dense_ffn(
+                        enc,
+                        &self.kernels,
+                        &self.scratch,
+                        gate_up,
+                        down,
+                        &self.scratch.branch_out,
+                        hidden,
+                        t_count,
+                        gated_epilogue,
+                        concurrent,
+                    );
+                    if concurrent {
+                        enc.memory_barrier_buffers();
+                    }
+                    let norm1_p = MslNormParams {
+                        t_count: t_count as u32,
+                        h_dim: hidden as u32,
+                        has_weight: 1,
+                        has_next: 0,
+                        has_next_weight: 0,
+                        eps,
+                        add_one,
+                        layer_scalar: 1.0,
+                    };
+                    enc.set_pipeline(&self.kernels.rmsnorm_bf16);
+                    enc.set_buffer(0, &self.scratch.branch_out, 0);
+                    enc.set_buffer(1, post_ffn_norm_1, 0);
+                    enc.set_buffer(2, &self.scratch.parallel_h, 0);
+                    enc.set_bytes(3, &norm1_p);
+                    enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+
+                    enc.set_pipeline(&self.kernels.rmsnorm_bf16);
+                    enc.set_buffer(0, &self.scratch.x_res, 0);
+                    enc.set_buffer(1, pre_ffn_norm_2, 0);
+                    enc.set_buffer(2, &self.scratch.x_norm, 0);
+                    enc.set_bytes(3, &norm1_p);
+                    enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+
+                    let router_x = if let Some(rnw) = &moe.router_norm_w {
+                        enc.set_pipeline(&self.kernels.rmsnorm_bf16);
+                        enc.set_buffer(0, &self.scratch.x_res, 0);
+                        enc.set_buffer(1, rnw, 0);
+                        enc.set_buffer(2, &self.scratch.router_in, 0);
+                        enc.set_bytes(3, &norm1_p);
+                        enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+                        &self.scratch.router_in
+                    } else {
+                        &self.scratch.x_res
+                    };
+                    if concurrent {
+                        enc.memory_barrier_buffers();
+                    }
+
+                    encode_moe_ffn(
+                        enc,
+                        &self.kernels,
+                        moe,
+                        router_x,
+                        &self.scratch,
+                        hidden,
+                        t_count,
+                        act_kind,
+                        concurrent,
+                    );
+                    if concurrent {
+                        enc.memory_barrier_buffers();
+                    }
+
+                    let post2_p = MslNormParams {
+                        t_count: t_count as u32,
+                        h_dim: hidden as u32,
+                        has_weight: 1,
+                        has_next: 0,
+                        has_next_weight: 0,
+                        eps,
+                        add_one,
+                        layer_scalar: 1.0,
+                    };
+                    enc.set_pipeline(&self.kernels.post_norm_residual_pre_norm_bf16);
+                    enc.set_buffer(0, &self.scratch.parallel_h, 0);
+                    enc.set_buffer(1, &self.scratch.branch_out, 0);
+                    enc.set_buffer(2, post_ffn_norm_2, 0);
+                    enc.set_buffer(3, &self.scratch.dummy, 0);
+                    enc.set_buffer(4, &self.scratch.dummy, 0);
+                    enc.set_bytes(5, &post2_p);
+                    enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+                    &self.scratch.parallel_h
+                }
+            };
             if concurrent {
                 enc.memory_barrier_buffers();
             }
@@ -6555,7 +6719,7 @@ impl UnifiedMetalEngine {
                 };
                 enc.set_pipeline(&self.kernels.post_norm_residual_pre_norm_bf16);
                 enc.set_buffer(0, &self.scratch.x_res, 0);
-                enc.set_buffer(1, &self.scratch.branch_out, 0);
+                enc.set_buffer(1, ffn_delta_buf, 0);
                 enc.set_buffer(2, post_ffn_w, 0);
                 enc.set_buffer(3, next_w, 0);
                 enc.set_buffer(4, &self.scratch.x_norm, 0);
@@ -6574,7 +6738,7 @@ impl UnifiedMetalEngine {
                 };
                 enc.set_pipeline(&self.kernels.residual_add_rmsnorm_bf16);
                 enc.set_buffer(0, &self.scratch.x_res, 0);
-                enc.set_buffer(1, &self.scratch.branch_out, 0);
+                enc.set_buffer(1, ffn_delta_buf, 0);
                 enc.set_buffer(2, next_w, 0);
                 enc.set_buffer(3, &self.scratch.x_norm, 0);
                 enc.set_bytes(4, &rnorm);
@@ -8112,6 +8276,8 @@ mod tests {
             enc.set_bytes(8, &scale_factor);
             enc.set_bytes(9, &has_bias);
             enc.set_bytes(10, &use_sigmoid);
+            enc.set_buffer(11, &dummy, 0);
+            enc.set_bytes(12, &0u32);
             enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
             enc.end();
         }
@@ -8256,6 +8422,153 @@ mod tests {
         let mut engine = UnifiedMetalEngine::open_from_source(&gguf, cfg, opts).unwrap();
         assert!(matches!(engine.weights.layers[0].ffn, MetalFfnWeights::Dense { .. }));
         assert!(matches!(engine.weights.layers[1].ffn, MetalFfnWeights::Moe(_)));
+
+        let verify_batch = [5u32, 19, 37, 83, 121];
+        engine.reset_slot(0).unwrap();
+        let batched = engine.verify_tokens_greedy(0, &verify_batch).unwrap();
+        engine.reset_slot(0).unwrap();
+        let mut step_by_step = Vec::with_capacity(verify_batch.len());
+        for &tok in &verify_batch {
+            step_by_step.push(engine.decode_step_greedy(0, tok).unwrap());
+        }
+        assert_eq!(batched, step_by_step);
+    }
+
+    #[test]
+    fn gemma4_parallel_dense_moe_swa_global_parity() {
+        if probe_metal_device(0).is_none() {
+            return;
+        }
+        let hidden = 64u64;
+        let dense_inter = 96u64;
+        let moe_inter = 48u64;
+        let n_exp = 4u64;
+        let top_k = 2u64;
+        let n_heads = 4u64;
+        let swa_kv_heads = 2u64;
+        let glob_kv_heads = 1u64;
+        let swa_hd = 32u64;
+        let glob_hd = 64u64;
+        let vocab = 192u64;
+
+        let kv = vec![
+            ("general.architecture", GgufMetaValue::String("gemma4".into())),
+            ("gemma4.embedding_length", GgufMetaValue::U32(hidden as u32)),
+            ("gemma4.feed_forward_length", GgufMetaValue::U32(dense_inter as u32)),
+            ("gemma4.block_count", GgufMetaValue::U32(2)),
+            ("gemma4.attention.head_count", GgufMetaValue::U32(n_heads as u32)),
+            ("gemma4.attention.head_count_kv", GgufMetaValue::U32Array(vec![swa_kv_heads as u32, glob_kv_heads as u32])),
+            ("gemma4.attention.sliding_window_pattern", GgufMetaValue::BoolArray(vec![true, false])),
+            ("gemma4.attention.sliding_window", GgufMetaValue::U32(64)),
+            ("gemma4.attention.key_length", GgufMetaValue::U32(glob_hd as u32)),
+            ("gemma4.attention.value_length", GgufMetaValue::U32(glob_hd as u32)),
+            ("gemma4.attention.key_length_swa", GgufMetaValue::U32(swa_hd as u32)),
+            ("gemma4.attention.value_length_swa", GgufMetaValue::U32(swa_hd as u32)),
+            ("gemma4.rope.dimension_count", GgufMetaValue::U32(glob_hd as u32)),
+            ("gemma4.rope.dimension_count_swa", GgufMetaValue::U32(swa_hd as u32)),
+            ("gemma4.rope.freq_base", GgufMetaValue::F32(1_000_000.0)),
+            ("gemma4.rope.freq_base_swa", GgufMetaValue::F32(10_000.0)),
+            ("gemma4.attention.layer_norm_rms_epsilon", GgufMetaValue::F32(1e-6)),
+            ("gemma4.expert_count", GgufMetaValue::U32(n_exp as u32)),
+            ("gemma4.expert_used_count", GgufMetaValue::U32(top_k as u32)),
+            ("gemma4.expert_feed_forward_length", GgufMetaValue::U32(moe_inter as u32)),
+            ("gemma4.final_logit_softcapping", GgufMetaValue::F32(30.0)),
+            ("gemma4.vocab_size", GgufMetaValue::U32(vocab as u32)),
+        ];
+
+        let mut raw_tensors: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::new();
+        let mut seed = 0x6E44_A400_0001u64;
+        let push_vals = |out: &mut Vec<(String, Vec<u64>, Vec<u8>)>,
+                         name: String,
+                         dims: Vec<u64>,
+                         vals: Vec<f32>| {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            out.push((name, dims, bytes));
+        };
+        let push_f32 = |out: &mut Vec<(String, Vec<u64>, Vec<u8>)>,
+                        seed: &mut u64,
+                        name: String,
+                        dims: Vec<u64>,
+                        scale: f32,
+                        bias: f32| {
+            let n: usize = dims.iter().map(|&d| d as usize).product();
+            push_vals(out, name, dims, det_f32_vec(n, seed, scale, bias));
+        };
+
+        push_f32(&mut raw_tensors, &mut seed, "token_embd.weight".into(), vec![hidden, vocab], 0.25, 0.0);
+        push_f32(&mut raw_tensors, &mut seed, "output_norm.weight".into(), vec![hidden], 0.1, 1.0);
+        let rope_freqs: Vec<f32> = (0..(glob_hd / 2)).map(|i| if i < 8 { 1.0 } else { 1e30 }).collect();
+        push_vals(&mut raw_tensors, "rope_freqs.weight".into(), vec![glob_hd / 2], rope_freqs);
+
+        for l in 0..2 {
+            let is_swa = l == 0;
+            let hd = if is_swa { swa_hd } else { glob_hd };
+            let kvh = if is_swa { swa_kv_heads } else { glob_kv_heads };
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_norm.weight"), vec![hidden], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.post_attention_norm.weight"), vec![hidden], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_q.weight"), vec![hidden, n_heads * hd], 0.2, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_k.weight"), vec![hidden, kvh * hd], 0.2, 0.0);
+            if is_swa {
+                push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_v.weight"), vec![hidden, kvh * hd], 0.2, 0.0);
+            }
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_output.weight"), vec![n_heads * hd, hidden], 0.2, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_q_norm.weight"), vec![hd], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_k_norm.weight"), vec![hd], 0.1, 1.0);
+
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_norm.weight"), vec![hidden], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_gate.weight"), vec![hidden, dense_inter], 0.2, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_up.weight"), vec![hidden, dense_inter], 0.2, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_down.weight"), vec![dense_inter, hidden], 0.2, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.post_ffw_norm_1.weight"), vec![hidden], 0.1, 1.0);
+
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.pre_ffw_norm_2.weight"), vec![hidden], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_gate_inp.weight"), vec![hidden, n_exp], 0.3, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_gate_inp.scale"), vec![hidden], 0.2, 8.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_gate_up_exps.weight"), vec![hidden, 2 * moe_inter, n_exp], 0.2, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_down_exps.weight"), vec![moe_inter, hidden, n_exp], 0.2, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_down_exps.scale"), vec![n_exp], 0.2, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.post_ffw_norm_2.weight"), vec![hidden], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.post_ffw_norm.weight"), vec![hidden], 0.1, 1.0);
+            push_vals(&mut raw_tensors, format!("blk.{l}.layer_output_scale.weight"), vec![1], vec![0.25]);
+        }
+
+        let entries: Vec<(&str, GgmlType, &[u64], &[u8])> = raw_tensors
+            .iter()
+            .map(|(n, s, b)| (n.as_str(), GgmlType::F32, s.as_slice(), b.as_slice()))
+            .collect();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "athanor_gemma4_parity_{}_{}.gguf",
+            std::process::id(),
+            nanos
+        ));
+        write_gguf_file(&tmp_path, &kv, &entries).unwrap();
+        let gguf = GgufArchive::open(&tmp_path).unwrap();
+        std::fs::remove_file(&tmp_path).unwrap();
+
+        let cfg = gguf.model_config().expect("gemma4 config").clone();
+        assert!(cfg.parallel_dense_and_moe);
+        assert!(cfg.tie_word_embeddings);
+        assert_eq!(cfg.num_kv_heads, swa_kv_heads as u32);
+        assert_eq!(cfg.num_global_kv_heads, Some(glob_kv_heads as u32));
+
+        let opts = UnifiedOptions {
+            quant: UnifiedQuantPref::Bf16,
+            max_slots: 1,
+            max_seq_len: 128,
+            ..UnifiedOptions::default()
+        };
+        let mut engine = UnifiedMetalEngine::open_from_source(&gguf, cfg, opts).unwrap();
+        assert!(matches!(
+            engine.weights.layers[0].ffn,
+            MetalFfnWeights::ParallelDenseAndMoe { .. }
+        ));
 
         let verify_batch = [5u32, 19, 37, 83, 121];
         engine.reset_slot(0).unwrap();

@@ -268,6 +268,10 @@ pub struct ModelConfig {
     #[serde(default = "default_moe_routed_scaling_factor")]
     pub moe_routed_scaling_factor: f32,
     #[serde(default)]
+    pub parallel_dense_and_moe: bool,
+    #[serde(default)]
+    pub swa_partial_rotary_factor: Option<f32>,
+    #[serde(default)]
     pub dflash: Option<DFlashConfig>,
 }
 
@@ -321,6 +325,8 @@ impl Default for ModelConfig {
             leading_dense_layers: 0,
             moe_sigmoid_router: false,
             moe_routed_scaling_factor: 1.0,
+            parallel_dense_and_moe: false,
+            swa_partial_rotary_factor: None,
             dflash: None,
         }
     }
@@ -394,7 +400,9 @@ impl ModelConfig {
         };
         let (partial_rotary_factor, proportional_rope, rope_scaling) = if sliding_window.is_some() {
             (
-                self.qsa.map_or(1.0, |q| q.partial_rotary_factor),
+                self.swa_partial_rotary_factor
+                    .or_else(|| self.qsa.map(|q| q.partial_rotary_factor))
+                    .unwrap_or(1.0),
                 false,
                 RopeScaling::None,
             )
@@ -994,6 +1002,7 @@ impl ModelConfig {
             .map(|v| v as f32)
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(1.0);
+        let parallel_dense_and_moe = is_gemma4 && moe.is_some() && intermediate_size > 0;
         let dflash = if is_dflash {
             let df_cfg = root
                 .get("dflash_config")
@@ -1116,6 +1125,8 @@ impl ModelConfig {
             leading_dense_layers,
             moe_sigmoid_router,
             moe_routed_scaling_factor,
+            parallel_dense_and_moe,
+            swa_partial_rotary_factor: None,
             dflash,
         })
     }
@@ -1131,9 +1142,15 @@ impl ModelConfig {
         let hidden_size = kv_u32(kv, &key("embedding_length"))?;
         let num_layers = kv_u32(kv, &key("block_count"))?;
         let num_heads = kv_u32(kv, &key("attention.head_count"))?;
-        let raw_kv_heads = kv
-            .get(&key("attention.head_count_kv"))
+        let sliding_pattern_bools = kv
+            .get(&key("attention.sliding_window_pattern"))
+            .or_else(|| kv.get(&key("sliding_window_pattern")))
+            .and_then(GgufMetaValue::as_bool_slice);
+        let raw_kv_heads_val = kv.get(&key("attention.head_count_kv"));
+        let raw_kv_heads_arr = raw_kv_heads_val.and_then(GgufMetaValue::as_u32_slice);
+        let raw_kv_heads = raw_kv_heads_val
             .and_then(GgufMetaValue::as_u32)
+            .or_else(|| raw_kv_heads_arr.and_then(|arr| arr.first().copied()))
             .unwrap_or(num_heads);
         let raw_head_dim = kv
             .get(&key("attention.key_length"))
@@ -1149,6 +1166,24 @@ impl ModelConfig {
             .and_then(GgufMetaValue::as_u32)
         {
             (raw_kv_heads, Some(glob_kv))
+        } else if let Some(arr) = raw_kv_heads_arr
+            && !arr.is_empty()
+        {
+            let swa_kv = sliding_pattern_bools
+                .and_then(|pat| {
+                    arr.iter()
+                        .zip(pat.iter())
+                        .find_map(|(&kv_c, &is_swa)| is_swa.then_some(kv_c))
+                })
+                .unwrap_or(arr[0]);
+            let glob_kv = sliding_pattern_bools
+                .and_then(|pat| {
+                    arr.iter()
+                        .zip(pat.iter())
+                        .find_map(|(&kv_c, &is_swa)| (!is_swa).then_some(kv_c))
+                })
+                .or_else(|| arr.iter().copied().find(|&kv_c| kv_c != swa_kv));
+            (swa_kv, glob_kv)
         } else {
             (raw_kv_heads, None)
         };
@@ -1328,6 +1363,16 @@ impl ModelConfig {
                     state_dim: gdn.state_dim,
                     conv_width: gdn.conv_width,
                 });
+            } else if let Some(pat) = sliding_pattern_bools
+                && !pat.is_empty()
+            {
+                if pat.get(l as usize).copied().unwrap_or(false) {
+                    layer_kinds.push(LayerKind::SlidingWindowAttention {
+                        window: sliding_window.unwrap_or(512),
+                    });
+                } else {
+                    layer_kinds.push(LayerKind::FullAttention);
+                }
             } else if let Some(pat) = sliding_pattern
                 && pat > 1
             {
@@ -1367,10 +1412,11 @@ impl ModelConfig {
             ArchitectureKind::DenseTransformer
         };
 
+        let is_any_gemma = arch_str.starts_with("gemma");
         let tie_word_embeddings = kv
             .get(&key("tie_word_embeddings"))
             .and_then(GgufMetaValue::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(is_any_gemma);
         let rope_neox = kv
             .get(&key("rope.neox"))
             .and_then(GgufMetaValue::as_bool)
@@ -1379,7 +1425,6 @@ impl ModelConfig {
                 "llama" | "mistral" | "baichuan" | "internlm2" | "deepseek2"
             ));
 
-        let is_any_gemma = arch_str.starts_with("gemma");
         let activation = match kv
             .get(&key("feed_forward.activation"))
             .and_then(GgufMetaValue::as_str)
@@ -1453,6 +1498,11 @@ impl ModelConfig {
             .and_then(GgufMetaValue::as_u32)
             .filter(|rd| *rd > 0 && *rd < eff_global_hd)
             .map(|rd| rd as f32 / eff_global_hd as f32);
+        let swa_partial_rotary_factor = kv
+            .get(&key("rope.dimension_count_swa"))
+            .and_then(GgufMetaValue::as_u32)
+            .filter(|rd| *rd > 0 && *rd < head_dim)
+            .map(|rd| rd as f32 / head_dim.max(1) as f32);
 
         let scale_factor = kv
             .get(&key("rope.scaling.factor"))
@@ -1764,6 +1814,7 @@ impl ModelConfig {
             .and_then(GgufMetaValue::as_f32)
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(1.0);
+        let parallel_dense_and_moe = is_gemma4 && moe.is_some() && intermediate_size > 0;
         let dflash = if arch_str == "dflash"
             || kv.contains_key(&key("target_layers"))
             || kv.contains_key("dflash.target_layers")
@@ -1866,6 +1917,8 @@ impl ModelConfig {
             leading_dense_layers,
             moe_sigmoid_router,
             moe_routed_scaling_factor,
+            parallel_dense_and_moe,
+            swa_partial_rotary_factor,
             dflash,
         })
     }
@@ -2159,6 +2212,8 @@ pub enum GgufMetaValue {
     Bool(bool),
     String(String),
     ArrayLen(u32),
+    U32Array(Vec<u32>),
+    BoolArray(Vec<bool>),
 }
 
 impl GgufMetaValue {
@@ -2194,9 +2249,25 @@ impl GgufMetaValue {
         }
     }
 
+    pub fn as_u32_slice(&self) -> Option<&[u32]> {
+        match self {
+            Self::U32Array(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool_slice(&self) -> Option<&[bool]> {
+        match self {
+            Self::BoolArray(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
     pub fn array_len(&self) -> Option<u32> {
-        match *self {
-            Self::ArrayLen(n) => Some(n),
+        match self {
+            Self::ArrayLen(n) => Some(*n),
+            Self::U32Array(v) => u32::try_from(v.len()).ok(),
+            Self::BoolArray(v) => u32::try_from(v.len()).ok(),
             _ => None,
         }
     }

@@ -2472,6 +2472,22 @@ pub fn build_synthetic_gguf_bytes(cfg: &ModelConfig, seed: u64) -> Result<Vec<u8
                 buf.extend_from_slice(&v.to_le_bytes());
             }
             GgufMetaValue::ArrayLen(_) => {}
+            GgufMetaValue::U32Array(vals) => {
+                buf.extend_from_slice(&9u32.to_le_bytes());
+                buf.extend_from_slice(&4u32.to_le_bytes());
+                buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+                for &v in vals {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            GgufMetaValue::BoolArray(vals) => {
+                buf.extend_from_slice(&9u32.to_le_bytes());
+                buf.extend_from_slice(&7u32.to_le_bytes());
+                buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+                for &b in vals {
+                    buf.push(u8::from(b));
+                }
+            }
         }
     }
 
