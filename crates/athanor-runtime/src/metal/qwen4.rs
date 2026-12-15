@@ -71,6 +71,7 @@ pub struct Qwen4MetalKernels {
     pub gdn_recurrent_fp32: MetalPipeline,
     pub gdn_recurrent_fp32_prenorm: MetalPipeline,
     pub gdn_out_norm_sigmoid: MetalPipeline,
+    pub gdn_out_norm_silu: MetalPipeline,
     pub qsa_qk_norm_rope_kv_append: MetalPipeline,
     pub qsa_indexer_update_and_score: MetalPipeline,
     pub qsa_indexer_top512: MetalPipeline,
@@ -100,6 +101,7 @@ impl Qwen4MetalKernels {
             gdn_recurrent_fp32: qwen4_lib.pipeline("qwen4_gdn_recurrent_fp32")?,
             gdn_recurrent_fp32_prenorm: qwen4_lib.pipeline("qwen4_gdn_recurrent_fp32_prenorm")?,
             gdn_out_norm_sigmoid: qwen4_lib.pipeline("qwen4_gdn_out_norm_sigmoid")?,
+            gdn_out_norm_silu: qwen4_lib.pipeline("qwen4_gdn_out_norm_silu")?,
             qsa_qk_norm_rope_kv_append: qwen4_lib.pipeline("qwen4_qsa_qk_norm_rope_kv_append")?,
             qsa_indexer_update_and_score: qwen4_lib.pipeline("qwen4_qsa_indexer_update_and_score")?,
             qsa_indexer_top512: qwen4_lib.pipeline("qwen4_qsa_indexer_top512")?,
@@ -446,6 +448,7 @@ fn load_f32_with_offset(
     Ok(vals)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_metal_gr_mixer_candidates(
     source: &dyn TensorSource,
     norm_names: &[String],

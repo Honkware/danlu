@@ -171,7 +171,7 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
     unsafe {
         let objc_get_class: FnObjcGetClass = load_sym(objc_lib, b"objc_getClass\0")?;
         let sel_reg: FnSelRegisterName = load_sym(objc_lib, b"sel_registerName\0")?;
-        let objc_msg_send = libc::dlsym(objc_lib, b"objc_msgSend\0".as_ptr().cast());
+        let objc_msg_send = libc::dlsym(objc_lib, c"objc_msgSend".as_ptr());
         if objc_msg_send.is_null() {
             return Err("missing symbol objc_msgSend".into());
         }
@@ -188,15 +188,14 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
             return Err("Metal device enumeration functions unavailable".into());
         }
 
-        let cls_ns_string = objc_get_class(b"NSString\0".as_ptr().cast());
+        let cls_ns_string = objc_get_class(c"NSString".as_ptr());
         if cls_ns_string.is_null() {
             return Err("Foundation NSString class unavailable".into());
         }
-        let cls_residency_set_desc =
-            objc_get_class(b"MTLResidencySetDescriptor\0".as_ptr().cast());
-        let cls_mtl_compile_options = objc_get_class(b"MTLCompileOptions\0".as_ptr().cast());
+        let cls_residency_set_desc = objc_get_class(c"MTLResidencySetDescriptor".as_ptr());
+        let cls_mtl_compile_options = objc_get_class(c"MTLCompileOptions".as_ptr());
         let cls_mtl_function_constant_values =
-            objc_get_class(b"MTLFunctionConstantValues\0".as_ptr().cast());
+            objc_get_class(c"MTLFunctionConstantValues".as_ptr());
 
         let sel = |name: &[u8]| sel_reg(name.as_ptr().cast());
 

@@ -202,6 +202,7 @@ fn emit_dequant_q4k_to_bf16(k: &mut PtxKernel) {
 /// - `smem_xq8`  (`cols` bytes): signed int8 values
 /// - `smem_xsc`  (`cols/32 * 4` bytes): per-32-elem `f32` scale (`absmax / 127.0`)
 /// - `smem_xsum` (`cols/32 * 4` bytes): per-32-elem `f32` sum (for Q4_K `-dmin * m * sum(x)`)
+#[allow(clippy::too_many_arguments)]
 fn emit_stage_x_q8_1_smem(
     k: &mut PtxKernel,
     x_bf16: PtxReg,

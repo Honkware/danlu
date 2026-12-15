@@ -331,7 +331,7 @@ pub struct MetalGdnKernels {
     pub tree_wy_verify_fp32: MetalPipeline,
     pub ring_commit_fp32: MetalPipeline,
     pub conv_ring_commit_bf16: MetalPipeline,
-    pub out_norm_sigmoid: MetalPipeline,
+    pub out_norm_silu: MetalPipeline,
 }
 
 impl MetalGdnKernels {
@@ -347,7 +347,7 @@ impl MetalGdnKernels {
             tree_wy_verify_fp32: lib.pipeline("qwen4_gdn_tree_wy_verify_fp32")?,
             ring_commit_fp32: lib.pipeline("qwen4_gdn_ring_commit_fp32")?,
             conv_ring_commit_bf16: lib.pipeline("qwen4_gdn_conv_ring_commit_bf16")?,
-            out_norm_sigmoid: lib.pipeline("qwen4_gdn_out_norm_sigmoid")?,
+            out_norm_silu: lib.pipeline("qwen4_gdn_out_norm_silu")?,
             _lib: lib,
         })
     }
@@ -2399,6 +2399,7 @@ pub(crate) fn encode_gated_pair(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_moe_ffn(
     enc: &mut MetalComputeEncoder<'_>,
     kernels: &MetalKernels,
@@ -4299,6 +4300,7 @@ impl UnifiedMetalEngine {
         Ok(results)
     }
 
+#[allow(clippy::type_complexity)]
     pub fn decode_batch_topk(
         &mut self,
         batch: &[(usize, u32)],
@@ -4819,7 +4821,7 @@ impl UnifiedMetalEngine {
     ) {
         let batch_slots = batch_info.map(|(s, _)| s);
         let hidden = self.config.hidden_size as usize;
-        let vocab = self.config.vocab_size as u32;
+        let vocab = self.config.vocab_size;
         let eps = self.config.rms_norm_eps;
         let add_one = if self.config.rms_norm_add_one { 1.0 } else { 0.0 };
         let act_kind = match self.config.activation {
@@ -6329,7 +6331,7 @@ impl UnifiedMetalEngine {
                         head_dim: gdn.head_dim,
                         eps,
                     };
-                    enc.set_pipeline(&gdn_k.out_norm_sigmoid);
+                    enc.set_pipeline(&gdn_k.out_norm_silu);
                     enc.set_buffer(0, &self.scratch.gdn_y, 0);
                     enc.set_buffer(1, &self.scratch.gdn_z, 0);
                     enc.set_buffer(2, &gdn.norm_w, 0);
@@ -7534,8 +7536,8 @@ mod tests {
         let st = athanor_quant::SafetensorsArchive::open(&st_path).unwrap();
         let mut owned: Vec<(String, athanor_ir::model::DType, Vec<u64>, Vec<u8>)> = Vec::new();
         for name in st.tensor_names() {
-            let meta = st.tensor_meta(&name).unwrap();
-            let raw = st.read_tensor_cow(&name).unwrap().into_owned();
+            let meta = st.tensor_meta(name).unwrap();
+            let raw = st.read_tensor_cow(name).unwrap().into_owned();
             owned.push((
                 name.to_string(),
                 meta.dtype.unwrap(),
@@ -7627,7 +7629,8 @@ mod tests {
             std::fs::remove_dir_all(&dense_dir).unwrap();
         }
         crate::engine::write_synthetic_safetensors_dir(&dense_dir, &dense_cfg, 515).unwrap();
-        let dense_st = athanor_quant::SafetensorsArchive::open(&dense_dir.join("model.safetensors")).unwrap();
+        let dense_st =
+            athanor_quant::SafetensorsArchive::open(dense_dir.join("model.safetensors")).unwrap();
         std::fs::remove_dir_all(&dense_dir).unwrap();
 
         let shared_prefix: Vec<u32> = (0..72).map(|i| 3 + ((i * 7) % 120) as u32).collect();
@@ -7894,7 +7897,7 @@ mod tests {
             ("qwen35.ssm.time_step_rank", GgufMetaValue::U32(v_heads as u32)),
             ("qwen35.vocab_size", GgufMetaValue::U32(vocab as u32)),
         ];
-        let mut seed = 0x5135_59EC_ABCD_0001u64;
+        let mut seed = 0x5135_59EC_ABCD_0003u64;
         let mut f32_tensors: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
         let mut push_t = |name: &str, ne0: u64, ne1: u64, scale: f32, bias: f32| {
             let shape = if ne1 == 1 { vec![ne0] } else { vec![ne0, ne1] };

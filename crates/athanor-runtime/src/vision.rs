@@ -382,7 +382,7 @@ mod tests {
         assert!((pooled[1] - 9.0).abs() < 1e-5);
 
         // 2D RoPE is an orthogonal rotation: vector norm must stay invariant.
-        let mut q = vec![0.5_f32; 2 * 2 * 1 * 8];
+        let mut q = vec![0.5_f32; 2 * 2 * 8];
         let norm_before: f32 = q.iter().map(|v| v * v).sum();
         apply_vision_2d_rope(&mut q, 2, 2, 1, 8, 10_000.0, true).unwrap();
         let norm_after: f32 = q.iter().map(|v| v * v).sum();

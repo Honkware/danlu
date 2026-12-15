@@ -822,8 +822,8 @@ fn emit_moe_reduce_route_compact_t8(k: &mut PtxKernel) {
         let lsum = sum_pair(k, s03, s47);
         let gsum = k.warp_reduce_sum_f32(lsum);
 
-        for j in 0..8usize {
-            k.emit(format!("div.rn.f32 {}, {}, {gsum};", lf[j], lf[j]));
+        for &lf_j in &lf {
+            k.emit(format!("div.rn.f32 {lf_j}, {lf_j}, {gsum};"));
         }
 
         // 4. Warp-only Top-K selection across 8 (score, id) keys per lane (zero bar.sync).
@@ -859,10 +859,10 @@ fn emit_moe_reduce_route_compact_t8(k: &mut PtxKernel) {
         let loc_key = max_key_pair(k, k03, k47);
         let win_key = k.warp_reduce_max_u64(loc_key);
 
-        for j in 0..8usize {
+        for &key_j in &keys {
             let p_match = k.reg(PtxType::Pred);
-            k.emit(format!("setp.eq.u64 {p_match}, {}, {win_key};", keys[j]));
-            k.emit(format!("@{p_match} mov.u64 {}, 0;", keys[j]));
+            k.emit(format!("setp.eq.u64 {p_match}, {key_j}, {win_key};"));
+            k.emit(format!("@{p_match} mov.u64 {key_j}, 0;"));
         }
 
         let (best_v, best_e) = k.unpack_score_id_u64(win_key);
@@ -1072,6 +1072,7 @@ fn emit_e2m1_pair_sel(k: &mut PtxKernel, tig: PtxReg) -> PtxReg {
     sel
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_e2m1_quad_byte_to_f16x2(
     k: &mut PtxKernel,
     w0_lo: PtxReg,
@@ -1919,13 +1920,13 @@ fn emit_moe_up_nvfp4_mma_body(k: &mut PtxKernel, mode: MoeNvfp4Mode, with_act_ki
         k.emit(format!("mad.lo.u32 {base_red}, {smem_idx}, 4, {act_smem};"));
         let sum8 = |k: &mut PtxKernel, off: u32| -> PtxReg {
             let mut vs = [PtxReg { id: 0, ty: PtxType::F32 }; 8];
-            for w in 0..8 {
-                vs[w] = k.reg(PtxType::F32);
+            for (w, slot) in vs.iter_mut().enumerate() {
+                let v = k.reg(PtxType::F32);
                 k.emit(format!(
-                    "ld.shared.f32 {}, [{base_red}+{}];",
-                    vs[w],
+                    "ld.shared.f32 {v}, [{base_red}+{}];",
                     off + (w as u32) * 512
                 ));
+                *slot = v;
             }
             let s01 = k.reg(PtxType::F32);
             let s23 = k.reg(PtxType::F32);
@@ -2497,9 +2498,10 @@ fn emit_moe_down_nvfp4_mma_body(k: &mut PtxKernel, mode: MoeNvfp4Mode) {
         k.emit(format!("mad.lo.u32 {base_red}, {smem_idx}, 4, {act_smem};"));
         k.emit(format!("add.u32 {base_red}, {base_red}, {r_half_off};"));
         let mut vs = [PtxReg { id: 0, ty: PtxType::F32 }; 4];
-        for w in 0..4 {
-            vs[w] = k.reg(PtxType::F32);
-            k.emit(format!("ld.shared.f32 {}, [{base_red}+{}];", vs[w], (w as u32) * 512));
+        for (w, slot) in vs.iter_mut().enumerate() {
+            let v = k.reg(PtxType::F32);
+            k.emit(format!("ld.shared.f32 {v}, [{base_red}+{}];", (w as u32) * 512));
+            *slot = v;
         }
         let s01 = k.reg(PtxType::F32);
         let s23 = k.reg(PtxType::F32);
@@ -3747,8 +3749,8 @@ fn emit_moe_up_act_dedup_dense(k: &mut PtxKernel, is_fp8: bool) {
                         xv[3],
                         t_off + (ch as u32) * 16
                     ));
-                    for p in 0..4usize {
-                        let (x0, x1) = k.bf16x2_to_f32_pair(xv[p]);
+                    for (p, &xv_r) in xv.iter().enumerate() {
+                        let (x0, x1) = k.bf16x2_to_f32_pair(xv_r);
                         let idx0 = ch * 8 + p * 2;
                         let idx1 = idx0 + 1;
                         k.emit(format!("fma.rn.f32 {}, {}, {x0}, {};", c_gate[t], g_f[idx0], c_gate[t]));
@@ -4400,7 +4402,7 @@ fn emit_moe_down_combine_dedup_dense(k: &mut PtxKernel, is_fp8: bool) {
                     w_f[wi * 4 + s] = wf[s];
                 }
             }
-            for t in 0..T_CHUNK {
+            for (t, &acc_r) in c_acc.iter().enumerate() {
                 let t_off = (t as u32) * K_SMEM_STRIDE * 2;
                 for ch in 0..2usize {
                     let xv = [
@@ -4417,12 +4419,12 @@ fn emit_moe_down_combine_dedup_dense(k: &mut PtxKernel, is_fp8: bool) {
                         xv[3],
                         t_off + (ch as u32) * 16
                     ));
-                    for p in 0..4usize {
-                        let (x0, x1) = k.bf16x2_to_f32_pair(xv[p]);
+                    for (p, &xv_r) in xv.iter().enumerate() {
+                        let (x0, x1) = k.bf16x2_to_f32_pair(xv_r);
                         let idx0 = ch * 8 + p * 2;
                         let idx1 = idx0 + 1;
-                        k.emit(format!("fma.rn.f32 {}, {}, {x0}, {};", c_acc[t], w_f[idx0], c_acc[t]));
-                        k.emit(format!("fma.rn.f32 {}, {}, {x1}, {};", c_acc[t], w_f[idx1], c_acc[t]));
+                        k.emit(format!("fma.rn.f32 {acc_r}, {}, {x0}, {acc_r};", w_f[idx0]));
+                        k.emit(format!("fma.rn.f32 {acc_r}, {}, {x1}, {acc_r};", w_f[idx1]));
                     }
                 }
             }
@@ -4435,7 +4437,7 @@ fn emit_moe_down_combine_dedup_dense(k: &mut PtxKernel, is_fp8: bool) {
                 w_f[p * 2] = w0;
                 w_f[p * 2 + 1] = w1;
             }
-            for t in 0..T_CHUNK {
+            for (t, &acc_r) in c_acc.iter().enumerate() {
                 let t_off = (t as u32) * K_SMEM_STRIDE * 2;
                 let xv = [
                     k.reg(PtxType::B32),
@@ -4449,8 +4451,8 @@ fn emit_moe_down_combine_dedup_dense(k: &mut PtxKernel, is_fp8: bool) {
                 ));
                 for p in 0..4usize {
                     let (x0, x1) = k.bf16x2_to_f32_pair(xv[p]);
-                    k.emit(format!("fma.rn.f32 {}, {}, {x0}, {};", c_acc[t], w_f[p * 2], c_acc[t]));
-                    k.emit(format!("fma.rn.f32 {}, {}, {x1}, {};", c_acc[t], w_f[p * 2 + 1], c_acc[t]));
+                    k.emit(format!("fma.rn.f32 {acc_r}, {}, {x0}, {acc_r};", w_f[p * 2]));
+                    k.emit(format!("fma.rn.f32 {acc_r}, {}, {x1}, {acc_r};", w_f[p * 2 + 1]));
                 }
             }
         }
@@ -4476,12 +4478,12 @@ fn emit_moe_down_combine_dedup_dense(k: &mut PtxKernel, is_fp8: bool) {
                 k.emit(format!("ld.global.nc.u16 {dr_u}, [{dp}];"));
                 k.bf16_to_f32(dr_u)
             };
-            for t in 0..T_CHUNK {
+            for (t, &acc_r) in c_acc.iter().enumerate() {
                 let s_off = (t as u32) * K_SMEM_STRIDE * 2 + j * 2;
                 let x_raw = k.reg(PtxType::U16);
                 k.emit(format!("ld.shared.u16 {x_raw}, [{sx_base}+{s_off}];"));
                 let xf = k.bf16_to_f32(x_raw);
-                k.emit(format!("fma.rn.f32 {}, {wf}, {xf}, {};", c_acc[t], c_acc[t]));
+                k.emit(format!("fma.rn.f32 {acc_r}, {wf}, {xf}, {acc_r};"));
             }
         }
 

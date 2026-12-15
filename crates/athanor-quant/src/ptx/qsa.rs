@@ -458,6 +458,7 @@ fn emit_kv_store(
 /// 1) Computes pooled normalized+RoPEd block keys `k_bar[b, 128]` for blocks in `[prev_blocks .. num_blocks)`.
 /// 2) Scores all blocks `b in [0 .. num_blocks)` for each token `t in 0..t_count`:
 ///    `score[t, b] = sum_{h=0..n_idx} relu(dot(iq[t, h], k_bar[b])) * 0.088388348`.
+///
 /// Grid: `(ceil(max(num_blocks, 1) / 4), t_count, 1)`, Block: `128` (4 warps; 1 warp/block).
 fn emit_qsa_indexer_update_and_score(k: &mut PtxKernel) {
     let raw_ik = k.param_u64("raw_ik");
@@ -1306,6 +1307,7 @@ fn emit_qsa_attention_merge_sigmoid(k: &mut PtxKernel) {
 /// - Exact FP32 online softmax (`max_abs_diff < 1e-5` vs `splitk + merge_sigmoid`).
 /// - Supports both BF16 and IsoRotK8V8 (`kv_is_int8 != 0`) KV caches, and handles both dense
 ///   causal (`total_blocks <= 512`) and sparse top-512 block fallback (`total_blocks > 512`).
+///
 /// Grid: `(n_q, ceil(t_count / 16), 1)`, Block: `128` (4 warps; 4 queries/warp, 8 dims/lane).
 /// Static SMEM: `32,768 B` (`0` dynamic SMEM required).
 fn emit_qsa_attention_prefill_tiled(k: &mut PtxKernel) {
@@ -1423,9 +1425,9 @@ fn emit_qsa_attention_prefill_tiled(k: &mut PtxKernel) {
         let (f4, f5) = k.bf16x2_to_f32_pair(qr2);
         let (f6, f7) = k.bf16x2_to_f32_pair(qr3);
         q_reg[r] = [f0, f1, f2, f3, f4, f5, f6, f7];
-        for c in 0..8usize {
-            o_acc[r][c] = k.reg(PtxType::F32);
-            k.emit(format!("mov.f32 {}, 0f00000000;", o_acc[r][c]));
+        for cell in &mut o_acc[r] {
+            *cell = k.reg(PtxType::F32);
+            k.emit(format!("mov.f32 {cell}, 0f00000000;"));
         }
     }
 

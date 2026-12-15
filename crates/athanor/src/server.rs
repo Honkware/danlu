@@ -5785,8 +5785,8 @@ async fn http_responses_create(
                             }
                         }
                         ToolStreamEvent::ToolArgumentsDelta { delta, .. } => {
-                            if let Some((out_idx, ref fc_item_id, _, _)) = active_call_idx {
-                                if !send_anthropic_event(
+                            if let Some((out_idx, ref fc_item_id, _, _)) = active_call_idx
+                                && !send_anthropic_event(
                                     &tx,
                                     "response.function_call_arguments.delta",
                                     ResponsesFnArgsDelta {
@@ -5795,9 +5795,9 @@ async fn http_responses_create(
                                         output_index: out_idx,
                                         delta: &delta,
                                     },
-                                ) {
-                                    return false;
-                                }
+                                )
+                            {
+                                return false;
                             }
                         }
                         ToolStreamEvent::ToolCallEnd { .. } => {

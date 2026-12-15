@@ -1296,10 +1296,10 @@ fn gguf_type_min_bytes(ty: u32) -> Result<usize, QuantError> {
     match ty {
         0 | 1 | 7 => Ok(1),
         2 | 3 => Ok(2),
-        4 | 5 | 6 => Ok(4),
+        4..=6 => Ok(4),
         8 => Ok(8),
         9 => Ok(12),
-        10 | 11 | 12 => Ok(8),
+        10..=12 => Ok(8),
         other => Err(QuantError::InvalidHeader(format!("unknown GGUF KV type {other}"))),
     }
 }

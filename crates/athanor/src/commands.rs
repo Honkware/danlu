@@ -11,10 +11,10 @@ use crate::lifecycle::{
 use crate::metal_checks::run_metal_checks;
 use crate::ptx_checks::run_ptx_checks;
 use crate::pull::{
-    PullOptions, ResolveHfOptions, download_file, fetch_hf_metadata_only, hf_resolve_url,
-    list_cached_models, list_hf_repo_tree, parse_hf_spec, pull_hf_files, remove_cached_model,
-    resolve_and_pull_hf, resolve_hf_cache_dir, safe_join_rel, select_repo_files,
-    validate_rel_path,
+    PullOptions, ResolveHfOptions, build_bulk_http_client, build_hub_http_client, download_file,
+    fetch_hf_metadata_only, format_hf_repo_listing, hf_resolve_url, inspect_hf_repo_options,
+    list_cached_models, parse_hf_spec, pull_hf_files, remove_cached_model, resolve_and_pull_hf,
+    resolve_hf_cache_dir, resolve_hf_tree_and_files, safe_join_rel, validate_rel_path,
 };
 use crate::qwen4_cli::{
     Qwen4CliArgs, bench_qwen4_metal, bench_qwen4_with_dflash, is_qwen4_model_dir,
@@ -66,7 +66,7 @@ use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Clone, Debug, Default)]
 pub struct CliModelOptions {
@@ -1201,7 +1201,15 @@ pub async fn pull_cmd(
     out_dir: Option<&Path>,
     offline: bool,
     refresh: bool,
+    list: bool,
 ) -> Result<()> {
+    if list {
+        let listing =
+            inspect_hf_repo_options(spec_raw, revision, &PullOptions::default()).await?;
+        print!("{}", format_hf_repo_listing(&listing));
+        return Ok(());
+    }
+
     if let Some(mut spec) = parse_hf_spec(spec_raw) {
         if let Some(rev) = revision {
             validate_rel_path(rev)?;
@@ -1233,25 +1241,21 @@ pub async fn pull_cmd(
             PathBuf::from("models").join(spec.repo_id.replace('/', "--"))
         });
         let pull_opts = PullOptions::default();
-        if files.is_empty() && (spec.quant_tag.is_some() || spec.filename.is_some()) {
-            let client = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(30))
-                .build()?;
-            let (entries, _) = list_hf_repo_tree(
-                &client,
-                &pull_opts.base_url,
-                &spec.repo_id,
-                &spec.revision,
-                pull_opts.bearer_token.as_deref(),
-            )
-            .await?;
-            let selected = select_repo_files(&entries, &spec)?;
-            let mut summary = Vec::with_capacity(selected.len());
-            for entry in &selected {
+        if files.is_empty() {
+            let hub_client = build_hub_http_client()?;
+            let bulk_client = build_bulk_http_client()?;
+            let resolved = resolve_hf_tree_and_files(&hub_client, &pull_opts, &spec).await?;
+            let mut summary = Vec::with_capacity(resolved.selected.len());
+            for entry in &resolved.selected {
                 let dest = safe_join_rel(&dir, &entry.path)?;
-                let url = hf_resolve_url(&pull_opts.base_url, &spec.repo_id, &spec.revision, &entry.path)?;
+                let url = hf_resolve_url(
+                    &pull_opts.base_url,
+                    &spec.repo_id,
+                    &resolved.effective_revision,
+                    &entry.path,
+                )?;
                 let o = download_file(
-                    &client,
+                    &bulk_client,
                     &url,
                     &dest,
                     entry.lfs.as_ref().map(|l| l.oid.as_str()),

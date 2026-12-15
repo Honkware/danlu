@@ -749,8 +749,8 @@ impl CollectiveFabric for TcpRingCollective {
                         n * 4
                     )));
                 }
-                for (dst, chunk) in acc.iter_mut().zip(recvd.chunks_exact(4)) {
-                    *dst += f32::from_le_bytes(chunk.try_into().unwrap());
+                for (dst, &chunk) in acc.iter_mut().zip(recvd.as_chunks::<4>().0) {
+                    *dst += f32::from_le_bytes(chunk);
                 }
                 cur_send = recvd;
             }
@@ -793,11 +793,11 @@ impl CollectiveFabric for TcpRingCollective {
                     r_len * 4
                 )));
             }
-            for (dst, bytes4) in buf[r_off..r_off + r_len]
+            for (dst, &bytes4) in buf[r_off..r_off + r_len]
                 .iter_mut()
-                .zip(recvd.chunks_exact(4))
+                .zip(recvd.as_chunks::<4>().0)
             {
-                *dst += f32::from_le_bytes(bytes4.try_into().unwrap());
+                *dst += f32::from_le_bytes(bytes4);
             }
         }
 
@@ -821,11 +821,11 @@ impl CollectiveFabric for TcpRingCollective {
                     r_len * 4
                 )));
             }
-            for (dst, bytes4) in buf[r_off..r_off + r_len]
+            for (dst, &bytes4) in buf[r_off..r_off + r_len]
                 .iter_mut()
-                .zip(recvd.chunks_exact(4))
+                .zip(recvd.as_chunks::<4>().0)
             {
-                *dst = f32::from_le_bytes(bytes4.try_into().unwrap());
+                *dst = f32::from_le_bytes(bytes4);
             }
         }
         Ok(())
@@ -944,8 +944,8 @@ impl CollectiveFabric for TcpRingCollective {
                 dst.len() * 4
             )));
         }
-        for (slot, chunk) in dst.iter_mut().zip(payload.chunks_exact(4)) {
-            *slot = f32::from_le_bytes(chunk.try_into().unwrap());
+        for (slot, &chunk) in dst.iter_mut().zip(payload.as_chunks::<4>().0) {
+            *slot = f32::from_le_bytes(chunk);
         }
         Ok(())
     }

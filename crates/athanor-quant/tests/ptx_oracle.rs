@@ -1,5 +1,8 @@
 use athanor_quant::ptx::{PtxTarget, build_all_qwen4_modules, build_all_unified_modules};
 
+type KernelAbiContract<'a> = (&'a str, &'a str, u32, usize, &'a [(&'a str, &'a str)]);
+type FrontierKernelContract<'a> = (&'a str, &'a str, u32, usize, bool, &'a [(&'a str, &'a str)]);
+
 const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
     (
         "linear",
@@ -578,7 +581,7 @@ fn oracle_ptx_modules_validate_across_targets() {
 
 #[test]
 fn oracle_fused_and_logit_kernels_match_contracts() {
-    let expected_contracts: &[(&str, &str, u32, usize, &[(&str, &str)])] = &[
+    let expected_contracts: &[KernelAbiContract<'_>] = &[
         (
             "linear",
             "linear_splitk_reduce_gr_scatter_norm",
@@ -714,7 +717,7 @@ fn oracle_fused_and_logit_kernels_match_contracts() {
 
 #[test]
 fn oracle_unified_ptx_modules_validate_across_targets() {
-    let expected_unified_contracts: &[(&str, &str, u32, usize, &[(&str, &str)])] = &[
+    let expected_unified_contracts: &[KernelAbiContract<'_>] = &[
         (
             "linear",
             "linear_bf16_bf16",
@@ -1045,7 +1048,7 @@ fn entry_params<'a>(entry: &'a PtxEntry<'a>) -> Vec<(&'a str, &'a str)> {
 
 #[test]
 fn oracle_blackwell_fp4_mla_quest_gguf_exl3_contracts() {
-    let expected_contracts: &[(&str, &str, u32, usize, bool, &[(&str, &str)])] = &[
+    let expected_contracts: &[FrontierKernelContract<'_>] = &[
         (
             "gguf_native",
             "dequant_q5k_to_bf16",

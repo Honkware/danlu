@@ -352,6 +352,7 @@ impl MetalMoeWeights {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum MetalFfnWeights {
     Dense {
         gate_up: MetalGatedPair,
@@ -1592,6 +1593,8 @@ pub(crate) fn try_upload_metal_experts_raw_exl3(
     }))
 }
 
+type MetalExpertTriple = (Vec<u16>, Vec<u16>, Vec<u16>);
+
 fn load_expert_triples_metal(
     ctx: &MetalContext,
     kernels: &MetalKernels,
@@ -1600,7 +1603,7 @@ fn load_expert_triples_metal(
     ne: usize,
     hidden: usize,
     inter: usize,
-) -> Result<Vec<(Vec<u16>, Vec<u16>, Vec<u16>)>, RuntimeError> {
+) -> Result<Vec<MetalExpertTriple>, RuntimeError> {
     let e0_gate_names = layer_candidates(
         layer,
         &["ffn_gate.0.weight"],

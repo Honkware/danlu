@@ -749,16 +749,20 @@ mod tests {
 
     #[test]
     fn recommended_draft_k_adapts_from_low_prose_to_high_code_acceptance() {
-        let mut low = BayesianVoiArbiter::default();
-        low.accept_post = ConjugateBeta::from_prior(0.35, 20.0);
+        let low = BayesianVoiArbiter {
+            accept_post: ConjugateBeta::from_prior(0.35, 20.0),
+            ..Default::default()
+        };
         let low_k = low.recommended_draft_k(1, 8);
         assert!(
             (1..=2).contains(&low_k),
             "expected short block k in 1..=2 for p=0.35, got {low_k}"
         );
 
-        let mut high = BayesianVoiArbiter::default();
-        high.accept_post = ConjugateBeta::from_prior(0.85, 20.0);
+        let high = BayesianVoiArbiter {
+            accept_post: ConjugateBeta::from_prior(0.85, 20.0),
+            ..Default::default()
+        };
         let high_k = high.recommended_draft_k(1, 8);
         assert!(
             (5..=8).contains(&high_k),
@@ -789,8 +793,10 @@ mod tests {
 
     #[test]
     fn recommended_draft_k_respects_bounds_and_extremes() {
-        let mut arb = BayesianVoiArbiter::default();
-        arb.accept_post = ConjugateBeta::from_prior(0.01, 50.0);
+        let mut arb = BayesianVoiArbiter {
+            accept_post: ConjugateBeta::from_prior(0.01, 50.0),
+            ..Default::default()
+        };
         assert_eq!(arb.recommended_draft_k(2, 6), 2);
 
         arb.accept_post = ConjugateBeta::from_prior(0.99, 50.0);

@@ -48,13 +48,13 @@ impl Tokenizer {
             (Some(1), Some(2))
         } else {
             let eff = vocab_size.max(1);
-            for i in 0..eff {
-                if i < 256 {
-                    id_to_bytes.push(vec![i as u8]);
-                    byte_tokens[i] = Some(i as u32);
-                } else {
-                    id_to_bytes.push(Vec::new());
-                }
+            let byte_cap = eff.min(256);
+            for (i, slot) in byte_tokens.iter_mut().enumerate().take(byte_cap) {
+                id_to_bytes.push(vec![i as u8]);
+                *slot = Some(i as u32);
+            }
+            for _ in byte_cap..eff {
+                id_to_bytes.push(Vec::new());
             }
             let bos = (eff > 1).then_some(1u32);
             let eos = (eff > 2).then_some(2u32);
@@ -506,10 +506,12 @@ fn json_has_byte_level(val: Option<&Value>) -> bool {
     false
 }
 
+type MergePairTable = HashMap<(u32, u32), (u32, u32)>;
+
 fn parse_hf_merges(
     merges_val: Option<&Value>,
     str_to_id: &HashMap<String, u32>,
-) -> Result<HashMap<(u32, u32), (u32, u32)>, QuantError> {
+) -> Result<MergePairTable, QuantError> {
     let Some(arr) = merges_val.and_then(Value::as_array) else {
         return Ok(HashMap::new());
     };

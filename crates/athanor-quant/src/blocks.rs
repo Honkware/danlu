@@ -465,7 +465,8 @@ pub fn dequantize_iq4_nl(blocks: &[BlockIq4Nl], out: &mut [f32]) -> Result<(), Q
             out.len()
         )));
     }
-    for (blk, dst) in blocks.iter().zip(out.chunks_exact_mut(BlockIq4Nl::BLOCK_ELEMS)) {
+    let (dst_chunks, _) = out.as_chunks_mut::<{ BlockIq4Nl::BLOCK_ELEMS }>();
+    for (blk, dst) in blocks.iter().zip(dst_chunks) {
         blk.dequantize_block(dst)?;
     }
     Ok(())
@@ -693,7 +694,9 @@ pub fn repack_nvfp4_gguf_to_row_major(
             decode_ue4m3(scale)?;
         }
         let mut dst = Nvfp4RowMajor { d: blk.d, qs: [0u8; 32] };
-        for (s, d) in blk.qs.chunks_exact(8).zip(dst.qs.chunks_exact_mut(8)) {
+        let (src_chunks, _) = blk.qs.as_chunks::<8>();
+        let (dst_chunks, _) = dst.qs.as_chunks_mut::<8>();
+        for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
             for i in 0..4 {
                 d[i] = (s[2 * i] & 0x0F) | ((s[2 * i + 1] & 0x0F) << 4);
                 d[i + 4] = (s[2 * i] >> 4) | (s[2 * i + 1] & 0xF0);
@@ -727,8 +730,10 @@ pub fn dequantize_tensor_to_f32(
                 return Err(QuantError::InvalidShape("F32 byte len mismatch".into()));
             }
             Ok(bytes
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
                 .collect())
         }
         WeightFormat::F16 => {
@@ -736,8 +741,10 @@ pub fn dequantize_tensor_to_f32(
                 return Err(QuantError::InvalidShape("F16 byte len mismatch".into()));
             }
             Ok(bytes
-                .chunks_exact(2)
-                .map(|c| f16::from_le_bytes(c.try_into().unwrap()).to_f32())
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f16::from_le_bytes(*c).to_f32())
                 .collect())
         }
         WeightFormat::Bf16 => {
@@ -745,8 +752,10 @@ pub fn dequantize_tensor_to_f32(
                 return Err(QuantError::InvalidShape("BF16 byte len mismatch".into()));
             }
             Ok(bytes
-                .chunks_exact(2)
-                .map(|c| bf16::from_le_bytes(c.try_into().unwrap()).to_f32())
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| bf16::from_le_bytes(*c).to_f32())
                 .collect())
         }
         WeightFormat::Q4_0 => dequant_blocks::<BlockQ4_0>(bytes, total_elems),
@@ -1014,7 +1023,7 @@ pub fn quantize_row_q8_0(src: &[f32]) -> Result<Vec<BlockQ8_0>, QuantError> {
         return Err(QuantError::InvalidShape("Q8_0 len must be divisible by 32".into()));
     }
     let mut blocks = Vec::with_capacity(src.len() / QK_8_0);
-    for chunk in src.chunks_exact(QK_8_0) {
+    for chunk in src.as_chunks::<QK_8_0>().0 {
         let amax = chunk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
         let d = amax / 127.0;
         let id = if d > 0.0 { 1.0 / d } else { 0.0 };
@@ -1036,7 +1045,7 @@ pub fn quantize_row_q8k_into(src: &[f32], dst: &mut Vec<BlockQ8K>) -> Result<(),
     }
     let needed = src.len() / QK_K;
     dst.resize(needed, BlockQ8K::zeroed());
-    for (block, chunk) in dst.iter_mut().zip(src.chunks_exact(QK_K)) {
+    for (block, chunk) in dst.iter_mut().zip(src.as_chunks::<QK_K>().0) {
         let mut amax = 0.0f32;
         for &v in chunk {
             amax = amax.max(v.abs());
@@ -1059,13 +1068,13 @@ pub fn quantize_row_q4k(src: &[f32]) -> Result<Vec<BlockQ4K>, QuantError> {
         return Err(QuantError::InvalidShape("Q4_K len must be divisible by 256".into()));
     }
     let mut blocks = Vec::with_capacity(src.len() / QK_K);
-    for chunk in src.chunks_exact(QK_K) {
+    for chunk in src.as_chunks::<QK_K>().0 {
         let mut mins = [0.0f32; 8];
         let mut scales_f = [0.0f32; 8];
         for ((min_slot, scale_slot), sub) in mins
             .iter_mut()
             .zip(scales_f.iter_mut())
-            .zip(chunk.chunks_exact(32))
+            .zip(chunk.as_chunks::<32>().0)
         {
             let mut min_v = 0.0f32;
             let mut max_v = sub[0];
@@ -1150,9 +1159,9 @@ pub fn quantize_row_iq4ks(src: &[f32]) -> Result<Vec<BlockIq4Ks>, QuantError> {
         return Err(QuantError::InvalidShape("IQ4_KS len must be divisible by 256".into()));
     }
     let mut blocks = Vec::with_capacity(src.len() / QK_K);
-    for chunk in src.chunks_exact(QK_K) {
+    for chunk in src.as_chunks::<QK_K>().0 {
         let mut sub_scales = [0.0f32; 8];
-        for (slot, sub) in sub_scales.iter_mut().zip(chunk.chunks_exact(32)) {
+        for (slot, sub) in sub_scales.iter_mut().zip(chunk.as_chunks::<32>().0) {
             let amax = sub.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
             *slot = amax / 127.0;
         }
@@ -1201,13 +1210,13 @@ pub fn quantize_row_nvfp4_gguf(src: &[f32]) -> Result<Vec<BlockNvfp4Gguf>, Quant
         return Err(QuantError::InvalidShape("NVFP4 len must be divisible by 64".into()));
     }
     let mut blocks = Vec::with_capacity(src.len() / QK_NVFP4);
-    for chunk in src.chunks_exact(QK_NVFP4) {
+    for chunk in src.as_chunks::<QK_NVFP4>().0 {
         let mut d = [0u8; 4];
         let mut qs = [0u8; 32];
         for ((d_slot, sub), qs_sb) in d
             .iter_mut()
-            .zip(chunk.chunks_exact(16))
-            .zip(qs.chunks_exact_mut(8))
+            .zip(chunk.as_chunks::<16>().0)
+            .zip(qs.as_chunks_mut::<8>().0)
         {
             let amax = sub.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
             let code = encode_ue4m3(amax / 6.0);

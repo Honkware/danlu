@@ -260,9 +260,9 @@ impl SuffixCorpus {
         let start = self.sa_at(sa_idx) as usize;
         let avail = self.len.saturating_sub(start);
         let common = avail.min(pat.len());
-        for i in 0..common {
+        for (i, &pat_tok) in pat.iter().take(common).enumerate() {
             let tok = self.token_at(start + i);
-            match tok.cmp(&pat[i]) {
+            match tok.cmp(&pat_tok) {
                 Ordering::Equal => {}
                 ord => return ord,
             }
@@ -516,9 +516,7 @@ fn build_sa_and_lcp(tokens: &[u32]) -> (Vec<u32>, Vec<u32>) {
             h += 1;
         }
         lcp[r] = h as u32;
-        if h > 0 {
-            h -= 1;
-        }
+        h = h.saturating_sub(1);
     }
 
     (sa, lcp)
@@ -644,7 +642,7 @@ impl SuffixDrafter {
         let len = self.tokens.len();
         // Index n-grams ending at `len - 2` so the current suffix at `len - 1`
         // only matches strictly earlier positions with at least 1 continuation token.
-        if len >= MIN_SUFFIX_LEN + 1 {
+        if len > MIN_SUFFIX_LEN {
             let end = len - 1;
             let max_n = MAX_SUFFIX_LEN.min(end);
             for n in MIN_SUFFIX_LEN..=max_n {

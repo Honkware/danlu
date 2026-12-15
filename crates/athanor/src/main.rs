@@ -180,6 +180,8 @@ enum Command {
         offline: bool,
         #[arg(long)]
         refresh: bool,
+        #[arg(long)]
+        list: bool,
     },
     Cache {
         #[command(subcommand)]
@@ -530,6 +532,7 @@ async fn main() -> Result<()> {
             out_dir,
             offline,
             refresh,
+            list,
         } => {
             pull_cmd(
                 &spec,
@@ -538,6 +541,7 @@ async fn main() -> Result<()> {
                 out_dir.as_deref(),
                 offline,
                 refresh,
+                list,
             )
             .await
         }

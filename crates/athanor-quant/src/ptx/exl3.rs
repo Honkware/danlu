@@ -2730,8 +2730,8 @@ fn emit_gemm_exl3_mt8_bf16(k: &mut PtxKernel) {
             }
             k.emit_label(&l_tok_zero);
             {
-                for c in 0..4usize {
-                    k.emit(format!("mov.f32 {}, 0f00000000;", out_v[c]));
+                for &out_reg in &out_v {
+                    k.emit(format!("mov.f32 {out_reg}, 0f00000000;"));
                 }
             }
             k.emit_label(&l_tok_st);

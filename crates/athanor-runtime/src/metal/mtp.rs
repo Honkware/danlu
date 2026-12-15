@@ -145,8 +145,11 @@ impl MetalMtpEagleHead {
         let d2t = if is_eagle3 && source.tensor_meta("d2t").is_some() {
             let raw = source.read_tensor_cow("d2t")?;
             let vals: Vec<i32> = raw
-                .chunks_exact(4)
-                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(i32::from_le_bytes)
                 .collect();
             Some(vals)
         } else {

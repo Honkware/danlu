@@ -6,20 +6,25 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 #[cfg(not(unix))]
 use std::sync::Mutex;
-use std::time::Duration;
-use tokio::sync::Semaphore;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use tokio::sync::{Notify, RwLock, Semaphore};
 
-pub const SEGMENT: u64 = 16 * 1024 * 1024;
-pub const DEFAULT_CONCURRENCY: usize = 4;
+pub const LEGACY_SEGMENT: u64 = 16 * 1024 * 1024;
+pub const SEGMENT: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_CONCURRENCY: usize = 16;
 pub const DEFAULT_MAX_RETRIES: usize = 5;
 pub const DEFAULT_HF_BASE: &str = "https://huggingface.co";
+const WRITE_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const PROGRESS_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+const SHARD_PIPELINE_CONCURRENCY: usize = 4;
 const GGUF_HEADER_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 const GGUF_HEADER_MAX_BYTES: usize = 32 * 1024 * 1024;
 
@@ -110,11 +115,19 @@ pub struct PullOptions {
     pub bearer_token: Option<String>,
 }
 
+fn resolve_default_concurrency() -> usize {
+    std::env::var("ATHANOR_PULL_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or(DEFAULT_CONCURRENCY)
+}
+
 impl Default for PullOptions {
     fn default() -> Self {
         Self {
             base_url: DEFAULT_HF_BASE.to_string(),
-            concurrency: DEFAULT_CONCURRENCY,
+            concurrency: resolve_default_concurrency(),
             segment_bytes: SEGMENT,
             max_retries: DEFAULT_MAX_RETRIES,
             base_backoff_ms: 200,
@@ -156,6 +169,43 @@ pub struct HfTreeEntry {
     pub size: Option<u64>,
     #[serde(default)]
     pub lfs: Option<HfLfsInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct HfBranchRef {
+    pub name: String,
+    #[serde(default, rename = "targetCommit")]
+    pub target_commit: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HfRefsResponse {
+    #[serde(default)]
+    branches: Vec<HfBranchRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HfQuantOption {
+    pub name: String,
+    pub shards: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HfBranchOption {
+    pub name: String,
+    pub bpw: Option<f64>,
+    pub is_default: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HfRepoListing {
+    pub repo_id: String,
+    pub revision: String,
+    pub gguf_quants: Vec<HfQuantOption>,
+    pub branches: Vec<HfBranchOption>,
+    pub has_main_safetensors: bool,
+    pub safetensors_bytes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -463,6 +513,87 @@ pub fn bitmap_path_for(dest: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+pub fn sha256_sidecar_path_for(dest: &Path) -> PathBuf {
+    let mut s = dest.as_os_str().to_os_string();
+    s.push(".sha256.meta");
+    PathBuf::from(s)
+}
+
+pub fn build_hub_http_client() -> Result<reqwest::Client, PullError> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .build()
+        .map_err(PullError::Transport)
+}
+
+pub fn build_bulk_http_client() -> Result<reqwest::Client, PullError> {
+    reqwest::Client::builder()
+        .http1_only()
+        .pool_max_idle_per_host(32)
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(20))
+        .build()
+        .map_err(PullError::Transport)
+}
+
+fn url_authority(url: &str) -> Option<&str> {
+    let after_scheme = url.split_once("://")?.1;
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    (!host_port.is_empty()).then_some(host_port)
+}
+
+pub(crate) fn should_send_bearer(initial_url: &str, target_url: &str) -> bool {
+    match (url_authority(initial_url), url_authority(target_url)) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+fn file_mtime_ns(meta: &fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+pub fn try_read_verified_sidecar(dest: &Path, expected_sha: Option<&str>) -> Option<(u64, String)> {
+    let meta = fs::metadata(dest).ok()?;
+    let size = meta.len();
+    let mtime_ns = file_mtime_ns(&meta);
+    let sidecar_path = sha256_sidecar_path_for(dest);
+    let raw = fs::read_to_string(sidecar_path).ok()?;
+    let mut parts = raw.trim().split('\t');
+    let s_size: u64 = parts.next()?.parse().ok()?;
+    let s_mtime: u128 = parts.next()?.parse().ok()?;
+    let s_sha = parts.next()?;
+    if parts.next().is_some()
+        || s_size != size
+        || s_mtime != mtime_ns
+        || s_sha.len() != 64
+        || !s_sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    if let Some(exp) = expected_sha
+        && !s_sha.eq_ignore_ascii_case(exp)
+    {
+        return None;
+    }
+    Some((size, s_sha.to_ascii_lowercase()))
+}
+
+pub fn write_verified_sidecar(dest: &Path, sha256_hex: &str) -> Result<(), PullError> {
+    let meta = fs::metadata(dest)?;
+    let size = meta.len();
+    let mtime_ns = file_mtime_ns(&meta);
+    let sidecar_path = sha256_sidecar_path_for(dest);
+    let payload = format!("{size}\t{mtime_ns}\t{}\n", sha256_hex.to_ascii_lowercase());
+    fs::write(sidecar_path, payload)?;
+    Ok(())
+}
+
 fn is_retryable_status(status: StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
 }
@@ -498,6 +629,7 @@ fn parse_total_from_content_range(header_val: &str) -> Option<u64> {
 struct ProbeInfo {
     total_bytes: u64,
     accepts_ranges: bool,
+    resolved_url: String,
 }
 
 async fn probe_remote(
@@ -513,6 +645,7 @@ async fn probe_remote(
         match req.send().await {
             Ok(resp) => {
                 let status = resp.status();
+                let resolved_url = resp.url().to_string();
                 if status.is_success() {
                     let accepts_ranges = resp
                         .headers()
@@ -529,11 +662,15 @@ async fn probe_remote(
                         return Ok(ProbeInfo {
                             total_bytes: len,
                             accepts_ranges,
+                            resolved_url,
                         });
                     }
                     break;
                 }
-                if status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::NOT_IMPLEMENTED
+                if status == StatusCode::METHOD_NOT_ALLOWED
+                    || status == StatusCode::NOT_IMPLEMENTED
+                    || ((status == StatusCode::FORBIDDEN || status == StatusCode::BAD_REQUEST)
+                        && resolved_url != url)
                 {
                     break;
                 }
@@ -562,6 +699,7 @@ async fn probe_remote(
         match req.send().await {
             Ok(resp) => {
                 let status = resp.status();
+                let resolved_url = resp.url().to_string();
                 if status == StatusCode::PARTIAL_CONTENT {
                     let total = resp
                         .headers()
@@ -572,6 +710,7 @@ async fn probe_remote(
                     return Ok(ProbeInfo {
                         total_bytes: total,
                         accepts_ranges: true,
+                        resolved_url,
                     });
                 }
                 if status == StatusCode::OK {
@@ -584,6 +723,7 @@ async fn probe_remote(
                     return Ok(ProbeInfo {
                         total_bytes: len,
                         accepts_ranges: false,
+                        resolved_url,
                     });
                 }
                 if is_retryable_status(status) && attempt < opts.max_retries {
@@ -624,20 +764,68 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, PullError> {
     Ok(hex)
 }
 
+struct PullProgress {
+    completed_files: AtomicUsize,
+    total_files: usize,
+    downloaded_bytes: AtomicU64,
+    total_bytes: AtomicU64,
+}
+
+impl PullProgress {
+    fn new(total_files: usize, total_bytes: u64) -> Self {
+        Self {
+            completed_files: AtomicUsize::new(0),
+            total_files,
+            downloaded_bytes: AtomicU64::new(0),
+            total_bytes: AtomicU64::new(total_bytes),
+        }
+    }
+}
+
+async fn flush_write_batch(
+    part_file: &Arc<File>,
+    offset: u64,
+    mut buf: Vec<u8>,
+) -> Result<Vec<u8>, PullError> {
+    if buf.is_empty() {
+        return Ok(buf);
+    }
+    let file_ref = Arc::clone(part_file);
+    let mut returned = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        write_at_file(&file_ref, offset, &buf)?;
+        buf.clear();
+        Ok(buf)
+    })
+    .await
+    .map_err(|e| PullError::Join(e.to_string()))??;
+    returned.clear();
+    Ok(returned)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn download_segment_with_retry(
     client: &reqwest::Client,
-    url: &str,
+    initial_url: &str,
+    resolved_url: &Arc<RwLock<String>>,
     seg_idx: usize,
     start: u64,
     end: u64,
     part_file: &Arc<File>,
     opts: &PullOptions,
+    progress: Option<&Arc<PullProgress>>,
 ) -> Result<u64, PullError> {
     let expected_len = end - start + 1;
     let range_hdr = format!("bytes={start}-{end}");
+    let batch_cap = WRITE_BATCH_BYTES.min(expected_len as usize).max(1);
+    let mut write_buf = Vec::with_capacity(batch_cap);
+    let mut reprobed = false;
+
     for attempt in 0..=opts.max_retries {
-        let mut req = client.get(url).header(RANGE, &range_hdr);
-        if let Some(tok) = &opts.bearer_token {
+        let target_url = resolved_url.read().await.clone();
+        let mut req = client.get(&target_url).header(RANGE, &range_hdr);
+        if let Some(tok) = &opts.bearer_token
+            && should_send_bearer(initial_url, &target_url)
+        {
             req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
         }
         let resp = match req.send().await {
@@ -652,15 +840,25 @@ async fn download_segment_with_retry(
         };
 
         let status = resp.status();
+        if (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN)
+            && target_url != initial_url
+            && !reprobed
+        {
+            reprobed = true;
+            if let Ok(fresh) = probe_remote(client, initial_url, opts).await {
+                *resolved_url.write().await = fresh.resolved_url;
+                continue;
+            }
+        }
         if is_retryable_status(status) {
             if attempt < opts.max_retries {
                 tokio::time::sleep(backoff_duration(opts.base_backoff_ms, attempt)).await;
                 continue;
             }
-            return Err(http_status_err(status, format!("GET {url} {range_hdr}")));
+            return Err(http_status_err(status, format!("GET {target_url} {range_hdr}")));
         }
         if status != StatusCode::PARTIAL_CONTENT && status != StatusCode::OK {
-            return Err(http_status_err(status, format!("GET {url} {range_hdr}")));
+            return Err(http_status_err(status, format!("GET {target_url} {range_hdr}")));
         }
         if status == StatusCode::OK && start > 0 {
             return Err(PullError::RangeMismatch {
@@ -670,24 +868,29 @@ async fn download_segment_with_retry(
         }
 
         let mut stream = resp.bytes_stream();
-        let mut cursor = start;
+        let mut flushed_cursor = start;
+        write_buf.clear();
         let mut stream_err = None;
         while let Some(chunk_res) = stream.next().await {
             match chunk_res {
                 Ok(chunk) => {
-                    let chunk_len = chunk.len() as u64;
-                    if cursor - start + chunk_len > expected_len {
+                    let next_total = flushed_cursor - start + (write_buf.len() + chunk.len()) as u64;
+                    if next_total > expected_len {
                         return Err(PullError::RangeMismatch {
                             segment: seg_idx,
                             detail: format!("segment exceeded expected {expected_len} bytes"),
                         });
                     }
-                    let file_ref = Arc::clone(part_file);
-                    let write_off = cursor;
-                    tokio::task::spawn_blocking(move || write_at_file(&file_ref, write_off, &chunk))
-                        .await
-                        .map_err(|e| PullError::Join(e.to_string()))??;
-                    cursor += chunk_len;
+                    write_buf.extend_from_slice(&chunk);
+                    if write_buf.len() >= WRITE_BATCH_BYTES {
+                        let batch_len = write_buf.len() as u64;
+                        let buf = std::mem::take(&mut write_buf);
+                        write_buf = flush_write_batch(part_file, flushed_cursor, buf).await?;
+                        flushed_cursor += batch_len;
+                        if let Some(p) = progress {
+                            p.downloaded_bytes.fetch_add(batch_len, Ordering::Relaxed);
+                        }
+                    }
                 }
                 Err(err) => {
                     stream_err = Some(err);
@@ -697,13 +900,24 @@ async fn download_segment_with_retry(
         }
         if let Some(err) = stream_err {
             if attempt < opts.max_retries {
+                // Rewind progress delta only if bytes were flushed? We only add to progress on flush,
+                // and unflushed write_buf is discarded before retry.
                 tokio::time::sleep(backoff_duration(opts.base_backoff_ms, attempt)).await;
                 continue;
             }
             return Err(PullError::Transport(err));
         }
+        if !write_buf.is_empty() {
+            let tail_len = write_buf.len() as u64;
+            let buf = std::mem::take(&mut write_buf);
+            write_buf = flush_write_batch(part_file, flushed_cursor, buf).await?;
+            flushed_cursor += tail_len;
+            if let Some(p) = progress {
+                p.downloaded_bytes.fetch_add(tail_len, Ordering::Relaxed);
+            }
+        }
 
-        let written = cursor - start;
+        let written = flushed_cursor - start;
         if written != expected_len {
             if attempt < opts.max_retries {
                 tokio::time::sleep(backoff_duration(opts.base_backoff_ms, attempt)).await;
@@ -723,13 +937,41 @@ async fn download_segment_with_retry(
     })
 }
 
-pub async fn download_file(
+fn select_resume_segment_layout(
+    part_p: &Path,
+    bmap_p: &Path,
+    total_bytes: u64,
+    requested_seg: u64,
+) -> (u64, usize, bool) {
+    if total_bytes == 0 {
+        return (requested_seg, 0, false);
+    }
+    let req_segs = total_bytes.div_ceil(requested_seg) as usize;
+    let legacy_segs = total_bytes.div_ceil(LEGACY_SEGMENT) as usize;
+    let part_ok = part_p.exists() && fs::metadata(part_p).map(|m| m.len()).unwrap_or(u64::MAX) == total_bytes;
+    if part_ok && bmap_p.exists() {
+        let bmap_len = fs::metadata(bmap_p).map(|m| m.len()).unwrap_or(u64::MAX);
+        if bmap_len == req_segs as u64 {
+            return (requested_seg, req_segs, true);
+        }
+        if bmap_len == legacy_segs as u64 {
+            return (LEGACY_SEGMENT, legacy_segs, true);
+        }
+    }
+    (requested_seg, req_segs, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_file_network_stage(
     client: &reqwest::Client,
     url: &str,
     dest: &Path,
     expected_sha256: Option<&str>,
     opts: &PullOptions,
-) -> Result<PullOutcome, PullError> {
+    shared_sem: Option<Arc<Semaphore>>,
+    progress: Option<&Arc<PullProgress>>,
+    allow_sidecar: bool,
+) -> Result<tokio::task::JoinHandle<Result<PullOutcome, PullError>>, PullError> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -737,6 +979,24 @@ pub async fn download_file(
     if dest.exists()
         && let Some(expected) = expected_sha256
     {
+        if allow_sidecar && let Some((sz, hash)) = try_read_verified_sidecar(dest, Some(expected)) {
+            if let Some(p) = progress {
+                p.downloaded_bytes.fetch_add(sz, Ordering::Relaxed);
+                p.completed_files.fetch_add(1, Ordering::Relaxed);
+            }
+            let dest_out = dest.to_path_buf();
+            return Ok(tokio::spawn(async move {
+                Ok(PullOutcome {
+                    dest_path: dest_out,
+                    total_bytes: sz,
+                    bytes_downloaded: 0,
+                    segments_total: 0,
+                    segments_resumed: 0,
+                    sha256_hex: hash,
+                })
+            }));
+        }
+
         let dest_clone = dest.to_path_buf();
         let existing_hash =
             tokio::task::spawn_blocking(move || sha256_file_hex(&dest_clone))
@@ -744,38 +1004,39 @@ pub async fn download_file(
                 .map_err(|e| PullError::Join(e.to_string()))??;
         if existing_hash.eq_ignore_ascii_case(expected) {
             let meta = fs::metadata(dest)?;
-            return Ok(PullOutcome {
-                dest_path: dest.to_path_buf(),
-                total_bytes: meta.len(),
-                bytes_downloaded: 0,
-                segments_total: 0,
-                segments_resumed: 0,
-                sha256_hex: existing_hash,
-            });
+            let sz = meta.len();
+            let _ = write_verified_sidecar(dest, &existing_hash); // ignore: sidecar cache write is advisory.
+            if let Some(p) = progress {
+                p.downloaded_bytes.fetch_add(sz, Ordering::Relaxed);
+                p.completed_files.fetch_add(1, Ordering::Relaxed);
+            }
+            let dest_out = dest.to_path_buf();
+            return Ok(tokio::spawn(async move {
+                Ok(PullOutcome {
+                    dest_path: dest_out,
+                    total_bytes: sz,
+                    bytes_downloaded: 0,
+                    segments_total: 0,
+                    segments_resumed: 0,
+                    sha256_hex: existing_hash,
+                })
+            }));
         }
     }
 
     let probe = probe_remote(client, url, opts).await?;
     let total_bytes = probe.total_bytes;
-    let seg_size = opts.segment_bytes.max(1);
-    let num_segments = if total_bytes == 0 {
-        0
-    } else {
-        total_bytes.div_ceil(seg_size) as usize
-    };
+    let requested_seg = opts.segment_bytes.max(1);
 
     let part_path = part_path_for(dest);
     let bitmap_path = bitmap_path_for(dest);
 
-    let (part_file, bitmap_file, bitmap_state) = {
+    let (part_file, bitmap_file, bitmap_state, seg_size, num_segments) = {
         let part_p = part_path.clone();
         let bmap_p = bitmap_path.clone();
-        tokio::task::spawn_blocking(move || -> Result<(File, File, Vec<u8>), PullError> {
-            let valid_resume = part_p.exists()
-                && bmap_p.exists()
-                && fs::metadata(&part_p).map(|m| m.len()).unwrap_or(u64::MAX) == total_bytes
-                && fs::metadata(&bmap_p).map(|m| m.len()).unwrap_or(u64::MAX)
-                    == num_segments as u64;
+        tokio::task::spawn_blocking(move || -> Result<(File, File, Vec<u8>, u64, usize), PullError> {
+            let (seg_size, num_segments, valid_resume) =
+                select_resume_segment_layout(&part_p, &bmap_p, total_bytes, requested_seg);
 
             let pf = OpenOptions::new()
                 .create(true)
@@ -809,7 +1070,7 @@ pub async fn download_file(
                     bf.sync_data()?;
                 }
             }
-            Ok((pf, bf, state))
+            Ok((pf, bf, state, seg_size, num_segments))
         })
         .await
         .map_err(|e| PullError::Join(e.to_string()))??
@@ -818,29 +1079,61 @@ pub async fn download_file(
     let part_arc = Arc::new(part_file);
     let bmap_arc = Arc::new(bitmap_file);
     let segments_resumed = bitmap_state.iter().filter(|&&b| b == 1).count();
+    if let Some(p) = progress {
+        let mut resumed_bytes = 0u64;
+        for (idx, &done) in bitmap_state.iter().enumerate() {
+            if done == 1 {
+                let s = (idx as u64) * seg_size;
+                let e = (s + seg_size - 1).min(total_bytes.saturating_sub(1));
+                resumed_bytes += e.saturating_sub(s) + 1;
+            }
+        }
+        if resumed_bytes > 0 {
+            p.downloaded_bytes.fetch_add(resumed_bytes, Ordering::Relaxed);
+        }
+    }
+
     let mut bytes_downloaded = 0u64;
+    let resolved_url = Arc::new(RwLock::new(probe.resolved_url));
 
     if total_bytes > 0 {
         if !probe.accepts_ranges {
             // Single-stream fallback when the upstream rejects Range requests.
-            let mut req = client.get(url);
-            if let Some(tok) = &opts.bearer_token {
+            let target_url = resolved_url.read().await.clone();
+            let mut req = client.get(&target_url);
+            if let Some(tok) = &opts.bearer_token
+                && should_send_bearer(url, &target_url)
+            {
                 req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
             }
             let resp = req.send().await?;
             if !resp.status().is_success() {
-                return Err(http_status_err(resp.status(), format!("GET {url}")));
+                return Err(http_status_err(resp.status(), format!("GET {target_url}")));
             }
             let mut stream = resp.bytes_stream();
             let mut offset = 0u64;
+            let mut write_buf = Vec::with_capacity(WRITE_BATCH_BYTES.min(total_bytes as usize).max(1));
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk?;
-                let len = chunk.len() as u64;
-                let pf = Arc::clone(&part_arc);
-                tokio::task::spawn_blocking(move || write_at_file(&pf, offset, &chunk))
-                    .await
-                    .map_err(|e| PullError::Join(e.to_string()))??;
-                offset += len;
+                write_buf.extend_from_slice(&chunk);
+                if write_buf.len() >= WRITE_BATCH_BYTES {
+                    let batch_len = write_buf.len() as u64;
+                    let buf = std::mem::take(&mut write_buf);
+                    write_buf = flush_write_batch(&part_arc, offset, buf).await?;
+                    offset += batch_len;
+                    if let Some(p) = progress {
+                        p.downloaded_bytes.fetch_add(batch_len, Ordering::Relaxed);
+                    }
+                }
+            }
+            if !write_buf.is_empty() {
+                let tail_len = write_buf.len() as u64;
+                let buf = std::mem::take(&mut write_buf);
+                let _returned = flush_write_batch(&part_arc, offset, buf).await?;
+                offset += tail_len;
+                if let Some(p) = progress {
+                    p.downloaded_bytes.fetch_add(tail_len, Ordering::Relaxed);
+                }
             }
             if offset != total_bytes {
                 return Err(PullError::RangeMismatch {
@@ -850,7 +1143,7 @@ pub async fn download_file(
             }
             bytes_downloaded = offset;
         } else {
-            let sem = Arc::new(Semaphore::new(opts.concurrency.max(1)));
+            let sem = shared_sem.unwrap_or_else(|| Arc::new(Semaphore::new(opts.concurrency.max(1))));
             let mut handles = Vec::new();
             for (seg_idx, &done) in bitmap_state.iter().enumerate() {
                 if done == 1 {
@@ -864,15 +1157,25 @@ pub async fn download_file(
                     .await
                     .map_err(|e| PullError::Join(e.to_string()))?;
                 let client_c = client.clone();
-                let url_c = url.to_string();
+                let init_url_c = url.to_string();
+                let res_url_c = Arc::clone(&resolved_url);
                 let part_c = Arc::clone(&part_arc);
                 let bmap_c = Arc::clone(&bmap_arc);
                 let opts_c = opts.clone();
+                let prog_c = progress.cloned();
 
                 handles.push(tokio::spawn(async move {
                     let _permit = permit;
                     let written = download_segment_with_retry(
-                        &client_c, &url_c, seg_idx, start, end, &part_c, &opts_c,
+                        &client_c,
+                        &init_url_c,
+                        &res_url_c,
+                        seg_idx,
+                        start,
+                        end,
+                        &part_c,
+                        &opts_c,
+                        prog_c.as_ref(),
                     )
                     .await?;
                     tokio::task::spawn_blocking(move || -> Result<(), PullError> {
@@ -894,46 +1197,64 @@ pub async fn download_file(
     drop(part_arc);
     drop(bmap_arc);
 
-    let part_for_hash = part_path.clone();
-    let actual_sha = tokio::task::spawn_blocking(move || sha256_file_hex(&part_for_hash))
-        .await
-        .map_err(|e| PullError::Join(e.to_string()))??;
+    let dest_owned = dest.to_path_buf();
+    let expected_owned = expected_sha256.map(ToString::to_string);
+    let prog_done = progress.cloned();
+    Ok(tokio::task::spawn_blocking(move || -> Result<PullOutcome, PullError> {
+        let actual_sha = sha256_file_hex(&part_path)?;
+        if let Some(ref expected) = expected_owned
+            && !actual_sha.eq_ignore_ascii_case(expected)
+        {
+            let _ = fs::remove_file(&part_path); // ignore: best-effort cleanup of mismatched .part file.
+            let _ = fs::remove_file(&bitmap_path); // ignore: best-effort cleanup of mismatched bitmap.
+            return Err(PullError::Sha256Mismatch {
+                expected: expected.clone(),
+                actual: actual_sha,
+            });
+        }
 
-    if let Some(expected) = expected_sha256
-        && !actual_sha.eq_ignore_ascii_case(expected)
-    {
-        let _ = fs::remove_file(&part_path); // ignore: best-effort cleanup of mismatched .part file.
-        let _ = fs::remove_file(&bitmap_path); // ignore: best-effort cleanup of mismatched bitmap.
-        return Err(PullError::Sha256Mismatch {
-            expected: expected.to_string(),
-            actual: actual_sha,
-        });
-    }
-
-    let part_final = part_path.clone();
-    let dest_final = dest.to_path_buf();
-    let bmap_final = bitmap_path.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), PullError> {
-        let f = OpenOptions::new().read(true).open(&part_final)?;
+        let f = OpenOptions::new().read(true).open(&part_path)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&part_final, &dest_final)?;
-        if bmap_final.exists() {
-            let _ = fs::remove_file(&bmap_final); // ignore: final file is already atomically renamed.
+        fs::rename(&part_path, &dest_owned)?;
+        if bitmap_path.exists() {
+            let _ = fs::remove_file(&bitmap_path); // ignore: final file is already atomically renamed.
         }
-        Ok(())
-    })
-    .await
-    .map_err(|e| PullError::Join(e.to_string()))??;
+        let _ = write_verified_sidecar(&dest_owned, &actual_sha); // ignore: sidecar cache write is advisory.
+        if let Some(p) = prog_done {
+            p.completed_files.fetch_add(1, Ordering::Relaxed);
+        }
 
-    Ok(PullOutcome {
-        dest_path: dest.to_path_buf(),
-        total_bytes,
-        bytes_downloaded,
-        segments_total: num_segments,
-        segments_resumed,
-        sha256_hex: actual_sha,
-    })
+        Ok(PullOutcome {
+            dest_path: dest_owned,
+            total_bytes,
+            bytes_downloaded,
+            segments_total: num_segments,
+            segments_resumed,
+            sha256_hex: actual_sha,
+        })
+    }))
+}
+
+pub async fn download_file(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    expected_sha256: Option<&str>,
+    opts: &PullOptions,
+) -> Result<PullOutcome, PullError> {
+    let handle = download_file_network_stage(
+        client,
+        url,
+        dest,
+        expected_sha256,
+        opts,
+        None,
+        None,
+        true,
+    )
+    .await?;
+    handle.await.map_err(|e| PullError::Join(e.to_string()))?
 }
 
 async fn fetch_tree_page(
@@ -973,6 +1294,7 @@ pub async fn list_hf_repo_tree(
 
     let rec_url = format!("{base}/api/models/{repo_id}/tree/{revision}?recursive=true");
     let (status, mut commit, items_opt) = fetch_tree_page(client, &rec_url, bearer_token).await?;
+    let was_recursive = items_opt.is_some();
     let items = if let Some(items) = items_opt {
         items
     } else if matches!(status.as_u16(), 400 | 404 | 422 | 501) {
@@ -991,39 +1313,72 @@ pub async fn list_hf_repo_tree(
     };
 
     let mut files = Vec::new();
+    let mut seen_paths = BTreeSet::new();
     let mut dirs = VecDeque::new();
     for item in items {
         if item.kind == "file" {
             validate_rel_path(&item.path)?;
-            files.push(item);
-        } else if item.kind == "directory" && validate_rel_path(&item.path).is_ok() {
+            if seen_paths.insert(item.path.clone()) {
+                files.push(item);
+            }
+        } else if !was_recursive && item.kind == "directory" && validate_rel_path(&item.path).is_ok()
+        {
             dirs.push_back((item.path, 1usize));
         }
     }
 
     // Bounded walk only when a non-recursive server returned top-level directory entries.
-    let mut visited = 0usize;
-    while let Some((dir_path, depth)) = dirs.pop_front() {
-        if depth > 4 || visited >= 64 {
-            break;
-        }
-        visited += 1;
-        let sub_url = format!("{base}/api/models/{repo_id}/tree/{revision}/{dir_path}");
-        let (_, _, sub_opt) = fetch_tree_page(client, &sub_url, bearer_token).await?;
-        let Some(sub_items) = sub_opt else {
-            continue;
-        };
-        for item in sub_items {
-            if item.kind == "file" {
-                validate_rel_path(&item.path)?;
-                files.push(item);
-            } else if item.kind == "directory" && validate_rel_path(&item.path).is_ok() {
-                dirs.push_back((item.path, depth + 1));
+    if !was_recursive {
+        let mut visited = 0usize;
+        while let Some((dir_path, depth)) = dirs.pop_front() {
+            if depth > 4 || visited >= 64 {
+                break;
+            }
+            visited += 1;
+            let sub_url = format!("{base}/api/models/{repo_id}/tree/{revision}/{dir_path}");
+            let (_, _, sub_opt) = fetch_tree_page(client, &sub_url, bearer_token).await?;
+            let Some(sub_items) = sub_opt else {
+                continue;
+            };
+            for item in sub_items {
+                if item.kind == "file" {
+                    validate_rel_path(&item.path)?;
+                    if seen_paths.insert(item.path.clone()) {
+                        files.push(item);
+                    }
+                } else if item.kind == "directory" && validate_rel_path(&item.path).is_ok() {
+                    dirs.push_back((item.path, depth + 1));
+                }
             }
         }
     }
 
     Ok((files, commit))
+}
+
+pub async fn list_hf_repo_refs(
+    client: &reqwest::Client,
+    base_url: &str,
+    repo_id: &str,
+    bearer_token: Option<&str>,
+) -> Result<Vec<HfBranchRef>, PullError> {
+    validate_rel_path(repo_id).map_err(|_| PullError::InvalidRepoId(repo_id.to_string()))?;
+    let base = base_url.trim_end_matches('/');
+    let url = format!("{base}/api/models/{repo_id}/refs");
+    let mut req = client.get(&url);
+    if let Some(tok) = bearer_token {
+        req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    if matches!(status.as_u16(), 400 | 404 | 422 | 501) {
+        return Ok(Vec::new());
+    }
+    if !status.is_success() {
+        return Err(http_status_err(status, format!("list refs {url}")));
+    }
+    let parsed: HfRefsResponse = resp.json().await?;
+    Ok(parsed.branches)
 }
 
 pub async fn list_hf_repo_files(
@@ -1038,6 +1393,186 @@ pub async fn list_hf_repo_files(
     Ok(entries.into_iter().map(|e| e.path).collect())
 }
 
+struct PullFileTask {
+    url: String,
+    dest: PathBuf,
+    expected_sha256: Option<String>,
+    known_size: Option<u64>,
+    is_small: bool,
+    remove_gguf_header: bool,
+}
+
+fn spawn_progress_reporter(
+    progress: Arc<PullProgress>,
+    stop: Arc<Notify>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let start = Instant::now();
+        let mut ticker = tokio::time::interval(Duration::from_millis(500));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let is_tty = std::io::stderr().is_terminal();
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        let mb = 1024.0 * 1024.0;
+        loop {
+            tokio::select! {
+                _ = stop.notified() => {
+                    if is_tty {
+                        let _ = writeln!(std::io::stderr()); // ignore: finish progress line cleanly.
+                    }
+                    break;
+                }
+                _ = ticker.tick() => {
+                    let done_files = progress.completed_files.load(Ordering::Relaxed);
+                    let cur = progress.downloaded_bytes.load(Ordering::Relaxed);
+                    let tot = progress.total_bytes.load(Ordering::Relaxed).max(cur).max(1);
+                    let elapsed = start.elapsed().as_secs_f64().max(0.05);
+                    let rate_bps = (cur as f64) / elapsed;
+                    let pct = ((cur as f64) * 100.0 / (tot as f64)).min(100.0);
+                    let rem_bytes = tot.saturating_sub(cur) as f64;
+                    let eta_s = if rate_bps > 1.0 {
+                        (rem_bytes / rate_bps).round() as u64
+                    } else {
+                        0
+                    };
+                    let line = format!(
+                        "[pull] {done_files}/{} files | {:.2}/{:.2} GiB ({pct:.1}%) | {:.1} MB/s | ETA {eta_s}s",
+                        progress.total_files,
+                        (cur as f64) / gib,
+                        (tot as f64) / gib,
+                        rate_bps / mb,
+                    );
+                    let mut err = std::io::stderr().lock();
+                    if is_tty {
+                        let _ = write!(err, "\r{line:<84}"); // ignore: stderr progress write is best-effort.
+                        let _ = err.flush(); // ignore: stderr flush is best-effort.
+                    } else {
+                        let _ = writeln!(err, "{line}"); // ignore: stderr progress write is best-effort.
+                    }
+                }
+            }
+        }
+    })
+}
+
+async fn execute_pull_tasks(
+    bulk_client: &reqwest::Client,
+    tasks: Vec<PullFileTask>,
+    opts: &PullOptions,
+    allow_sidecar: bool,
+) -> Result<Vec<PullOutcome>, PullError> {
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let known_total: u64 = tasks.iter().filter_map(|t| t.known_size).sum();
+    let progress = Arc::new(PullProgress::new(tasks.len(), known_total));
+    let stop_notify = Arc::new(Notify::new());
+    let progress_handle = (known_total > PROGRESS_THRESHOLD_BYTES)
+        .then(|| spawn_progress_reporter(Arc::clone(&progress), Arc::clone(&stop_notify)));
+
+    let global_sem = Arc::new(Semaphore::new(opts.concurrency.max(1)));
+    let shard_gate = Arc::new(Semaphore::new(SHARD_PIPELINE_CONCURRENCY));
+
+    let mut small_tasks = Vec::new();
+    let mut large_tasks = Vec::new();
+    for (idx, t) in tasks.into_iter().enumerate() {
+        if t.is_small {
+            small_tasks.push((idx, t));
+        } else {
+            large_tasks.push((idx, t));
+        }
+    }
+
+    type PullStageHandle = tokio::task::JoinHandle<Result<PullOutcome, PullError>>;
+    type IndexedPullStage = (usize, bool, PullStageHandle);
+
+    let mut indexed_outcomes: Vec<(usize, PullOutcome)> = Vec::with_capacity(small_tasks.len() + large_tasks.len());
+    let mut bg_handles: Vec<IndexedPullStage> = Vec::new();
+
+    let run_res: Result<(), PullError> = async {
+        // 1. Small/metadata files first.
+        for (idx, t) in small_tasks {
+            let handle = download_file_network_stage(
+                bulk_client,
+                &t.url,
+                &t.dest,
+                t.expected_sha256.as_deref(),
+                opts,
+                Some(Arc::clone(&global_sem)),
+                Some(&progress),
+                allow_sidecar,
+            )
+            .await?;
+            let outcome = handle.await.map_err(|e| PullError::Join(e.to_string()))??;
+            if t.remove_gguf_header {
+                let hdr_path = PathBuf::from(format!("{}.header", t.dest.display()));
+                if hdr_path.exists() {
+                    let _ = fs::remove_file(&hdr_path); // ignore: full gguf replaces metadata header stub.
+                }
+            }
+            indexed_outcomes.push((idx, outcome));
+        }
+
+        // 2. Large shards pipelined across up to 4 concurrent shard tasks sharing one global semaphore,
+        // overlapping SHA-256 + sync_all + rename in background while subsequent shards download.
+        let mut net_handles = Vec::with_capacity(large_tasks.len());
+        for (idx, t) in large_tasks {
+            let shard_permit = shard_gate
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| PullError::Join(e.to_string()))?;
+            let client_c = bulk_client.clone();
+            let opts_c = opts.clone();
+            let sem_c = Arc::clone(&global_sem);
+            let prog_c = Arc::clone(&progress);
+            net_handles.push(tokio::spawn(async move {
+                let net_res = download_file_network_stage(
+                    &client_c,
+                    &t.url,
+                    &t.dest,
+                    t.expected_sha256.as_deref(),
+                    &opts_c,
+                    Some(sem_c),
+                    Some(&prog_c),
+                    allow_sidecar,
+                )
+                .await;
+                drop(shard_permit);
+                let finalize_handle = net_res?;
+                Ok::<_, PullError>((idx, t.remove_gguf_header, finalize_handle))
+            }));
+        }
+
+        for nh in net_handles {
+            let (idx, rm_hdr, fh) = nh.await.map_err(|e| PullError::Join(e.to_string()))??;
+            bg_handles.push((idx, rm_hdr, fh));
+        }
+
+        for (idx, rm_hdr, fh) in bg_handles {
+            let outcome = fh.await.map_err(|e| PullError::Join(e.to_string()))??;
+            if rm_hdr {
+                let hdr_path = PathBuf::from(format!("{}.header", outcome.dest_path.display()));
+                if hdr_path.exists() {
+                    let _ = fs::remove_file(&hdr_path); // ignore: full gguf replaces metadata header stub.
+                }
+            }
+            indexed_outcomes.push((idx, outcome));
+        }
+        Ok(())
+    }
+    .await;
+
+    stop_notify.notify_waiters();
+    if let Some(ph) = progress_handle {
+        let _ = ph.await; // ignore: progress reporter task exit on completion.
+    }
+    run_res?;
+
+    indexed_outcomes.sort_by_key(|(idx, _)| *idx);
+    Ok(indexed_outcomes.into_iter().map(|(_, o)| o).collect())
+}
+
 pub async fn pull_hf_files(
     repo_id: &str,
     revision: &str,
@@ -1045,31 +1580,44 @@ pub async fn pull_hf_files(
     out_dir: &Path,
     opts: &PullOptions,
 ) -> Result<Vec<PullOutcome>, PullError> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .build()?;
+    let hub_client = build_hub_http_client()?;
+    let bulk_client = build_bulk_http_client()?;
 
-    let target_files = if files.is_empty() {
-        list_hf_repo_files(
-            &client,
+    let (target_files, sizes_map): (Vec<String>, HashMap<String, Option<u64>>) = if files.is_empty() {
+        let (entries, _) = list_hf_repo_tree(
+            &hub_client,
             &opts.base_url,
             repo_id,
             revision,
             opts.bearer_token.as_deref(),
         )
-        .await?
+        .await?;
+        let map = entries
+            .iter()
+            .map(|e| (e.path.clone(), e.lfs.as_ref().map(|l| l.size).or(e.size)))
+            .collect();
+        (entries.into_iter().map(|e| e.path).collect(), map)
     } else {
-        files.to_vec()
+        (files.to_vec(), HashMap::new())
     };
 
-    let mut outcomes = Vec::with_capacity(target_files.len());
+    let mut tasks = Vec::with_capacity(target_files.len());
     for rel in &target_files {
         let dest = safe_join_rel(out_dir, rel)?;
         let url = hf_resolve_url(&opts.base_url, repo_id, revision, rel)?;
-        let res = download_file(&client, &url, &dest, None, opts).await?;
-        outcomes.push(res);
+        let known_size = sizes_map.get(rel).copied().flatten();
+        let is_small = is_metadata_or_template_file(rel)
+            || known_size.is_some_and(|s| s < LEGACY_SEGMENT);
+        tasks.push(PullFileTask {
+            url,
+            dest,
+            expected_sha256: None,
+            known_size,
+            is_small,
+            remove_gguf_header: false,
+        });
     }
-    Ok(outcomes)
+    execute_pull_tasks(&bulk_client, tasks, opts, true).await
 }
 
 fn split_gguf_parts(path: &str) -> Option<(&str, u32, u32)> {
@@ -1143,6 +1691,13 @@ fn is_skipped_path(path: &str) -> bool {
             }
         }
     }
+    let base = Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if base == "cal_trace.safetensors" {
+        return true;
+    }
     [
         ".bin", ".pt", ".pth", ".onnx", ".h5", ".tflite", ".ot", ".msgpack", ".ckpt", ".pkl",
         ".tar", ".zip", ".npz", ".npy", ".pb",
@@ -1164,6 +1719,7 @@ fn is_metadata_or_template_file(path: &str) -> bool {
         base,
         "config.json"
             | "generation_config.json"
+            | "quantization_config.json"
             | "tokenizer.json"
             | "tokenizer_config.json"
             | "special_tokens_map.json"
@@ -1175,6 +1731,8 @@ fn is_metadata_or_template_file(path: &str) -> bool {
             | "chat_template.jinja"
             | "chat_template.json"
             | "preprocessor_config.json"
+            | "image_processor_config.json"
+            | "video_preprocessor_config.json"
     ) || lower.ends_with(".jinja")
         || lower.ends_with(".safetensors.index.json")
         || lower == "dflash2/config.json"
@@ -1182,12 +1740,40 @@ fn is_metadata_or_template_file(path: &str) -> bool {
         || lower == "tokenizer-compat/tokenizer_config.json"
 }
 
-fn is_mmproj_path(path: &str) -> bool {
-    let base = Path::new(path)
+fn is_auxiliary_gguf_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    for comp in Path::new(&lower).components() {
+        if let Component::Normal(seg) = comp {
+            let s = seg.to_string_lossy();
+            if matches!(s.as_ref(), "mmproj" | "mtp" | "engram" | "ple") {
+                return true;
+            }
+        }
+    }
+    let base = Path::new(&lower)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    base.to_ascii_lowercase().contains("mmproj")
+    let stem = base.strip_suffix(".gguf").unwrap_or(base);
+    stem.contains("mmproj")
+        || stem.starts_with("mtp-")
+        || stem.starts_with("mtp_")
+        || stem.contains("-mtp-")
+        || stem.contains("_mtp_")
+        || stem.ends_with("-mtp")
+        || stem.ends_with("_mtp")
+        || stem.starts_with("engram-")
+        || stem.contains("-engram-")
+        || stem.ends_with("-engram")
+        || stem.starts_with("ple-")
+        || stem.contains("-ple-")
+        || stem.ends_with("-ple")
+}
+
+fn want_auxiliary_gguf(quant_tag_lower: &str) -> bool {
+    ["mmproj", "mtp", "engram", "ple"]
+        .iter()
+        .any(|tok| quant_tag_lower.contains(tok))
 }
 
 fn format_available_quants(ggufs: &[&HfTreeEntry]) -> Vec<String> {
@@ -1248,12 +1834,18 @@ pub fn select_repo_files(
 
     if let Some(qtag) = &spec.quant_tag {
         let q_lower = qtag.to_ascii_lowercase();
-        let want_mmproj = q_lower.contains("mmproj");
-        let candidates: Vec<&HfTreeEntry> = ggufs
+        let want_aux = want_auxiliary_gguf(&q_lower);
+        let mut candidates: Vec<&HfTreeEntry> = ggufs
             .iter()
             .copied()
-            .filter(|e| want_mmproj || !is_mmproj_path(&e.path))
+            .filter(|e| want_aux || !is_auxiliary_gguf_path(&e.path))
             .collect();
+        candidates.sort_by(|a, b| {
+            a.path
+                .contains('/')
+                .cmp(&b.path.contains('/'))
+                .then_with(|| a.path.cmp(&b.path))
+        });
         let chosen = candidates
             .iter()
             .copied()
@@ -1315,14 +1907,20 @@ pub fn select_repo_files(
     }
 
     if !ggufs.is_empty() {
-        let non_mmproj: Vec<&HfTreeEntry> = ggufs
+        let non_aux: Vec<&HfTreeEntry> = ggufs
             .iter()
             .copied()
-            .filter(|e| !is_mmproj_path(&e.path))
+            .filter(|e| !is_auxiliary_gguf_path(&e.path))
             .collect();
-        if !non_mmproj.is_empty() {
-            ggufs = non_mmproj;
+        if !non_aux.is_empty() {
+            ggufs = non_aux;
         }
+        ggufs.sort_by(|a, b| {
+            a.path
+                .contains('/')
+                .cmp(&b.path.contains('/'))
+                .then_with(|| a.path.cmp(&b.path))
+        });
         let chosen = ggufs
             .iter()
             .copied()
@@ -1341,6 +1939,231 @@ pub fn select_repo_files(
         "no safetensors or gguf model weights found in {}",
         spec.repo_id
     )))
+}
+
+pub fn tree_has_model_weights(files: &[HfTreeEntry]) -> bool {
+    files.iter().any(|e| {
+        if e.kind != "file" || validate_rel_path(&e.path).is_err() || is_skipped_path(&e.path) {
+            return false;
+        }
+        let lower = e.path.to_ascii_lowercase();
+        lower.ends_with(".gguf")
+            || lower.ends_with(".safetensors")
+            || lower.ends_with(".safetensors.index.json")
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BranchScaleMode {
+    Plain,
+    Sc,
+    Scp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BranchBpwInfo {
+    bpw: f64,
+    mode: BranchScaleMode,
+}
+
+fn detect_branch_scale_mode(lower: &str) -> BranchScaleMode {
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok == "scp" {
+            return BranchScaleMode::Scp;
+        }
+        if tok == "sc" {
+            return BranchScaleMode::Sc;
+        }
+    }
+    BranchScaleMode::Plain
+}
+
+pub fn parse_branch_bpw(branch: &str) -> Option<f64> {
+    parse_branch_bpw_info(branch).map(|info| info.bpw)
+}
+
+fn parse_branch_bpw_info(branch: &str) -> Option<BranchBpwInfo> {
+    let lower = branch.to_ascii_lowercase();
+    for (idx, _) in lower.match_indices("bpw") {
+        let prefix = lower[..idx].trim_end_matches(['_', '-']);
+        let bytes = prefix.as_bytes();
+        let mut start = bytes.len();
+        while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
+            start -= 1;
+        }
+        let num_str = &prefix[start..];
+        if !num_str.is_empty()
+            && num_str.bytes().any(|b| b.is_ascii_digit())
+            && let Ok(bpw) = num_str.parse::<f64>()
+            && bpw.is_finite()
+            && bpw > 0.0
+            && bpw <= 32.0
+        {
+            return Some(BranchBpwInfo {
+                bpw,
+                mode: detect_branch_scale_mode(&lower),
+            });
+        }
+    }
+    None
+}
+
+fn parse_query_bpw_info(query: &str) -> Option<BranchBpwInfo> {
+    if let Some(info) = parse_branch_bpw_info(query) {
+        return Some(info);
+    }
+    let lower = query.trim().to_ascii_lowercase();
+    let mode = detect_branch_scale_mode(&lower);
+    let stripped = lower
+        .strip_prefix("scp_")
+        .or_else(|| lower.strip_prefix("scp-"))
+        .or_else(|| lower.strip_prefix("sc_"))
+        .or_else(|| lower.strip_prefix("sc-"))
+        .unwrap_or(&lower);
+    if !stripped.is_empty()
+        && stripped.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && stripped.bytes().any(|b| b.is_ascii_digit())
+        && let Ok(bpw) = stripped.parse::<f64>()
+        && bpw.is_finite()
+        && (0.5..=16.0).contains(&bpw)
+    {
+        return Some(BranchBpwInfo { bpw, mode });
+    }
+    None
+}
+
+fn non_main_branches(branches: &[HfBranchRef]) -> Vec<&HfBranchRef> {
+    branches
+        .iter()
+        .filter(|b| !b.name.eq_ignore_ascii_case("main") && validate_rel_path(&b.name).is_ok())
+        .collect()
+}
+
+pub fn select_matching_branch(branches: &[HfBranchRef], quant_tag: &str) -> Option<String> {
+    let candidates = non_main_branches(branches);
+    if candidates.is_empty() {
+        return None;
+    }
+    let q_trim = quant_tag.trim();
+    if q_trim.is_empty() {
+        return None;
+    }
+    let q_lower = q_trim.to_ascii_lowercase();
+    let q_mode = detect_branch_scale_mode(&q_lower);
+
+    // Tier 1: exact case-insensitive branch match.
+    if let Some(exact) = candidates
+        .iter()
+        .find(|b| b.name.eq_ignore_ascii_case(q_trim))
+    {
+        return Some(exact.name.clone());
+    }
+
+    // Tier 2: boundary or prefix match, preferring matching scale mode and shorter canonical names.
+    let mut tier2: Vec<(&str, bool, bool, usize)> = candidates
+        .iter()
+        .filter_map(|b| {
+            let b_lower = b.name.to_ascii_lowercase();
+            let is_prefix = b_lower.starts_with(&q_lower)
+                && b_lower
+                    .as_bytes()
+                    .get(q_lower.len())
+                    .is_none_or(|c| matches!(*c, b'_' | b'-' | b'/' | b'.'));
+            let is_boundary = is_prefix || matches_quant_boundary(&b_lower, &q_lower);
+            if !is_boundary {
+                return None;
+            }
+            let b_mode = detect_branch_scale_mode(&b_lower);
+            Some((b.name.as_str(), b_mode != q_mode, !is_prefix, b.name.len()))
+        })
+        .collect();
+    if !tier2.is_empty() {
+        tier2.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        return Some(tier2[0].0.to_string());
+    }
+
+    // Tier 3: numeric bpw match within tolerance (<= 0.65), honoring scale mode preference.
+    if let Some(q_info) = parse_query_bpw_info(q_trim) {
+        let mut tier3: Vec<(&str, bool, f64, usize)> = candidates
+            .iter()
+            .filter_map(|b| {
+                let info = parse_branch_bpw_info(&b.name)?;
+                if q_info.mode != BranchScaleMode::Plain && info.mode != q_info.mode {
+                    return None;
+                }
+                let diff = (info.bpw - q_info.bpw).abs();
+                if diff > 0.65 + 1e-6 {
+                    return None;
+                }
+                let mode_mismatch = info.mode != q_info.mode;
+                Some((b.name.as_str(), mode_mismatch, diff, b.name.len()))
+            })
+            .collect();
+        if !tier3.is_empty() {
+            tier3.sort_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| a.2.total_cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+                    .then_with(|| a.0.cmp(b.0))
+            });
+            return Some(tier3[0].0.to_string());
+        }
+    }
+
+    // Tier 4: case-insensitive substring match, preferring matching scale mode and shorter names.
+    let mut tier4: Vec<(&str, bool, usize)> = candidates
+        .iter()
+        .filter_map(|b| {
+            let b_lower = b.name.to_ascii_lowercase();
+            if b_lower.contains(&q_lower) {
+                let b_mode = detect_branch_scale_mode(&b_lower);
+                Some((b.name.as_str(), b_mode != q_mode, b.name.len()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !tier4.is_empty() {
+        tier4.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        return Some(tier4[0].0.to_string());
+    }
+
+    None
+}
+
+pub fn select_default_quant_branch(branches: &[HfBranchRef]) -> Option<String> {
+    let candidates = non_main_branches(branches);
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut scored: Vec<(&str, bool, f64, usize)> = candidates
+        .iter()
+        .filter_map(|b| {
+            let info = parse_branch_bpw_info(&b.name)?;
+            let is_prefixed = info.mode != BranchScaleMode::Plain;
+            let dist = (info.bpw - 4.0).abs();
+            Some((b.name.as_str(), is_prefixed, dist, b.name.len()))
+        })
+        .collect();
+    if !scored.is_empty() {
+        scored.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        return Some(scored[0].0.to_string());
+    }
+    Some(candidates[0].name.clone())
 }
 
 fn hf_repo_cache_dir(cache_dir: &Path, repo_id: &str) -> Result<PathBuf, PullError> {
@@ -1386,7 +2209,12 @@ fn collect_snapshot_files(root: &Path) -> Vec<PathBuf> {
             let p = entry.path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.is_file() {
+            } else if p.is_file()
+                && !p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.ends_with(".sha256.meta"))
+            {
                 out.push(p);
             }
         }
@@ -1463,12 +2291,14 @@ fn snapshot_satisfies_spec(snapshot_dir: &Path, spec: &HfModelSpec) -> bool {
 
     if let Some(qtag) = &spec.quant_tag {
         let q_lower = qtag.to_ascii_lowercase();
+        let want_aux = want_auxiliary_gguf(&q_lower);
         let mut matched: Vec<&Path> = files
             .iter()
             .filter_map(|p| {
                 let rel = p.strip_prefix(snapshot_dir).ok()?.to_string_lossy();
                 let lower = rel.to_ascii_lowercase();
                 if lower.ends_with(".gguf")
+                    && (want_aux || !is_auxiliary_gguf_path(&lower))
                     && (matches_quant_boundary(&lower, &q_lower) || lower.contains(&q_lower))
                     && no_part(p)
                 {
@@ -1543,6 +2373,286 @@ fn write_ref_file(repo_cache: &Path, revision: &str, snapshot_id: &str) -> Resul
     Ok(())
 }
 
+fn quant_alias_ref(qtag: &str) -> String {
+    let sanitized: String = qtag
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let sanitized = if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        "_default".to_string()
+    } else {
+        sanitized
+    };
+    format!("_quant/{sanitized}")
+}
+
+pub struct ResolvedRemoteTree {
+    pub effective_revision: String,
+    pub commit: Option<String>,
+    pub entries: Vec<HfTreeEntry>,
+    pub selected: Vec<HfTreeEntry>,
+}
+
+pub async fn resolve_hf_tree_and_files(
+    hub_client: &reqwest::Client,
+    pull_opts: &PullOptions,
+    spec: &HfModelSpec,
+) -> Result<ResolvedRemoteTree, PullError> {
+    let bearer = pull_opts.bearer_token.as_deref();
+    let (mut entries, mut commit) = list_hf_repo_tree(
+        hub_client,
+        &pull_opts.base_url,
+        &spec.repo_id,
+        &spec.revision,
+        bearer,
+    )
+    .await?;
+
+    let mut effective_rev = spec.revision.clone();
+    let mut selection_spec = spec.clone();
+    let can_switch_branch = spec.revision == "main" && spec.filename.is_none();
+
+    if let Some(qtag) = &spec.quant_tag {
+        match select_repo_files(&entries, &selection_spec) {
+            Ok(selected) => {
+                return Ok(ResolvedRemoteTree {
+                    effective_revision: effective_rev,
+                    commit,
+                    entries,
+                    selected,
+                });
+            }
+            Err(PullError::NoMatchingFiles(orig_msg)) if can_switch_branch => {
+                let branches =
+                    list_hf_repo_refs(hub_client, &pull_opts.base_url, &spec.repo_id, bearer)
+                        .await?;
+                if let Some(branch) = select_matching_branch(&branches, qtag) {
+                    eprintln!("[pull] resolved {}:{qtag} -> branch '{branch}'", spec.repo_id);
+                    let (b_entries, b_commit) = list_hf_repo_tree(
+                        hub_client,
+                        &pull_opts.base_url,
+                        &spec.repo_id,
+                        &branch,
+                        bearer,
+                    )
+                    .await?;
+                    entries = b_entries;
+                    commit = b_commit;
+                    effective_rev = branch.clone();
+                    selection_spec.revision = branch;
+                    selection_spec.quant_tag = None;
+                } else {
+                    let avail_branches: Vec<&str> = non_main_branches(&branches)
+                        .into_iter()
+                        .map(|b| b.name.as_str())
+                        .collect();
+                    let msg = if avail_branches.is_empty() {
+                        orig_msg
+                    } else {
+                        format!(
+                            "{orig_msg}; available branches: [{}]",
+                            avail_branches.join(", ")
+                        )
+                    };
+                    return Err(PullError::NoMatchingFiles(msg));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    } else if can_switch_branch && !tree_has_model_weights(&entries) {
+        let branches =
+            list_hf_repo_refs(hub_client, &pull_opts.base_url, &spec.repo_id, bearer).await?;
+        if let Some(branch) = select_default_quant_branch(&branches) {
+            let avail_branches: Vec<&str> = non_main_branches(&branches)
+                .into_iter()
+                .map(|b| b.name.as_str())
+                .collect();
+            eprintln!(
+                "[pull] main branch of {} has no model weights; auto-selected branch '{branch}' (available: {}). Override with repo:QUANT or repo@BRANCH.",
+                spec.repo_id,
+                avail_branches.join(", ")
+            );
+            let (b_entries, b_commit) = list_hf_repo_tree(
+                hub_client,
+                &pull_opts.base_url,
+                &spec.repo_id,
+                &branch,
+                bearer,
+            )
+            .await?;
+            entries = b_entries;
+            commit = b_commit;
+            effective_rev = branch.clone();
+            selection_spec.revision = branch;
+        }
+    }
+
+    let selected = select_repo_files(&entries, &selection_spec)?;
+    Ok(ResolvedRemoteTree {
+        effective_revision: effective_rev,
+        commit,
+        entries,
+        selected,
+    })
+}
+
+pub async fn inspect_hf_repo_options(
+    spec_raw: &str,
+    revision_override: Option<&str>,
+    pull_opts: &PullOptions,
+) -> Result<HfRepoListing, PullError> {
+    let spec = if let Some(mut s) = parse_hf_spec(spec_raw) {
+        if let Some(rev) = revision_override {
+            validate_rel_path(rev)?;
+            s.revision = rev.to_string();
+        }
+        s
+    } else {
+        validate_rel_path(spec_raw).map_err(|_| PullError::InvalidRepoId(spec_raw.to_string()))?;
+        let rev = revision_override.unwrap_or("main");
+        validate_rel_path(rev)?;
+        HfModelSpec {
+            repo_id: spec_raw.to_string(),
+            quant_tag: None,
+            filename: None,
+            revision: rev.to_string(),
+        }
+    };
+
+    let hub_client = build_hub_http_client()?;
+    let bearer = pull_opts.bearer_token.as_deref();
+    let (tree_res, branch_refs) = tokio::try_join!(
+        list_hf_repo_tree(
+            &hub_client,
+            &pull_opts.base_url,
+            &spec.repo_id,
+            &spec.revision,
+            bearer,
+        ),
+        list_hf_repo_refs(&hub_client, &pull_opts.base_url, &spec.repo_id, bearer)
+    )?;
+    let (entries, _) = tree_res;
+
+    let mut gguf_groups: std::collections::BTreeMap<String, (usize, u64)> =
+        std::collections::BTreeMap::new();
+    let mut has_main_safetensors = false;
+    let mut safetensors_bytes = 0u64;
+
+    for e in &entries {
+        if e.kind != "file" || validate_rel_path(&e.path).is_err() || is_skipped_path(&e.path) {
+            continue;
+        }
+        let lower = e.path.to_ascii_lowercase();
+        let bytes = e.lfs.as_ref().map(|l| l.size).or(e.size).unwrap_or(0);
+        if lower.ends_with(".gguf") {
+            if is_auxiliary_gguf_path(&e.path) {
+                continue;
+            }
+            let key = if let Some((prefix, _, _)) = split_gguf_parts(&e.path) {
+                prefix.to_string()
+            } else {
+                e.path
+                    .strip_suffix(".gguf")
+                    .or_else(|| e.path.strip_suffix(".GGUF"))
+                    .unwrap_or(&e.path)
+                    .to_string()
+            };
+            let entry = gguf_groups.entry(key).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(bytes);
+        } else if lower.ends_with(".safetensors") {
+            has_main_safetensors = true;
+            safetensors_bytes = safetensors_bytes.saturating_add(bytes);
+        }
+    }
+
+    let gguf_quants = gguf_groups
+        .into_iter()
+        .map(|(name, (shards, total_bytes))| HfQuantOption {
+            name,
+            shards,
+            total_bytes,
+        })
+        .collect();
+
+    let default_branch = select_default_quant_branch(&branch_refs);
+    let mut branches: Vec<HfBranchOption> = non_main_branches(&branch_refs)
+        .into_iter()
+        .map(|b| HfBranchOption {
+            bpw: parse_branch_bpw(&b.name),
+            is_default: default_branch.as_deref() == Some(b.name.as_str()),
+            name: b.name.clone(),
+        })
+        .collect();
+    branches.sort_by(|a, b| {
+        a.bpw
+            .unwrap_or(f64::MAX)
+            .total_cmp(&b.bpw.unwrap_or(f64::MAX))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    Ok(HfRepoListing {
+        repo_id: spec.repo_id,
+        revision: spec.revision,
+        gguf_quants,
+        branches,
+        has_main_safetensors,
+        safetensors_bytes,
+    })
+}
+
+pub fn format_hf_repo_listing(listing: &HfRepoListing) -> String {
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    let mut out = format!("Repository: {} (tree @ {})\n", listing.repo_id, listing.revision);
+    if !listing.gguf_quants.is_empty() {
+        out.push_str("GGUF quants:\n");
+        for q in &listing.gguf_quants {
+            let sz = (q.total_bytes as f64) / gib;
+            if q.shards > 1 {
+                out.push_str(&format!(
+                    "  {}  ({sz:.2} GiB, {} shards)\n",
+                    q.name, q.shards
+                ));
+            } else {
+                out.push_str(&format!("  {}  ({sz:.2} GiB)\n", q.name));
+            }
+        }
+    }
+    if listing.has_main_safetensors {
+        let sz = (listing.safetensors_bytes as f64) / gib;
+        out.push_str(&format!(
+            "Weights on {}: safetensors ({sz:.2} GiB)\n",
+            listing.revision
+        ));
+    }
+    if !listing.branches.is_empty() {
+        out.push_str("Quant branches:\n");
+        for b in &listing.branches {
+            out.push_str(&format!("  {}", b.name));
+            if let Some(bpw) = b.bpw {
+                out.push_str(&format!("  [{bpw:.2} bpw]"));
+            }
+            if b.is_default {
+                out.push_str("  [default]");
+            }
+            out.push('\n');
+        }
+    }
+    if listing.gguf_quants.is_empty() && listing.branches.is_empty() && !listing.has_main_safetensors {
+        out.push_str("No downloadable model weights or quant branches found.\n");
+    } else {
+        out.push_str(&format!("Pull with: athanor pull {}:<QUANT_OR_BRANCH>\n", listing.repo_id));
+    }
+    out
+}
+
 pub async fn resolve_and_pull_hf(
     spec: &HfModelSpec,
     opts: &ResolveHfOptions,
@@ -1553,11 +2663,23 @@ pub async fn resolve_and_pull_hf(
     validate_rel_path(&spec.revision)?;
     let repo_cache = hf_repo_cache_dir(&opts.cache_dir, &spec.repo_id)?;
 
-    if !opts.refresh
-        && let Some(cached) = find_cached_snapshot(&repo_cache, &spec.revision)
-        && snapshot_satisfies_spec(&cached, spec)
-    {
-        return Ok(cached);
+    if !opts.refresh {
+        if let Some(cached) = find_cached_snapshot(&repo_cache, &spec.revision)
+            && snapshot_satisfies_spec(&cached, spec)
+        {
+            return Ok(cached);
+        }
+        if spec.revision == "main"
+            && spec.filename.is_none()
+            && let Some(qtag) = &spec.quant_tag
+            && let Some(cached) = find_cached_snapshot(&repo_cache, &quant_alias_ref(qtag))
+        {
+            let mut branch_spec = spec.clone();
+            branch_spec.quant_tag = None;
+            if snapshot_satisfies_spec(&cached, &branch_spec) {
+                return Ok(cached);
+            }
+        }
     }
 
     if opts.offline {
@@ -1569,52 +2691,51 @@ pub async fn resolve_and_pull_hf(
         )));
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .build()?;
-    let (entries, commit) = list_hf_repo_tree(
-        &client,
-        &opts.pull.base_url,
-        &spec.repo_id,
-        &spec.revision,
-        opts.pull.bearer_token.as_deref(),
-    )
-    .await?;
+    let hub_client = build_hub_http_client()?;
+    let bulk_client = build_bulk_http_client()?;
+    let resolved = resolve_hf_tree_and_files(&hub_client, &opts.pull, spec).await?;
 
-    let snapshot_id = commit.unwrap_or_else(|| spec.revision.clone());
+    let snapshot_id = resolved
+        .commit
+        .unwrap_or_else(|| resolved.effective_revision.clone());
     validate_rel_path(&snapshot_id)?;
     let snapshot_dir = safe_join_rel(&repo_cache.join("snapshots"), &snapshot_id)?;
-    let selected = select_repo_files(&entries, spec)?;
     let existed_before = snapshot_dir.exists();
     fs::create_dir_all(&snapshot_dir)?;
 
-    let pull_res: Result<(), PullError> = async {
-        for entry in &selected {
-            let dest = safe_join_rel(&snapshot_dir, &entry.path)?;
-            let expected_sha = entry.lfs.as_ref().map(|l| l.oid.as_str());
-            if !opts.refresh
-                && expected_sha.is_none()
-                && dest.is_file()
-                && entry
-                    .size
-                    .is_none_or(|sz| fs::metadata(&dest).map(|m| m.len() == sz).unwrap_or(false))
-            {
-                continue;
-            }
-            let url =
-                hf_resolve_url(&opts.pull.base_url, &spec.repo_id, &spec.revision, &entry.path)?;
-            download_file(&client, &url, &dest, expected_sha, &opts.pull).await?;
-
-            if entry.path.to_ascii_lowercase().ends_with(".gguf") {
-                let hdr_path = PathBuf::from(format!("{}.header", dest.display()));
-                if hdr_path.exists() {
-                    let _ = fs::remove_file(&hdr_path); // ignore: full gguf replaces metadata header stub.
-                }
-            }
+    let mut tasks = Vec::new();
+    for entry in &resolved.selected {
+        let dest = safe_join_rel(&snapshot_dir, &entry.path)?;
+        let expected_sha = entry.lfs.as_ref().map(|l| l.oid.clone());
+        let known_size = entry.lfs.as_ref().map(|l| l.size).or(entry.size);
+        if !opts.refresh
+            && expected_sha.is_none()
+            && dest.is_file()
+            && known_size.is_none_or(|sz| fs::metadata(&dest).map(|m| m.len() == sz).unwrap_or(false))
+        {
+            continue;
         }
-        Ok(())
+        let url = hf_resolve_url(
+            &opts.pull.base_url,
+            &spec.repo_id,
+            &resolved.effective_revision,
+            &entry.path,
+        )?;
+        let is_small = is_metadata_or_template_file(&entry.path)
+            || known_size.is_some_and(|s| s < LEGACY_SEGMENT);
+        tasks.push(PullFileTask {
+            url,
+            dest,
+            expected_sha256: expected_sha,
+            known_size,
+            is_small,
+            remove_gguf_header: entry.path.to_ascii_lowercase().ends_with(".gguf"),
+        });
     }
-    .await;
+
+    let pull_res = execute_pull_tasks(&bulk_client, tasks, &opts.pull, !opts.refresh)
+        .await
+        .map(|_| ());
 
     if let Err(err) = pull_res {
         if !existed_before && collect_snapshot_files(&snapshot_dir).is_empty() {
@@ -1632,7 +2753,14 @@ pub async fn resolve_and_pull_hf(
         return Err(err);
     }
 
-    write_ref_file(&repo_cache, &spec.revision, &snapshot_id)?;
+    write_ref_file(&repo_cache, &resolved.effective_revision, &snapshot_id)?;
+    if resolved.effective_revision != spec.revision {
+        if let Some(qtag) = &spec.quant_tag {
+            write_ref_file(&repo_cache, &quant_alias_ref(qtag), &snapshot_id)?;
+        } else {
+            write_ref_file(&repo_cache, &spec.revision, &snapshot_id)?;
+        }
+    }
     Ok(snapshot_dir)
 }
 
@@ -1831,11 +2959,23 @@ pub async fn fetch_hf_metadata_only(
     validate_rel_path(&spec.revision)?;
     let repo_cache = hf_repo_cache_dir(&opts.cache_dir, &spec.repo_id)?;
 
-    if !opts.refresh
-        && let Some(cached) = find_cached_snapshot(&repo_cache, &spec.revision)
-        && snapshot_has_metadata(&cached, spec)
-    {
-        return Ok(cached);
+    if !opts.refresh {
+        if let Some(cached) = find_cached_snapshot(&repo_cache, &spec.revision)
+            && snapshot_has_metadata(&cached, spec)
+        {
+            return Ok(cached);
+        }
+        if spec.revision == "main"
+            && spec.filename.is_none()
+            && let Some(qtag) = &spec.quant_tag
+            && let Some(cached) = find_cached_snapshot(&repo_cache, &quant_alias_ref(qtag))
+        {
+            let mut branch_spec = spec.clone();
+            branch_spec.quant_tag = None;
+            if snapshot_has_metadata(&cached, &branch_spec) {
+                return Ok(cached);
+            }
+        }
     }
 
     if opts.offline {
@@ -1847,25 +2987,18 @@ pub async fn fetch_hf_metadata_only(
         )));
     }
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .build()?;
-    let (entries, commit) = list_hf_repo_tree(
-        &client,
-        &opts.pull.base_url,
-        &spec.repo_id,
-        &spec.revision,
-        opts.pull.bearer_token.as_deref(),
-    )
-    .await?;
+    let client = build_hub_http_client()?;
+    let resolved = resolve_hf_tree_and_files(&client, &opts.pull, spec).await?;
 
-    let snapshot_id = commit.unwrap_or_else(|| spec.revision.clone());
+    let snapshot_id = resolved
+        .commit
+        .unwrap_or_else(|| resolved.effective_revision.clone());
     validate_rel_path(&snapshot_id)?;
     let snapshot_dir = safe_join_rel(&repo_cache.join("snapshots"), &snapshot_id)?;
-    let selected = select_repo_files(&entries, spec)?;
     fs::create_dir_all(&snapshot_dir)?;
 
-    let meta_entries: Vec<&HfTreeEntry> = entries
+    let meta_entries: Vec<&HfTreeEntry> = resolved
+        .entries
         .iter()
         .filter(|e| e.kind == "file" && is_metadata_or_template_file(&e.path))
         .collect();
@@ -1874,7 +3007,12 @@ pub async fn fetch_hf_metadata_only(
         if !opts.refresh && dest.is_file() {
             continue;
         }
-        let url = hf_resolve_url(&opts.pull.base_url, &spec.repo_id, &spec.revision, &entry.path)?;
+        let url = hf_resolve_url(
+            &opts.pull.base_url,
+            &spec.repo_id,
+            &resolved.effective_revision,
+            &entry.path,
+        )?;
         download_file(
             &client,
             &url,
@@ -1886,7 +3024,8 @@ pub async fn fetch_hf_metadata_only(
     }
 
     if !snapshot_dir.join("config.json").is_file()
-        && let Some(gguf_entry) = selected
+        && let Some(gguf_entry) = resolved
+            .selected
             .iter()
             .find(|e| e.path.to_ascii_lowercase().ends_with(".gguf"))
     {
@@ -1896,14 +3035,21 @@ pub async fn fetch_hf_metadata_only(
             let url = hf_resolve_url(
                 &opts.pull.base_url,
                 &spec.repo_id,
-                &spec.revision,
+                &resolved.effective_revision,
                 &gguf_entry.path,
             )?;
             fetch_gguf_header_file(&client, &url, &hdr_dest, &opts.pull).await?;
         }
     }
 
-    write_ref_file(&repo_cache, &spec.revision, &snapshot_id)?;
+    write_ref_file(&repo_cache, &resolved.effective_revision, &snapshot_id)?;
+    if resolved.effective_revision != spec.revision {
+        if let Some(qtag) = &spec.quant_tag {
+            write_ref_file(&repo_cache, &quant_alias_ref(qtag), &snapshot_id)?;
+        } else {
+            write_ref_file(&repo_cache, &spec.revision, &snapshot_id)?;
+        }
+    }
     Ok(snapshot_dir)
 }
 
@@ -1937,6 +3083,8 @@ pub fn list_cached_models(cache_dir: &Path) -> Result<Vec<CachedModelEntry>, Pul
         if refs_dir.is_dir() {
             for rfile in collect_snapshot_files(&refs_dir) {
                 if let Ok(rel) = rfile.strip_prefix(&refs_dir)
+                    && let Some(rel_str) = rel.to_str()
+                    && !rel_str.starts_with("_quant/")
                     && let Ok(snap) = fs::read_to_string(&rfile)
                 {
                     let snap_id = snap.trim().to_string();
@@ -1944,7 +3092,7 @@ pub fn list_cached_models(cache_dir: &Path) -> Result<Vec<CachedModelEntry>, Pul
                         snap_to_refs
                             .entry(snap_id)
                             .or_default()
-                            .push(rel.to_string_lossy().into_owned());
+                            .push(rel_str.to_string());
                     }
                 }
             }
@@ -2694,5 +3842,843 @@ mod tests {
         assert_eq!(sel.len(), 2);
 
         srv.abort();
+    }
+
+    async fn read_http_req_headers(sock: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            let n = sock.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Some(String::from_utf8_lossy(&buf).into_owned());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_resolution_strips_cross_host_auth_and_reprobes_on_expired_cdn() {
+        let payload = Arc::new(vec![0x5Au8; 128 * 1024]);
+        let expected_sha = sha256_hex_bytes(&payload);
+
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_addr = cdn_listener.local_addr().unwrap();
+        let hub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = hub_listener.local_addr().unwrap();
+
+        let hub_hits = Arc::new(AtomicUsize::new(0));
+        let cdn_hits = Arc::new(AtomicUsize::new(0));
+        let auth_leak_detected = Arc::new(AtomicUsize::new(0));
+        let expired_once = Arc::new(AtomicUsize::new(0));
+
+        let hub_hits_s = Arc::clone(&hub_hits);
+        let hub_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = hub_listener.accept().await else {
+                    break;
+                };
+                let hh = Arc::clone(&hub_hits_s);
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req_headers(&mut sock).await else {
+                        return;
+                    };
+                    let n = hh.fetch_add(1, Ordering::SeqCst);
+                    let auth_ok = req.lines().any(|l| {
+                        l.split_once(':').is_some_and(|(k, v)| {
+                            k.eq_ignore_ascii_case("authorization") && v.trim() == "Bearer hf-secret"
+                        })
+                    });
+                    if !auth_ok {
+                        let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await; // ignore: mock response write.
+                        return;
+                    }
+                    let ver = if n == 0 { "v1" } else { "v2" };
+                    let loc = format!("http://{cdn_addr}/{ver}/blob.bin");
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await; // ignore: mock redirect write.
+                });
+            }
+        });
+
+        let payload_c = Arc::clone(&payload);
+        let cdn_hits_s = Arc::clone(&cdn_hits);
+        let leak_s = Arc::clone(&auth_leak_detected);
+        let exp_s = Arc::clone(&expired_once);
+        let cdn_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = cdn_listener.accept().await else {
+                    break;
+                };
+                let p = Arc::clone(&payload_c);
+                let ch = Arc::clone(&cdn_hits_s);
+                let lk = Arc::clone(&leak_s);
+                let ex = Arc::clone(&exp_s);
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req_headers(&mut sock).await else {
+                        return;
+                    };
+                    ch.fetch_add(1, Ordering::SeqCst);
+                    let has_auth = req.lines().any(|l| {
+                        l.split_once(':')
+                            .is_some_and(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    });
+                    if has_auth {
+                        lk.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await; // ignore: mock reject auth.
+                        return;
+                    }
+                    let first = req.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    if method == "HEAD" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            p.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await; // ignore: mock HEAD write.
+                        return;
+                    }
+                    if path.starts_with("/v1/") && ex.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let _ = sock.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await; // ignore: mock expired signed url.
+                        return;
+                    }
+                    let range_hdr = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then(|| v.trim().to_string())
+                    });
+                    if let Some(rv) = range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_string))
+                        && let Some((a, b)) = rv.split_once('-')
+                    {
+                        let start: usize = a.parse().unwrap();
+                        let end: usize = b.parse::<usize>().unwrap().min(p.len() - 1);
+                        let slice = &p[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            slice.len(),
+                            p.len()
+                        );
+                        if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                            let _ = sock.write_all(slice).await; // ignore: mock range body.
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = temp_dir("redirect_cdn");
+        let dest = dir.join("blob.bin");
+        let client = build_bulk_http_client().unwrap();
+        let opts = PullOptions {
+            base_url: format!("http://{hub_addr}"),
+            concurrency: 4,
+            segment_bytes: 32 * 1024,
+            max_retries: 2,
+            base_backoff_ms: 5,
+            bearer_token: Some("hf-secret".into()),
+        };
+        let url = format!("http://{hub_addr}/org/repo/resolve/main/blob.bin");
+        let outcome = download_file(&client, &url, &dest, Some(&expected_sha), &opts)
+            .await
+            .unwrap();
+        assert_eq!(outcome.sha256_hex, expected_sha);
+        assert_eq!(auth_leak_detected.load(Ordering::SeqCst), 0);
+        // Hub is only hit for initial probe + 1 re-probe on expired /v1/, never per segment.
+        assert!(hub_hits.load(Ordering::SeqCst) <= 3);
+        assert!(cdn_hits.load(Ordering::SeqCst) >= 5);
+
+        hub_srv.abort();
+        cdn_srv.abort();
+        let _ = fs::remove_dir_all(&dir); // ignore: cleanup temp dir.
+    }
+
+    #[tokio::test]
+    async fn write_batching_4mib_flushes_large_segments_and_tail_cleanly() {
+        let total_len = 9 * 1024 * 1024;
+        let mut payload = vec![0u8; total_len];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 131 + 7) % 251) as u8;
+        }
+        let expected_sha = sha256_hex_bytes(&payload);
+        let payload_arc = Arc::new(payload);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let p_srv = Arc::clone(&payload_arc);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = Arc::clone(&p_srv);
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req_headers(&mut sock).await else {
+                        return;
+                    };
+                    let method = req.lines().next().unwrap_or("").split_whitespace().next().unwrap_or("GET");
+                    if method == "HEAD" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            p.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await; // ignore: mock HEAD write.
+                        return;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-{}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        p.len(),
+                        p.len() - 1,
+                        p.len()
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                        for chunk in p.chunks(64 * 1024) {
+                            if sock.write_all(chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = temp_dir("batch_4mib");
+        let dest = dir.join("large.bin");
+        let client = build_bulk_http_client().unwrap();
+        let opts = PullOptions {
+            base_url: format!("http://{addr}"),
+            concurrency: 2,
+            segment_bytes: 16 * 1024 * 1024,
+            max_retries: 1,
+            base_backoff_ms: 5,
+            bearer_token: None,
+        };
+        let url = format!("http://{addr}/org/repo/resolve/main/large.bin");
+        let outcome = download_file(&client, &url, &dest, Some(&expected_sha), &opts)
+            .await
+            .unwrap();
+        assert_eq!(outcome.total_bytes, total_len as u64);
+        assert_eq!(outcome.sha256_hex, expected_sha);
+        assert_eq!(fs::read(&dest).unwrap(), *payload_arc);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir); // ignore: cleanup temp dir.
+    }
+
+    #[tokio::test]
+    async fn legacy_16mib_bitmap_resumes_cleanly_under_32mib_default() {
+        let total_len = 20 * 1024 * 1024;
+        let mut payload = vec![0u8; total_len];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 29 + 3) % 241) as u8;
+        }
+        let expected_sha = sha256_hex_bytes(&payload);
+        let payload_arc = Arc::new(payload);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let p_srv = Arc::clone(&payload_arc);
+        let g_srv = Arc::clone(&get_calls);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = Arc::clone(&p_srv);
+                let g = Arc::clone(&g_srv);
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req_headers(&mut sock).await else {
+                        return;
+                    };
+                    let method = req.lines().next().unwrap_or("").split_whitespace().next().unwrap_or("GET");
+                    if method == "HEAD" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            p.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await; // ignore: mock HEAD write.
+                        return;
+                    }
+                    g.fetch_add(1, Ordering::SeqCst);
+                    let range_hdr = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then(|| v.trim().to_string())
+                    });
+                    if let Some(rv) = range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_string))
+                        && let Some((a, b)) = rv.split_once('-')
+                    {
+                        let start: usize = a.parse().unwrap();
+                        let end: usize = b.parse::<usize>().unwrap().min(p.len() - 1);
+                        let slice = &p[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            slice.len(),
+                            p.len()
+                        );
+                        if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                            let _ = sock.write_all(slice).await; // ignore: mock range body.
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = temp_dir("legacy_16mib");
+        let dest = dir.join("shard.bin");
+        let part = part_path_for(&dest);
+        let bmap = bitmap_path_for(&dest);
+        {
+            let mut pf = File::create(&part).unwrap();
+            pf.set_len(total_len as u64).unwrap();
+            pf.write_all(&payload_arc[0..16 * 1024 * 1024]).unwrap();
+            // Legacy 16 MiB bitmap has 2 entries for 20 MiB: [1, 0].
+            fs::write(&bmap, [1u8, 0u8]).unwrap();
+        }
+
+        let client = build_bulk_http_client().unwrap();
+        let opts = PullOptions {
+            base_url: format!("http://{addr}"),
+            bearer_token: None,
+            ..PullOptions::default()
+        };
+        assert_eq!(opts.segment_bytes, 32 * 1024 * 1024);
+        let url = format!("http://{addr}/org/repo/resolve/main/shard.bin");
+        let outcome = download_file(&client, &url, &dest, Some(&expected_sha), &opts)
+            .await
+            .unwrap();
+        assert_eq!(outcome.segments_total, 2);
+        assert_eq!(outcome.segments_resumed, 1);
+        assert_eq!(outcome.bytes_downloaded, 4 * 1024 * 1024);
+        assert_eq!(outcome.sha256_hex, expected_sha);
+        assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir); // ignore: cleanup temp dir.
+    }
+
+    #[tokio::test]
+    async fn verified_sidecar_skips_rehash_and_invalidates_on_modification() {
+        let dir = temp_dir("sidecar");
+        let dest = dir.join("weights.safetensors");
+        let payload = b"WEIGHTS_PAYLOAD_0123456789".to_vec();
+        let expected_sha = sha256_hex_bytes(&payload);
+        fs::write(&dest, &payload).unwrap();
+
+        assert!(try_read_verified_sidecar(&dest, Some(&expected_sha)).is_none());
+        let client = build_bulk_http_client().unwrap();
+        let opts = PullOptions {
+            base_url: "http://127.0.0.1:9".into(),
+            bearer_token: None,
+            ..PullOptions::default()
+        };
+        // First call hashes dest and writes <dest>.sha256.meta.
+        let o1 = download_file(&client, "http://127.0.0.1:9/unused", &dest, Some(&expected_sha), &opts)
+            .await
+            .unwrap();
+        assert_eq!(o1.sha256_hex, expected_sha);
+        assert!(sha256_sidecar_path_for(&dest).is_file());
+        assert_eq!(
+            try_read_verified_sidecar(&dest, Some(&expected_sha)).map(|(sz, _)| sz),
+            Some(payload.len() as u64)
+        );
+
+        // Second call hits sidecar cache directly without touching network.
+        let o2 = download_file(&client, "http://127.0.0.1:9/unused", &dest, Some(&expected_sha), &opts)
+            .await
+            .unwrap();
+        assert_eq!(o2.bytes_downloaded, 0);
+        assert_eq!(o2.sha256_hex, expected_sha);
+
+        // Mutating dest size invalidates the sidecar entry.
+        fs::write(&dest, b"SHORT").unwrap();
+        assert!(try_read_verified_sidecar(&dest, Some(&expected_sha)).is_none());
+
+        let _ = fs::remove_dir_all(&dir); // ignore: cleanup temp dir.
+    }
+
+    #[tokio::test]
+    async fn multi_file_concurrent_pull_pipelines_shards_and_preserves_cache_listing() {
+        let cache_dir = temp_dir("multi_shard_cache");
+        let cfg_bytes = br#"{"model_type":"llama","vocab_size":256,"hidden_size":64,"num_hidden_layers":2,"num_attention_heads":4}"#.to_vec();
+        let shard1 = vec![0x11u8; 256 * 1024];
+        let shard2 = vec![0x22u8; 256 * 1024];
+        let s1_sha = sha256_hex_bytes(&shard1);
+        let s2_sha = sha256_hex_bytes(&shard2);
+
+        let tree_json = serde_json::json!([
+            {"type": "file", "path": "config.json", "size": cfg_bytes.len()},
+            {"type": "file", "path": "model-00001-of-00002.safetensors", "size": shard1.len(), "lfs": {"oid": s1_sha, "size": shard1.len()}},
+            {"type": "file", "path": "model-00002-of-00002.safetensors", "size": shard2.len(), "lfs": {"oid": s2_sha, "size": shard2.len()}}
+        ])
+        .to_string();
+        let mut files = HashMap::new();
+        files.insert("config.json".into(), cfg_bytes.clone());
+        files.insert("model-00001-of-00002.safetensors".into(), shard1.clone());
+        files.insert("model-00002-of-00002.safetensors".into(), shard2.clone());
+
+        let (addr, _hits, srv) = spawn_mock_hf(tree_json, files, None, Some("snap01".into())).await;
+        let spec = parse_hf_spec("org/multi-shard").unwrap();
+        let opts = ResolveHfOptions {
+            pull: PullOptions {
+                base_url: format!("http://{addr}"),
+                concurrency: 8,
+                segment_bytes: 64 * 1024,
+                max_retries: 1,
+                base_backoff_ms: 5,
+                bearer_token: None,
+            },
+            cache_dir: cache_dir.clone(),
+            offline: false,
+            refresh: false,
+        };
+
+        let snap = resolve_and_pull_hf(&spec, &opts).await.unwrap();
+        assert_eq!(fs::read(snap.join("model-00001-of-00002.safetensors")).unwrap(), shard1);
+        assert_eq!(fs::read(snap.join("model-00002-of-00002.safetensors")).unwrap(), shard2);
+        assert!(sha256_sidecar_path_for(&snap.join("model-00001-of-00002.safetensors")).is_file());
+        assert!(sha256_sidecar_path_for(&snap.join("model-00002-of-00002.safetensors")).is_file());
+
+        // Sidecars must not pollute list_cached_models file count or total_bytes.
+        let listed = list_cached_models(&cache_dir).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].files, 3);
+        assert_eq!(
+            listed[0].total_bytes,
+            (cfg_bytes.len() + shard1.len() + shard2.len()) as u64
+        );
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&cache_dir); // ignore: cleanup temp cache dir.
+    }
+
+    #[test]
+    fn turboderp_branch_matching_and_bpw_tiers() {
+        let branches: Vec<HfBranchRef> = [
+            "main",
+            "3.00bpw_h4",
+            "4.17bpw_h5_ng8",
+            "SC_4.00bpw_H5",
+            "SCP_4.00bpw",
+            "6.00bpw_h6",
+        ]
+        .iter()
+        .map(|name| HfBranchRef {
+            name: (*name).to_string(),
+            target_commit: None,
+        })
+        .collect();
+
+        assert_eq!(parse_branch_bpw("4.17bpw_h5_ng8"), Some(4.17));
+        assert_eq!(parse_branch_bpw("SC_4.00bpw_H5"), Some(4.0));
+        assert_eq!(parse_branch_bpw("main"), None);
+
+        // Tier 1 exact (case-insensitive)
+        assert_eq!(
+            select_matching_branch(&branches, "sc_4.00bpw_h5").as_deref(),
+            Some("SC_4.00bpw_H5")
+        );
+        // Tier 2 boundary/prefix
+        assert_eq!(
+            select_matching_branch(&branches, "4.17bpw").as_deref(),
+            Some("4.17bpw_h5_ng8")
+        );
+        // Tier 3 numeric tolerance <= 0.65 preferring plain over SC when none requested
+        assert_eq!(
+            select_matching_branch(&branches, "4.05bpw").as_deref(),
+            Some("4.17bpw_h5_ng8")
+        );
+        // Tier 3 honoring explicit sc/scp mode
+        assert_eq!(
+            select_matching_branch(&branches, "sc_3.90bpw").as_deref(),
+            Some("SC_4.00bpw_H5")
+        );
+        assert_eq!(
+            select_matching_branch(&branches, "scp_4.10bpw").as_deref(),
+            Some("SCP_4.00bpw")
+        );
+        // Outside 0.65 tolerance fails
+        assert_eq!(select_matching_branch(&branches, "8.00bpw"), None);
+        // Tier 4 substring
+        assert_eq!(
+            select_matching_branch(&branches, "ng8").as_deref(),
+            Some("4.17bpw_h5_ng8")
+        );
+        // Default branch ~4.0 bpw sweet spot preferring unprefixed over SC/SCP
+        assert_eq!(
+            select_default_quant_branch(&branches).as_deref(),
+            Some("4.17bpw_h5_ng8")
+        );
+
+        let sensenova: Vec<HfBranchRef> = ["main", "4.00bpw", "SC_4.00bpw_H5", "SCP_4.00bpw"]
+            .iter()
+            .map(|name| HfBranchRef {
+                name: (*name).to_string(),
+                target_commit: None,
+            })
+            .collect();
+        assert_eq!(
+            select_matching_branch(&sensenova, "4.00bpw").as_deref(),
+            Some("4.00bpw")
+        );
+        assert_eq!(
+            select_matching_branch(&sensenova, "SC_4.00bpw").as_deref(),
+            Some("SC_4.00bpw_H5")
+        );
+    }
+
+    #[test]
+    fn cal_trace_quantization_config_and_auxiliary_gguf_filters() {
+        let exl3_main = vec![
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "README.md".into(),
+                size: Some(128),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "cal_trace.safetensors".into(),
+                size: Some(4096),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "config.json".into(),
+                size: Some(64),
+                lfs: None,
+            },
+        ];
+        assert!(!tree_has_model_weights(&exl3_main));
+
+        let exl3_branch = vec![
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "config.json".into(),
+                size: Some(64),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "quantization_config.json".into(),
+                size: Some(64),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "image_processor_config.json".into(),
+                size: Some(32),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "video_preprocessor_config.json".into(),
+                size: Some(32),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "cal_trace.safetensors".into(),
+                size: Some(4096),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "model.safetensors".into(),
+                size: Some(8192),
+                lfs: None,
+            },
+        ];
+        assert!(tree_has_model_weights(&exl3_branch));
+        let exl3_spec = parse_hf_spec("turboderp/Qwen4-35B-A3B-exl3").unwrap();
+        let chosen_paths: Vec<String> = select_repo_files(&exl3_branch, &exl3_spec)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert!(chosen_paths.contains(&"model.safetensors".to_string()));
+        assert!(chosen_paths.contains(&"quantization_config.json".to_string()));
+        assert!(chosen_paths.contains(&"image_processor_config.json".to_string()));
+        assert!(chosen_paths.contains(&"video_preprocessor_config.json".to_string()));
+        assert!(!chosen_paths.contains(&"cal_trace.safetensors".to_string()));
+
+        // Multi-GGUF repo with MTP/, engram/, PLE, and mmproj must not select auxiliary GGUFs for :Q8_0.
+        let unsloth_files = vec![
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "MTP/gemma-4-26B-A4B-it-MTP-Q8_0.gguf".into(),
+                size: Some(100),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "engram/gemma-4-26B-A4B-it-Q8_0.gguf".into(),
+                size: Some(100),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "gemma-4-26B-A4B-it-PLE-Q8_0.gguf".into(),
+                size: Some(100),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "mmproj-Q8_0.gguf".into(),
+                size: Some(100),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "gemma-4-26B-A4B-it-Q8_0.gguf".into(),
+                size: Some(1000),
+                lfs: None,
+            },
+        ];
+        let spec_q8 = parse_hf_spec("unsloth/gemma-4-26B-A4B-it-GGUF:Q8_0").unwrap();
+        let selected_q8 = select_repo_files(&unsloth_files, &spec_q8).unwrap();
+        assert_eq!(selected_q8.len(), 1);
+        assert_eq!(selected_q8[0].path, "gemma-4-26B-A4B-it-Q8_0.gguf");
+
+        let spec_mtp = parse_hf_spec("unsloth/gemma-4-26B-A4B-it-GGUF:MTP-Q8_0").unwrap();
+        let selected_mtp = select_repo_files(&unsloth_files, &spec_mtp).unwrap();
+        assert_eq!(selected_mtp[0].path, "MTP/gemma-4-26B-A4B-it-MTP-Q8_0.gguf");
+    }
+
+    #[tokio::test]
+    async fn smart_branch_pull_offline_alias_and_listing() {
+        let cache_dir = temp_dir("smart_branch");
+        let cfg_bytes = br#"{"model_type":"qwen4","vocab_size":256}"#.to_vec();
+        let qcfg_bytes = br#"{"bits":4.17,"method":"exl3"}"#.to_vec();
+        let weights = vec![0x77u8; 32 * 1024];
+        let weights_sha = sha256_hex_bytes(&weights);
+        let shard1 = vec![0x33u8; 4096];
+        let shard2 = vec![0x44u8; 4096];
+
+        let refs_json = serde_json::json!({
+            "branches": [
+                {"name": "main", "targetCommit": "main01"},
+                {"name": "4.17bpw_h5_ng8", "targetCommit": "b417"},
+                {"name": "SC_4.00bpw_H5", "targetCommit": "bsc4"}
+            ]
+        })
+        .to_string();
+        let main_tree = serde_json::json!([
+            {"type": "file", "path": "cal_trace.safetensors", "size": 1024},
+            {"type": "file", "path": "config.json", "size": cfg_bytes.len()},
+            {"type": "directory", "path": "dflash2"}
+        ])
+        .to_string();
+        let branch_tree = serde_json::json!([
+            {"type": "file", "path": "config.json", "size": cfg_bytes.len()},
+            {"type": "file", "path": "quantization_config.json", "size": qcfg_bytes.len()},
+            {"type": "file", "path": "model.safetensors", "size": weights.len(), "lfs": {"oid": weights_sha, "size": weights.len()}},
+            {"type": "file", "path": "cal_trace.safetensors", "size": 512}
+        ])
+        .to_string();
+        let gguf_tree = serde_json::json!([
+            {"type": "file", "path": "model-Q4_K_M-00001-of-00002.gguf", "size": shard1.len()},
+            {"type": "file", "path": "model-Q4_K_M-00002-of-00002.gguf", "size": shard2.len()},
+            {"type": "file", "path": "MTP/model-MTP-BF16.gguf", "size": 999}
+        ])
+        .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tree_hits = Arc::new(AtomicUsize::new(0));
+        let tree_hits_s = Arc::clone(&tree_hits);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let th = Arc::clone(&tree_hits_s);
+                let refs_j = refs_json.clone();
+                let main_t = main_tree.clone();
+                let br_t = branch_tree.clone();
+                let gg_t = gguf_tree.clone();
+                let cfg = cfg_bytes.clone();
+                let qcfg = qcfg_bytes.clone();
+                let w = weights.clone();
+                tokio::spawn(async move {
+                    let Some(req) = read_http_req_headers(&mut sock).await else {
+                        return;
+                    };
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let target = parts.next().unwrap_or("/");
+                    let path_only = target.split('?').next().unwrap_or(target);
+
+                    if path_only == "/api/models/turboderp/Qwen4-exl3/refs" {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            refs_j.len(),
+                            refs_j
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await; // ignore: mock refs write.
+                        return;
+                    }
+                    if path_only == "/api/models/org/multi-gguf/refs" {
+                        let empty = r#"{"branches":[{"name":"main"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            empty.len(),
+                            empty
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await; // ignore: mock gguf refs write.
+                        return;
+                    }
+                    if path_only == "/api/models/turboderp/Qwen4-exl3/tree/main" {
+                        th.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-repo-commit: main01\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            main_t.len(),
+                            main_t
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await; // ignore: mock main tree write.
+                        return;
+                    }
+                    if path_only == "/api/models/turboderp/Qwen4-exl3/tree/4.17bpw_h5_ng8" {
+                        th.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-repo-commit: b417\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            br_t.len(),
+                            br_t
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await; // ignore: mock branch tree write.
+                        return;
+                    }
+                    if path_only == "/api/models/org/multi-gguf/tree/main" {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            gg_t.len(),
+                            gg_t
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await; // ignore: mock gguf tree write.
+                        return;
+                    }
+                    // Guard against recursive directory re-traversal when ?recursive=true succeeded.
+                    if path_only.starts_with("/api/models/turboderp/Qwen4-exl3/tree/main/") {
+                        th.fetch_add(100, Ordering::SeqCst);
+                        let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await; // ignore: mock unexpected dir walk.
+                        return;
+                    }
+
+                    let body_opt = match path_only {
+                        "/turboderp/Qwen4-exl3/resolve/4.17bpw_h5_ng8/config.json" => Some(cfg),
+                        "/turboderp/Qwen4-exl3/resolve/4.17bpw_h5_ng8/quantization_config.json" => {
+                            Some(qcfg)
+                        }
+                        "/turboderp/Qwen4-exl3/resolve/4.17bpw_h5_ng8/model.safetensors" => {
+                            Some(w)
+                        }
+                        _ => None,
+                    };
+                    let Some(body) = body_opt else {
+                        let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await; // ignore: mock 404 write.
+                        return;
+                    };
+                    let range_hdr = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range")
+                            .then(|| v.trim().strip_prefix("bytes=").map(str::to_string))
+                            .flatten()
+                    });
+                    if let Some(range_spec) = range_hdr
+                        && let Some((s_str, e_str)) = range_spec.split_once('-')
+                        && let Ok(start) = s_str.parse::<usize>()
+                    {
+                        let end = e_str
+                            .parse::<usize>()
+                            .unwrap_or(body.len().saturating_sub(1))
+                            .min(body.len().saturating_sub(1));
+                        let slice = &body[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await; // ignore: mock range header write.
+                        if method != "HEAD" {
+                            let _ = sock.write_all(slice).await; // ignore: mock range body write.
+                        }
+                        return;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await; // ignore: mock header write.
+                    if method != "HEAD" {
+                        let _ = sock.write_all(&body).await; // ignore: mock body write.
+                    }
+                });
+            }
+        });
+
+        let pull_opts = PullOptions {
+            base_url: format!("http://{addr}"),
+            concurrency: 4,
+            segment_bytes: 16 * 1024,
+            max_retries: 1,
+            base_backoff_ms: 5,
+            bearer_token: None,
+        };
+        let opts = ResolveHfOptions {
+            pull: pull_opts.clone(),
+            cache_dir: cache_dir.clone(),
+            offline: false,
+            refresh: false,
+        };
+
+        // 1. Pull with :4.17bpw quant tag resolves to branch 4.17bpw_h5_ng8.
+        let spec_q = parse_hf_spec("turboderp/Qwen4-exl3:4.17bpw").unwrap();
+        let snap = resolve_and_pull_hf(&spec_q, &opts).await.unwrap();
+        assert!(snap.join("model.safetensors").is_file());
+        assert!(snap.join("quantization_config.json").is_file());
+        assert!(!snap.join("cal_trace.safetensors").exists());
+        // ?recursive=true succeeded once on main + once on branch; zero extra dflash2 dir fetches.
+        assert_eq!(tree_hits.load(Ordering::SeqCst), 2);
+
+        // 2. Offline alias cache hit works for :4.17bpw and list_cached_models hides _quant/.
+        let offline_opts = ResolveHfOptions {
+            offline: true,
+            ..opts.clone()
+        };
+        let cached_snap = resolve_and_pull_hf(&spec_q, &offline_opts).await.unwrap();
+        assert_eq!(cached_snap, snap);
+        let cached = list_cached_models(&cache_dir).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].revision, "4.17bpw_h5_ng8");
+
+        // 3. Default pull without :quant auto-selects 4.17bpw_h5_ng8 when main lacks weights.
+        let spec_def = parse_hf_spec("turboderp/Qwen4-exl3").unwrap();
+        let def_snap = resolve_and_pull_hf(&spec_def, &opts).await.unwrap();
+        assert_eq!(def_snap, snap);
+
+        // 4. Listing formats EXL3 branches ([default], bpw) and grouped GGUF shards.
+        let exl3_listing = inspect_hf_repo_options("turboderp/Qwen4-exl3", None, &pull_opts)
+            .await
+            .unwrap();
+        let exl3_text = format_hf_repo_listing(&exl3_listing);
+        assert!(exl3_text.contains("4.17bpw_h5_ng8  [4.17 bpw]  [default]"));
+        assert!(exl3_text.contains("SC_4.00bpw_H5  [4.00 bpw]"));
+
+        let gguf_listing = inspect_hf_repo_options("org/multi-gguf", None, &pull_opts)
+            .await
+            .unwrap();
+        assert_eq!(gguf_listing.gguf_quants.len(), 1);
+        assert_eq!(gguf_listing.gguf_quants[0].name, "model-Q4_K_M");
+        assert_eq!(gguf_listing.gguf_quants[0].shards, 2);
+        assert_eq!(gguf_listing.gguf_quants[0].total_bytes, 8192);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&cache_dir); // ignore: cleanup temp cache dir.
     }
 }

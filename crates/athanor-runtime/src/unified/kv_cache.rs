@@ -1766,7 +1766,7 @@ mod tests {
         assert_eq!(mgr.slot_pages(1).unwrap()[..2], orig_pages[..2]);
         assert_ne!(mgr.slot_pages(1).unwrap()[2], orig_pages[2]);
         assert_eq!(mgr.free_pages(), total - 4);
-        assert_eq!(mgr.swa_ring_slot(0, 1, 140).unwrap(), Some(1 * 8 + (140 % 8)));
+        assert_eq!(mgr.swa_ring_slot(0, 1, 140).unwrap(), Some(8 + (140 % 8)));
 
         // Resetting all branches returns every physical page cleanly.
         for s in 0..4 {

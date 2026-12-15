@@ -881,20 +881,19 @@ kernel void qwen4_gdn_recurrent_fp32_prenorm(
     }
 }
 
-// GDN per-head RMSNorm (no +1.0 offset) gated by silu(z).
-// Grid: (t_count * v_heads, 1, 1), Threadgroup: (256, 1, 1).
-kernel void qwen4_gdn_out_norm_sigmoid(
-    device const ushort* y_in [[buffer(0)]],
-    device const ushort* z_in [[buffer(1)]],
-    device const float* norm_w [[buffer(2)]],
-    device ushort* out_y [[buffer(3)]],
-    constant MslQwen4GdnOutNormParams& p [[buffer(4)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint tv_idx [[threadgroup_position_in_grid]],
-    uint simd_id [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+inline void qwen4_gdn_out_norm_impl(
+    device const ushort* y_in,
+    device const ushort* z_in,
+    device const float* norm_w,
+    device ushort* out_y,
+    constant MslQwen4GdnOutNormParams& p,
+    uint tid,
+    uint tv_idx,
+    uint simd_id,
+    uint lane,
+    threadgroup float* sm,
+    bool use_silu
 ) {
-    threadgroup float sm[8];
     if (tv_idx >= p.t_count * p.v_heads) {
         return;
     }
@@ -910,9 +909,44 @@ kernel void qwen4_gdn_out_norm_sigmoid(
     for (uint d = tid; d < p.head_dim; d += 256u) {
         float yv = bf16_to_f32(y_in[base + ulong(d)]);
         float zv = bf16_to_f32(z_in[base + ulong(d)]);
-        float res = yv * inv * norm_w[d] * silu_f32(zv);
+        float gate = use_silu ? silu_f32(zv) : sigmoid_clamped_f32(zv);
+        float res = yv * inv * norm_w[d] * gate;
         out_y[base + ulong(d)] = f32_to_bf16(res);
     }
+}
+
+// GDN per-head RMSNorm (no +1.0 offset) gated by sigmoid(z) (Qwen4).
+// Grid: (t_count * v_heads, 1, 1), Threadgroup: (256, 1, 1).
+kernel void qwen4_gdn_out_norm_sigmoid(
+    device const ushort* y_in [[buffer(0)]],
+    device const ushort* z_in [[buffer(1)]],
+    device const float* norm_w [[buffer(2)]],
+    device ushort* out_y [[buffer(3)]],
+    constant MslQwen4GdnOutNormParams& p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tv_idx [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm[8];
+    qwen4_gdn_out_norm_impl(y_in, z_in, norm_w, out_y, p, tid, tv_idx, simd_id, lane, sm, false);
+}
+
+// GDN per-head RMSNorm (no +1.0 offset) gated by silu(z) (Qwen3.5/3.6/3.8).
+// Grid: (t_count * v_heads, 1, 1), Threadgroup: (256, 1, 1).
+kernel void qwen4_gdn_out_norm_silu(
+    device const ushort* y_in [[buffer(0)]],
+    device const ushort* z_in [[buffer(1)]],
+    device const float* norm_w [[buffer(2)]],
+    device ushort* out_y [[buffer(3)]],
+    constant MslQwen4GdnOutNormParams& p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tv_idx [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm[8];
+    qwen4_gdn_out_norm_impl(y_in, z_in, norm_w, out_y, p, tid, tv_idx, simd_id, lane, sm, true);
 }
 
 // ReplaySSM W=16 TreeWY speculative verification kernel for GDN (<= 11 KB threadgroup).

@@ -33,6 +33,8 @@ use std::time::Instant;
 
 const UNIFIED_DENSE_T_CHUNK: usize = 128;
 const UNIFIED_MOE_T_CHUNK: usize = 16;
+
+pub type TopKRow = (Vec<f32>, Vec<u32>);
 const UNIFIED_KV_SPLITS: usize = 16;
 const UNIFIED_MAX_TOPK_PARTS: usize = 256;
 const UNIFIED_MAX_GPU_TOPK: usize = 128;
@@ -4409,17 +4411,21 @@ impl UnifiedEngine {
             .scratch
             .topk_scores_pinned
             .as_slice()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(k_clamped)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .map(|&b| f32::from_le_bytes(b))
             .collect();
         let ids: Vec<u32> = self
             .scratch
             .topk_ids_pinned
             .as_slice()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(k_clamped)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .map(|&b| u32::from_le_bytes(b))
             .collect();
         Ok((scores, ids))
     }
@@ -4790,11 +4796,11 @@ impl UnifiedEngine {
         let last_pg = snap_end / UNIFIED_KV_PAGE_TOKENS;
         if last_pg > first_pg {
             let pages = self.kv_mgr.slot_pages(slot)?.to_vec();
-            for pg_idx in first_pg..last_pg {
+            for (pg_idx, &pg) in pages.iter().enumerate().take(last_pg).skip(first_pg) {
                 let tok_end = (pg_idx + 1) * UNIFIED_KV_PAGE_TOKENS;
                 if !self.host_kv_tier.contains_prefix(&full_prompt[..tok_end]) {
                     let host_page = self.kv_pool.dump_page_to_host(
-                        pages[pg_idx],
+                        pg,
                         full_prompt[..tok_end].to_vec(),
                         &self.stream,
                     )?;
@@ -5085,7 +5091,7 @@ impl UnifiedEngine {
         &mut self,
         batch: &[(usize, u32)],
         k_top: usize,
-    ) -> Result<Vec<(Vec<f32>, Vec<u32>)>, RuntimeError> {
+    ) -> Result<Vec<TopKRow>, RuntimeError> {
         if batch.is_empty() {
             return Ok(Vec::new());
         }

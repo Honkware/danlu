@@ -121,7 +121,7 @@ impl KvCodec for Nvfp4Row144KvCodec {
 fn encode_nvfp4_row_vec(src: &[f32], dst: &mut [u8]) {
     let n_groups = src.len() / 16;
     let (scales, qs) = dst.split_at_mut(n_groups);
-    for (g, sub) in src.chunks_exact(16).enumerate() {
+    for (g, sub) in src.as_chunks::<16>().0.iter().enumerate() {
         let amax = sub.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
         let code = encode_ue4m3(amax / 6.0);
         scales[g] = code;
@@ -154,7 +154,7 @@ fn encode_nvfp4_row_vec(src: &[f32], dst: &mut [u8]) {
 fn decode_nvfp4_row_vec(src: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
     let n_groups = out.len() / 16;
     let (scales, qs) = src.split_at(n_groups);
-    for (g, out_sub) in out.chunks_exact_mut(16).enumerate() {
+    for (g, out_sub) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
         let half_scale = decode_ue4m3(scales[g])? * 0.5;
         for i in 0..8 {
             let b = qs[g * 8 + i];
@@ -510,6 +510,7 @@ impl Default for HqE8KvCodec {
 }
 
 impl HqE8KvCodec {
+    #[allow(clippy::too_many_arguments)]
     pub fn decode_band_to_8bit(
         &self,
         band_encoded: &[u8],
@@ -771,7 +772,7 @@ fn so4_rotate_4(ql: [f64; 4], qr: [f64; 4], v: [f32; 4]) -> [f32; 4] {
 }
 
 fn apply_so4_rotation(vec: &mut [f32], seed: u64, inverse: bool) {
-    for (b, chunk) in vec.chunks_exact_mut(4).enumerate() {
+    for (b, chunk) in vec.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (ql, qr) = so4_quaternions(seed, b);
         let (left, right) = if inverse {
             ([ql[0], -ql[1], -ql[2], -ql[3]], [qr[0], -qr[1], -qr[2], -qr[3]])
