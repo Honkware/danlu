@@ -125,6 +125,13 @@ pub struct BlockQ6K {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct BlockIq4Nl {
+    pub d: u16,
+    pub qs: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct BlockIq4Xs {
     pub d: u16,
     pub scales_h: u16,
@@ -172,7 +179,7 @@ pub struct BlockQ8K {
     pub bsums: [i16; 16],
 }
 
-const _: () = const {
+const _: () = {
     assert!(size_of::<BlockQ4_0>() == 18);
     assert!(size_of::<BlockQ5_0>() == 22);
     assert!(size_of::<BlockQ8_0>() == 34);
@@ -180,6 +187,7 @@ const _: () = const {
     assert!(size_of::<BlockQ5K>() == 176);
     assert!(size_of::<BlockQ4KR4>() == 576);
     assert!(size_of::<BlockQ6K>() == 210);
+    assert!(size_of::<BlockIq4Nl>() == 18);
     assert!(size_of::<BlockIq4Xs>() == 136);
     assert!(size_of::<BlockIq4Ks>() == 136);
     assert!(size_of::<BlockIq4KsR4>() == 544);
@@ -206,8 +214,7 @@ impl QuantFormat for BlockQ4_0 {
             return Err(QuantError::InvalidShape("BlockQ4_0 output buffer < 32".into()));
         }
         let d = f16::from_bits(self.d).to_f32();
-        for j in 0..16 {
-            let q = self.qs[j];
+        for (j, &q) in self.qs.iter().enumerate() {
             let v0 = ((q & 0x0F) as i32) - 8;
             let v1 = ((q >> 4) as i32) - 8;
             out[j] = d * (v0 as f32);
@@ -228,8 +235,7 @@ impl QuantFormat for BlockQ5_0 {
         }
         let d = f16::from_bits(self.d).to_f32();
         let qh_u32 = u32::from_le_bytes(self.qh);
-        for j in 0..16 {
-            let q = self.qs[j];
+        for (j, &q) in self.qs.iter().enumerate() {
             let xh0 = ((qh_u32 >> j) & 1) << 4;
             let xh1 = ((qh_u32 >> (j + 16)) & 1) << 4;
             let x0 = (((q & 0x0F) as u32 | xh0) as i32) - 16;
@@ -424,14 +430,45 @@ impl QuantFormat for BlockIq4Xs {
             let dl = d * ((ls - 32) as f32);
             let qs_sb = &self.qs[ib * 16..(ib + 1) * 16];
             let out_sb = &mut out[ib * 32..(ib + 1) * 32];
-            for j in 0..16 {
-                let q = qs_sb[j];
+            for (j, &q) in qs_sb.iter().enumerate() {
                 out_sb[j] = dl * (KVALUES_IQ4NL[(q & 0x0F) as usize] as f32);
                 out_sb[j + 16] = dl * (KVALUES_IQ4NL[(q >> 4) as usize] as f32);
             }
         }
         Ok(())
     }
+}
+
+impl QuantFormat for BlockIq4Nl {
+    const BLOCK_ELEMS: usize = 32;
+    const BLOCK_BYTES: usize = 18;
+    const FORMAT: WeightFormat = WeightFormat::Iq4Nl;
+
+    fn dequantize_block(&self, out: &mut [f32]) -> Result<(), QuantError> {
+        if out.len() < Self::BLOCK_ELEMS {
+            return Err(QuantError::InvalidShape("BlockIq4Nl output buffer < 32".into()));
+        }
+        let d = f16::from_bits(self.d).to_f32();
+        for (j, &q) in self.qs.iter().enumerate() {
+            out[j] = d * (KVALUES_IQ4NL[(q & 0x0F) as usize] as f32);
+            out[j + 16] = d * (KVALUES_IQ4NL[(q >> 4) as usize] as f32);
+        }
+        Ok(())
+    }
+}
+
+pub fn dequantize_iq4_nl(blocks: &[BlockIq4Nl], out: &mut [f32]) -> Result<(), QuantError> {
+    let needed = blocks.len() * BlockIq4Nl::BLOCK_ELEMS;
+    if out.len() < needed {
+        return Err(QuantError::InvalidShape(format!(
+            "dequantize_iq4_nl output len {} < {needed}",
+            out.len()
+        )));
+    }
+    for (blk, dst) in blocks.iter().zip(out.chunks_exact_mut(BlockIq4Nl::BLOCK_ELEMS)) {
+        blk.dequantize_block(dst)?;
+    }
+    Ok(())
 }
 
 impl QuantFormat for BlockIq4Ks {
@@ -514,12 +551,11 @@ impl QuantFormat for BlockNvfp4Gguf {
         if out.len() < Self::BLOCK_ELEMS {
             return Err(QuantError::InvalidShape("BlockNvfp4Gguf output buffer < 64".into()));
         }
-        for sb in 0..4 {
-            let d = decode_ue4m3(self.d[sb])? * 0.5;
+        for (sb, &scale) in self.d.iter().enumerate() {
+            let d = decode_ue4m3(scale)? * 0.5;
             let qs_sb = &self.qs[sb * 8..(sb + 1) * 8];
             let out_sb = &mut out[sb * 16..(sb + 1) * 16];
-            for j in 0..8 {
-                let q = qs_sb[j];
+            for (j, &q) in qs_sb.iter().enumerate() {
                 out_sb[j] = d * (KVALUES_MXFP4[(q & 0x0F) as usize] as f32);
                 out_sb[j + 8] = d * (KVALUES_MXFP4[(q >> 4) as usize] as f32);
             }
@@ -537,12 +573,11 @@ impl QuantFormat for Nvfp4RowMajor {
         if out.len() < Self::BLOCK_ELEMS {
             return Err(QuantError::InvalidShape("Nvfp4RowMajor output buffer < 64".into()));
         }
-        for sb in 0..4 {
-            let d = decode_ue4m3(self.d[sb])? * 0.5;
+        for (sb, &scale) in self.d.iter().enumerate() {
+            let d = decode_ue4m3(scale)? * 0.5;
             let qs_sb = &self.qs[sb * 8..(sb + 1) * 8];
             let out_sb = &mut out[sb * 16..(sb + 1) * 16];
-            for i in 0..8 {
-                let q = qs_sb[i];
+            for (i, &q) in qs_sb.iter().enumerate() {
                 out_sb[2 * i] = d * (KVALUES_MXFP4[(q & 0x0F) as usize] as f32);
                 out_sb[2 * i + 1] = d * (KVALUES_MXFP4[(q >> 4) as usize] as f32);
             }
@@ -658,9 +693,7 @@ pub fn repack_nvfp4_gguf_to_row_major(
             decode_ue4m3(scale)?;
         }
         let mut dst = Nvfp4RowMajor { d: blk.d, qs: [0u8; 32] };
-        for sb in 0..4 {
-            let s = &blk.qs[sb * 8..(sb + 1) * 8];
-            let d = &mut dst.qs[sb * 8..(sb + 1) * 8];
+        for (s, d) in blk.qs.chunks_exact(8).zip(dst.qs.chunks_exact_mut(8)) {
             for i in 0..4 {
                 d[i] = (s[2 * i] & 0x0F) | ((s[2 * i + 1] & 0x0F) << 4);
                 d[i + 4] = (s[2 * i] >> 4) | (s[2 * i + 1] & 0xF0);
@@ -722,6 +755,7 @@ pub fn dequantize_tensor_to_f32(
         WeightFormat::Q4K => dequant_blocks::<BlockQ4K>(bytes, total_elems),
         WeightFormat::Q5K => dequant_blocks::<BlockQ5K>(bytes, total_elems),
         WeightFormat::Q6K => dequant_blocks::<BlockQ6K>(bytes, total_elems),
+        WeightFormat::Iq4Nl => dequant_blocks::<BlockIq4Nl>(bytes, total_elems),
         WeightFormat::Iq4Xs => dequant_blocks::<BlockIq4Xs>(bytes, total_elems),
         WeightFormat::Iq4Ks => dequant_blocks::<BlockIq4Ks>(bytes, total_elems),
         WeightFormat::Nvfp4Gguf => dequant_blocks::<BlockNvfp4Gguf>(bytes, total_elems),
@@ -897,7 +931,7 @@ impl Exl3Trellis {
         let mut bit_pos = 0usize;
 
         for (idx, slot) in out.iter_mut().enumerate() {
-            let bits = if idx % 2 == 0 { k_lo } else { k_hi } as usize;
+            let bits = if idx.is_multiple_of(2) { k_lo } else { k_hi } as usize;
             let mut sym = 0u16;
             for b in 0..bits {
                 let byte_idx = (bit_pos + b) >> 3;
@@ -927,7 +961,7 @@ impl Exl3Trellis {
         let mut bit_pos = 0usize;
 
         for (idx, &w) in weights.iter().enumerate() {
-            let bits = if idx % 2 == 0 { k_lo } else { k_hi } as usize;
+            let bits = if idx.is_multiple_of(2) { k_lo } else { k_hi } as usize;
             let target = w * inv_scale;
             let n_syms = 1u16 << bits;
             let mut best_sym = 0u16;
@@ -1028,8 +1062,11 @@ pub fn quantize_row_q4k(src: &[f32]) -> Result<Vec<BlockQ4K>, QuantError> {
     for chunk in src.chunks_exact(QK_K) {
         let mut mins = [0.0f32; 8];
         let mut scales_f = [0.0f32; 8];
-        for sb in 0..8 {
-            let sub = &chunk[sb * 32..(sb + 1) * 32];
+        for ((min_slot, scale_slot), sub) in mins
+            .iter_mut()
+            .zip(scales_f.iter_mut())
+            .zip(chunk.chunks_exact(32))
+        {
             let mut min_v = 0.0f32;
             let mut max_v = sub[0];
             for &v in sub {
@@ -1041,8 +1078,8 @@ pub fn quantize_row_q4k(src: &[f32]) -> Result<Vec<BlockQ4K>, QuantError> {
                 }
             }
             let pos_min = -min_v;
-            mins[sb] = pos_min;
-            scales_f[sb] = ((max_v + pos_min) / 15.0).max(0.0);
+            *min_slot = pos_min;
+            *scale_slot = ((max_v + pos_min) / 15.0).max(0.0);
         }
         let max_sc = scales_f.iter().fold(0.0f32, |m, &v| m.max(v));
         let max_m = mins.iter().fold(0.0f32, |m, &v| m.max(v));
@@ -1055,14 +1092,18 @@ pub fn quantize_row_q4k(src: &[f32]) -> Result<Vec<BlockQ4K>, QuantError> {
 
         let mut sc_u8 = [0u8; 8];
         let mut m_u8 = [0u8; 8];
-        for sb in 0..8 {
-            sc_u8[sb] = if d_eff > 0.0 {
-                (scales_f[sb] / d_eff).round().clamp(0.0, 63.0) as u8
+        for ((sc_slot, m_slot), (&sf, &mn)) in sc_u8
+            .iter_mut()
+            .zip(m_u8.iter_mut())
+            .zip(scales_f.iter().zip(mins.iter()))
+        {
+            *sc_slot = if d_eff > 0.0 {
+                (sf / d_eff).round().clamp(0.0, 63.0) as u8
             } else {
                 0
             };
-            m_u8[sb] = if dmin_eff > 0.0 {
-                (mins[sb] / dmin_eff).round().clamp(0.0, 63.0) as u8
+            *m_slot = if dmin_eff > 0.0 {
+                (mn / dmin_eff).round().clamp(0.0, 63.0) as u8
             } else {
                 0
             };
@@ -1111,10 +1152,9 @@ pub fn quantize_row_iq4ks(src: &[f32]) -> Result<Vec<BlockIq4Ks>, QuantError> {
     let mut blocks = Vec::with_capacity(src.len() / QK_K);
     for chunk in src.chunks_exact(QK_K) {
         let mut sub_scales = [0.0f32; 8];
-        for sb in 0..8 {
-            let sub = &chunk[sb * 32..(sb + 1) * 32];
+        for (slot, sub) in sub_scales.iter_mut().zip(chunk.chunks_exact(32)) {
             let amax = sub.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-            sub_scales[sb] = amax / 127.0;
+            *slot = amax / 127.0;
         }
         let max_s = sub_scales.iter().fold(0.0f32, |m, &v| m.max(v));
         let d_f16 = f16::from_f32(max_s / 31.0);
@@ -1122,16 +1162,16 @@ pub fn quantize_row_iq4ks(src: &[f32]) -> Result<Vec<BlockIq4Ks>, QuantError> {
         let mut scales_h = 0u16;
         let mut scales_l = [0u8; 4];
         let mut dl = [0.0f32; 8];
-        for sb in 0..8 {
+        for (sb, (dl_slot, &ss)) in dl.iter_mut().zip(sub_scales.iter()).enumerate() {
             let delta = if d_eff > 0.0 {
-                (sub_scales[sb] / d_eff).round().clamp(1.0, 31.0) as i32
+                (ss / d_eff).round().clamp(1.0, 31.0) as i32
             } else {
                 0
             };
             let ls = (delta + 32).clamp(0, 63) as u16;
             scales_l[sb / 2] |= ((ls & 0x0F) as u8) << (4 * (sb % 2));
             scales_h |= ((ls >> 4) & 0x03) << (2 * sb);
-            dl[sb] = d_eff * ((ls as i32 - 32) as f32);
+            *dl_slot = d_eff * ((ls as i32 - 32) as f32);
         }
 
         let mut qs = [0u8; 128];
@@ -1164,16 +1204,19 @@ pub fn quantize_row_nvfp4_gguf(src: &[f32]) -> Result<Vec<BlockNvfp4Gguf>, Quant
     for chunk in src.chunks_exact(QK_NVFP4) {
         let mut d = [0u8; 4];
         let mut qs = [0u8; 32];
-        for sb in 0..4 {
-            let sub = &chunk[sb * 16..(sb + 1) * 16];
+        for ((d_slot, sub), qs_sb) in d
+            .iter_mut()
+            .zip(chunk.chunks_exact(16))
+            .zip(qs.chunks_exact_mut(8))
+        {
             let amax = sub.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
             let code = encode_ue4m3(amax / 6.0);
-            d[sb] = code;
+            *d_slot = code;
             let scale = UE4M3_LUT[code as usize] * 0.5;
-            for j in 0..8 {
+            for (j, q_slot) in qs_sb.iter_mut().enumerate() {
                 let q0 = nearest_mxfp4(sub[j], scale);
                 let q1 = nearest_mxfp4(sub[j + 8], scale);
-                qs[sb * 8 + j] = q0 | (q1 << 4);
+                *q_slot = q0 | (q1 << 4);
             }
         }
         blocks.push(BlockNvfp4Gguf { d, qs });

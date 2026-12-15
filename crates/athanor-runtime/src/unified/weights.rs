@@ -4,8 +4,9 @@ use crate::qwen4::weights::{quantize_bf16_matrix_fns, quantize_staged_bf16_fns, 
 use crate::qwen4::{DenseQuantMode, GpuQuantScratch, QuantLinear};
 use crate::unified::UnifiedKernels;
 use athanor_ir::model::{DType, LayerAttentionSpec, LayerKind, ModelConfig};
+use athanor_ir::quant::{SmartQuantPolicy, SmartQuantTier, WeightFormat};
 use athanor_quant::blocks::{
-    BlockIq4Xs, BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8_0, QuantFormat, UE4M3_LUT,
+    BlockIq4Xs, BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8_0, KVALUES_IQ4NL, QuantFormat, UE4M3_LUT,
 };
 use athanor_quant::{
     CudaBuffer, CudaDriverContext, CudaStream, GgmlType, QuantError, TensorMeta, TensorSource,
@@ -181,8 +182,37 @@ impl UnifiedFfnWeights {
     }
 }
 
+pub struct UnifiedMlaWeights {
+    pub inv_freq_dev: CudaBuffer,
+    pub q_proj: Option<QuantLinear>,
+    pub q_a_proj: Option<QuantLinear>,
+    pub q_a_norm: Option<CudaBuffer>,
+    pub q_b_proj: Option<QuantLinear>,
+    pub kv_a_proj: QuantLinear,
+    pub kv_a_norm: CudaBuffer,
+    pub w_uk: CudaBuffer,
+    pub w_uv: CudaBuffer,
+    pub o_proj: QuantLinear,
+}
+
+impl UnifiedMlaWeights {
+    pub fn byte_len(&self) -> usize {
+        self.inv_freq_dev.bytes
+            + self.q_proj.as_ref().map_or(0, QuantLinear::byte_len)
+            + self.q_a_proj.as_ref().map_or(0, QuantLinear::byte_len)
+            + self.q_a_norm.as_ref().map_or(0, |b| b.bytes)
+            + self.q_b_proj.as_ref().map_or(0, QuantLinear::byte_len)
+            + self.kv_a_proj.byte_len()
+            + self.kv_a_norm.bytes
+            + self.w_uk.bytes
+            + self.w_uv.bytes
+            + self.o_proj.byte_len()
+    }
+}
+
 pub struct UnifiedLayerWeights {
     pub kv_layer_idx: usize,
+    pub shared_kv_source_layer: Option<usize>,
     pub attn_spec: LayerAttentionSpec,
     pub inv_freq_dev: CudaBuffer,
     pub attn_norm: CudaBuffer,
@@ -195,6 +225,7 @@ pub struct UnifiedLayerWeights {
     pub v_bias: Option<CudaBuffer>,
     pub q_norm: Option<CudaBuffer>,
     pub k_norm: Option<CudaBuffer>,
+    pub mla: Option<Box<UnifiedMlaWeights>>,
     pub post_attn_norm: Option<CudaBuffer>,
     pub ffn_norm: CudaBuffer,
     pub ffn: UnifiedFfnWeights,
@@ -215,6 +246,7 @@ impl UnifiedLayerWeights {
             + self.v_bias.as_ref().map_or(0, |b| b.bytes)
             + self.q_norm.as_ref().map_or(0, |b| b.bytes)
             + self.k_norm.as_ref().map_or(0, |b| b.bytes)
+            + self.mla.as_ref().map_or(0, |m| m.byte_len())
             + self.post_attn_norm.as_ref().map_or(0, |b| b.bytes)
             + self.ffn_norm.bytes
             + self.ffn.byte_len()
@@ -300,6 +332,11 @@ pub(crate) enum DecodedMatrix {
         cols: usize,
         bytes: Vec<u8>,
     },
+    RawIq4Nl {
+        rows: usize,
+        cols: usize,
+        bytes: Vec<u8>,
+    },
     RawIq4Xs {
         rows: usize,
         cols: usize,
@@ -329,6 +366,31 @@ pub(crate) enum DecodedMatrix {
         suh: Vec<u8>,
         svh: Vec<u8>,
     },
+}
+
+fn raw_iq4nl_to_f32(rows: usize, cols: usize, bytes: &[u8]) -> Vec<f32> {
+    let blocks_per_row = cols / 32;
+    let total_blocks = rows * blocks_per_row;
+    let mut out = Vec::with_capacity(rows * cols);
+    for b in 0..total_blocks {
+        let off = b * 18;
+        let d = f16::from_bits(u16::from_le_bytes([bytes[off], bytes[off + 1]])).to_f32();
+        let qs = &bytes[off + 2..off + 18];
+        for &q in qs {
+            out.push(d * (KVALUES_IQ4NL[(q & 0x0F) as usize] as f32));
+        }
+        for &q in qs {
+            out.push(d * (KVALUES_IQ4NL[(q >> 4) as usize] as f32));
+        }
+    }
+    out
+}
+
+fn raw_iq4nl_to_bf16(rows: usize, cols: usize, bytes: &[u8]) -> Vec<u16> {
+    raw_iq4nl_to_f32(rows, cols, bytes)
+        .into_iter()
+        .map(|v| bf16::from_f32(v).to_bits())
+        .collect()
 }
 
 fn raw_blocks_to_bf16<B: QuantFormat + bytemuck::Pod>(
@@ -403,6 +465,7 @@ impl DecodedMatrix {
             Self::Bf16 { rows, .. }
             | Self::PreFp8 { rows, .. }
             | Self::RawQ4K { rows, .. }
+            | Self::RawIq4Nl { rows, .. }
             | Self::RawIq4Xs { rows, .. }
             | Self::RawQ5K { rows, .. }
             | Self::RawQ6K { rows, .. }
@@ -416,6 +479,7 @@ impl DecodedMatrix {
             Self::Bf16 { cols, .. }
             | Self::PreFp8 { cols, .. }
             | Self::RawQ4K { cols, .. }
+            | Self::RawIq4Nl { cols, .. }
             | Self::RawIq4Xs { cols, .. }
             | Self::RawQ5K { cols, .. }
             | Self::RawQ6K { cols, .. }
@@ -443,6 +507,7 @@ impl DecodedMatrix {
                 out
             }
             Self::RawQ4K { rows, cols, bytes } => raw_blocks_to_bf16::<BlockQ4K>(*rows, *cols, bytes),
+            Self::RawIq4Nl { rows, cols, bytes } => raw_iq4nl_to_bf16(*rows, *cols, bytes),
             Self::RawIq4Xs { rows, cols, bytes } => {
                 raw_blocks_to_bf16::<BlockIq4Xs>(*rows, *cols, bytes)
             }
@@ -484,6 +549,7 @@ impl DecodedMatrix {
                 out
             }
             Self::RawQ4K { rows, cols, bytes } => raw_blocks_to_f32::<BlockQ4K>(*rows, *cols, bytes),
+            Self::RawIq4Nl { rows, cols, bytes } => raw_iq4nl_to_f32(*rows, *cols, bytes),
             Self::RawIq4Xs { rows, cols, bytes } => {
                 raw_blocks_to_f32::<BlockIq4Xs>(*rows, *cols, bytes)
             }
@@ -520,6 +586,14 @@ impl DecodedMatrix {
             Self::RawQ4K { bytes, .. } => {
                 let row_bytes = (cols / 256) * 144;
                 Ok(Self::RawQ4K {
+                    rows: count,
+                    cols,
+                    bytes: bytes[start_row * row_bytes..(start_row + count) * row_bytes].to_vec(),
+                })
+            }
+            Self::RawIq4Nl { bytes, .. } => {
+                let row_bytes = (cols / 32) * 18;
+                Ok(Self::RawIq4Nl {
                     rows: count,
                     cols,
                     bytes: bytes[start_row * row_bytes..(start_row + count) * row_bytes].to_vec(),
@@ -618,6 +692,13 @@ impl DecodedMatrix {
                     Self::RawQ4K { rows: half_rows, cols, bytes: right },
                 ))
             }
+            Self::RawIq4Nl { bytes, .. } => {
+                let (left, right) = split_raw_head_halves(bytes, num_heads, head_dim, cols, 32, 18)?;
+                Ok((
+                    Self::RawIq4Nl { rows: half_rows, cols, bytes: left },
+                    Self::RawIq4Nl { rows: half_rows, cols, bytes: right },
+                ))
+            }
             Self::RawIq4Xs { bytes, .. } => {
                 let (left, right) = split_raw_head_halves(bytes, num_heads, head_dim, cols, 256, 136)?;
                 Ok((
@@ -671,6 +752,20 @@ pub(crate) fn decode_tensor_matrix(
         return Ok((
             meta.clone(),
             DecodedMatrix::RawQ4K {
+                rows,
+                cols,
+                bytes: bytes.into_owned(),
+            },
+        ));
+    }
+    if meta.ggml_type == Some(GgmlType::IQ4_NL)
+        && cols >= 32
+        && cols.is_multiple_of(32)
+        && bytes.len() == rows * (cols / 32) * 18
+    {
+        return Ok((
+            meta.clone(),
+            DecodedMatrix::RawIq4Nl {
                 rows,
                 cols,
                 bytes: bytes.into_owned(),
@@ -1071,6 +1166,118 @@ pub(crate) fn nvfp4_lm_head_mode(
         }
         other => other,
     }
+}
+
+pub(crate) fn matrix_has_super_weight_spike(mat: &DecodedMatrix, threshold_ratio: f32) -> bool {
+    let total = mat.rows().saturating_mul(mat.cols());
+    if total == 0 {
+        return false;
+    }
+    let vals = mat.to_f32();
+    let mut sum_sq = 0.0f64;
+    let mut max_abs = 0.0f32;
+    for &v in &vals {
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+        sum_sq += (v as f64) * (v as f64);
+    }
+    let rms = ((sum_sq / (total as f64)).sqrt()) as f32;
+    max_abs > 1.0 && rms > 0.0 && max_abs >= rms * threshold_ratio
+}
+
+pub fn build_smart_quant_policy(
+    is_gguf: bool,
+    extra_spike_layers: &[u32],
+) -> SmartQuantPolicy {
+    let mut policy = if is_gguf {
+        SmartQuantPolicy::for_gguf_q4k()
+    } else {
+        SmartQuantPolicy::for_nvfp4()
+    };
+    if !extra_spike_layers.is_empty() {
+        policy = policy.with_spike_layers(extra_spike_layers.to_vec());
+    }
+    policy
+}
+
+pub(crate) fn resolve_smart_tensor_mode(
+    policy: &SmartQuantPolicy,
+    tensor_name: &str,
+    layer_idx: Option<usize>,
+    num_layers: usize,
+    fallback_mode: DenseQuantMode,
+) -> DenseQuantMode {
+    if fallback_mode == DenseQuantMode::Bf16 {
+        return DenseQuantMode::Bf16;
+    }
+    let decision = policy.classify(tensor_name, layer_idx.map(|l| l as u32), num_layers as u32);
+    match decision.tier {
+        SmartQuantTier::Tier0Critical => match decision.format {
+            WeightFormat::F16 | WeightFormat::Bf16 | WeightFormat::F32 => DenseQuantMode::Bf16,
+            _ => DenseQuantMode::Fp8,
+        },
+        SmartQuantTier::Tier1HighPrecision => DenseQuantMode::Fp8,
+        SmartQuantTier::Tier2BulkQuant => fallback_mode,
+    }
+}
+
+pub(crate) fn resolve_kv_donor_layer(cfg: &ModelConfig, layer_idx: usize) -> Option<usize> {
+    if !cfg.is_kv_shared_layer(layer_idx) {
+        return None;
+    }
+    let first_shared = (cfg.num_layers as usize).saturating_sub(cfg.shared_kv_layers as usize);
+    let target_kind = cfg.layer_kinds.get(layer_idx).copied();
+    let exact = (0..first_shared).rev().find(|&d| {
+        !matches!(cfg.layer_kinds[d], LayerKind::GatedDeltaNet { .. })
+            && Some(cfg.layer_kinds[d]) == target_kind
+    });
+    exact.or_else(|| {
+        (0..first_shared)
+            .rev()
+            .find(|&d| !matches!(cfg.layer_kinds[d], LayerKind::GatedDeltaNet { .. }))
+    })
+}
+
+pub(crate) fn split_hf_mla_kv_b_proj_bf16(
+    mat: &DecodedMatrix,
+    num_heads: usize,
+    qk_nope_head_dim: usize,
+    v_head_dim: usize,
+    kv_lora_rank: usize,
+) -> Result<(Vec<u16>, Vec<u16>), RuntimeError> {
+    let expect_rows = num_heads * (qk_nope_head_dim + v_head_dim);
+    if mat.rows() != expect_rows || mat.cols() != kv_lora_rank {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "kv_b_proj shape {}x{} does not match num_heads={num_heads}, qk_nope={qk_nope_head_dim}, v={v_head_dim}, kv_lora_rank={kv_lora_rank}",
+            mat.rows(),
+            mat.cols()
+        )));
+    }
+    let src = mat.to_bf16();
+    let head_stride = (qk_nope_head_dim + v_head_dim) * kv_lora_rank;
+    let mut w_uk = vec![0u16; num_heads * kv_lora_rank * qk_nope_head_dim];
+    let mut w_uv = Vec::with_capacity(num_heads * v_head_dim * kv_lora_rank);
+    for h in 0..num_heads {
+        let h_base = h * head_stride;
+        let uk_dst_base = h * kv_lora_rank * qk_nope_head_dim;
+        for nope in 0..qk_nope_head_dim {
+            for r in 0..kv_lora_rank {
+                w_uk[uk_dst_base + r * qk_nope_head_dim + nope] =
+                    src[h_base + nope * kv_lora_rank + r];
+            }
+        }
+        let v_off = h_base + qk_nope_head_dim * kv_lora_rank;
+        let v_len = v_head_dim * kv_lora_rank;
+        w_uv.extend_from_slice(&src[v_off..v_off + v_len]);
+    }
+    Ok((w_uk, w_uv))
+}
+
+fn empty_bf16_linear(ctx: &CudaDriverContext, stream: &CudaStream) -> Result<QuantLinear, RuntimeError> {
+    let w = upload_slice(ctx, stream, &[0u16])?;
+    Ok(QuantLinear::Bf16 { w, rows: 0, cols: 0 })
 }
 
 pub(crate) fn nvfp4_layer_modes(
@@ -2312,6 +2519,18 @@ pub fn load_unified_weights(
     kernels: &UnifiedKernels,
     mode: DenseQuantMode,
 ) -> Result<UnifiedWeights, RuntimeError> {
+    load_unified_weights_with_policy(source, cfg, ctx, stream, kernels, mode, None)
+}
+
+pub fn load_unified_weights_with_policy(
+    source: &dyn TensorSource,
+    cfg: &ModelConfig,
+    ctx: &CudaDriverContext,
+    stream: &CudaStream,
+    kernels: &UnifiedKernels,
+    mode: DenseQuantMode,
+    smart_policy: Option<&SmartQuantPolicy>,
+) -> Result<UnifiedWeights, RuntimeError> {
     let hidden = cfg.hidden_size as usize;
     let inter = cfg.intermediate_size as usize;
     let mut scratch = GpuQuantScratch::new(ctx, (hidden * inter.max(hidden)).max(65536))?;
@@ -2341,7 +2560,10 @@ pub fn load_unified_weights(
     let final_norm = upload_slice(ctx, stream, &final_norm_vec)?;
 
     let num_layers = cfg.layer_kinds.len();
-    let lm_mode = nvfp4_lm_head_mode(mode, num_layers, cfg.vocab_size as usize);
+    let lm_mode = match smart_policy {
+        Some(policy) => resolve_smart_tensor_mode(policy, "lm_head.weight", None, num_layers, mode),
+        None => nvfp4_lm_head_mode(mode, num_layers, cfg.vocab_size as usize),
+    };
     let lm_head = match try_load_matrix_candidates(
         source,
         &[
@@ -2375,6 +2597,7 @@ pub fn load_unified_weights(
 
     let mut total_vram_bytes = embed_bf16.bytes + final_norm.bytes + lm_head.byte_len();
     let mut layers = Vec::with_capacity(cfg.num_layers as usize);
+    let mut layer_kv_slots: Vec<usize> = Vec::with_capacity(num_layers);
 
     for (l, &kind) in cfg.layer_kinds.iter().enumerate() {
         if matches!(kind, LayerKind::GatedDeltaNet { .. }) {
@@ -2383,11 +2606,25 @@ pub fn load_unified_weights(
             ));
         }
         let (layer_mode, down_mode) = nvfp4_layer_modes(mode, num_layers, l);
+        let select_mode = |tensor_name: &str, fallback: DenseQuantMode| -> DenseQuantMode {
+            match smart_policy {
+                Some(policy) => {
+                    resolve_smart_tensor_mode(policy, tensor_name, Some(l), num_layers, mode)
+                }
+                None => fallback,
+            }
+        };
         let spec = cfg.layer_attn_spec(l);
         let q_dim = (spec.num_heads * spec.head_dim) as usize;
         let kv_dim = (spec.num_kv_heads * spec.head_dim) as usize;
         let inv_freq = cfg.compute_rope_inv_freq(l);
         let inv_freq_dev = upload_slice(ctx, stream, &inv_freq)?;
+
+        let shared_kv_source_layer = resolve_kv_donor_layer(cfg, l);
+        let kv_layer_idx = shared_kv_source_layer
+            .and_then(|d| layer_kv_slots.get(d).copied())
+            .unwrap_or(l);
+        layer_kv_slots.push(kv_layer_idx);
 
         let attn_norm_vec = load_f32_candidates(
             source,
@@ -2395,59 +2632,201 @@ pub fn load_unified_weights(
         )?;
         let attn_norm = upload_slice(ctx, stream, &attn_norm_vec)?;
 
-        let (q_mat, k_mat, v_mat) = if let Some((_, qm)) = try_load_matrix_candidates(
-            source,
-            &layer_candidates(l, &["attn_q.weight"], &["self_attn.q_proj.weight"]),
-        )? {
-            let (_, km) = load_matrix_candidates(
-                source,
-                &layer_candidates(l, &["attn_k.weight"], &["self_attn.k_proj.weight"]),
-            )?;
-            let vm = if spec.k_eq_v {
-                None
+        let (q_proj, k_proj, v_proj, o_proj, mla_weights) = if let Some(mla) = &cfg.mla {
+            let mla_inv_freq = upload_slice(ctx, stream, &inv_freq)?;
+            let (q_proj_opt, q_a_proj, q_a_norm, q_b_proj) = if mla.q_lora_rank.is_some() {
+                let (_, qa_mat) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["attn_q_a.weight"], &["self_attn.q_a_proj.weight"]),
+                )?;
+                let qa_norm_v = load_f32_candidates(
+                    source,
+                    &layer_candidates(
+                        l,
+                        &["attn_q_a_norm.weight"],
+                        &["self_attn.q_a_layernorm.weight"],
+                    ),
+                )?;
+                let (_, qb_mat) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["attn_q_b.weight"], &["self_attn.q_b_proj.weight"]),
+                )?;
+                let qa_mode = select_mode("attn_q_a.weight", layer_mode);
+                let qb_mode = select_mode("attn_q_b.weight", layer_mode);
+                (
+                    None,
+                    Some(upload_quant_linear(ctx, stream, kernels, &mut scratch, qa_mat, qa_mode)?),
+                    Some(upload_slice(ctx, stream, &qa_norm_v)?),
+                    Some(upload_quant_linear(ctx, stream, kernels, &mut scratch, qb_mat, qb_mode)?),
+                )
             } else {
-                Some(
-                    load_matrix_candidates(
+                let (_, q_mat) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["attn_q.weight"], &["self_attn.q_proj.weight"]),
+                )?;
+                let q_mode = select_mode("attn_q.weight", layer_mode);
+                (
+                    Some(upload_quant_linear(ctx, stream, kernels, &mut scratch, q_mat, q_mode)?),
+                    None,
+                    None,
+                    None,
+                )
+            };
+
+            let (_, kv_a_mat) = load_matrix_candidates(
+                source,
+                &layer_candidates(
+                    l,
+                    &["attn_kv_a_mqa.weight", "attn_kv_a_proj_with_mqa.weight"],
+                    &["self_attn.kv_a_proj_with_mqa.weight"],
+                ),
+            )?;
+            let kv_a_mode = select_mode("attn_kv_a_mqa.weight", layer_mode);
+            let kv_a_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, kv_a_mat, kv_a_mode)?;
+
+            let kv_a_norm_v = load_f32_candidates(
+                source,
+                &layer_candidates(
+                    l,
+                    &["attn_kv_a_norm.weight"],
+                    &["self_attn.kv_a_layernorm.weight"],
+                ),
+            )?;
+            let kv_a_norm = upload_slice(ctx, stream, &kv_a_norm_v)?;
+
+            let (w_uk_bf16, w_uv_bf16) = if let (Some((_, kb_mat)), Some((_, vb_mat))) = (
+                try_load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["attn_k_b.weight"], &["self_attn.k_b_proj.weight"]),
+                )?,
+                try_load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["attn_v_b.weight"], &["self_attn.v_b_proj.weight"]),
+                )?,
+            ) {
+                (kb_mat.to_bf16(), vb_mat.to_bf16())
+            } else {
+                let (_, kv_b_mat) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["attn_kv_b.weight"], &["self_attn.kv_b_proj.weight"]),
+                )?;
+                split_hf_mla_kv_b_proj_bf16(
+                    &kv_b_mat,
+                    spec.num_heads as usize,
+                    mla.qk_nope_head_dim as usize,
+                    mla.v_head_dim as usize,
+                    mla.kv_lora_rank as usize,
+                )?
+            };
+            let w_uk = upload_slice(ctx, stream, &w_uk_bf16)?;
+            let w_uv = upload_slice(ctx, stream, &w_uv_bf16)?;
+
+            let (_, o_mat) = load_matrix_candidates(
+                source,
+                &layer_candidates(l, &["attn_output.weight"], &["self_attn.o_proj.weight"]),
+            )?;
+            let o_mode = select_mode("attn_output.weight", layer_mode);
+            let mla_o_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, o_mat, o_mode)?;
+
+            let mla_box = Box::new(UnifiedMlaWeights {
+                inv_freq_dev: mla_inv_freq,
+                q_proj: q_proj_opt,
+                q_a_proj,
+                q_a_norm,
+                q_b_proj,
+                kv_a_proj,
+                kv_a_norm,
+                w_uk,
+                w_uv,
+                o_proj: mla_o_proj,
+            });
+            (
+                empty_bf16_linear(ctx, stream)?,
+                empty_bf16_linear(ctx, stream)?,
+                None,
+                empty_bf16_linear(ctx, stream)?,
+                Some(mla_box),
+            )
+        } else {
+            let (q_mat, k_mat_opt, v_mat) = if let Some((_, qm)) = try_load_matrix_candidates(
+                source,
+                &layer_candidates(l, &["attn_q.weight"], &["self_attn.q_proj.weight"]),
+            )? {
+                let km = if shared_kv_source_layer.is_some() {
+                    try_load_matrix_candidates(
+                        source,
+                        &layer_candidates(l, &["attn_k.weight"], &["self_attn.k_proj.weight"]),
+                    )?
+                    .map(|(_, m)| m)
+                } else {
+                    Some(
+                        load_matrix_candidates(
+                            source,
+                            &layer_candidates(l, &["attn_k.weight"], &["self_attn.k_proj.weight"]),
+                        )?
+                        .1,
+                    )
+                };
+                let vm = if spec.k_eq_v || shared_kv_source_layer.is_some() {
+                    try_load_matrix_candidates(
                         source,
                         &layer_candidates(l, &["attn_v.weight"], &["self_attn.v_proj.weight"]),
                     )?
-                    .1,
-                )
-            };
-            (qm, km, vm)
-        } else {
-            let (_, fused) = load_matrix_candidates(
-                source,
-                &layer_candidates(l, &["attn_qkv.weight"], &["self_attn.qkv_proj.weight"]),
-            )?;
-            let qm = fused.slice_rows(0, q_dim)?;
-            let km = fused.slice_rows(q_dim, kv_dim)?;
-            let vm = if spec.k_eq_v && fused.rows() < q_dim + 2 * kv_dim {
-                None
+                    .filter(|_| !spec.k_eq_v)
+                    .map(|(_, m)| m)
+                } else {
+                    Some(
+                        load_matrix_candidates(
+                            source,
+                            &layer_candidates(l, &["attn_v.weight"], &["self_attn.v_proj.weight"]),
+                        )?
+                        .1,
+                    )
+                };
+                (qm, km, vm)
             } else {
-                Some(fused.slice_rows(q_dim + kv_dim, kv_dim)?)
+                let (_, fused) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["attn_qkv.weight"], &["self_attn.qkv_proj.weight"]),
+                )?;
+                let qm = fused.slice_rows(0, q_dim)?;
+                let km = fused.slice_rows(q_dim, kv_dim)?;
+                let vm = if spec.k_eq_v && fused.rows() < q_dim + 2 * kv_dim {
+                    None
+                } else {
+                    Some(fused.slice_rows(q_dim + kv_dim, kv_dim)?)
+                };
+                (qm, Some(km), vm)
             };
-            (qm, km, vm)
-        };
-        let (_, o_mat) = load_matrix_candidates(
-            source,
-            &layer_candidates(l, &["attn_output.weight"], &["self_attn.o_proj.weight"]),
-        )?;
+            let (_, o_mat) = load_matrix_candidates(
+                source,
+                &layer_candidates(l, &["attn_output.weight"], &["self_attn.o_proj.weight"]),
+            )?;
 
-        let q_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, q_mat, layer_mode)?;
-        let k_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, k_mat, layer_mode)?;
-        let v_proj = match v_mat {
-            Some(vm) => Some(upload_quant_linear(
-                ctx,
-                stream,
-                kernels,
-                &mut scratch,
-                vm,
-                layer_mode,
-            )?),
-            None => None,
+            let q_mode = select_mode("attn_q.weight", layer_mode);
+            let k_mode = select_mode("attn_k.weight", layer_mode);
+            let v_mode = select_mode("attn_v.weight", layer_mode);
+            let o_mode = select_mode("attn_output.weight", layer_mode);
+
+            let q_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, q_mat, q_mode)?;
+            let k_proj = match k_mat_opt {
+                Some(km) => upload_quant_linear(ctx, stream, kernels, &mut scratch, km, k_mode)?,
+                None => empty_bf16_linear(ctx, stream)?,
+            };
+            let v_proj = match v_mat {
+                Some(vm) => Some(upload_quant_linear(
+                    ctx,
+                    stream,
+                    kernels,
+                    &mut scratch,
+                    vm,
+                    v_mode,
+                )?),
+                None => None,
+            };
+            let o_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, o_mat, o_mode)?;
+            (q_proj, k_proj, v_proj, o_proj, None)
         };
-        let o_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, o_mat, layer_mode)?;
 
         let q_bias = match try_load_f32_candidates(
             source,
@@ -2568,6 +2947,7 @@ pub fn load_unified_weights(
 
             let ne = moe.num_experts as usize;
             let e_inter = moe.moe_intermediate_size as usize;
+            let exp_mode = select_mode("ffn_gate_exps.weight", mode);
             let experts = if let Some(exl3_fast) = try_upload_experts_raw_exl3(
                 ctx, stream, source, l, ne, hidden, e_inter,
             )? {
@@ -2582,7 +2962,7 @@ pub fn load_unified_weights(
                 ne,
                 hidden,
                 e_inter,
-                mode,
+                exp_mode,
             )? {
                 fast
             } else {
@@ -2595,7 +2975,7 @@ pub fn load_unified_weights(
                     triples,
                     hidden,
                     e_inter,
-                    mode,
+                    exp_mode,
                 )?
             };
 
@@ -2623,7 +3003,7 @@ pub fn load_unified_weights(
                         &["mlp.shared_expert.down_proj.weight"],
                     ),
                 )?;
-                Some((sg, su, sd))
+                Some(("ffn_gate_shexp.weight", "ffn_down_shexp.weight", sg, su, sd))
             } else if let Some((_, sg)) = try_load_matrix_candidates(
                 source,
                 &layer_candidates(l, &["ffn_gate.weight"], &["mlp.gate_proj.weight"]),
@@ -2636,17 +3016,26 @@ pub fn load_unified_weights(
                     source,
                     &layer_candidates(l, &["ffn_down.weight"], &["mlp.down_proj.weight"]),
                 )?;
-                Some((sg, su, sd))
+                Some(("ffn_gate.weight", "ffn_down.weight", sg, su, sd))
             } else {
                 None
             };
             let (shared_gate_up, shared_down, shared_inter) = match shared_mats {
-                Some((sg, su, sd)) => {
+                Some((sg_name, sd_name, sg, su, sd)) => {
                     let s_inter = sg.rows() as u32;
+                    let sg_mode = select_mode(sg_name, layer_mode);
+                    let mut sd_mode = select_mode(sd_name, down_mode);
+                    if smart_policy.is_some()
+                        && l < 8
+                        && sd_mode != DenseQuantMode::Bf16
+                        && matrix_has_super_weight_spike(&sd, 24.0)
+                    {
+                        sd_mode = DenseQuantMode::Bf16;
+                    }
                     let sgu =
-                        upload_gated_pair(ctx, stream, kernels, &mut scratch, sg, su, layer_mode)?;
+                        upload_gated_pair(ctx, stream, kernels, &mut scratch, sg, su, sg_mode)?;
                     let sdn =
-                        upload_quant_linear(ctx, stream, kernels, &mut scratch, sd, down_mode)?;
+                        upload_quant_linear(ctx, stream, kernels, &mut scratch, sd, sd_mode)?;
                     (Some(sgu), Some(sdn), s_inter)
                 }
                 None => (None, None, 0),
@@ -2689,9 +3078,18 @@ pub fn load_unified_weights(
                 &layer_candidates(l, &["ffn_down.weight"], &["mlp.down_proj.weight"]),
             )?;
             let dense_inter = gate.rows() as u32;
+            let gu_mode = select_mode("ffn_gate.weight", layer_mode);
+            let mut d_mode = select_mode("ffn_down.weight", down_mode);
+            if smart_policy.is_some()
+                && l < 8
+                && d_mode != DenseQuantMode::Bf16
+                && matrix_has_super_weight_spike(&down, 24.0)
+            {
+                d_mode = DenseQuantMode::Bf16;
+            }
             let gate_up =
-                upload_gated_pair(ctx, stream, kernels, &mut scratch, gate, up, layer_mode)?;
-            let down_q = upload_quant_linear(ctx, stream, kernels, &mut scratch, down, down_mode)?;
+                upload_gated_pair(ctx, stream, kernels, &mut scratch, gate, up, gu_mode)?;
+            let down_q = upload_quant_linear(ctx, stream, kernels, &mut scratch, down, d_mode)?;
             UnifiedFfnWeights::Dense {
                 gate_up,
                 down: down_q,
@@ -2700,7 +3098,8 @@ pub fn load_unified_weights(
         };
 
         let lw = UnifiedLayerWeights {
-            kv_layer_idx: l,
+            kv_layer_idx,
+            shared_kv_source_layer,
             attn_spec: spec,
             inv_freq_dev,
             attn_norm,
@@ -2713,6 +3112,7 @@ pub fn load_unified_weights(
             v_bias,
             q_norm,
             k_norm,
+            mla: mla_weights,
             post_attn_norm,
             ffn_norm,
             ffn,
@@ -2738,10 +3138,14 @@ pub fn load_unified_weights(
 #[cfg(test)]
 mod tests {
     use super::{
-        DenseQuantMode, nvfp4_layer_modes, nvfp4_lm_head_mode, unpack_exl3_sign_to_f16_bytes,
+        DecodedMatrix, DenseQuantMode, build_smart_quant_policy, matrix_has_super_weight_spike,
+        nvfp4_layer_modes, nvfp4_lm_head_mode, resolve_kv_donor_layer,
+        resolve_smart_tensor_mode, split_hf_mla_kv_b_proj_bf16, unpack_exl3_sign_to_f16_bytes,
     };
     use crate::engine::RuntimeError;
-    use athanor_ir::model::DType;
+    use athanor_ir::model::{DType, LayerKind, ModelConfig};
+    use athanor_quant::blocks::KVALUES_IQ4NL;
+    use half::{bf16, f16};
 
     #[test]
     fn nvfp4_mixed_precision_policy_protects_real_models_only() {
@@ -2794,5 +3198,111 @@ mod tests {
             unpack_exl3_sign_to_f16_bytes("bad.suh", &raw, 16, Some(DType::U8)).unwrap_err(),
             RuntimeError::InvalidArgument(_)
         ));
+    }
+
+    #[test]
+    fn iq4_nl_decode_slice_and_head_split_roundtrip() {
+        let mut block = [0u8; 18];
+        block[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        for j in 0..16 {
+            block[2 + j] = (j as u8) | (((15 - j) as u8) << 4);
+        }
+        let mut raw = Vec::with_capacity(4 * 18);
+        for row in 0..4u8 {
+            let mut b = block;
+            b[0..2].copy_from_slice(&f16::from_f32((row + 1) as f32 * 0.5).to_le_bytes());
+            raw.extend_from_slice(&b);
+        }
+        let mat = DecodedMatrix::RawIq4Nl {
+            rows: 4,
+            cols: 32,
+            bytes: raw,
+        };
+        let f32_vals = mat.to_f32();
+        assert!((f32_vals[0] - 0.5 * (KVALUES_IQ4NL[0] as f32)).abs() < 1e-3);
+        assert!((f32_vals[16] - 0.5 * (KVALUES_IQ4NL[15] as f32)).abs() < 1e-3);
+
+        let sliced = mat.slice_rows(1, 2).unwrap();
+        assert_eq!(sliced.rows(), 2);
+        let (left, right) = mat.split_interleaved_head_halves(2, 1).unwrap();
+        assert_eq!(left.rows(), 2);
+        assert_eq!(right.rows(), 2);
+        let lf = left.to_f32();
+        let rf = right.to_f32();
+        assert!((lf[0] - 0.5 * (KVALUES_IQ4NL[0] as f32)).abs() < 1e-3);
+        assert!((rf[0] - 1.0 * (KVALUES_IQ4NL[0] as f32)).abs() < 1e-3);
+        assert!((lf[32] - 1.5 * (KVALUES_IQ4NL[0] as f32)).abs() < 1e-3);
+        assert!((rf[32] - 2.0 * (KVALUES_IQ4NL[0] as f32)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn smart_quant_policy_and_super_weight_spike_promotion() {
+        let mut calm = vec![bf16::from_f32(0.05).to_bits(); 4096];
+        let calm_mat = DecodedMatrix::Bf16 {
+            rows: 64,
+            cols: 64,
+            bf16: calm.clone(),
+        };
+        assert!(!matrix_has_super_weight_spike(&calm_mat, 24.0));
+
+        calm[17] = bf16::from_f32(96.0).to_bits();
+        let spiked_mat = DecodedMatrix::Bf16 {
+            rows: 64,
+            cols: 64,
+            bf16: calm,
+        };
+        assert!(matrix_has_super_weight_spike(&spiked_mat, 24.0));
+
+        let policy = build_smart_quant_policy(false, &[4]);
+        assert_eq!(
+            resolve_smart_tensor_mode(&policy, "blk.10.ffn_gate_inp.weight", Some(10), 24, DenseQuantMode::Nvfp4),
+            DenseQuantMode::Bf16
+        );
+        assert_eq!(
+            resolve_smart_tensor_mode(&policy, "blk.4.ffn_down.weight", Some(4), 24, DenseQuantMode::Nvfp4),
+            DenseQuantMode::Fp8
+        );
+        assert_eq!(
+            resolve_smart_tensor_mode(&policy, "blk.0.attn_v.weight", Some(0), 24, DenseQuantMode::Nvfp4),
+            DenseQuantMode::Fp8
+        );
+        assert_eq!(
+            resolve_smart_tensor_mode(&policy, "blk.10.ffn_gate_exps.weight", Some(10), 24, DenseQuantMode::Nvfp4),
+            DenseQuantMode::Nvfp4
+        );
+    }
+
+    #[test]
+    fn mla_kv_b_proj_split_and_gemma4_shared_kv_donor_mapping() {
+        let vals = vec![
+            1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0,
+            7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+        ];
+        let bf16_vals: Vec<u16> = vals.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+        let mat = DecodedMatrix::Bf16 {
+            rows: 6,
+            cols: 2,
+            bf16: bf16_vals,
+        };
+        let (uk, uv) = split_hf_mla_kv_b_proj_bf16(&mat, 2, 2, 1, 2).unwrap();
+        let uk_f: Vec<f32> = uk.iter().map(|&b| bf16::from_bits(b).to_f32()).collect();
+        let uv_f: Vec<f32> = uv.iter().map(|&b| bf16::from_bits(b).to_f32()).collect();
+        assert_eq!(uk_f, vec![1.0, 3.0, 2.0, 4.0, 7.0, 9.0, 8.0, 10.0]);
+        assert_eq!(uv_f, vec![5.0, 6.0, 11.0, 12.0]);
+
+        let mut cfg = ModelConfig::qwen4_35b_a3b();
+        cfg.num_layers = 6;
+        cfg.shared_kv_layers = 2;
+        cfg.layer_kinds = vec![
+            LayerKind::SlidingWindowAttention { window: 512 },
+            LayerKind::SlidingWindowAttention { window: 512 },
+            LayerKind::FullAttention,
+            LayerKind::SlidingWindowAttention { window: 512 },
+            LayerKind::SlidingWindowAttention { window: 512 },
+            LayerKind::FullAttention,
+        ];
+        assert_eq!(resolve_kv_donor_layer(&cfg, 3), None);
+        assert_eq!(resolve_kv_donor_layer(&cfg, 4), Some(3));
+        assert_eq!(resolve_kv_donor_layer(&cfg, 5), Some(2));
     }
 }

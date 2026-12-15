@@ -6,13 +6,15 @@ use athanor::chat_template::{
     ChatMessage, ChatRenderOptions, ChatTemplateFamily, ChatToolCall, ResolvedChatTemplate,
     normalize_tools_for_template, render_chat_prompt,
 };
+use athanor::commands::{HwProfile, parse_ser_spec, run_hw_profile_benchmark};
 use athanor::config::{
     AthanorConfig, ServeOverrides, parse_auto_budget_comment, render_toml_with_auto_budget,
     resolve_config_layered,
 };
+use athanor::eval_cli::{EvalConfig, EvalSuite, run_eval_on_model};
 use athanor::lifecycle::{
-    CountedBody, EngineSlot, LifecycleError, LiveModelLoader, ModelSupervisor, ModelTarget,
-    SupervisorState, SwitchStage, SyntheticTestLoader,
+    CountedBody, EngineSlot, LifecycleError, LiveModelLoader, ModelPool, ModelSupervisor,
+    ModelTarget, SupervisorState, SwitchStage, SyntheticTestLoader,
 };
 use athanor::pull::{
     PullError, PullOptions, ResolveHfOptions, bitmap_path_for, download_file, hf_resolve_url,
@@ -2605,5 +2607,367 @@ async fn agentic_server_hardening_telemetry_cancellation_and_ux() {
         .expect("footer");
     assert!(footer.contains("synthetic-dense"));
     assert!(footer.contains("32/16/8 toks"));
+}
+
+#[tokio::test]
+async fn ollama_shim_cache_diff_embeddings_rerank_ui_and_pool() {
+    let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+        .probe()
+        .unwrap();
+    let loader = Arc::new(SyntheticTestLoader::new());
+    let primary = ModelSupervisor::start_with(
+        loader.clone(),
+        hw.clone(),
+        "primary-model".into(),
+        ModelTarget::Synthetic(ArchitectureKind::DenseTransformer),
+    )
+    .await
+    .expect("start primary");
+
+    let pool = Arc::new(ModelPool::new(primary, loader, hw, 2));
+    pool.register_model(
+        "embed-helper".into(),
+        ModelTarget::Synthetic(ArchitectureKind::DenseTransformer),
+        true,
+        true,
+    )
+    .await
+    .expect("register pinned embed helper");
+
+    let cfg = ServerConfig {
+        ui_enabled: true,
+        ..ServerConfig::default()
+    };
+    let state = AppState::with_pool(Arc::clone(&pool), cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = build_router(state);
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await; // ignore: test server terminates on abort.
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Embedded web UI on GET / and GET /ui (including gzip encoding).
+    let ui_plain = client
+        .get(format!("{base}/ui"))
+        .header("Accept-Encoding", "identity")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ui_plain.status(), reqwest::StatusCode::OK);
+    let ui_html = ui_plain.text().await.unwrap();
+    assert!(ui_html.contains("/v1/chat/completions"));
+
+    let ui_root = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(ui_root.status(), reqwest::StatusCode::OK);
+
+    // 2. Multi-model /v1/models lists both co-resident models.
+    let models_json: Value = client
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = models_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"primary-model"));
+    assert!(ids.contains(&"embed-helper"));
+
+    // 3. Zero-KV /v1/embeddings (with Matryoshka dimension truncation + L2 norm) and /v1/rerank.
+    let emb_resp: Value = client
+        .post(format!("{base}/v1/embeddings"))
+        .json(&json!({
+            "model": "embed-helper",
+            "input": ["alpha retrieval", "beta verification"],
+            "dimensions": 16
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(emb_resp["model"], "embed-helper");
+    let vec0 = emb_resp["data"][0]["embedding"].as_array().unwrap();
+    assert_eq!(vec0.len(), 16);
+    let norm: f64 = vec0
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .map(|x| x * x)
+        .sum::<f64>()
+        .sqrt();
+    assert!((norm - 1.0).abs() < 1e-3, "expected unit norm, got {norm}");
+
+    let rerank_resp: Value = client
+        .post(format!("{base}/v1/rerank"))
+        .json(&json!({
+            "model": "primary-model",
+            "query": "paged kv cache",
+            "documents": ["doc zero", {"text": "doc one"}],
+            "top_n": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rr = rerank_resp["results"].as_array().unwrap();
+    assert_eq!(rr.len(), 2);
+    assert!(rr[0]["relevance_score"].as_f64().unwrap() >= rr[1]["relevance_score"].as_f64().unwrap());
+
+    // 4. Live KV-Cache Diff Debugger headers on cold miss vs prefix divergence.
+    let long_prefix = "shared system prefix telemetry block ".repeat(6);
+    let r_cold = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "primary-model",
+            "prompt_cache_key": "sess-diff",
+            "cache_control": {"type": "ephemeral"},
+            "messages": [{"role": "user", "content": format!("{long_prefix} tail A")}],
+            "max_tokens": 4
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r_cold.headers().get("x-athanor-cache-hit-tokens").and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert_eq!(
+        r_cold.headers().get("x-athanor-cache-miss-pos").and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert_eq!(
+        r_cold.headers().get("x-athanor-cache-section").and_then(|v| v.to_str().ok()),
+        Some("cold_tree")
+    );
+
+    let r_div = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "primary-model",
+            "prompt_cache_key": "sess-diff",
+            "messages": [{"role": "user", "content": format!("{long_prefix} tail B")}],
+            "max_tokens": 4
+        }))
+        .send()
+        .await
+        .unwrap();
+    let hit_toks: usize = r_div
+        .headers()
+        .get("x-athanor-cache-hit-tokens")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let miss_pos: usize = r_div
+        .headers()
+        .get("x-athanor-cache-miss-pos")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(hit_toks >= 32, "expected >= 32 hit tokens, got {hit_toks}");
+    assert!(miss_pos >= hit_toks, "miss_pos={miss_pos} < hit_toks={hit_toks}");
+    assert_eq!(
+        r_div.headers().get("x-athanor-cache-miss-reason").and_then(|v| v.to_str().ok()),
+        Some("token_mismatch")
+    );
+    assert_eq!(
+        r_div.headers().get("x-athanor-cache-section").and_then(|v| v.to_str().ok()),
+        Some("token_divergence")
+    );
+
+    // 5. Ollama /api/* drop-in endpoints.
+    let ver: Value = client
+        .get(format!("{base}/api/version"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ver["version"].as_str().is_some());
+
+    let tags: Value = client
+        .get(format!("{base}/api/tags"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!tags["models"].as_array().unwrap().is_empty());
+
+    let ps: Value = client
+        .get(format!("{base}/api/ps"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!ps["models"].as_array().unwrap().is_empty());
+
+    let show: Value = client
+        .post(format!("{base}/api/show"))
+        .json(&json!({ "model": "primary-model" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let caps = show["capabilities"].as_array().unwrap();
+    assert!(caps.iter().any(|c| c == "completion"));
+    assert!(caps.iter().any(|c| c == "tools"));
+    assert!(caps.iter().any(|c| c == "thinking"));
+    assert!(show["model_info"].is_object());
+
+    // Ollama /api/chat defaults to stream: true with application/x-ndjson.
+    let chat_ndjson_resp = client
+        .post(format!("{base}/api/chat"))
+        .json(&json!({
+            "model": "primary-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "options": { "num_predict": 6, "temperature": 0.0 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        chat_ndjson_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/x-ndjson")
+    );
+    let ndjson_body = chat_ndjson_resp.text().await.unwrap();
+    let frames: Vec<Value> = ndjson_body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid ndjson line"))
+        .collect();
+    assert!(!frames.is_empty());
+    let last_frame = frames.last().unwrap();
+    assert_eq!(last_frame["done"], true);
+    assert!(last_frame["total_duration"].is_u64());
+    assert!(last_frame["prompt_eval_duration"].is_u64());
+    assert!(last_frame["eval_duration"].is_u64());
+
+    // Ollama /api/embed supports both string and Vec<string>.
+    let embed_single: Value = client
+        .post(format!("{base}/api/embed"))
+        .json(&json!({
+            "model": "embed-helper",
+            "input": "single text"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(embed_single["embeddings"].as_array().unwrap().len(), 1);
+
+    let embed_batch: Value = client
+        .post(format!("{base}/api/embed"))
+        .json(&json!({
+            "model": "embed-helper",
+            "input": ["one", "two"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(embed_batch["embeddings"].as_array().unwrap().len(), 2);
+
+    // Ollama /api/generate with keep_alive: 0 unloads the target model after completion.
+    let gen_resp: Value = client
+        .post(format!("{base}/api/generate"))
+        .json(&json!({
+            "model": "primary-model",
+            "prompt": "hello",
+            "stream": false,
+            "keep_alive": 0,
+            "options": { "num_predict": 4 }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gen_resp["done"], true);
+    assert!(gen_resp["total_duration"].is_u64());
+
+    let mut unloaded = false;
+    for _ in 0..40 {
+        let h: Value = client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if h["state"] == "unloaded" {
+            unloaded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(unloaded, "keep_alive=0 should unload model");
+
+    srv_handle.abort();
+}
+
+#[test]
+fn eval_cli_harness_hw_profile_roundtrip_and_ser_parser() {
+    let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+        .probe()
+        .unwrap();
+    let mut model = LoadedModel::synthetic_tiny(ArchitectureKind::DenseTransformer, &hw).unwrap();
+    let report = run_eval_on_model(
+        &mut model,
+        &EvalConfig {
+            suite: EvalSuite::All,
+            corpus_text: None,
+            max_eval_tokens: 20,
+            max_gen_tokens: 32,
+        },
+    )
+    .unwrap();
+    assert!(report.ppl.as_ref().is_some_and(|p| p.perplexity.is_finite()));
+    assert!(report.bf16_kld.as_ref().is_some_and(|k| k.mean_kl >= 0.0));
+    assert!(report.ruler.as_ref().is_some_and(|r| r.schema_valid == 3));
+    assert_eq!(report.bfcl.as_ref().map(|b| b.passed), Some(2));
+
+    let root = temp_test_dir("hw_prof");
+    let profile_path = root.join("hw_profile.json");
+    let prof = run_hw_profile_benchmark(true).expect("fast hw profile");
+    assert!(prof.bw_eff_gbps > 0.0);
+    assert!(prof.t_launch_us >= 0.0);
+    prof.save_to(&profile_path).unwrap();
+    let reloaded = HwProfile::load_from(&profile_path).unwrap();
+    assert_eq!(prof, reloaded);
+    let _ = fs::remove_dir_all(&root); // ignore: temp dir cleanup.
+
+    assert_eq!(parse_ser_spec("4:0.05").unwrap(), (4, 0.05));
+    assert!(parse_ser_spec("0:0.1").is_err());
+    assert!(parse_ser_spec("2:1.5").is_err());
 }
 

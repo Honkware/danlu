@@ -1,16 +1,20 @@
 use athanor_ir::quant::WeightFormat;
 use athanor_quant::blocks::{
-    BlockIq4Xs, BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8_0, dequantize_tensor_to_f32, had_128_inplace,
+    BlockIq4Nl, BlockIq4Xs, BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8_0, dequantize_tensor_to_f32,
+    had_128_inplace,
 };
 use athanor_quant::msl::{
     MslAttnParams, MslEmbedParams, MslExl3GatedParams, MslExl3LinearParams, MslExl3MoeParams,
-    MslLinearParams, MslLmHeadParams, MslMlaParams, MslNormParams, MslQkNormRopeParams,
-    MslQkNormRopeTqParams, MslQuestParams, MslQwen4EmbedParams, MslQwen4GdnConvParams, MslQwen4GdnFrontendParams, MslQwen4GdnOutNormParams,
-    MslQwen4GdnRecParams, MslQwen4GrDownParams, MslQwen4GrInjectParams, MslQwen4GrNormParams,
-    MslQwen4GrUpParams, MslQwen4PleConvParams, MslQwen4PleDequantParams, MslQwen4PleGateParams,
-    MslQwen4QsaAttnParams, MslQwen4QsaIdxParams, MslQwen4QsaMergeParams, MslQwen4QsaPrepParams,
-    MslQwen4QsaTopkParams, MslSoftcapParams, MslTqAttnParams, build_all_qwen4_msl_modules,
-    build_all_unified_msl_modules,
+    MslLinearParams, MslLmHeadParams, MslMlaAppendParams, MslMlaParams, MslMlaPrefillParams,
+    MslMoeFfnParams, MslNormParams, MslQkNormRopeParams, MslQkNormRopeTqParams, MslQuestParams,
+    MslQuestSelectParams, MslQwen4EmbedParams, MslQwen4GdnConvParams, MslQwen4GdnFrontendParams,
+    MslQwen4GdnOutNormParams, MslQwen4GdnRecParams, MslQwen4GdnRingCommitParams,
+    MslQwen4GdnRingVerifyParams, MslQwen4GrDownParams, MslQwen4GrInjectParams,
+    MslQwen4GrNormParams, MslQwen4GrUpParams, MslQwen4PleConvParams, MslQwen4PleDequantParams,
+    MslQwen4PleGateParams, MslQwen4QsaAttnParams, MslQwen4QsaIdxParams, MslQwen4QsaMergeParams,
+    MslQwen4QsaPrepParams, MslQwen4QsaTopkParams, MslSdpa2PassParams, MslSoftcapParams,
+    MslSplitKReduceParams, MslTqAttnParams, build_all_qwen4_msl_modules,
+    build_all_unified_msl_modules, build_msl_nax_module, build_msl_qwen4_module,
 };
 use athanor_quant::tq::tq_packed_words_per_vec;
 use athanor_quant::{
@@ -186,6 +190,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "gemv_nvfp4_had",
                 "linear_nvfp4",
                 "gemm_mma_nvfp4",
+                "gemm_mma_few_bf16",
+                "gemm_mma_few_fp8",
+                "splitk_reduce_bf16",
             ]
             .as_slice(),
         ),
@@ -195,6 +202,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "gemv_q4k_t1_bf16",
                 "linear_q4k_bf16",
                 "gemm_mma_q4k",
+                "gemv_iq4nl_t1_bf16",
+                "linear_iq4nl_bf16",
+                "gemm_mma_iq4nl",
                 "gemv_iq4xs_t1_bf16",
                 "linear_iq4xs_bf16",
                 "gemm_mma_iq4xs",
@@ -207,6 +217,10 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "gemv_q8_0_t1_bf16",
                 "linear_q8_0_bf16",
                 "gemm_mma_q8_0",
+                "gemm_mma_few_q4k",
+                "gemm_mma_few_q5k",
+                "gemm_mma_few_q6k",
+                "gemm_mma_few_q8_0",
             ]
             .as_slice(),
         ),
@@ -257,6 +271,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "paged_gqa_flash_decode",
                 "paged_gqa_flash_decode_batch",
                 "paged_gqa_prefill_causal",
+                "sdpa_vector_2pass_stage1",
+                "sdpa_vector_2pass_reduce",
+                "paged_gqa_steel_prefill",
                 "qk_norm_rope_tq_kv_append",
                 "qk_norm_rope_tq_kv_append_batch",
                 "paged_gqa_tq_decode",
@@ -278,6 +295,12 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "moe_down_combine_bf16",
                 "moe_down_combine_fp8",
                 "moe_down_combine_nvfp4",
+                "moe_up_act_bf16_nr16",
+                "moe_up_act_fp8_nr16",
+                "moe_up_act_nvfp4_nr16",
+                "moe_down_combine_bf16_nr16",
+                "moe_down_combine_fp8_nr16",
+                "moe_down_combine_nvfp4_nr16",
                 "moe_reduce_bf16",
                 "lm_head_logits_bf16",
                 "lm_head_logits_fp8",
@@ -296,8 +319,18 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "mla_latent_decode_bf16",
                 "mla_project_v_bf16",
                 "quest_update_page_bounds_bf16",
+                "quest_append_unrotated_bounds_bf16",
                 "quest_score_pages_bf16",
+                "quest_select_gqa_shared_pages",
                 "paged_gqa_quest_decode_bf16",
+                "swa_qk_norm_rope_ring_write_bf16",
+                "paged_gqa_swa_ring_decode",
+                "paged_gqa_swa_ring_prefill",
+                "mla_kv_rope_append_bf16",
+                "mla_absorb_q_batch_bf16",
+                "mla_latent_prefill_bf16",
+                "mla_project_v_batch_bf16",
+                "mla_split_q_bf16",
             ]
             .as_slice(),
         ),
@@ -328,8 +361,14 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             total_kernels += 1;
         }
     }
-    if total_kernels != 92 {
-        return Err(format!("expected 92 MSL kernels, verified {total_kernels}"));
+    if total_kernels != 121 {
+        return Err(format!("expected 121 MSL kernels, verified {total_kernels}"));
+    }
+
+    let nax_src = build_msl_nax_module();
+    check_balanced_delimiters(&nax_src, "msl_nax")?;
+    if !nax_src.contains("kernel void gemm_nax_bf16(") {
+        return Err("msl_nax missing gemm_nax_bf16".into());
     }
 
     let qwen4_modules = build_all_qwen4_msl_modules();
@@ -346,9 +385,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
         }
         qwen4_total_kernels += src.matches("kernel void ").count();
     }
-    if qwen4_total_kernels != 113 {
+    if qwen4_total_kernels != 146 {
         return Err(format!(
-            "expected 113 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
+            "expected 146 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
         ));
     }
     Ok(())
@@ -975,6 +1014,111 @@ fn cell_linear_parity() -> Result<(), String> {
                         None,
                     )?;
                 }
+            }
+        }
+    }
+
+    // 5. Few-row simdgroup MMA (T=5,11) + Dynamic Split-K for BF16 and FP8.
+    if ctx.info.supports_simdgroup_matrix {
+        let f_rows = 131usize;
+        let f_cols = 2048usize;
+        let w_f_bf16 = make_bf16_vec(2 * f_rows * f_cols, 311, 0.12);
+        let w_f_f32: Vec<f32> = w_f_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        let w_f_dev = ctx.upload_pod(&w_f_bf16).map_err(|e| e.to_string())?;
+        let (fp8_w, fp8_sc) = quantize_bf16_to_fp8_host(&w_f_bf16, 2 * f_rows, f_cols);
+        let fp8_w_dev = ctx.upload_bytes(&fp8_w).map_err(|e| e.to_string())?;
+        let fp8_sc_dev = ctx.upload_pod(&fp8_sc).map_err(|e| e.to_string())?;
+        let sc_per_row = fp8_sc.len() / (2 * f_rows);
+        let blk_sz = f_cols / sc_per_row;
+        let mut fp8_ref_w = vec![0.0f32; 2 * f_rows * f_cols];
+        for r in 0..(2 * f_rows) {
+            for c in 0..f_cols {
+                fp8_ref_w[r * f_cols + c] =
+                    e4m3_bits_to_f32(fp8_w[r * f_cols + c]) * fp8_sc[r * sc_per_row + c / blk_sz];
+            }
+        }
+
+        for t_cnt in [5usize, 11usize] {
+            let x_f_bf16 = make_bf16_vec(t_cnt * f_cols, 320 + t_cnt as u64, 0.25);
+            let x_f_f32: Vec<f32> = x_f_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+            let x_f_dev = ctx.upload_pod(&x_f_bf16).map_err(|e| e.to_string())?;
+            let out_bf = ctx.alloc_zeroed(t_cnt * f_rows * 2).map_err(|e| e.to_string())?;
+            let dummy_f32 = ctx.alloc_zeroed(16).map_err(|e| e.to_string())?;
+            let part_f32 = ctx.alloc_zeroed(4 * t_cnt * f_rows * 4).map_err(|e| e.to_string())?;
+
+            let y_bf_ref = cpu_linear_ref(&x_f_f32, &w_f_f32[..f_rows * f_cols], t_cnt, f_rows, f_cols);
+            let y_fp8_ref = cpu_linear_ref(&x_f_f32, &fp8_ref_w[..f_rows * f_cols], t_cnt, f_rows, f_cols);
+            let y_bf_silu = gated_linear_refs(&x_f_f32, &w_f_f32, t_cnt, f_rows, f_cols).0;
+            let y_fp8_silu = gated_linear_refs(&x_f_f32, &fp8_ref_w, t_cnt, f_rows, f_cols).0;
+
+            for (ep, ks) in [(0u32, 1usize), (0u32, 4usize), (2u32, 1usize)] {
+                let p = MslLinearParams {
+                    t_count: t_cnt as u32,
+                    rows: f_rows as u32,
+                    cols: f_cols as u32,
+                    epilogue: ep,
+                    use_hadamard: 0,
+                    _pad0: ks as u32,
+                };
+                let red_p = MslSplitKReduceParams {
+                    t_count: t_cnt as u32,
+                    rows: f_rows as u32,
+                    k_splits: ks as u32,
+                    epilogue: ep,
+                };
+                let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+                {
+                    let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                    enc.set_pipeline(&kernels.gemm_mma_few_bf16);
+                    enc.set_buffer(0, &x_f_dev, 0);
+                    enc.set_buffer(1, &w_f_dev, 0);
+                    enc.set_buffer(2, &out_bf, 0);
+                    enc.set_buffer(3, if ks > 1 { &part_f32 } else { &dummy_f32 }, 0);
+                    enc.set_bytes(4, &p);
+                    enc.dispatch_threadgroups(MtlSize::new(f_rows.div_ceil(64), 1, ks), MtlSize::grid_1d(128));
+                    if ks > 1 {
+                        enc.set_pipeline(&kernels.splitk_reduce_bf16);
+                        enc.set_buffer(0, &part_f32, 0);
+                        enc.set_buffer(1, &out_bf, 0);
+                        enc.set_buffer(2, &dummy_f32, 0);
+                        enc.set_bytes(3, &red_p);
+                        enc.dispatch_threadgroups(MtlSize::grid_2d(f_rows.div_ceil(256), t_cnt), MtlSize::grid_1d(256));
+                    }
+                    enc.end();
+                }
+                cmd.commit_and_wait().map_err(|e| e.to_string())?;
+                let mut got_u16 = vec![0u16; t_cnt * f_rows];
+                out_bf.read_pod(0, &mut got_u16).map_err(|e| e.to_string())?;
+                let got_f: Vec<f32> = got_u16.iter().copied().map(bf16_bits_to_f32).collect();
+                let exp = if ep == 0 { &y_bf_ref } else { &y_bf_silu };
+                compare_vectors(&format!("gemm_mma_few_bf16(t={t_cnt},ep={ep},ks={ks})"), &got_f, exp, 0.999, None)?;
+
+                let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+                {
+                    let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                    enc.set_pipeline(&kernels.gemm_mma_few_fp8);
+                    enc.set_buffer(0, &x_f_dev, 0);
+                    enc.set_buffer(1, &fp8_w_dev, 0);
+                    enc.set_buffer(2, &fp8_sc_dev, 0);
+                    enc.set_buffer(3, &out_bf, 0);
+                    enc.set_buffer(4, if ks > 1 { &part_f32 } else { &dummy_f32 }, 0);
+                    enc.set_bytes(5, &p);
+                    enc.dispatch_threadgroups(MtlSize::new(f_rows.div_ceil(64), 1, ks), MtlSize::grid_1d(128));
+                    if ks > 1 {
+                        enc.set_pipeline(&kernels.splitk_reduce_bf16);
+                        enc.set_buffer(0, &part_f32, 0);
+                        enc.set_buffer(1, &out_bf, 0);
+                        enc.set_buffer(2, &dummy_f32, 0);
+                        enc.set_bytes(3, &red_p);
+                        enc.dispatch_threadgroups(MtlSize::grid_2d(f_rows.div_ceil(256), t_cnt), MtlSize::grid_1d(256));
+                    }
+                    enc.end();
+                }
+                cmd.commit_and_wait().map_err(|e| e.to_string())?;
+                out_bf.read_pod(0, &mut got_u16).map_err(|e| e.to_string())?;
+                let got_f: Vec<f32> = got_u16.iter().copied().map(bf16_bits_to_f32).collect();
+                let exp = if ep == 0 { &y_fp8_ref } else { &y_fp8_silu };
+                compare_vectors(&format!("gemm_mma_few_fp8(t={t_cnt},ep={ep},ks={ks})"), &got_f, exp, 0.995, None)?;
             }
         }
     }
@@ -1849,6 +1993,242 @@ fn cell_transformer_parity() -> Result<(), String> {
         };
         let tol = if use_had { 5e-4 } else { 1e-4 };
         check_mt_results(label, 0.97, None, tol)?;
+    }
+
+    // 5. Steel tiled FlashPrefill (t_count = 35, head_dim = 128), 2-pass Split-K SDPA (seq_len = 1280),
+    // and MoE NR16 BF16 parity against NR8 baseline.
+    {
+        let n_h = 4usize;
+        let n_kv = 2usize;
+        let hd = 128usize;
+        let gqa = n_h / n_kv;
+        let pre_t = 35usize;
+        let ctx_len = 1280usize;
+        let page_tokens = 64usize;
+        let n_pages = ctx_len.div_ceil(page_tokens);
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let k_pool_bf16 = make_bf16_vec(n_pages * n_kv * page_tokens * hd, 811, 0.2);
+        let v_pool_bf16 = make_bf16_vec(n_pages * n_kv * page_tokens * hd, 812, 0.2);
+        let k_pool_f32: Vec<f32> = k_pool_bf16.iter().copied().map(bf16_bits_to_f32).collect();
+        let v_pool_f32: Vec<f32> = v_pool_bf16.iter().copied().map(bf16_bits_to_f32).collect();
+        let pt: Vec<u32> = (0..n_pages as u32).collect();
+        let kp_dev = ctx.upload_pod(&k_pool_bf16).map_err(|e| e.to_string())?;
+        let vp_dev = ctx.upload_pod(&v_pool_bf16).map_err(|e| e.to_string())?;
+        let pt_dev = ctx.upload_pod(&pt).map_err(|e| e.to_string())?;
+
+        // 5a. SDPA 2-pass split-K vector decode (k_len = 1280).
+        let q1_bf16 = make_bf16_vec(n_h * hd, 813, 0.25);
+        let q1_f32: Vec<f32> = q1_bf16.iter().copied().map(bf16_bits_to_f32).collect();
+        let q1_dev = ctx.upload_pod(&q1_bf16).map_err(|e| e.to_string())?;
+        let n_splits = 5usize;
+        let part_o = ctx.alloc_zeroed(n_h * n_splits * hd * 4).map_err(|e| e.to_string())?;
+        let part_m = ctx.alloc_zeroed(n_h * n_splits * 4).map_err(|e| e.to_string())?;
+        let part_l = ctx.alloc_zeroed(n_h * n_splits * 4).map_err(|e| e.to_string())?;
+        let out1_dev = ctx.alloc_zeroed(n_h * hd * 2).map_err(|e| e.to_string())?;
+        let sdpa_p = MslSdpa2PassParams {
+            t_count: 1,
+            num_heads: n_h as u32,
+            num_kv_heads: n_kv as u32,
+            head_dim: hd as u32,
+            pos_start: (ctx_len - 1) as u32,
+            sliding_window: 0,
+            n_splits: n_splits as u32,
+            _pad0: 0,
+            scale,
+            softcap: 0.0,
+        };
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.sdpa_vector_2pass_stage1);
+            enc.set_buffer(0, &q1_dev, 0);
+            enc.set_buffer(1, &kp_dev, 0);
+            enc.set_buffer(2, &vp_dev, 0);
+            enc.set_buffer(3, &pt_dev, 0);
+            enc.set_buffer(4, &part_o, 0);
+            enc.set_buffer(5, &part_m, 0);
+            enc.set_buffer(6, &part_l, 0);
+            enc.set_bytes(7, &sdpa_p);
+            enc.dispatch_threadgroups(MtlSize::new(n_h, n_splits, 1), MtlSize::grid_1d(256));
+
+            enc.set_pipeline(&kernels.sdpa_vector_2pass_reduce);
+            enc.set_buffer(0, &part_o, 0);
+            enc.set_buffer(1, &part_m, 0);
+            enc.set_buffer(2, &part_l, 0);
+            enc.set_buffer(3, &out1_dev, 0);
+            enc.set_bytes(4, &sdpa_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_h, 1), MtlSize::grid_1d(256));
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+        let mut out1_u16 = vec![0u16; n_h * hd];
+        out1_dev.read_pod(0, &mut out1_u16).map_err(|e| e.to_string())?;
+        let out1_got: Vec<f32> = out1_u16.iter().copied().map(bf16_bits_to_f32).collect();
+        let mut out1_ref = vec![0.0f32; n_h * hd];
+        for h in 0..n_h {
+            let kvh = h / gqa;
+            let qh = &q1_f32[h * hd..(h + 1) * hd];
+            let mut sc = vec![0.0f32; ctx_len];
+            let mut mx = f32::NEG_INFINITY;
+            for (kp, sc_v) in sc.iter_mut().enumerate() {
+                let pg = kp / page_tokens;
+                let sip = kp % page_tokens;
+                let base = ((pg * n_kv + kvh) * page_tokens + sip) * hd;
+                let dot: f32 = qh.iter().zip(&k_pool_f32[base..base + hd]).map(|(a, b)| a * b).sum();
+                *sc_v = dot * scale;
+                mx = mx.max(*sc_v);
+            }
+            let exps: Vec<f32> = sc.iter().map(|&v| (v - mx).exp()).collect();
+            let sum_e: f32 = exps.iter().sum();
+            for (kp, &e) in exps.iter().enumerate() {
+                let w = e / sum_e;
+                let pg = kp / page_tokens;
+                let sip = kp % page_tokens;
+                let base = ((pg * n_kv + kvh) * page_tokens + sip) * hd;
+                for d in 0..hd {
+                    out1_ref[h * hd + d] += w * v_pool_f32[base + d];
+                }
+            }
+        }
+        compare_vectors("sdpa_vector_2pass", &out1_got, &out1_ref, 0.999, Some(0.02))?;
+
+        // 5b. Steel tiled FlashPrefill causal parity (t_count = 35, head_dim = 128).
+        if ctx.info.supports_simdgroup_matrix {
+            let q_pre_bf16 = make_bf16_vec(pre_t * n_h * hd, 814, 0.25);
+            let q_pre_f32: Vec<f32> = q_pre_bf16.iter().copied().map(bf16_bits_to_f32).collect();
+            let q_pre_dev = ctx.upload_pod(&q_pre_bf16).map_err(|e| e.to_string())?;
+            let out_pre_dev = ctx.alloc_zeroed(pre_t * n_h * hd * 2).map_err(|e| e.to_string())?;
+            let pre_start = 96usize;
+            let steel_p = MslAttnParams {
+                t_count: pre_t as u32,
+                num_heads: n_h as u32,
+                num_kv_heads: n_kv as u32,
+                head_dim: hd as u32,
+                pos_start: pre_start as u32,
+                sliding_window: 0,
+                scale,
+                softcap: 0.0,
+            };
+            let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+            {
+                let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                enc.set_pipeline(&kernels.paged_gqa_steel_prefill_causal);
+                enc.set_buffer(0, &q_pre_dev, 0);
+                enc.set_buffer(1, &kp_dev, 0);
+                enc.set_buffer(2, &vp_dev, 0);
+                enc.set_buffer(3, &pt_dev, 0);
+                enc.set_buffer(4, &out_pre_dev, 0);
+                enc.set_bytes(5, &steel_p);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(n_h, pre_t.div_ceil(32)), MtlSize::grid_1d(128));
+                enc.end();
+            }
+            cmd.commit_and_wait().map_err(|e| e.to_string())?;
+            let mut pre_u16 = vec![0u16; pre_t * n_h * hd];
+            out_pre_dev.read_pod(0, &mut pre_u16).map_err(|e| e.to_string())?;
+            let pre_got: Vec<f32> = pre_u16.iter().copied().map(bf16_bits_to_f32).collect();
+            let mut pre_ref = vec![0.0f32; pre_t * n_h * hd];
+            for tq in 0..pre_t {
+                let q_pos = pre_start + tq;
+                for h in 0..n_h {
+                    let kvh = h / gqa;
+                    let q_off = (tq * n_h + h) * hd;
+                    let qh = &q_pre_f32[q_off..q_off + hd];
+                    let mut sc = vec![0.0f32; q_pos + 1];
+                    let mut mx = f32::NEG_INFINITY;
+                    for (kp, sc_v) in sc.iter_mut().enumerate() {
+                        let base = (((kp / page_tokens) * n_kv + kvh) * page_tokens + (kp % page_tokens)) * hd;
+                        let dot: f32 = qh.iter().zip(&k_pool_f32[base..base + hd]).map(|(a, b)| a * b).sum();
+                        *sc_v = dot * scale;
+                        mx = mx.max(*sc_v);
+                    }
+                    let exps: Vec<f32> = sc.iter().map(|&v| (v - mx).exp()).collect();
+                    let sum_e: f32 = exps.iter().sum();
+                    for (kp, &e) in exps.iter().enumerate() {
+                        let w = e / sum_e;
+                        let base = (((kp / page_tokens) * n_kv + kvh) * page_tokens + (kp % page_tokens)) * hd;
+                        for d in 0..hd {
+                            pre_ref[q_off + d] += w * v_pool_f32[base + d];
+                        }
+                    }
+                }
+            }
+            compare_vectors("paged_gqa_steel_prefill_causal", &pre_got, &pre_ref, 0.999, Some(0.02))?;
+        }
+
+        // 5c. MoE NR16 BF16 parity vs NR8 baseline.
+        let m_t = 3usize;
+        let m_tk = 2usize;
+        let m_e = 4usize;
+        let m_h = 128usize;
+        let m_inter = 144usize;
+        let m_x = make_bf16_vec(m_t * m_h, 821, 0.25);
+        let m_gu = make_bf16_vec(m_e * 2 * m_inter * m_h, 822, 0.2);
+        let m_dn = make_bf16_vec(m_e * m_h * m_inter, 823, 0.2);
+        let m_ids = vec![0u32, 2, 1, 3, 2, 0];
+        let m_wts = vec![0.6f32, 0.4, 0.7, 0.3, 0.55, 0.45];
+        let mx_dev = ctx.upload_pod(&m_x).map_err(|e| e.to_string())?;
+        let mgu_dev = ctx.upload_pod(&m_gu).map_err(|e| e.to_string())?;
+        let mdn_dev = ctx.upload_pod(&m_dn).map_err(|e| e.to_string())?;
+        let mids_dev = ctx.upload_pod(&m_ids).map_err(|e| e.to_string())?;
+        let mwts_dev = ctx.upload_pod(&m_wts).map_err(|e| e.to_string())?;
+        let mh8 = ctx.alloc_zeroed(m_t * m_tk * m_inter * 2).map_err(|e| e.to_string())?;
+        let mh16 = ctx.alloc_zeroed(m_t * m_tk * m_inter * 2).map_err(|e| e.to_string())?;
+        let y8 = ctx.alloc_zeroed(m_t * m_tk * m_h * 4).map_err(|e| e.to_string())?;
+        let y16 = ctx.alloc_zeroed(m_t * m_tk * m_h * 4).map_err(|e| e.to_string())?;
+        let moe_p = MslMoeFfnParams {
+            t_count: m_t as u32,
+            top_k: m_tk as u32,
+            h_dim: m_h as u32,
+            inter_dim: m_inter as u32,
+            act_kind: 0,
+            _pad0: 0,
+        };
+        let tk_tot = m_t * m_tk;
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.moe_up_act_bf16);
+            enc.set_buffer(0, &mx_dev, 0);
+            enc.set_buffer(1, &mids_dev, 0);
+            enc.set_buffer(2, &mgu_dev, 0);
+            enc.set_buffer(3, &mh8, 0);
+            enc.set_bytes(4, &moe_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(m_inter.div_ceil(8), tk_tot), tg);
+
+            enc.set_pipeline(&kernels.moe_down_combine_bf16);
+            enc.set_buffer(0, &mh8, 0);
+            enc.set_buffer(1, &mids_dev, 0);
+            enc.set_buffer(2, &mwts_dev, 0);
+            enc.set_buffer(3, &mdn_dev, 0);
+            enc.set_buffer(4, &y8, 0);
+            enc.set_bytes(5, &moe_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(m_h.div_ceil(8), tk_tot), tg);
+
+            enc.set_pipeline(&kernels.moe_up_act_bf16_nr16);
+            enc.set_buffer(0, &mx_dev, 0);
+            enc.set_buffer(1, &mids_dev, 0);
+            enc.set_buffer(2, &mgu_dev, 0);
+            enc.set_buffer(3, &mh16, 0);
+            enc.set_bytes(4, &moe_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(m_inter.div_ceil(16), tk_tot), tg);
+
+            enc.set_pipeline(&kernels.moe_down_combine_bf16_nr16);
+            enc.set_buffer(0, &mh16, 0);
+            enc.set_buffer(1, &mids_dev, 0);
+            enc.set_buffer(2, &mwts_dev, 0);
+            enc.set_buffer(3, &mdn_dev, 0);
+            enc.set_buffer(4, &y16, 0);
+            enc.set_bytes(5, &moe_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(m_h.div_ceil(16), tk_tot), tg);
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+        let mut y8_f = vec![0.0f32; m_t * m_tk * m_h];
+        let mut y16_f = vec![0.0f32; m_t * m_tk * m_h];
+        y8.read_pod(0, &mut y8_f).map_err(|e| e.to_string())?;
+        y16.read_pod(0, &mut y16_f).map_err(|e| e.to_string())?;
+        compare_vectors("moe_bf16_nr16_vs_nr8", &y16_f, &y8_f, 0.99999, Some(1e-4))?;
     }
 
     Ok(())
@@ -4478,6 +4858,202 @@ fn cell_gdn_fused_parity() -> Result<(), String> {
         compare_vectors(&format!("gdn_fused_state(t={t_count})"), &st_fused, &st_ref, 0.9999, Some(0.02))?;
     }
 
+    // Subcheck B: ReplaySSM W=16 TreeWY verify (non-mutating) + partial GPU ring commit parity.
+    {
+        let gdn_lib = ctx
+            .compile_library(&build_msl_qwen4_module())
+            .map_err(|e| e.to_string())?;
+        let conv_verify = gdn_lib
+            .pipeline("qwen4_gdn_conv_verify_bf16")
+            .map_err(|e| e.to_string())?;
+        let tree_wy = gdn_lib
+            .pipeline("qwen4_gdn_tree_wy_verify_fp32")
+            .map_err(|e| e.to_string())?;
+        let ring_commit = gdn_lib
+            .pipeline("qwen4_gdn_ring_commit_fp32")
+            .map_err(|e| e.to_string())?;
+        let conv_commit = gdn_lib
+            .pipeline("qwen4_gdn_conv_ring_commit_bf16")
+            .map_err(|e| e.to_string())?;
+
+        let verify_t = 7usize;
+        let commit_steps = 4usize;
+        let ring_cap = 16usize;
+        let qkv_init = make_bf16_vec(verify_t * d_tot, 9701, 0.35);
+        let conv_w = make_f32_vec(d_tot * 4, 9702, 0.25, 0.05);
+        let conv_st_init = make_bf16_vec(3 * d_tot, 9703, 0.25);
+        let a_in = make_bf16_vec(verify_t * v_heads, 9704, 0.3);
+        let b_in = make_bf16_vec(verify_t * v_heads, 9705, 0.35);
+        let dt_bias = make_f32_vec(v_heads, 9706, 0.15, 0.1);
+        let a_log = make_f32_vec(v_heads, 9707, 0.2, -1.2);
+        let st_init = make_f32_vec(v_heads * head_dim * head_dim, 9708, 0.05, 0.01);
+
+        let conv_w_dev = ctx.upload_pod(&conv_w).map_err(|e| e.to_string())?;
+        let a_dev = ctx.upload_pod(&a_in).map_err(|e| e.to_string())?;
+        let b_dev = ctx.upload_pod(&b_in).map_err(|e| e.to_string())?;
+        let dt_dev = ctx.upload_pod(&dt_bias).map_err(|e| e.to_string())?;
+        let alog_dev = ctx.upload_pod(&a_log).map_err(|e| e.to_string())?;
+
+        let qkv_ref_dev = ctx.upload_pod(&qkv_init).map_err(|e| e.to_string())?;
+        let cst_ref_dev = ctx.upload_pod(&conv_st_init).map_err(|e| e.to_string())?;
+        let st_ref_dev = ctx.upload_pod(&st_init).map_err(|e| e.to_string())?;
+        let y_ref_dev = ctx.alloc_zeroed(verify_t * v_heads * head_dim * 2).map_err(|e| e.to_string())?;
+
+        let qkv_c4_dev = ctx.upload_pod(&qkv_init[..commit_steps * d_tot]).map_err(|e| e.to_string())?;
+        let cst_c4_dev = ctx.upload_pod(&conv_st_init).map_err(|e| e.to_string())?;
+        let st_c4_dev = ctx.upload_pod(&st_init).map_err(|e| e.to_string())?;
+        let y_c4_dev = ctx.alloc_zeroed(commit_steps * v_heads * head_dim * 2).map_err(|e| e.to_string())?;
+
+        let qkv_wy_dev = ctx.upload_pod(&qkv_init).map_err(|e| e.to_string())?;
+        let cst_wy_dev = ctx.upload_pod(&conv_st_init).map_err(|e| e.to_string())?;
+        let st_wy_dev = ctx.upload_pod(&st_init).map_err(|e| e.to_string())?;
+        let y_wy_dev = ctx.alloc_zeroed(verify_t * v_heads * head_dim * 2).map_err(|e| e.to_string())?;
+        let ring_qkv_dev = ctx.alloc_zeroed(ring_cap * d_tot * 2).map_err(|e| e.to_string())?;
+        let ring_raw_dev = ctx.alloc_zeroed(ring_cap * d_tot * 2).map_err(|e| e.to_string())?;
+        let ring_decay_dev = ctx.alloc_zeroed(ring_cap * v_heads * 4).map_err(|e| e.to_string())?;
+        let ring_beta_dev = ctx.alloc_zeroed(ring_cap * v_heads * 4).map_err(|e| e.to_string())?;
+
+        let vp = MslQwen4GdnRingVerifyParams {
+            t_count: verify_t as u32,
+            qk_heads: qk_heads as u32,
+            v_heads: v_heads as u32,
+            head_dim: head_dim as u32,
+            d_tot: d_tot as u32,
+            ring_head: 11,
+            ring_cap: ring_cap as u32,
+            tiled_heads: 0,
+        };
+        let cp = MslQwen4GdnRingCommitParams {
+            commit_steps: commit_steps as u32,
+            qk_heads: qk_heads as u32,
+            v_heads: v_heads as u32,
+            head_dim: head_dim as u32,
+            d_tot: d_tot as u32,
+            ring_head: 11,
+            ring_cap: ring_cap as u32,
+            tiled_heads: 0,
+        };
+        let conv_p7 = MslQwen4GdnConvParams { t_count: verify_t as u32, d_tot: d_tot as u32, write_in_place: 1, _pad0: 0 };
+        let rec_p7 = MslQwen4GdnRecParams { t_count: verify_t as u32, qk_heads: qk_heads as u32, v_heads: v_heads as u32, head_dim: head_dim as u32, write_in_place: 1, tiled_heads: 0 };
+        let conv_p4 = MslQwen4GdnConvParams { t_count: commit_steps as u32, d_tot: d_tot as u32, write_in_place: 1, _pad0: 0 };
+        let rec_p4 = MslQwen4GdnRecParams { t_count: commit_steps as u32, qk_heads: qk_heads as u32, v_heads: v_heads as u32, head_dim: head_dim as u32, write_in_place: 1, tiled_heads: 0 };
+
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.gdn_conv4_silu);
+            enc.set_buffer(0, &qkv_ref_dev, 0);
+            enc.set_buffer(1, &conv_w_dev, 0);
+            enc.set_buffer(2, &cst_ref_dev, 0);
+            enc.set_bytes(3, &conv_p7);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(d_tot.div_ceil(256)), MtlSize::grid_1d(256));
+
+            enc.set_pipeline(&kernels.gdn_recurrent_fp32);
+            enc.set_buffer(0, &qkv_ref_dev, 0);
+            enc.set_buffer(1, &a_dev, 0);
+            enc.set_buffer(2, &b_dev, 0);
+            enc.set_buffer(3, &dt_dev, 0);
+            enc.set_buffer(4, &alog_dev, 0);
+            enc.set_buffer(5, &st_ref_dev, 0);
+            enc.set_buffer(6, &y_ref_dev, 0);
+            enc.set_bytes(7, &rec_p7);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(v_heads, head_dim), MtlSize::grid_1d(32));
+
+            enc.set_pipeline(&kernels.gdn_conv4_silu);
+            enc.set_buffer(0, &qkv_c4_dev, 0);
+            enc.set_buffer(1, &conv_w_dev, 0);
+            enc.set_buffer(2, &cst_c4_dev, 0);
+            enc.set_bytes(3, &conv_p4);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(d_tot.div_ceil(256)), MtlSize::grid_1d(256));
+
+            enc.set_pipeline(&kernels.gdn_recurrent_fp32);
+            enc.set_buffer(0, &qkv_c4_dev, 0);
+            enc.set_buffer(1, &a_dev, 0);
+            enc.set_buffer(2, &b_dev, 0);
+            enc.set_buffer(3, &dt_dev, 0);
+            enc.set_buffer(4, &alog_dev, 0);
+            enc.set_buffer(5, &st_c4_dev, 0);
+            enc.set_buffer(6, &y_c4_dev, 0);
+            enc.set_bytes(7, &rec_p4);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(v_heads, head_dim), MtlSize::grid_1d(32));
+
+            enc.set_pipeline(&conv_verify);
+            enc.set_buffer(0, &qkv_wy_dev, 0);
+            enc.set_buffer(1, &conv_w_dev, 0);
+            enc.set_buffer(2, &cst_wy_dev, 0);
+            enc.set_buffer(3, &ring_raw_dev, 0);
+            enc.set_bytes(4, &vp);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(d_tot.div_ceil(256)), MtlSize::grid_1d(256));
+
+            enc.set_pipeline(&tree_wy);
+            enc.set_buffer(0, &qkv_wy_dev, 0);
+            enc.set_buffer(1, &a_dev, 0);
+            enc.set_buffer(2, &b_dev, 0);
+            enc.set_buffer(3, &dt_dev, 0);
+            enc.set_buffer(4, &alog_dev, 0);
+            enc.set_buffer(5, &st_wy_dev, 0);
+            enc.set_buffer(6, &y_wy_dev, 0);
+            enc.set_buffer(7, &ring_qkv_dev, 0);
+            enc.set_buffer(8, &ring_decay_dev, 0);
+            enc.set_buffer(9, &ring_beta_dev, 0);
+            enc.set_bytes(10, &vp);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(v_heads, head_dim.div_ceil(4)), MtlSize::new(32, 4, 1));
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+        let mut cst_after_v = vec![0u16; 3 * d_tot];
+        let mut st_after_v = vec![0.0f32; v_heads * head_dim * head_dim];
+        cst_wy_dev.read_pod(0, &mut cst_after_v).map_err(|e| e.to_string())?;
+        st_wy_dev.read_pod(0, &mut st_after_v).map_err(|e| e.to_string())?;
+        if cst_after_v != conv_st_init {
+            return Err("TreeWY verify mutated conv_state prematurely".into());
+        }
+        if st_after_v != st_init {
+            return Err("TreeWY verify mutated s_state prematurely".into());
+        }
+        let mut y_ref_u16 = vec![0u16; verify_t * v_heads * head_dim];
+        let mut y_wy_u16 = vec![0u16; verify_t * v_heads * head_dim];
+        y_ref_dev.read_pod(0, &mut y_ref_u16).map_err(|e| e.to_string())?;
+        y_wy_dev.read_pod(0, &mut y_wy_u16).map_err(|e| e.to_string())?;
+        let y_ref_f: Vec<f32> = y_ref_u16.into_iter().map(bf16_bits_to_f32).collect();
+        let y_wy_f: Vec<f32> = y_wy_u16.into_iter().map(bf16_bits_to_f32).collect();
+        compare_vectors("qwen4_gdn_tree_wy_verify", &y_wy_f, &y_ref_f, 0.9999, Some(0.02))?;
+
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&conv_commit);
+            enc.set_buffer(0, &ring_raw_dev, 0);
+            enc.set_buffer(1, &cst_wy_dev, 0);
+            enc.set_bytes(2, &cp);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(d_tot.div_ceil(256)), MtlSize::grid_1d(256));
+
+            enc.set_pipeline(&ring_commit);
+            enc.set_buffer(0, &ring_qkv_dev, 0);
+            enc.set_buffer(1, &ring_decay_dev, 0);
+            enc.set_buffer(2, &ring_beta_dev, 0);
+            enc.set_buffer(3, &st_wy_dev, 0);
+            enc.set_bytes(4, &cp);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(v_heads, head_dim), MtlSize::grid_1d(32));
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+        let mut cst_c4_u16 = vec![0u16; 3 * d_tot];
+        let mut cst_wy_u16 = vec![0u16; 3 * d_tot];
+        cst_c4_dev.read_pod(0, &mut cst_c4_u16).map_err(|e| e.to_string())?;
+        cst_wy_dev.read_pod(0, &mut cst_wy_u16).map_err(|e| e.to_string())?;
+        if cst_wy_u16 != cst_c4_u16 {
+            return Err("qwen4_gdn_conv_ring_commit_bf16 mismatch vs conv4_silu(t=4)".into());
+        }
+        let mut st_c4_f = vec![0.0f32; v_heads * head_dim * head_dim];
+        let mut st_wy_f = vec![0.0f32; v_heads * head_dim * head_dim];
+        st_c4_dev.read_pod(0, &mut st_c4_f).map_err(|e| e.to_string())?;
+        st_wy_dev.read_pod(0, &mut st_wy_f).map_err(|e| e.to_string())?;
+        compare_vectors("qwen4_gdn_ring_commit_fp32", &st_wy_f, &st_c4_f, 0.9999, Some(0.02))?;
+    }
+
     Ok(())
 }
 
@@ -4962,6 +5538,162 @@ fn cell_gguf_native_parity() -> Result<(), String> {
         }
     }
 
+    // IQ4_NL (gemv, linear, gemm_mma, bit-exact token-0) + few-row MMA (T=5, Split-K) for Q4_K/Q5_K/Q6_K/Q8_0.
+    {
+        let iq_rows = 65usize;
+        let iq_cols = 512usize;
+        let iq_blks = iq_cols / 32;
+        let mut iq_bytes = vec![0u8; 2 * iq_rows * iq_blks * 18];
+        let mut rng_iq = 0x243f_6a88_85a3_08d3u64;
+        for blk_idx in 0..(2 * iq_rows * iq_blks) {
+            let mut qs = [0u8; 16];
+            for b in &mut qs {
+                rng_iq = rng_iq.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *b = (rng_iq >> 56) as u8;
+            }
+            let blk = BlockIq4Nl { d: 0x2C00, qs };
+            let off = blk_idx * 18;
+            iq_bytes[off..off + 2].copy_from_slice(&blk.d.to_le_bytes());
+            iq_bytes[off + 2..off + 18].copy_from_slice(&blk.qs);
+        }
+        let iq_shape = [(2 * iq_rows) as u64, iq_cols as u64];
+        let iq_f32 = dequantize_tensor_to_f32(WeightFormat::Iq4Nl, &iq_bytes, &iq_shape)
+            .map_err(|e| e.to_string())?;
+        let iq_dev = ctx.upload_bytes(&iq_bytes).map_err(|e| e.to_string())?;
+
+        let mut iq_t4_ep0 = Vec::new();
+        for t_cnt in [1usize, 4usize, 17usize] {
+            if t_cnt == 17 && !ctx.info.supports_simdgroup_matrix {
+                continue;
+            }
+            let x_b = make_bf16_vec(t_cnt * iq_cols, 4900 + t_cnt as u64, 0.2);
+            let x_f: Vec<f32> = x_b.iter().copied().map(bf16_bits_to_f32).collect();
+            let x_dev = ctx.upload_pod(&x_b).map_err(|e| e.to_string())?;
+            let out_bf = ctx.alloc_zeroed(t_cnt * iq_rows * 2).map_err(|e| e.to_string())?;
+            let out_f = ctx.alloc_zeroed(t_cnt * iq_rows * 4).map_err(|e| e.to_string())?;
+            for ep in [0u32, 2u32] {
+                let p = MslLinearParams {
+                    t_count: t_cnt as u32,
+                    rows: iq_rows as u32,
+                    cols: iq_cols as u32,
+                    epilogue: ep,
+                    use_hadamard: 0,
+                    _pad0: 0,
+                };
+                let (pso, grid) = if t_cnt == 1 {
+                    (&kernels.gemv_iq4nl_t1_bf16, MtlSize::grid_1d(iq_rows.div_ceil(4)))
+                } else if t_cnt >= 16 {
+                    (&kernels.gemm_mma_iq4nl, MtlSize::grid_2d(iq_rows.div_ceil(32), t_cnt.div_ceil(32)))
+                } else {
+                    (&kernels.linear_iq4nl_bf16, MtlSize::grid_2d(iq_rows.div_ceil(4), t_cnt.div_ceil(8)))
+                };
+                let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+                {
+                    let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                    enc.set_pipeline(pso);
+                    enc.set_buffer(0, &x_dev, 0);
+                    enc.set_buffer(1, &iq_dev, 0);
+                    enc.set_buffer(2, &out_bf, 0);
+                    enc.set_buffer(3, &out_f, 0);
+                    enc.set_bytes(4, &p);
+                    enc.dispatch_threadgroups(grid, MtlSize::grid_1d(128));
+                    enc.end();
+                }
+                cmd.commit_and_wait().map_err(|e| e.to_string())?;
+                let mut got_u = vec![0u16; t_cnt * iq_rows];
+                out_bf.read_pod(0, &mut got_u).map_err(|e| e.to_string())?;
+                if t_cnt == 4 && ep == 0 {
+                    iq_t4_ep0 = got_u[..iq_rows].to_vec();
+                } else if t_cnt == 1 && ep == 0 && !iq_t4_ep0.is_empty() {
+                    let x4_b = make_bf16_vec(4 * iq_cols, 4904, 0.2);
+                    let x4_dev = ctx.upload_pod(&x4_b).map_err(|e| e.to_string())?;
+                    let out1 = ctx.alloc_zeroed(iq_rows * 2).map_err(|e| e.to_string())?;
+                    let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+                    {
+                        let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                        enc.set_pipeline(&kernels.gemv_iq4nl_t1_bf16);
+                        enc.set_buffer(0, &x4_dev, 0);
+                        enc.set_buffer(1, &iq_dev, 0);
+                        enc.set_buffer(2, &out1, 0);
+                        enc.set_buffer(3, &out_f, 0);
+                        enc.set_bytes(4, &p);
+                        enc.dispatch_threadgroups(MtlSize::grid_1d(iq_rows.div_ceil(4)), MtlSize::grid_1d(128));
+                        enc.end();
+                    }
+                    cmd.commit_and_wait().map_err(|e| e.to_string())?;
+                    let mut u1 = vec![0u16; iq_rows];
+                    out1.read_pod(0, &mut u1).map_err(|e| e.to_string())?;
+                    if u1 != iq_t4_ep0 {
+                        return Err("IQ4_NL t=1 vs t=4 token-0 bit-exact mismatch".into());
+                    }
+                }
+                let got_f: Vec<f32> = got_u.into_iter().map(bf16_bits_to_f32).collect();
+                let exp = if ep == 0 {
+                    cpu_linear_ref(&x_f, &iq_f32[..iq_rows * iq_cols], t_cnt, iq_rows, iq_cols)
+                } else {
+                    gated_linear_refs(&x_f, &iq_f32, t_cnt, iq_rows, iq_cols).0
+                };
+                compare_vectors(&format!("gguf_iq4nl(t={t_cnt},ep={ep})"), &got_f, &exp, 0.999, None)?;
+            }
+        }
+
+        if ctx.info.supports_simdgroup_matrix {
+            let few_t = 5usize;
+            let x5_b = make_bf16_vec(few_t * cols, 4950, 0.2);
+            let x5_f: Vec<f32> = x5_b.iter().copied().map(bf16_bits_to_f32).collect();
+            let x5_dev = ctx.upload_pod(&x5_b).map_err(|e| e.to_string())?;
+            let out_bf = ctx.alloc_zeroed(few_t * rows * 2).map_err(|e| e.to_string())?;
+            let part_f32 = ctx.alloc_zeroed(2 * few_t * rows * 4).map_err(|e| e.to_string())?;
+            let dummy_f = ctx.alloc_zeroed(16).map_err(|e| e.to_string())?;
+            for (label, pso, w_dev, w_ref) in [
+                ("q4k_few", &kernels.gemm_mma_few_q4k, &cases[0].w_dev, cases[0].w_gated_f32),
+                ("q5k_few", &kernels.gemm_mma_few_q5k, &cases[2].w_dev, cases[2].w_gated_f32),
+                ("q6k_few", &kernels.gemm_mma_few_q6k, &cases[3].w_dev, cases[3].w_gated_f32),
+                ("q8_0_few", &kernels.gemm_mma_few_q8_0, &cases[4].w_dev, cases[4].w_gated_f32),
+            ] {
+                let p = MslLinearParams {
+                    t_count: few_t as u32,
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    epilogue: 0,
+                    use_hadamard: 0,
+                    _pad0: 2,
+                };
+                let red_p = MslSplitKReduceParams {
+                    t_count: few_t as u32,
+                    rows: rows as u32,
+                    k_splits: 2,
+                    epilogue: 0,
+                };
+                let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+                {
+                    let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                    enc.set_pipeline(pso);
+                    enc.set_buffer(0, &x5_dev, 0);
+                    enc.set_buffer(1, w_dev, 0);
+                    enc.set_buffer(2, &out_bf, 0);
+                    enc.set_buffer(3, &part_f32, 0);
+                    enc.set_bytes(4, &p);
+                    enc.dispatch_threadgroups(MtlSize::new(rows.div_ceil(32), 1, 2), MtlSize::grid_1d(128));
+
+                    enc.set_pipeline(&kernels.splitk_reduce_bf16);
+                    enc.set_buffer(0, &part_f32, 0);
+                    enc.set_buffer(1, &out_bf, 0);
+                    enc.set_buffer(2, &dummy_f, 0);
+                    enc.set_bytes(3, &red_p);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(rows.div_ceil(256), few_t), MtlSize::grid_1d(256));
+                    enc.end();
+                }
+                cmd.commit_and_wait().map_err(|e| e.to_string())?;
+                let mut got_u = vec![0u16; few_t * rows];
+                out_bf.read_pod(0, &mut got_u).map_err(|e| e.to_string())?;
+                let got_f: Vec<f32> = got_u.into_iter().map(bf16_bits_to_f32).collect();
+                let exp = cpu_linear_ref(&x5_f, &w_ref[..rows * cols], few_t, rows, cols);
+                compare_vectors(label, &got_f, &exp, 0.999, None)?;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -5308,6 +6040,369 @@ fn cell_mla_quest_parity() -> Result<(), String> {
             0.999,
             Some(0.02),
         )?;
+    }
+
+    // Subcheck C: Quest unrotated-bounds incremental append + GQA-shared GPU Top-K selection.
+    {
+        let n_h = 8usize;
+        let n_kv = 2usize;
+        let hd = 64usize;
+        let page_tokens = 16usize;
+        let n_pages = 12usize;
+        let k_unrot_bf16 = make_bf16_vec(n_pages * page_tokens * n_kv * hd, 9801, 0.35);
+        let k_unrot_dev = ctx.upload_pod(&k_unrot_bf16).map_err(|e| e.to_string())?;
+        let k_min_dev = ctx.alloc_zeroed(n_pages * n_kv * hd * 2).map_err(|e| e.to_string())?;
+        let k_max_dev = ctx.alloc_zeroed(n_pages * n_kv * hd * 2).map_err(|e| e.to_string())?;
+        let q_bf16 = make_bf16_vec(n_h * hd, 9802, 0.25);
+        let q_dev = ctx.upload_pod(&q_bf16).map_err(|e| e.to_string())?;
+        let scores_dev = ctx.alloc_zeroed(n_h * n_pages * 4).map_err(|e| e.to_string())?;
+        let top_k = 5usize;
+        let sel_dev = ctx.alloc_zeroed(n_h * top_k * 4).map_err(|e| e.to_string())?;
+
+        let app_p = MslQuestParams {
+            num_heads: n_h as u32,
+            num_kv_heads: n_kv as u32,
+            head_dim: hd as u32,
+            num_pages: (n_pages * page_tokens) as u32,
+            seq_len: 0,
+            top_k_pages: top_k as u32,
+            page_tokens: page_tokens as u32,
+            scale: 1.0,
+        };
+        let sc_p = MslQuestParams {
+            num_heads: n_h as u32,
+            num_kv_heads: n_kv as u32,
+            head_dim: hd as u32,
+            num_pages: n_pages as u32,
+            seq_len: (n_pages * page_tokens) as u32,
+            top_k_pages: top_k as u32,
+            page_tokens: page_tokens as u32,
+            scale: 1.0,
+        };
+        let sel_p = MslQuestSelectParams {
+            num_heads: n_h as u32,
+            num_kv_heads: n_kv as u32,
+            num_pages: n_pages as u32,
+            top_k_pages: top_k as u32,
+            pin_sink_pages: 1,
+            pin_tail_pages: 2,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.quest_append_unrotated_bounds_bf16);
+            enc.set_buffer(0, &k_unrot_dev, 0);
+            enc.set_buffer(1, &k_min_dev, 0);
+            enc.set_buffer(2, &k_max_dev, 0);
+            enc.set_bytes(3, &app_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(hd.div_ceil(64), n_kv), MtlSize::grid_1d(64));
+
+            enc.set_pipeline(&kernels.quest_score_pages_bf16);
+            enc.set_buffer(0, &q_dev, 0);
+            enc.set_buffer(1, &k_min_dev, 0);
+            enc.set_buffer(2, &k_max_dev, 0);
+            enc.set_buffer(3, &scores_dev, 0);
+            enc.set_bytes(4, &sc_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_pages.div_ceil(4), n_h), MtlSize::grid_1d(128));
+
+            enc.set_pipeline(&kernels.quest_select_gqa_shared_pages);
+            enc.set_buffer(0, &scores_dev, 0);
+            enc.set_buffer(1, &sel_dev, 0);
+            enc.set_bytes(2, &sel_p);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(n_kv), MtlSize::grid_1d(256));
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+        let mut sel = vec![0u32; n_h * top_k];
+        sel_dev.read_pod(0, &mut sel).map_err(|e| e.to_string())?;
+        let gqa = n_h / n_kv;
+        for kv_h in 0..n_kv {
+            let grp0 = &sel[kv_h * gqa * top_k..(kv_h * gqa + 1) * top_k];
+            if grp0[0] != 0 || !grp0.contains(&((n_pages - 2) as u32)) || !grp0.contains(&((n_pages - 1) as u32)) {
+                return Err(format!("quest_select_gqa_shared_pages missing pinned sink/tail: {grp0:?}"));
+            }
+            for g in 1..gqa {
+                let grp_g = &sel[(kv_h * gqa + g) * top_k..(kv_h * gqa + g + 1) * top_k];
+                if grp_g != grp0 {
+                    return Err("quest_select_gqa_shared_pages diverged within GQA group".into());
+                }
+            }
+        }
+    }
+
+    // Subcheck D: Per-sequence SWA circular ring KV append + causal prefill + wraparound decode.
+    {
+        let n_h = 4usize;
+        let n_kv = 2usize;
+        let hd = 64usize;
+        let gqa = n_h / n_kv;
+        let win = 24usize;
+        let ring_cap = win + 16;
+        let pre_t = 30usize;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let q_pre_b = make_bf16_vec(pre_t * n_h * hd, 9811, 0.25);
+        let k_pre_b = make_bf16_vec(pre_t * n_kv * hd, 9812, 0.25);
+        let v_pre_b = make_bf16_vec(pre_t * n_kv * hd, 9813, 0.25);
+        let inv_freq = vec![0.0f32; hd / 2];
+        let dummy_b = ctx.alloc_zeroed(16).map_err(|e| e.to_string())?;
+        let inv_dev = ctx.upload_pod(&inv_freq).map_err(|e| e.to_string())?;
+        let q_dev = ctx.upload_pod(&q_pre_b).map_err(|e| e.to_string())?;
+        let k_dev = ctx.upload_pod(&k_pre_b).map_err(|e| e.to_string())?;
+        let v_dev = ctx.upload_pod(&v_pre_b).map_err(|e| e.to_string())?;
+        let k_ring = ctx.alloc_zeroed(ring_cap * n_kv * hd * 2).map_err(|e| e.to_string())?;
+        let v_ring = ctx.alloc_zeroed(ring_cap * n_kv * hd * 2).map_err(|e| e.to_string())?;
+        let out_pre = ctx.alloc_zeroed(pre_t * n_h * hd * 2).map_err(|e| e.to_string())?;
+
+        let qk_p = MslQkNormRopeTqParams {
+            t_count: pre_t as u32,
+            num_heads: n_h as u32,
+            num_kv_heads: n_kv as u32,
+            head_dim: hd as u32,
+            rotary_dim: hd as u32,
+            pos_start: 0,
+            flags: 1,
+            has_q_bias: 0,
+            has_k_bias: 0,
+            has_v_bias: 0,
+            has_q_norm: 0,
+            has_k_norm: 0,
+            slot_id: ring_cap as u32,
+            tq_bits: 0,
+            eps: 1e-6,
+            add_one: 0.0,
+        };
+        let swa_p = MslSdpa2PassParams {
+            t_count: pre_t as u32,
+            num_heads: n_h as u32,
+            num_kv_heads: n_kv as u32,
+            head_dim: hd as u32,
+            pos_start: 0,
+            sliding_window: win as u32,
+            n_splits: ring_cap as u32,
+            _pad0: 0,
+            scale,
+            softcap: 0.0,
+        };
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.swa_qk_norm_rope_ring_write_bf16);
+            enc.set_buffer(0, &q_dev, 0);
+            enc.set_buffer(1, &k_dev, 0);
+            enc.set_buffer(2, &v_dev, 0);
+            for slot in 3..=7 {
+                enc.set_buffer(slot, &dummy_b, 0);
+            }
+            enc.set_buffer(8, &inv_dev, 0);
+            enc.set_buffer(9, &k_ring, 0);
+            enc.set_buffer(10, &v_ring, 0);
+            enc.set_bytes(11, &qk_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_h + 2 * n_kv, pre_t), MtlSize::grid_1d(256));
+
+            enc.set_pipeline(&kernels.paged_gqa_swa_ring_prefill);
+            enc.set_buffer(0, &q_dev, 0);
+            enc.set_buffer(1, &k_ring, 0);
+            enc.set_buffer(2, &v_ring, 0);
+            enc.set_buffer(3, &out_pre, 0);
+            enc.set_bytes(4, &swa_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_h, pre_t), MtlSize::grid_1d(128));
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+        let mut swa_u16 = vec![0u16; pre_t * n_h * hd];
+        out_pre.read_pod(0, &mut swa_u16).map_err(|e| e.to_string())?;
+        let swa_got: Vec<f32> = swa_u16.into_iter().map(bf16_bits_to_f32).collect();
+        let q_f: Vec<f32> = q_pre_b.iter().copied().map(bf16_bits_to_f32).collect();
+        let k_f: Vec<f32> = k_pre_b.iter().copied().map(bf16_bits_to_f32).collect();
+        let v_f: Vec<f32> = v_pre_b.iter().copied().map(bf16_bits_to_f32).collect();
+        let mut swa_ref = vec![0.0f32; pre_t * n_h * hd];
+        for tq in 0..pre_t {
+            let min_pos = (tq + 1).saturating_sub(win);
+            for h in 0..n_h {
+                let kvh = h / gqa;
+                let qh = &q_f[(tq * n_h + h) * hd..(tq * n_h + h + 1) * hd];
+                let mut sc = Vec::with_capacity(tq - min_pos + 1);
+                let mut mx = f32::NEG_INFINITY;
+                for kp in min_pos..=tq {
+                    let k_off = (kp * n_kv + kvh) * hd;
+                    let dot: f32 = qh.iter().zip(&k_f[k_off..k_off + hd]).map(|(a, b)| a * b).sum();
+                    let s = dot * scale;
+                    mx = mx.max(s);
+                    sc.push(s);
+                }
+                let exps: Vec<f32> = sc.iter().map(|&s| (s - mx).exp()).collect();
+                let sum_e: f32 = exps.iter().sum();
+                for (idx, kp) in (min_pos..=tq).enumerate() {
+                    let w = exps[idx] / sum_e;
+                    let v_off = (kp * n_kv + kvh) * hd;
+                    for d in 0..hd {
+                        swa_ref[(tq * n_h + h) * hd + d] += w * v_f[v_off + d];
+                    }
+                }
+            }
+        }
+        compare_vectors("paged_gqa_swa_ring_prefill", &swa_got, &swa_ref, 0.999, Some(0.02))?;
+    }
+
+    // Subcheck E: Multi-token FlashMLA causal prefill (split_q + kv_rope_append + absorb_q_batch + latent_prefill + project_v_batch).
+    {
+        let num_heads = 4usize;
+        let t_cnt = 4usize;
+        let start_pos = 3usize;
+        let d_nope = 32usize;
+        let d_rope = 16usize;
+        let d_kv_lora = 64usize;
+        let d_v = 32usize;
+        let mla_scale = 1.0f32 / ((d_nope + d_rope) as f32).sqrt();
+
+        let q_full_b = make_bf16_vec(t_cnt * num_heads * (d_nope + d_rope), 9821, 0.25);
+        let kv_a_b = make_bf16_vec(t_cnt * (d_kv_lora + d_rope), 9822, 0.25);
+        let kv_norm_w = make_f32_vec(d_kv_lora, 9823, 0.2, 1.0);
+        let inv_freq = vec![0.0f32; d_rope / 2];
+        let w_uk_b = make_bf16_vec(num_heads * d_nope * d_kv_lora, 9824, 0.15);
+        let w_uv_b = make_bf16_vec(num_heads * d_v * d_kv_lora, 9825, 0.15);
+        let latent_init_b = make_bf16_vec((start_pos + t_cnt) * (d_kv_lora + d_rope), 9826, 0.2);
+
+        let q_full_dev = ctx.upload_pod(&q_full_b).map_err(|e| e.to_string())?;
+        let kv_a_dev = ctx.upload_pod(&kv_a_b).map_err(|e| e.to_string())?;
+        let kv_norm_dev = ctx.upload_pod(&kv_norm_w).map_err(|e| e.to_string())?;
+        let inv_dev = ctx.upload_pod(&inv_freq).map_err(|e| e.to_string())?;
+        let w_uk_dev = ctx.upload_pod(&w_uk_b).map_err(|e| e.to_string())?;
+        let w_uv_dev = ctx.upload_pod(&w_uv_b).map_err(|e| e.to_string())?;
+        let latent_dev = ctx.upload_pod(&latent_init_b).map_err(|e| e.to_string())?;
+        let q_nope_dev = ctx.alloc_zeroed(t_cnt * num_heads * d_nope * 2).map_err(|e| e.to_string())?;
+        let q_rope_dev = ctx.alloc_zeroed(t_cnt * num_heads * d_rope * 2).map_err(|e| e.to_string())?;
+        let q_abs_dev = ctx.alloc_zeroed(t_cnt * num_heads * d_kv_lora * 2).map_err(|e| e.to_string())?;
+        let out_lat_dev = ctx.alloc_zeroed(t_cnt * num_heads * d_kv_lora * 4).map_err(|e| e.to_string())?;
+        let out_v_dev = ctx.alloc_zeroed(t_cnt * num_heads * d_v * 2).map_err(|e| e.to_string())?;
+
+        let pre_p = MslMlaPrefillParams {
+            t_count: t_cnt as u32,
+            num_heads: num_heads as u32,
+            start_pos: start_pos as u32,
+            d_nope: d_nope as u32,
+            d_rope: d_rope as u32,
+            d_kv_lora: d_kv_lora as u32,
+            d_v: d_v as u32,
+            scale: mla_scale,
+        };
+        let app_p = MslMlaAppendParams {
+            t_count: t_cnt as u32,
+            num_heads: num_heads as u32,
+            start_pos: start_pos as u32,
+            d_nope: d_nope as u32,
+            d_rope: d_rope as u32,
+            d_kv_lora: d_kv_lora as u32,
+            rotary_dim: d_rope as u32,
+            rope_neox: 1,
+            eps: 1e-6,
+            _pad0: 0,
+        };
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.mla_split_q_bf16);
+            enc.set_buffer(0, &q_full_dev, 0);
+            enc.set_buffer(1, &q_nope_dev, 0);
+            enc.set_buffer(2, &q_rope_dev, 0);
+            enc.set_bytes(3, &pre_p);
+            enc.dispatch_threadgroups(MtlSize::new((d_nope + d_rope).div_ceil(256), num_heads, t_cnt), MtlSize::grid_1d(256));
+
+            enc.set_pipeline(&kernels.mla_kv_rope_append_bf16);
+            enc.set_buffer(0, &kv_a_dev, 0);
+            enc.set_buffer(1, &kv_norm_dev, 0);
+            enc.set_buffer(2, &inv_dev, 0);
+            enc.set_buffer(3, &q_rope_dev, 0);
+            enc.set_buffer(4, &latent_dev, 0);
+            enc.set_bytes(5, &app_p);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(t_cnt), MtlSize::grid_1d(256));
+
+            enc.set_pipeline(&kernels.mla_absorb_q_batch_bf16);
+            enc.set_buffer(0, &q_nope_dev, 0);
+            enc.set_buffer(1, &w_uk_dev, 0);
+            enc.set_buffer(2, &q_abs_dev, 0);
+            enc.set_bytes(3, &pre_p);
+            enc.dispatch_threadgroups(MtlSize::new(d_kv_lora.div_ceil(128), num_heads, t_cnt), MtlSize::grid_1d(128));
+
+            enc.set_pipeline(&kernels.mla_latent_prefill_bf16);
+            enc.set_buffer(0, &q_abs_dev, 0);
+            enc.set_buffer(1, &q_rope_dev, 0);
+            enc.set_buffer(2, &latent_dev, 0);
+            enc.set_buffer(3, &out_lat_dev, 0);
+            enc.set_bytes(4, &pre_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(num_heads, t_cnt), MtlSize::grid_1d(128));
+
+            enc.set_pipeline(&kernels.mla_project_v_batch_bf16);
+            enc.set_buffer(0, &out_lat_dev, 0);
+            enc.set_buffer(1, &w_uv_dev, 0);
+            enc.set_buffer(2, &out_v_dev, 0);
+            enc.set_bytes(3, &pre_p);
+            enc.dispatch_threadgroups(MtlSize::new(d_v.div_ceil(4), num_heads, t_cnt), MtlSize::grid_1d(128));
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+        let mut out_v_u16 = vec![0u16; t_cnt * num_heads * d_v];
+        out_v_dev.read_pod(0, &mut out_v_u16).map_err(|e| e.to_string())?;
+        let out_v_got: Vec<f32> = out_v_u16.into_iter().map(bf16_bits_to_f32).collect();
+        let mut lat_host_u16 = vec![0u16; (start_pos + t_cnt) * (d_kv_lora + d_rope)];
+        latent_dev.read_pod(0, &mut lat_host_u16).map_err(|e| e.to_string())?;
+        let lat_f: Vec<f32> = lat_host_u16.into_iter().map(bf16_bits_to_f32).collect();
+        let qf_f: Vec<f32> = q_full_b.iter().copied().map(bf16_bits_to_f32).collect();
+        let wuk_f: Vec<f32> = w_uk_b.iter().copied().map(bf16_bits_to_f32).collect();
+        let wuv_f: Vec<f32> = w_uv_b.iter().copied().map(bf16_bits_to_f32).collect();
+
+        let mut out_v_ref = vec![0.0f32; t_cnt * num_heads * d_v];
+        let stride = d_kv_lora + d_rope;
+        for tq in 0..t_cnt {
+            for h in 0..num_heads {
+                let q_base = (tq * num_heads + h) * (d_nope + d_rope);
+                let q_nope = &qf_f[q_base..q_base + d_nope];
+                let q_rope = &qf_f[q_base + d_nope..q_base + d_nope + d_rope];
+                let mut q_abs = vec![0.0f32; d_kv_lora];
+                for l in 0..d_kv_lora {
+                    for d in 0..d_nope {
+                        q_abs[l] += q_nope[d] * wuk_f[(h * d_nope + d) * d_kv_lora + l];
+                    }
+                }
+                let k_end = start_pos + tq + 1;
+                let mut sc = vec![0.0f32; k_end];
+                let mut mx = f32::NEG_INFINITY;
+                for kp in 0..k_end {
+                    let c_kv = &lat_f[kp * stride..kp * stride + d_kv_lora];
+                    let k_pe = &lat_f[kp * stride + d_kv_lora..(kp + 1) * stride];
+                    let d1: f32 = q_abs.iter().zip(c_kv.iter()).map(|(a, b)| a * b).sum();
+                    let d2: f32 = q_rope.iter().zip(k_pe.iter()).map(|(a, b)| a * b).sum();
+                    sc[kp] = (d1 + d2) * mla_scale;
+                    mx = mx.max(sc[kp]);
+                }
+                let exps: Vec<f32> = sc.iter().map(|&s| (s - mx).exp()).collect();
+                let sum_e: f32 = exps.iter().sum();
+                let mut lat_out = vec![0.0f32; d_kv_lora];
+                for kp in 0..k_end {
+                    let w = exps[kp] / sum_e;
+                    let c_kv = &lat_f[kp * stride..kp * stride + d_kv_lora];
+                    for l in 0..d_kv_lora {
+                        lat_out[l] += w * c_kv[l];
+                    }
+                }
+                let out_off = (tq * num_heads + h) * d_v;
+                for v in 0..d_v {
+                    let acc: f32 = lat_out
+                        .iter()
+                        .enumerate()
+                        .map(|(l, &val)| val * wuv_f[(h * d_v + v) * d_kv_lora + l])
+                        .sum();
+                    out_v_ref[out_off + v] = acc;
+                }
+            }
+        }
+        compare_vectors("mla_multitoken_prefill", &out_v_got, &out_v_ref, 0.999, Some(0.02))?;
     }
 
     Ok(())

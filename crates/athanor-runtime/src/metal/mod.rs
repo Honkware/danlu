@@ -1,3 +1,4 @@
+pub mod dflash2;
 pub mod forward;
 pub mod mtp;
 pub mod qwen4;
@@ -6,18 +7,24 @@ pub mod weights;
 use crate::qwen4::DenseQuantMode;
 use crate::unified::{UnifiedOptions, UnifiedQuantPref, estimate_kv_cache_bytes, estimate_model_param_count};
 use athanor_ir::model::ModelConfig;
-use athanor_quant::msl::build_all_unified_msl_modules;
+use athanor_quant::msl::{build_all_unified_msl_modules, build_msl_nax_module};
 use athanor_quant::{MetalContext, MetalLibrary, MetalPipeline, QuantError};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub use dflash2::{
+    METAL_DFLASH_DEFAULT_BLOCK_SIZE, METAL_DFLASH_KV_CAP, METAL_DFLASH_TOPK_PARTS_CAP,
+    MetalDFlash2DraftOutput, MetalDFlash2DynConvWeights, MetalDFlash2LayerWeights,
+    MetalDFlash2Module, MetalDFlash2SelectorWeights, MetalDFlashSourcePaths,
+    load_metal_dflash2_if_present, resolve_metal_dflash_paths,
+};
 pub use forward::{MetalScratch, UnifiedMetalEngine};
 pub use mtp::MetalMtpEagleHead;
 pub use qwen4::{Qwen4MetalEngine, Qwen4MetalKernels};
 pub use weights::{
     MetalExperts, MetalFfnWeights, MetalGatedPair, MetalGdnWeights, MetalLayerWeights, MetalLinear,
-    MetalMoeWeights, MetalTokenMixerWeights, MetalUnifiedWeights, load_metal_unified_weights,
-    quantize_bf16_to_fp8_host, quantize_bf16_to_nvfp4_host,
+    MetalMlaWeights, MetalMoeWeights, MetalTokenMixerWeights, MetalUnifiedWeights,
+    load_metal_unified_weights, quantize_bf16_to_fp8_host, quantize_bf16_to_nvfp4_host,
 };
 
 pub fn resolve_auto_quant_metal(
@@ -77,6 +84,17 @@ pub struct MetalKernels {
     pub gemv_q8_0_t1_bf16: MetalPipeline,
     pub linear_q8_0_bf16: MetalPipeline,
     pub gemm_mma_q8_0: MetalPipeline,
+    pub gemv_iq4nl_t1_bf16: MetalPipeline,
+    pub linear_iq4nl_bf16: MetalPipeline,
+    pub gemm_mma_iq4nl: MetalPipeline,
+    pub gemm_mma_few_bf16: MetalPipeline,
+    pub gemm_mma_few_fp8: MetalPipeline,
+    pub gemm_mma_few_q4k: MetalPipeline,
+    pub gemm_mma_few_q5k: MetalPipeline,
+    pub gemm_mma_few_q6k: MetalPipeline,
+    pub gemm_mma_few_q8_0: MetalPipeline,
+    pub splitk_reduce_bf16: MetalPipeline,
+    pub gemm_nax_bf16: Option<MetalPipeline>,
     pub embed_gather_scaled_bf16: MetalPipeline,
     pub rmsnorm_bf16: MetalPipeline,
     pub residual_add_rmsnorm_bf16: MetalPipeline,
@@ -86,6 +104,10 @@ pub struct MetalKernels {
     pub paged_gqa_flash_decode: MetalPipeline,
     pub paged_gqa_flash_decode_batch: MetalPipeline,
     pub paged_gqa_prefill_causal: MetalPipeline,
+    pub paged_gqa_steel_prefill_causal: MetalPipeline,
+    pub paged_gqa_steel_prefill: MetalPipeline,
+    pub sdpa_vector_2pass_stage1: MetalPipeline,
+    pub sdpa_vector_2pass_reduce: MetalPipeline,
     pub qk_norm_rope_tq_kv_append: MetalPipeline,
     pub qk_norm_rope_tq_kv_append_batch: MetalPipeline,
     pub paged_gqa_tq_decode: MetalPipeline,
@@ -101,6 +123,12 @@ pub struct MetalKernels {
     pub moe_down_combine_bf16: MetalPipeline,
     pub moe_down_combine_fp8: MetalPipeline,
     pub moe_down_combine_nvfp4: MetalPipeline,
+    pub moe_up_act_bf16_nr16: MetalPipeline,
+    pub moe_up_act_fp8_nr16: MetalPipeline,
+    pub moe_up_act_nvfp4_nr16: MetalPipeline,
+    pub moe_down_combine_bf16_nr16: MetalPipeline,
+    pub moe_down_combine_fp8_nr16: MetalPipeline,
+    pub moe_down_combine_nvfp4_nr16: MetalPipeline,
     pub moe_reduce_bf16: MetalPipeline,
     pub lm_head_logits_bf16: MetalPipeline,
     pub lm_head_logits_fp8: MetalPipeline,
@@ -131,8 +159,18 @@ pub struct MetalKernels {
     pub mla_latent_decode_bf16: MetalPipeline,
     pub mla_project_v_bf16: MetalPipeline,
     pub quest_update_page_bounds_bf16: MetalPipeline,
+    pub quest_append_unrotated_bounds_bf16: MetalPipeline,
     pub quest_score_pages_bf16: MetalPipeline,
+    pub quest_select_gqa_shared_pages: MetalPipeline,
     pub paged_gqa_quest_decode_bf16: MetalPipeline,
+    pub swa_qk_norm_rope_ring_write_bf16: MetalPipeline,
+    pub paged_gqa_swa_ring_decode: MetalPipeline,
+    pub paged_gqa_swa_ring_prefill: MetalPipeline,
+    pub mla_kv_rope_append_bf16: MetalPipeline,
+    pub mla_split_q_bf16: MetalPipeline,
+    pub mla_absorb_q_batch_bf16: MetalPipeline,
+    pub mla_latent_prefill_bf16: MetalPipeline,
+    pub mla_project_v_batch_bf16: MetalPipeline,
 }
 
 impl MetalKernels {
@@ -204,6 +242,14 @@ impl MetalKernels {
             ],
         ];
 
+        let gemm_nax_bf16 = if let Some(m_nax) = ctx.compile_library_nax(&build_msl_nax_module())? {
+            let p = m_nax.pipeline("gemm_nax_bf16")?;
+            libs.push(m_nax);
+            Some(p)
+        } else {
+            None
+        };
+
         let mma_enabled = ctx.info.supports_simdgroup_matrix
             && !matches!(
                 std::env::var("ATHANOR_METAL_MMA").as_deref().map(str::trim),
@@ -238,6 +284,17 @@ impl MetalKernels {
             gemv_q8_0_t1_bf16: m_gguf.pipeline("gemv_q8_0_t1_bf16")?,
             linear_q8_0_bf16: m_gguf.pipeline("linear_q8_0_bf16")?,
             gemm_mma_q8_0: m_gguf.pipeline("gemm_mma_q8_0")?,
+            gemv_iq4nl_t1_bf16: m_gguf.pipeline("gemv_iq4nl_t1_bf16")?,
+            linear_iq4nl_bf16: m_gguf.pipeline("linear_iq4nl_bf16")?,
+            gemm_mma_iq4nl: m_gguf.pipeline("gemm_mma_iq4nl")?,
+            gemm_mma_few_bf16: m_lin.pipeline("gemm_mma_few_bf16")?,
+            gemm_mma_few_fp8: m_lin.pipeline("gemm_mma_few_fp8")?,
+            gemm_mma_few_q4k: m_gguf.pipeline("gemm_mma_few_q4k")?,
+            gemm_mma_few_q5k: m_gguf.pipeline("gemm_mma_few_q5k")?,
+            gemm_mma_few_q6k: m_gguf.pipeline("gemm_mma_few_q6k")?,
+            gemm_mma_few_q8_0: m_gguf.pipeline("gemm_mma_few_q8_0")?,
+            splitk_reduce_bf16: m_lin.pipeline("splitk_reduce_bf16")?,
+            gemm_nax_bf16,
             embed_gather_scaled_bf16: m_tr.pipeline("embed_gather_scaled_bf16")?,
             rmsnorm_bf16: m_tr.pipeline("rmsnorm_bf16")?,
             residual_add_rmsnorm_bf16: m_tr.pipeline("residual_add_rmsnorm_bf16")?,
@@ -247,6 +304,16 @@ impl MetalKernels {
             paged_gqa_flash_decode: m_tr.pipeline("paged_gqa_flash_decode")?,
             paged_gqa_flash_decode_batch: m_tr.pipeline("paged_gqa_flash_decode_batch")?,
             paged_gqa_prefill_causal: m_tr.pipeline("paged_gqa_prefill_causal")?,
+            paged_gqa_steel_prefill_causal: m_tr.pipeline_with_constants(
+                "paged_gqa_steel_prefill",
+                &[(0, true)],
+            )?,
+            paged_gqa_steel_prefill: m_tr.pipeline_with_constants(
+                "paged_gqa_steel_prefill",
+                &[(0, false)],
+            )?,
+            sdpa_vector_2pass_stage1: m_tr.pipeline("sdpa_vector_2pass_stage1")?,
+            sdpa_vector_2pass_reduce: m_tr.pipeline("sdpa_vector_2pass_reduce")?,
             qk_norm_rope_tq_kv_append: m_tr.pipeline("qk_norm_rope_tq_kv_append")?,
             qk_norm_rope_tq_kv_append_batch: m_tr.pipeline("qk_norm_rope_tq_kv_append_batch")?,
             paged_gqa_tq_decode: m_tr.pipeline("paged_gqa_tq_decode")?,
@@ -262,6 +329,12 @@ impl MetalKernels {
             moe_down_combine_bf16: m_moe.pipeline("moe_down_combine_bf16")?,
             moe_down_combine_fp8: m_moe.pipeline("moe_down_combine_fp8")?,
             moe_down_combine_nvfp4: m_moe.pipeline("moe_down_combine_nvfp4")?,
+            moe_up_act_bf16_nr16: m_moe.pipeline("moe_up_act_bf16_nr16")?,
+            moe_up_act_fp8_nr16: m_moe.pipeline("moe_up_act_fp8_nr16")?,
+            moe_up_act_nvfp4_nr16: m_moe.pipeline("moe_up_act_nvfp4_nr16")?,
+            moe_down_combine_bf16_nr16: m_moe.pipeline("moe_down_combine_bf16_nr16")?,
+            moe_down_combine_fp8_nr16: m_moe.pipeline("moe_down_combine_fp8_nr16")?,
+            moe_down_combine_nvfp4_nr16: m_moe.pipeline("moe_down_combine_nvfp4_nr16")?,
             moe_reduce_bf16: m_moe.pipeline("moe_reduce_bf16")?,
             lm_head_logits_bf16: m_moe.pipeline("lm_head_logits_bf16")?,
             lm_head_logits_fp8: m_moe.pipeline("lm_head_logits_fp8")?,
@@ -292,8 +365,20 @@ impl MetalKernels {
             mla_latent_decode_bf16: m_mla_quest.pipeline("mla_latent_decode_bf16")?,
             mla_project_v_bf16: m_mla_quest.pipeline("mla_project_v_bf16")?,
             quest_update_page_bounds_bf16: m_mla_quest.pipeline("quest_update_page_bounds_bf16")?,
+            quest_append_unrotated_bounds_bf16: m_mla_quest
+                .pipeline("quest_append_unrotated_bounds_bf16")?,
             quest_score_pages_bf16: m_mla_quest.pipeline("quest_score_pages_bf16")?,
+            quest_select_gqa_shared_pages: m_mla_quest.pipeline("quest_select_gqa_shared_pages")?,
             paged_gqa_quest_decode_bf16: m_mla_quest.pipeline("paged_gqa_quest_decode_bf16")?,
+            swa_qk_norm_rope_ring_write_bf16: m_mla_quest
+                .pipeline("swa_qk_norm_rope_ring_write_bf16")?,
+            paged_gqa_swa_ring_decode: m_mla_quest.pipeline("paged_gqa_swa_ring_decode")?,
+            paged_gqa_swa_ring_prefill: m_mla_quest.pipeline("paged_gqa_swa_ring_prefill")?,
+            mla_kv_rope_append_bf16: m_mla_quest.pipeline("mla_kv_rope_append_bf16")?,
+            mla_split_q_bf16: m_mla_quest.pipeline("mla_split_q_bf16")?,
+            mla_absorb_q_batch_bf16: m_mla_quest.pipeline("mla_absorb_q_batch_bf16")?,
+            mla_latent_prefill_bf16: m_mla_quest.pipeline("mla_latent_prefill_bf16")?,
+            mla_project_v_batch_bf16: m_mla_quest.pipeline("mla_project_v_batch_bf16")?,
         })
     }
 }

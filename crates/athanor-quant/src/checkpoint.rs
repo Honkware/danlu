@@ -73,6 +73,7 @@ pub enum GgmlType {
     Q4_K = 12,
     Q5_K = 13,
     Q6_K = 14,
+    IQ4_NL = 20,
     IQ4_XS = 23,
     BF16 = 30,
     NVFP4 = 40,
@@ -89,6 +90,7 @@ impl GgmlType {
             12 => Ok(Self::Q4_K),
             13 => Ok(Self::Q5_K),
             14 => Ok(Self::Q6_K),
+            20 => Ok(Self::IQ4_NL),
             23 => Ok(Self::IQ4_XS),
             30 => Ok(Self::BF16),
             40 => Ok(Self::NVFP4),
@@ -99,7 +101,7 @@ impl GgmlType {
     pub const fn block_elems(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q4_0 | Self::Q5_0 | Self::Q8_0 => 32,
+            Self::Q4_0 | Self::Q5_0 | Self::Q8_0 | Self::IQ4_NL => 32,
             Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::IQ4_XS => 256,
             Self::NVFP4 => 64,
         }
@@ -109,7 +111,7 @@ impl GgmlType {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
-            Self::Q4_0 => 18,
+            Self::Q4_0 | Self::IQ4_NL => 18,
             Self::Q5_0 => 22,
             Self::Q8_0 => 34,
             Self::Q4_K => 144,
@@ -126,6 +128,7 @@ impl GgmlType {
             Self::F16 => WeightFormat::F16,
             Self::BF16 => WeightFormat::Bf16,
             Self::Q4_0 => WeightFormat::Q4_0,
+            Self::IQ4_NL => WeightFormat::Iq4Nl,
             Self::Q5_0 => WeightFormat::Q5_0,
             Self::Q8_0 => WeightFormat::Q8_0,
             Self::Q4_K => WeightFormat::Q4K,

@@ -16,7 +16,7 @@ use athanor_runtime::{
 use athanor_verify::automaton::TokTrie;
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex};
@@ -1511,6 +1511,231 @@ impl ModelSupervisor {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolModelInfo {
+    pub id: String,
+    pub pinned: bool,
+    pub state: SupervisorState,
+    pub active_slots: usize,
+    pub max_slots: usize,
+    pub max_seq_len: Option<u32>,
+    pub estimated_bytes: Option<u64>,
+}
+
+struct PoolEntry {
+    id: String,
+    pinned: bool,
+    supervisor: ModelSupervisor,
+    last_used: Instant,
+}
+
+pub struct ModelPool {
+    primary: ModelSupervisor,
+    loader: Arc<dyn EngineSlot>,
+    hw: HostHardwareProfile,
+    max_models: usize,
+    entries: Mutex<HashMap<String, PoolEntry>>,
+}
+
+impl ModelPool {
+    pub fn single(primary: ModelSupervisor) -> Self {
+        let loader = Arc::clone(&primary.inner.loader);
+        let hw = primary.inner.hw.clone();
+        Self::new(primary, loader, hw, 1)
+    }
+
+    pub fn new(
+        primary: ModelSupervisor,
+        loader: Arc<dyn EngineSlot>,
+        hw: HostHardwareProfile,
+        max_models: usize,
+    ) -> Self {
+        let mut map = HashMap::new();
+        if let Some(id) = primary.active_model_id() {
+            map.insert(
+                id.clone(),
+                PoolEntry {
+                    id,
+                    pinned: true,
+                    supervisor: primary.clone(),
+                    last_used: Instant::now(),
+                },
+            );
+        }
+        Self {
+            primary,
+            loader,
+            hw,
+            max_models: max_models.max(1),
+            entries: Mutex::new(map),
+        }
+    }
+
+    pub fn max_models(&self) -> usize {
+        self.max_models
+    }
+
+    pub fn primary(&self) -> &ModelSupervisor {
+        &self.primary
+    }
+
+    pub async fn register_model(
+        &self,
+        id: String,
+        target: ModelTarget,
+        pinned: bool,
+        preload: bool,
+    ) -> Result<ModelSupervisor, LifecycleError> {
+        let sup = if preload {
+            ModelSupervisor::start_with(
+                Arc::clone(&self.loader),
+                self.hw.clone(),
+                id.clone(),
+                target,
+            )
+            .await?
+        } else {
+            ModelSupervisor::new_unloaded(
+                Arc::clone(&self.loader),
+                self.hw.clone(),
+                Some((id.clone(), target)),
+            )
+        };
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            guard.insert(
+                id.clone(),
+                PoolEntry {
+                    id: id.clone(),
+                    pinned,
+                    supervisor: sup.clone(),
+                    last_used: Instant::now(),
+                },
+            );
+        }
+        if preload {
+            self.evict_lru_if_needed(&id).await;
+        }
+        Ok(sup)
+    }
+
+    pub fn supervisor_for(&self, requested: Option<&str>) -> ModelSupervisor {
+        let Some(name) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.primary.clone();
+        };
+        if self.primary.active_model_id().as_deref() == Some(name) {
+            return self.primary.clone();
+        }
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = guard.get_mut(name) {
+            entry.last_used = Instant::now();
+            return entry.supervisor.clone();
+        }
+        self.primary.clone()
+    }
+
+    pub async fn acquire_for_model(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<(Arc<ActiveModel>, InUseGuard), LifecycleError> {
+        let sup = self.supervisor_for(requested);
+        let active_id = sup.active_model_id();
+        let res = sup.acquire_for_request().await?;
+        if let Some(id) = active_id.as_deref() {
+            {
+                let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(entry) = guard.get_mut(id) {
+                    entry.last_used = Instant::now();
+                }
+            }
+            self.evict_lru_if_needed(id).await;
+        }
+        Ok(res)
+    }
+
+    pub async fn evict_lru_if_needed(&self, keep_id: &str) {
+        let candidates: Vec<ModelSupervisor> = {
+            let guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            let mut loaded: Vec<&PoolEntry> = guard
+                .values()
+                .filter(|e| e.supervisor.state() == SupervisorState::Serving)
+                .collect();
+            if loaded.len() <= self.max_models {
+                return;
+            }
+            loaded.sort_by_key(|e| e.last_used);
+            let mut excess = loaded.len() - self.max_models;
+            let mut to_evict = Vec::new();
+            for entry in loaded {
+                if excess == 0 {
+                    break;
+                }
+                if entry.pinned
+                    || entry.id == keep_id
+                    || entry.supervisor.usage_tracker().active_count() > 0
+                {
+                    continue;
+                }
+                to_evict.push(entry.supervisor.clone());
+                excess -= 1;
+            }
+            to_evict
+        };
+
+        for sup in candidates {
+            if let Err(err) = sup.unload().await {
+                tracing::warn!(error = %err, "LRU model pool eviction failed");
+            }
+        }
+    }
+
+    pub fn list_models(&self) -> Vec<PoolModelInfo> {
+        let guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = Vec::with_capacity(guard.len().max(1));
+        if guard.is_empty() {
+            let (active_slots, max_slots, _) = self.primary.slot_metrics();
+            let (max_seq_len, estimated_bytes) = self
+                .primary
+                .try_acquire_if_serving()
+                .map(|(a, _g)| (Some(a.config.max_seq_len), Some(a.vram_plan.estimated_weight_bytes)))
+                .unwrap_or((None, None));
+            out.push(PoolModelInfo {
+                id: self
+                    .primary
+                    .active_model_id()
+                    .unwrap_or_else(|| "athanor-unloaded".to_string()),
+                pinned: true,
+                state: self.primary.state(),
+                active_slots,
+                max_slots,
+                max_seq_len,
+                estimated_bytes,
+            });
+            return out;
+        }
+
+        for entry in guard.values() {
+            let (active_slots, max_slots, _) = entry.supervisor.slot_metrics();
+            let (max_seq_len, estimated_bytes) = entry
+                .supervisor
+                .try_acquire_if_serving()
+                .map(|(a, _g)| (Some(a.config.max_seq_len), Some(a.vram_plan.estimated_weight_bytes)))
+                .unwrap_or((None, None));
+            out.push(PoolModelInfo {
+                id: entry.id.clone(),
+                pinned: entry.pinned,
+                state: entry.supervisor.state(),
+                active_slots,
+                max_slots,
+                max_seq_len,
+                estimated_bytes,
+            });
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+}
+
 pub fn spawn_idle_reaper(supervisor: ModelSupervisor, idle_after: Duration) {
     if idle_after.is_zero() {
         return;
@@ -1554,5 +1779,53 @@ mod tests {
         assert_eq!(jinja2.as_deref(), Some("{{ root_tpl }}"));
 
         let _ = fs::remove_dir_all(&dir); // ignore: best-effort cleanup of temp test dir
+    }
+
+    #[tokio::test]
+    async fn model_pool_pins_helpers_and_evicts_lru() {
+        use super::*;
+        use athanor_ir::vram::{HardwareProbe, SyntheticHardwareProbe};
+
+        let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+            .probe()
+            .unwrap();
+        let loader = Arc::new(SyntheticTestLoader::new());
+        let primary = ModelSupervisor::start_with(
+            loader.clone(),
+            hw.clone(),
+            "primary".into(),
+            ModelTarget::Synthetic(ArchitectureKind::DenseTransformer),
+        )
+        .await
+        .unwrap();
+
+        let pool = ModelPool::new(primary, loader, hw, 2);
+        let m_a = pool
+            .register_model(
+                "helper-a".into(),
+                ModelTarget::Synthetic(ArchitectureKind::DenseTransformer),
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(m_a.state(), SupervisorState::Serving);
+
+        // Registering a third model with max_models=2 should evict unpinned helper-a, keeping primary pinned.
+        let m_b = pool
+            .register_model(
+                "helper-b".into(),
+                ModelTarget::Synthetic(ArchitectureKind::MixtureOfExperts),
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(m_b.state(), SupervisorState::Serving);
+        assert_eq!(m_a.state(), SupervisorState::Unloaded);
+        assert_eq!(pool.primary().state(), SupervisorState::Serving);
+
+        let listed = pool.list_models();
+        assert_eq!(listed.len(), 3);
     }
 }

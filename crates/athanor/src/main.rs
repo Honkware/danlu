@@ -1,14 +1,16 @@
 use anyhow::Result;
 use athanor::commands::{
     CliBackend, CliModelOptions, CliUnifiedQuant, bench_cmd, cache_list_cmd, cache_rm_cmd,
-    chat_cmd, doctor_cmd, kernel_check_cmd, parity_cmd, probe_hardware, pull_cmd, run_once,
-    tune_cmd,
+    chat_cmd, doctor_cmd, kernel_check_cmd, parity_cmd, parse_ser_spec, probe_hardware, pull_cmd,
+    run_once, tune_cmd,
 };
 use athanor::config::{ServeOverrides, load_and_resolve_config};
-use athanor::lifecycle::{LiveModelLoader, ModelSupervisor, ModelTarget};
+use athanor::eval_cli::{EvalSuite, eval_cmd};
+use athanor::lifecycle::{LiveModelLoader, ModelPool, ModelSupervisor, ModelTarget};
 use athanor::pull::ResolveHfOptions;
 use athanor::qwen4_cli::Qwen4CliArgs;
 use athanor::server::{AppState, ServerConfig, serve_listener};
+use athanor::top_ui::top_cmd;
 use athanor_ir::model::ArchitectureKind;
 use athanor_runtime::UnifiedOptions;
 use clap::{Parser, Subcommand};
@@ -61,6 +63,12 @@ enum Command {
         thinking_budget: Option<usize>,
         #[arg(long)]
         synthetic: bool,
+        #[arg(long)]
+        suffix_corpus: Option<PathBuf>,
+        #[arg(long)]
+        ctx_checkpoints: bool,
+        #[arg(long, value_parser = parse_ser_spec)]
+        ser: Option<(usize, f32)>,
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
         backend: CliBackend,
         #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
@@ -94,6 +102,12 @@ enum Command {
         thinking_budget: Option<usize>,
         #[arg(long)]
         synthetic: bool,
+        #[arg(long)]
+        suffix_corpus: Option<PathBuf>,
+        #[arg(long)]
+        ctx_checkpoints: bool,
+        #[arg(long, value_parser = parse_ser_spec)]
+        ser: Option<(usize, f32)>,
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
         backend: CliBackend,
         #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
@@ -133,6 +147,18 @@ enum Command {
         cors_origin: Vec<String>,
         #[arg(long)]
         synthetic: bool,
+        #[arg(long)]
+        ui: bool,
+        #[arg(long)]
+        models_max: Option<usize>,
+        #[arg(long = "pin-model")]
+        pin_models: Vec<String>,
+        #[arg(long)]
+        suffix_corpus: Option<PathBuf>,
+        #[arg(long)]
+        ctx_checkpoints: bool,
+        #[arg(long, value_parser = parse_ser_spec)]
+        ser: Option<(usize, f32)>,
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
         backend: CliBackend,
         #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
@@ -180,6 +206,12 @@ enum Command {
         csv: Option<PathBuf>,
         #[arg(long)]
         trace_dir: Option<PathBuf>,
+        #[arg(long)]
+        suffix_corpus: Option<PathBuf>,
+        #[arg(long)]
+        ctx_checkpoints: bool,
+        #[arg(long, value_parser = parse_ser_spec)]
+        ser: Option<(usize, f32)>,
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
         backend: CliBackend,
         #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
@@ -228,9 +260,50 @@ enum Command {
         require_manifest: bool,
     },
     Tune {
-        model_or_config_dir: String,
+        model_or_config_dir: Option<String>,
         #[arg(long)]
         vram_gb: Option<u64>,
+        #[arg(long)]
+        profile_hw: bool,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    Eval {
+        model: String,
+        #[arg(long, value_enum, default_value_t = EvalSuite::All)]
+        suite: EvalSuite,
+        #[arg(long)]
+        text: Option<PathBuf>,
+        #[arg(long, default_value_t = 96)]
+        max_eval_tokens: usize,
+        #[arg(long, default_value_t = 48)]
+        max_gen_tokens: usize,
+        #[arg(long)]
+        offline: bool,
+        #[arg(long)]
+        refresh: bool,
+        #[arg(long)]
+        synthetic: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
+        backend: CliBackend,
+        #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
+        quant: CliUnifiedQuant,
+        #[arg(long, default_value_t = 1)]
+        max_slots: usize,
+        #[command(flatten)]
+        qwen4: Qwen4CliArgs,
+    },
+    Top {
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        #[arg(long, default_value_t = 500)]
+        interval_ms: u64,
+        #[arg(long, env = "ATHANOR_API_KEY")]
+        api_key: Option<String>,
+        #[arg(long)]
+        once: bool,
     },
     Doctor,
 }
@@ -255,6 +328,9 @@ async fn main() -> Result<()> {
             no_loop_guard,
             thinking_budget,
             synthetic,
+            suffix_corpus,
+            ctx_checkpoints,
+            ser,
             backend,
             quant,
             max_slots,
@@ -278,6 +354,9 @@ async fn main() -> Result<()> {
                 strict_vram,
                 no_loop_guard,
                 thinking_budget,
+                suffix_corpus,
+                ctx_checkpoints,
+                ser,
             },
         ),
         Command::Chat {
@@ -293,6 +372,9 @@ async fn main() -> Result<()> {
             no_loop_guard,
             thinking_budget,
             synthetic,
+            suffix_corpus,
+            ctx_checkpoints,
+            ser,
             backend,
             quant,
             max_slots,
@@ -316,6 +398,9 @@ async fn main() -> Result<()> {
                 strict_vram,
                 no_loop_guard,
                 thinking_budget,
+                suffix_corpus,
+                ctx_checkpoints,
+                ser,
             },
         ),
         Command::Serve {
@@ -334,6 +419,12 @@ async fn main() -> Result<()> {
             cors,
             cors_origin,
             synthetic,
+            ui,
+            models_max,
+            pin_models,
+            suffix_corpus: _suffix_corpus,
+            ctx_checkpoints,
+            ser,
             backend,
             quant,
             max_slots,
@@ -380,19 +471,33 @@ async fn main() -> Result<()> {
                 strict_vram: resolved.strict_vram,
                 draft_policy: qwen4.draft_policy.into(),
             });
+            let pool_loader: Arc<dyn athanor::lifecycle::EngineSlot> = loader.clone();
             let supervisor = if let Some(spec) = &resolved.model {
                 let target = ModelTarget::parse_with_draft(
                     spec,
                     resolved.draft.as_deref(),
                     resolved.synthetic,
                 );
-                ModelSupervisor::start_with(loader, hw, target.display_id(), target).await?
+                ModelSupervisor::start_with(loader, hw.clone(), target.display_id(), target).await?
             } else if resolved.synthetic {
                 let target = ModelTarget::Synthetic(ArchitectureKind::DenseTransformer);
-                ModelSupervisor::start_with(loader, hw, target.display_id(), target).await?
+                ModelSupervisor::start_with(loader, hw.clone(), target.display_id(), target).await?
             } else {
-                ModelSupervisor::new_unloaded(loader, hw, None)
+                ModelSupervisor::new_unloaded(loader, hw.clone(), None)
             };
+
+            let effective_models_max = models_max.unwrap_or(1).max(1);
+            let pool = Arc::new(ModelPool::new(
+                supervisor,
+                pool_loader,
+                hw,
+                effective_models_max,
+            ));
+            for pin_spec in &pin_models {
+                let target = ModelTarget::parse(pin_spec, resolved.synthetic);
+                pool.register_model(target.display_id(), target, true, true)
+                    .await?;
+            }
 
             let srv_cfg = ServerConfig {
                 ws_idle_timeout: Duration::from_secs(resolved.ws_idle_timeout_sec),
@@ -402,9 +507,12 @@ async fn main() -> Result<()> {
                 cors_origins: resolved.cors_origins,
                 default_loop_guard: !resolved.no_loop_guard,
                 default_thinking_budget: resolved.thinking_budget,
+                ui_enabled: ui,
+                ctx_checkpoints,
+                ser_config: ser,
                 ..ServerConfig::default()
             };
-            let state = AppState::new(supervisor, srv_cfg);
+            let state = AppState::with_pool(pool, srv_cfg);
             let bind_addr = format!("{}:{}", resolved.host, resolved.port);
             let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
             tracing::info!(
@@ -448,6 +556,9 @@ async fn main() -> Result<()> {
             out,
             csv,
             trace_dir,
+            suffix_corpus,
+            ctx_checkpoints,
+            ser,
             backend,
             quant,
             max_slots,
@@ -470,6 +581,9 @@ async fn main() -> Result<()> {
                     draft_policy: qwen4.draft_policy.into(),
                     offline,
                     refresh,
+                    suffix_corpus,
+                    ctx_checkpoints,
+                    ser,
                     ..CliModelOptions::default()
                 },
             )
@@ -519,7 +633,53 @@ async fn main() -> Result<()> {
         Command::Tune {
             model_or_config_dir,
             vram_gb,
-        } => tune_cmd(&model_or_config_dir, vram_gb),
+            profile_hw,
+            out,
+        } => tune_cmd(
+            model_or_config_dir.as_deref(),
+            vram_gb,
+            profile_hw,
+            out.as_deref(),
+        ),
+        Command::Eval {
+            model,
+            suite,
+            text,
+            max_eval_tokens,
+            max_gen_tokens,
+            offline,
+            refresh,
+            synthetic,
+            json,
+            backend,
+            quant,
+            max_slots,
+            qwen4,
+        } => eval_cmd(
+            &model,
+            suite,
+            text.as_ref(),
+            max_eval_tokens,
+            max_gen_tokens,
+            synthetic,
+            backend,
+            quant,
+            max_slots,
+            &qwen4,
+            &CliModelOptions {
+                draft_policy: qwen4.draft_policy.into(),
+                offline,
+                refresh,
+                ..CliModelOptions::default()
+            },
+            json,
+        ),
+        Command::Top {
+            url,
+            interval_ms,
+            api_key,
+            once,
+        } => top_cmd(&url, interval_ms, api_key.as_deref(), once).await,
         Command::Doctor => doctor_cmd(),
     }
 }

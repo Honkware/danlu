@@ -915,6 +915,325 @@ kernel void qwen4_gdn_out_norm_sigmoid(
     }
 }
 
+// ReplaySSM W=16 TreeWY speculative verification kernel for GDN (<= 11 KB threadgroup).
+// Reads initial FP32 state non-destructively, computes chunked WY delta-rule outputs for T <= 16,
+// and records normalized Q/K, V, decay, and beta into circular ReplaySSM ring slots.
+// Grid: (v_heads, ceil(head_dim / 4), 1), Threadgroup: (32, 4, 1).
+kernel void qwen4_gdn_tree_wy_verify_fp32(
+    device const ushort* qkv [[buffer(0)]],
+    device const ushort* a_in [[buffer(1)]],
+    device const ushort* b_in [[buffer(2)]],
+    device const float* dt_bias [[buffer(3)]],
+    device const float* a_log [[buffer(4)]],
+    device const float* state [[buffer(5)]],
+    device ushort* out_y [[buffer(6)]],
+    device ushort* ring_qkv [[buffer(7)]],
+    device float* ring_decay [[buffer(8)]],
+    device float* ring_beta [[buffer(9)]],
+    constant MslQwen4GdnRingVerifyParams& p [[buffer(10)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup ushort shm_q[16u * 128u];
+    threadgroup ushort shm_k[16u * 128u];
+    threadgroup float kk_mat[16u * 16u];
+    threadgroup float qk_mat[16u * 16u];
+    threadgroup float decay_tg[16u];
+    threadgroup float beta_tg[16u];
+
+    uint vh = tg_id.x;
+    uint dv = tg_id.y * 4u + simd_id;
+    uint t_n = min(p.t_count, 16u);
+    if (vh >= p.v_heads || p.head_dim > 128u || t_n == 0u) {
+        return;
+    }
+
+    uint ratio = max(p.v_heads / max(p.qk_heads, 1u), 1u);
+    uint qkh = (p.tiled_heads != 0u) ? (vh % max(p.qk_heads, 1u)) : (vh / ratio);
+    uint q_off = qkh * p.head_dim;
+    uint k_off = p.qk_heads * p.head_dim + qkh * p.head_dim;
+    uint v_off = 2u * p.qk_heads * p.head_dim + vh * p.head_dim + dv;
+    bool qk_ring_writer = (tg_id.y == 0u) && ((p.tiled_heads != 0u) ? (vh < p.qk_heads) : ((vh % ratio) == 0u));
+
+    if (tid < t_n) {
+        float dt_b = dt_bias[vh];
+        float neg_exp_a = -exp(clamp(a_log[vh], -40.0f, 40.0f));
+        float a_v = bf16_to_f32(a_in[ulong(tid) * ulong(p.v_heads) + ulong(vh)]) + dt_b;
+        float sp = (a_v > 20.0f) ? a_v : log(1.0f + exp(max(a_v, -80.0f)));
+        float dec = exp(max(neg_exp_a * sp, -80.0f));
+        float b_v = bf16_to_f32(b_in[ulong(tid) * ulong(p.v_heads) + ulong(vh)]);
+        float bet = sigmoid_clamped_f32(b_v);
+        decay_tg[tid] = dec;
+        beta_tg[tid] = bet;
+        if (tg_id.y == 0u) {
+            uint slot = (p.ring_head + tid) % max(p.ring_cap, 1u);
+            ring_decay[ulong(slot) * ulong(p.v_heads) + ulong(vh)] = dec;
+            ring_beta[ulong(slot) * ulong(p.v_heads) + ulong(vh)] = bet;
+        }
+    }
+
+    float q_scale = rsqrt(float(p.head_dim));
+    for (uint t = simd_id; t < t_n; t += 4u) {
+        ulong t_base = ulong(t) * ulong(p.d_tot);
+        uint slot = (p.ring_head + t) % max(p.ring_cap, 1u);
+        ulong slot_base = ulong(slot) * ulong(p.d_tot);
+        float q_loc[4];
+        float k_loc[4];
+        float q_sq = 0.0f;
+        float k_sq = 0.0f;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint dk = lane + c * 32u;
+            if (dk < p.head_dim) {
+                float qv = bf16_to_f32(qkv[t_base + ulong(q_off + dk)]);
+                float kv = bf16_to_f32(qkv[t_base + ulong(k_off + dk)]);
+                q_loc[c] = qv;
+                k_loc[c] = kv;
+                q_sq += qv * qv;
+                k_sq += kv * kv;
+            } else {
+                q_loc[c] = 0.0f;
+                k_loc[c] = 0.0f;
+            }
+        }
+        float inv_q = rsqrt(simd_sum(q_sq) + 1e-6f) * q_scale;
+        float inv_k = rsqrt(simd_sum(k_sq) + 1e-6f);
+        for (uint c = 0u; c < 4u; ++c) {
+            uint dk = lane + c * 32u;
+            if (dk < p.head_dim) {
+                ushort qb = f32_to_bf16(q_loc[c] * inv_q);
+                ushort kb = f32_to_bf16(k_loc[c] * inv_k);
+                shm_q[t * 128u + dk] = qb;
+                shm_k[t * 128u + dk] = kb;
+                if (qk_ring_writer) {
+                    ring_qkv[slot_base + ulong(q_off + dk)] = qb;
+                    ring_qkv[slot_base + ulong(k_off + dk)] = kb;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint n_pairs = t_n * t_n;
+    for (uint pair = simd_id; pair < n_pairs; pair += 4u) {
+        uint t = pair / t_n;
+        uint i = pair % t_n;
+        if (i <= t) {
+            float d_kk = 0.0f;
+            float d_qk = 0.0f;
+            for (uint c = 0u; c < 4u; ++c) {
+                uint dk = lane + c * 32u;
+                if (dk < p.head_dim) {
+                    float ki = bf16_to_f32(shm_k[i * 128u + dk]);
+                    float kt = bf16_to_f32(shm_k[t * 128u + dk]);
+                    float qt = bf16_to_f32(shm_q[t * 128u + dk]);
+                    d_kk += kt * ki;
+                    d_qk += qt * ki;
+                }
+            }
+            float s_kk = simd_sum(d_kk);
+            float s_qk = simd_sum(d_qk);
+            if (lane == 0u) {
+                kk_mat[t * 16u + i] = s_kk;
+                qk_mat[t * 16u + i] = s_qk;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (dv >= p.head_dim) {
+        return;
+    }
+
+    ulong st_row = (ulong(vh) * ulong(p.head_dim) + ulong(dv)) * ulong(p.head_dim);
+    float s_reg[4];
+    for (uint c = 0u; c < 4u; ++c) {
+        uint dk = lane + c * 32u;
+        s_reg[c] = (dk < p.head_dim) ? state[st_row + ulong(dk)] : 0.0f;
+    }
+
+    float s0_k[16];
+    float s0_q[16];
+    for (uint t = 0u; t < t_n; ++t) {
+        float sk = 0.0f;
+        float sq = 0.0f;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint dk = lane + c * 32u;
+            if (dk < p.head_dim) {
+                sk += s_reg[c] * bf16_to_f32(shm_k[t * 128u + dk]);
+                sq += s_reg[c] * bf16_to_f32(shm_q[t * 128u + dk]);
+            }
+        }
+        s0_k[t] = simd_sum(sk);
+        s0_q[t] = simd_sum(sq);
+    }
+
+    if (lane == 0u) {
+        float deltas[16];
+        float g_acc = 1.0f;
+        for (uint t = 0u; t < t_n; ++t) {
+            g_acc *= decay_tg[t];
+            float sk_t = g_acc * s0_k[t];
+            float p_ti = 1.0f;
+            for (int i = int(t) - 1; i >= 0; --i) {
+                p_ti *= decay_tg[uint(i) + 1u];
+                sk_t += p_ti * deltas[uint(i)] * kk_mat[t * 16u + uint(i)];
+            }
+            ulong t_base = ulong(t) * ulong(p.d_tot);
+            ushort vb = qkv[t_base + ulong(v_off)];
+            uint slot = (p.ring_head + t) % max(p.ring_cap, 1u);
+            ring_qkv[ulong(slot) * ulong(p.d_tot) + ulong(v_off)] = vb;
+
+            float v_val = bf16_to_f32(vb);
+            float d_t = (v_val - sk_t) * beta_tg[t];
+            deltas[t] = d_t;
+
+            float o_t = g_acc * s0_q[t] + qk_mat[t * 16u + t] * d_t;
+            float q_ti = 1.0f;
+            for (int i = int(t) - 1; i >= 0; --i) {
+                q_ti *= decay_tg[uint(i) + 1u];
+                o_t += q_ti * deltas[uint(i)] * qk_mat[t * 16u + uint(i)];
+            }
+            out_y[(ulong(t) * ulong(p.v_heads) + ulong(vh)) * ulong(p.head_dim) + ulong(dv)] =
+                f32_to_bf16(o_t);
+        }
+    }
+}
+
+// ReplaySSM W=16 GPU state commit kernel: advances s_state in-place for `commit_steps`
+// accepted tokens directly from the circular ring buffers (zero host snapshot or rollback).
+// Grid: (v_heads, head_dim, 1), Threadgroup: (32, 1, 1).
+kernel void qwen4_gdn_ring_commit_fp32(
+    device const ushort* ring_qkv [[buffer(0)]],
+    device const float* ring_decay [[buffer(1)]],
+    device const float* ring_beta [[buffer(2)]],
+    device float* state [[buffer(3)]],
+    constant MslQwen4GdnRingCommitParams& p [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint vh = tg_id.x;
+    uint dv = tg_id.y;
+    if (vh >= p.v_heads || dv >= p.head_dim || p.commit_steps == 0u) {
+        return;
+    }
+
+    uint ratio = max(p.v_heads / max(p.qk_heads, 1u), 1u);
+    uint qkh = (p.tiled_heads != 0u) ? (vh % max(p.qk_heads, 1u)) : (vh / ratio);
+    uint k_off = p.qk_heads * p.head_dim + qkh * p.head_dim;
+    uint v_off = 2u * p.qk_heads * p.head_dim + vh * p.head_dim + dv;
+
+    ulong st_row = (ulong(vh) * ulong(p.head_dim) + ulong(dv)) * ulong(p.head_dim);
+    float s_reg[4];
+    for (uint c = 0u; c < 4u; ++c) {
+        uint dk = lane + c * 32u;
+        s_reg[c] = (dk < p.head_dim) ? state[st_row + ulong(dk)] : 0.0f;
+    }
+
+    uint cap = max(p.ring_cap, 1u);
+    for (uint s = 0u; s < p.commit_steps; ++s) {
+        uint slot = (p.ring_head + s) % cap;
+        ulong sv = ulong(slot) * ulong(p.v_heads) + ulong(vh);
+        float decay = ring_decay[sv];
+        float beta = ring_beta[sv];
+
+        ulong s_base = ulong(slot) * ulong(p.d_tot);
+        float k_loc[4];
+        float sk_loc = 0.0f;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint dk = lane + c * 32u;
+            if (dk < p.head_dim) {
+                k_loc[c] = bf16_to_f32(ring_qkv[s_base + ulong(k_off + dk)]);
+                s_reg[c] *= decay;
+                sk_loc += s_reg[c] * k_loc[c];
+            } else {
+                k_loc[c] = 0.0f;
+            }
+        }
+        float sk = simd_sum(sk_loc);
+        float v_val = bf16_to_f32(ring_qkv[s_base + ulong(v_off)]);
+        float delta = (v_val - sk) * beta;
+        for (uint c = 0u; c < 4u; ++c) {
+            s_reg[c] += k_loc[c] * delta;
+        }
+    }
+
+    for (uint c = 0u; c < 4u; ++c) {
+        uint dk = lane + c * 32u;
+        if (dk < p.head_dim) {
+            state[st_row + ulong(dk)] = s_reg[c];
+        }
+    }
+}
+
+// ReplaySSM W=16 GPU conv1d state commit kernel: shifts conv_state[3, d_tot] by `commit_steps`
+// raw pre-conv token vectors from ring_qkv_raw.
+// Grid: (ceil(d_tot / 256), 1, 1), Threadgroup: (256, 1, 1).
+kernel void qwen4_gdn_conv_ring_commit_bf16(
+    device const ushort* ring_qkv_raw [[buffer(0)]],
+    device ushort* conv_state [[buffer(1)]],
+    constant MslQwen4GdnRingCommitParams& p [[buffer(2)]],
+    uint d [[thread_position_in_grid]]
+) {
+    if (d >= p.d_tot || p.commit_steps == 0u) {
+        return;
+    }
+    ushort h0 = conv_state[d];
+    ushort h1 = conv_state[ulong(p.d_tot) + ulong(d)];
+    ushort h2 = conv_state[2ul * ulong(p.d_tot) + ulong(d)];
+    uint cap = max(p.ring_cap, 1u);
+    for (uint s = 0u; s < p.commit_steps; ++s) {
+        uint slot = (p.ring_head + s) % cap;
+        ushort cur = ring_qkv_raw[ulong(slot) * ulong(p.d_tot) + ulong(d)];
+        h0 = h1;
+        h1 = h2;
+        h2 = cur;
+    }
+    conv_state[d] = h0;
+    conv_state[ulong(p.d_tot) + ulong(d)] = h1;
+    conv_state[2ul * ulong(p.d_tot) + ulong(d)] = h2;
+}
+
+// ReplaySSM W=16 verify-mode conv1d + SiLU: records raw pre-conv qkv into ring_qkv_raw
+// and overwrites qkv with silu(conv) without mutating conv_state.
+// Grid: (ceil(d_tot / 256), 1, 1), Threadgroup: (256, 1, 1).
+kernel void qwen4_gdn_conv_verify_bf16(
+    device ushort* qkv [[buffer(0)]],
+    device const float* conv_w [[buffer(1)]],
+    device const ushort* conv_state [[buffer(2)]],
+    device ushort* ring_qkv_raw [[buffer(3)]],
+    constant MslQwen4GdnRingVerifyParams& p [[buffer(4)]],
+    uint d [[thread_position_in_grid]]
+) {
+    if (d >= p.d_tot || p.t_count == 0u) {
+        return;
+    }
+    ulong w_off = ulong(d) * 4ul;
+    float w0 = conv_w[w_off];
+    float w1 = conv_w[w_off + 1ul];
+    float w2 = conv_w[w_off + 2ul];
+    float w3 = conv_w[w_off + 3ul];
+
+    float h0 = bf16_to_f32(conv_state[d]);
+    float h1 = bf16_to_f32(conv_state[ulong(p.d_tot) + ulong(d)]);
+    float h2 = bf16_to_f32(conv_state[2ul * ulong(p.d_tot) + ulong(d)]);
+    uint cap = max(p.ring_cap, 1u);
+
+    for (uint t = 0u; t < p.t_count; ++t) {
+        ulong td = ulong(t) * ulong(p.d_tot) + ulong(d);
+        ushort raw_bits = qkv[td];
+        uint slot = (p.ring_head + t) % cap;
+        ring_qkv_raw[ulong(slot) * ulong(p.d_tot) + ulong(d)] = raw_bits;
+        float cur = bf16_to_f32(raw_bits);
+        float conv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
+        qkv[td] = f32_to_bf16(silu_f32(conv));
+        h0 = h1;
+        h1 = h2;
+        h2 = cur;
+    }
+}
+
 inline void qsa_cta_norm_and_neox_rope(
     float val,
     float nw,

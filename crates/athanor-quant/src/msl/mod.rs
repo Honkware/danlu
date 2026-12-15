@@ -406,6 +406,97 @@ pub struct MslQuestParams {
     pub scale: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslSplitKReduceParams {
+    pub t_count: u32,
+    pub rows: u32,
+    pub k_splits: u32,
+    pub epilogue: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslSdpa2PassParams {
+    pub t_count: u32,
+    pub num_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub pos_start: u32,
+    pub sliding_window: u32,
+    pub n_splits: u32,
+    pub _pad0: u32,
+    pub scale: f32,
+    pub softcap: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslQwen4GdnRingVerifyParams {
+    pub t_count: u32,
+    pub qk_heads: u32,
+    pub v_heads: u32,
+    pub head_dim: u32,
+    pub d_tot: u32,
+    pub ring_head: u32,
+    pub ring_cap: u32,
+    pub tiled_heads: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslQwen4GdnRingCommitParams {
+    pub commit_steps: u32,
+    pub qk_heads: u32,
+    pub v_heads: u32,
+    pub head_dim: u32,
+    pub d_tot: u32,
+    pub ring_head: u32,
+    pub ring_cap: u32,
+    pub tiled_heads: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslQuestSelectParams {
+    pub num_heads: u32,
+    pub num_kv_heads: u32,
+    pub num_pages: u32,
+    pub top_k_pages: u32,
+    pub pin_sink_pages: u32,
+    pub pin_tail_pages: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslMlaPrefillParams {
+    pub t_count: u32,
+    pub num_heads: u32,
+    pub start_pos: u32,
+    pub d_nope: u32,
+    pub d_rope: u32,
+    pub d_kv_lora: u32,
+    pub d_v: u32,
+    pub scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslMlaAppendParams {
+    pub t_count: u32,
+    pub num_heads: u32,
+    pub start_pos: u32,
+    pub d_nope: u32,
+    pub d_rope: u32,
+    pub d_kv_lora: u32,
+    pub rotary_dim: u32,
+    pub rope_neox: u32,
+    pub eps: f32,
+    pub _pad0: u32,
+}
+
 pub const MSL_COMMON_HEADER: &str = r#"#include <metal_stdlib>
 using namespace metal;
 
@@ -902,11 +993,88 @@ struct MslQuestParams {
     uint page_tokens;
     float scale;
 };
+
+struct MslSplitKReduceParams {
+    uint t_count;
+    uint rows;
+    uint k_splits;
+    uint epilogue;
+};
+
+struct MslSdpa2PassParams {
+    uint t_count;
+    uint num_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint pos_start;
+    uint sliding_window;
+    uint n_splits;
+    uint _pad0;
+    float scale;
+    float softcap;
+};
+
+struct MslQwen4GdnRingVerifyParams {
+    uint t_count;
+    uint qk_heads;
+    uint v_heads;
+    uint head_dim;
+    uint d_tot;
+    uint ring_head;
+    uint ring_cap;
+    uint tiled_heads;
+};
+
+struct MslQwen4GdnRingCommitParams {
+    uint commit_steps;
+    uint qk_heads;
+    uint v_heads;
+    uint head_dim;
+    uint d_tot;
+    uint ring_head;
+    uint ring_cap;
+    uint tiled_heads;
+};
+
+struct MslQuestSelectParams {
+    uint num_heads;
+    uint num_kv_heads;
+    uint num_pages;
+    uint top_k_pages;
+    uint pin_sink_pages;
+    uint pin_tail_pages;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct MslMlaPrefillParams {
+    uint t_count;
+    uint num_heads;
+    uint start_pos;
+    uint d_nope;
+    uint d_rope;
+    uint d_kv_lora;
+    uint d_v;
+    float scale;
+};
+
+struct MslMlaAppendParams {
+    uint t_count;
+    uint num_heads;
+    uint start_pos;
+    uint d_nope;
+    uint d_rope;
+    uint d_kv_lora;
+    uint rotary_dim;
+    uint rope_neox;
+    float eps;
+    uint _pad0;
+};
 "#;
 
 pub use exl3::build_msl_exl3_module;
 pub use gguf_native::build_msl_gguf_native_module;
-pub use linear::build_msl_linear_module;
+pub use linear::{build_msl_linear_module, build_msl_nax_module};
 pub use mla_quest::build_msl_mla_quest_module;
 pub use qwen4::build_msl_qwen4_module;
 pub use transformer::{build_msl_moe_lmhead_module, build_msl_transformer_module};

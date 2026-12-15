@@ -1,5 +1,7 @@
 pub mod arena;
 pub mod backend;
+pub mod cluster;
+pub mod decode_driver;
 pub mod engine;
 pub mod hybrid_state;
 pub mod loop_guard;
@@ -14,8 +16,12 @@ pub mod speculative;
 pub mod suffix_spec;
 pub mod trace;
 pub mod unified;
+pub mod vision;
 
 pub use backend::BackendPreference;
+pub use decode_driver::{
+    DecodeDriverBackend, DecodeDriverConfig, GuardedStreamOutcome, run_guarded_stream,
+};
 pub use engine::{LoadedModel, RuntimeError, StepResult, StepTimingsNs, StreamGuardReport};
 pub use loop_guard::{
     GuardAction, LoopEvent, LoopGuard, LoopGuardConfig, ThinkingTags, detect_thinking_tags,
@@ -35,3 +41,4 @@ pub use speculative::{
 };
 pub use trace::TraceRecorder;
 pub use unified::{UnifiedEngine, UnifiedKvCacheMode, UnifiedOptions, UnifiedQuantPref};
+pub use vision::{VisionGridConfig, VisionProjectorKind};

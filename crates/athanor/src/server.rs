@@ -3,12 +3,13 @@ use crate::chat_template::{
     stop_strings,
 };
 use crate::lifecycle::{
-    ActiveModel, CountedBody, LifecycleError, ModelSupervisor, ModelTarget,
+    ActiveModel, CountedBody, LifecycleError, ModelPool, ModelSupervisor, ModelTarget,
 };
 use crate::metrics::{ServerMetrics, apply_cors_headers, check_api_key};
 use crate::tool_stream::{
     ToolStreamEmitter, ToolStreamEvent, Utf8ChunkDecoder, build_tool_choice_schema,
 };
+use crate::top_ui::serve_ui_html;
 use athanor_quant::Tokenizer;
 use athanor_runtime::loop_guard::{
     GuardAction, LoopEvent, LoopGuard, LoopGuardConfig, prompt_opens_thinking,
@@ -18,13 +19,17 @@ use athanor_runtime::sampling::{
     sample_topk_candidates_with_adjustments,
 };
 use athanor_runtime::speculative::generate_speculative_stream_deferred_with_policy;
+use athanor_sched::radix::{
+    CacheDiffDiag, CacheMissReason, CachePriority, KV_PAGE_TOKENS, PhysicalPagePool, RadixState,
+    RetainedPayload,
+};
 use athanor_sched::spec::SplitMix64;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Json, Path, State};
-use axum::http::header::{HeaderName, HeaderValue, ORIGIN};
+use axum::http::header::{HeaderMap, HeaderName, HeaderValue, ORIGIN};
 use axum::http::{Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -50,6 +55,10 @@ pub const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const LOOP_EVENT_HEADER: HeaderName = HeaderName::from_static("x-athanor-loop-event");
 const X_SHOULD_RETRY_HEADER: HeaderName = HeaderName::from_static("x-should-retry");
 const RETRY_AFTER_HEADER: HeaderName = HeaderName::from_static("retry-after");
+const CACHE_HIT_TOKENS_HEADER: HeaderName = HeaderName::from_static("x-athanor-cache-hit-tokens");
+const CACHE_MISS_POS_HEADER: HeaderName = HeaderName::from_static("x-athanor-cache-miss-pos");
+const CACHE_MISS_REASON_HEADER: HeaderName = HeaderName::from_static("x-athanor-cache-miss-reason");
+const CACHE_SECTION_HEADER: HeaderName = HeaderName::from_static("x-athanor-cache-section");
 
 /// Stream wrapper that sets `cancel` to `true` when dropped (for example on HTTP client disconnect).
 pub struct CancelStream<S> {
@@ -91,6 +100,9 @@ pub struct ServerConfig {
     pub cors_origins: Vec<String>,
     pub default_loop_guard: bool,
     pub default_thinking_budget: Option<usize>,
+    pub ui_enabled: bool,
+    pub ctx_checkpoints: bool,
+    pub ser_config: Option<(usize, f32)>,
 }
 
 impl Default for ServerConfig {
@@ -105,8 +117,178 @@ impl Default for ServerConfig {
             cors_origins: Vec::new(),
             default_loop_guard: true,
             default_thinking_budget: None,
+            ui_enabled: false,
+            ctx_checkpoints: false,
+            ser_config: None,
         }
     }
+}
+
+struct ModelCacheTree {
+    is_hybrid: bool,
+    pool: PhysicalPagePool,
+    radix: RadixState,
+}
+
+#[derive(Default)]
+pub struct ServerCacheTracker {
+    trees: HashMap<String, ModelCacheTree>,
+    pub cache_hits_total: u64,
+    pub cache_misses_total: u64,
+    pub cache_hit_tokens_total: u64,
+    pub cache_prompt_tokens_total: u64,
+}
+
+impl ServerCacheTracker {
+    pub fn diagnose_and_record(
+        &mut self,
+        model_id: &str,
+        is_hybrid: bool,
+        tokens: &[u32],
+        priority: CachePriority,
+        session_id: Option<&str>,
+    ) -> CacheDiffDiag {
+        let tree = self
+            .trees
+            .entry(model_id.to_string())
+            .or_insert_with(|| {
+                let cap_pages = 4096usize;
+                let radix = RadixState::new(cap_pages * 2, is_hybrid)
+                    .expect("valid radix capacity for server cache tracker");
+                ModelCacheTree {
+                    is_hybrid,
+                    pool: PhysicalPagePool::new(cap_pages),
+                    radix,
+                }
+            });
+        if tree.is_hybrid != is_hybrid {
+            let cap_pages = 4096usize;
+            if let Ok(radix) = RadixState::new(cap_pages * 2, is_hybrid) {
+                tree.is_hybrid = is_hybrid;
+                tree.pool = PhysicalPagePool::new(cap_pages);
+                tree.radix = radix;
+            }
+        }
+
+        let diag = tree.radix.diagnose_text_prefix(tokens);
+        let page_toks = KV_PAGE_TOKENS as usize;
+        let need_pages = tokens.len() / page_toks;
+        if need_pages > 0 {
+            if tree.pool.counts().free < need_pages {
+                let _ = tree.radix.evict_pages(&mut tree.pool, need_pages); // ignore: best-effort tracker eviction.
+            }
+            if tree.pool.counts().free >= need_pages {
+                let payload = if is_hybrid {
+                    RetainedPayload::HybridCheckpoint {
+                        state_slot: 0,
+                        tail_page: None,
+                    }
+                } else {
+                    RetainedPayload::KvPagesOnly
+                };
+                if let Err(err) = tree.radix.insert_text_with_priority(
+                    &mut tree.pool,
+                    tokens,
+                    payload,
+                    false,
+                    priority,
+                    session_id,
+                ) {
+                    tracing::debug!(error = %err, "cache diagnostics insertion skipped");
+                }
+            }
+        }
+        diag
+    }
+}
+
+fn cache_miss_reason_slug(reason: CacheMissReason) -> &'static str {
+    match reason {
+        CacheMissReason::FullHit => "full_hit",
+        CacheMissReason::EmptyPrompt => "empty_prompt",
+        CacheMissReason::TreeEmpty => "tree_empty",
+        CacheMissReason::TokenMismatch { .. } => "token_mismatch",
+        CacheMissReason::MropePosMismatch { .. } => "mrope_pos_mismatch",
+        CacheMissReason::MediaDigestMismatch => "media_digest_mismatch",
+        CacheMissReason::HybridGdnBoundary => "hybrid_gdn_boundary",
+        CacheMissReason::TailUnaligned => "tail_unaligned",
+        CacheMissReason::EvictedOrMissingPage => "evicted_or_missing_page",
+    }
+}
+
+fn resolve_cache_priority(
+    prompt_cache_key: Option<&str>,
+    has_cache_control: bool,
+) -> (CachePriority, Option<&str>) {
+    let session = prompt_cache_key.map(str::trim).filter(|s| !s.is_empty());
+    let priority = if has_cache_control {
+        CachePriority::CacheControl
+    } else if session.is_some() {
+        CachePriority::SessionAffinity
+    } else {
+        CachePriority::Normal
+    };
+    (priority, session)
+}
+
+fn value_has_cache_control(val: &Value) -> bool {
+    match val {
+        Value::Object(map) => {
+            map.contains_key("cache_control")
+                || map.values().any(value_has_cache_control)
+        }
+        Value::Array(arr) => arr.iter().any(value_has_cache_control),
+        _ => false,
+    }
+}
+
+fn record_and_diagnose_cache(
+    state: &AppState,
+    active: &ActiveModel,
+    tokens: &[u32],
+    priority: CachePriority,
+    session_id: Option<&str>,
+) -> CacheDiffDiag {
+    let mut tracker = state
+        .cache_tracker
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let diag = tracker.diagnose_and_record(
+        &active.id,
+        active.config.gdn_layer_count() > 0,
+        tokens,
+        priority,
+        session_id,
+    );
+    if diag.hit_tokens > 0 {
+        tracker.cache_hits_total += 1;
+    } else {
+        tracker.cache_misses_total += 1;
+    }
+    tracker.cache_hit_tokens_total += diag.hit_tokens as u64;
+    tracker.cache_prompt_tokens_total += tokens.len() as u64;
+    diag
+}
+
+fn attach_cache_diag_headers(resp: &mut Response, diag: &CacheDiffDiag) {
+    if let Ok(hv) = HeaderValue::from_str(&diag.hit_tokens.to_string()) {
+        resp.headers_mut().insert(CACHE_HIT_TOKENS_HEADER, hv);
+    }
+    let miss_pos_str = diag
+        .miss_pos
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    if let Ok(hv) = HeaderValue::from_str(&miss_pos_str) {
+        resp.headers_mut().insert(CACHE_MISS_POS_HEADER, hv);
+    }
+    resp.headers_mut().insert(
+        CACHE_MISS_REASON_HEADER,
+        HeaderValue::from_static(cache_miss_reason_slug(diag.miss_reason)),
+    );
+    resp.headers_mut().insert(
+        CACHE_SECTION_HEADER,
+        HeaderValue::from_static(diag.cache_section()),
+    );
 }
 
 #[derive(Default)]
@@ -166,24 +348,42 @@ impl ResponseHistory {
 #[derive(Clone)]
 pub struct AppState {
     pub supervisor: ModelSupervisor,
+    pub model_pool: Arc<ModelPool>,
     pub config: ServerConfig,
     pub responses: Arc<Mutex<ResponseHistory>>,
     pub req_counter: Arc<AtomicU64>,
     pub metrics: Arc<ServerMetrics>,
+    pub cache_tracker: Arc<Mutex<ServerCacheTracker>>,
 }
 
 impl AppState {
     pub fn new(supervisor: ModelSupervisor, config: ServerConfig) -> Self {
+        let model_pool = Arc::new(ModelPool::single(supervisor.clone()));
         Self {
             supervisor,
+            model_pool,
             config,
             responses: Arc::new(Mutex::new(ResponseHistory::default())),
             req_counter: Arc::new(AtomicU64::new(1)),
             metrics: Arc::new(ServerMetrics::new()),
+            cache_tracker: Arc::new(Mutex::new(ServerCacheTracker::default())),
         }
     }
 
-    fn next_id(&self, prefix: &str) -> String {
+    pub fn with_pool(model_pool: Arc<ModelPool>, config: ServerConfig) -> Self {
+        let supervisor = model_pool.primary().clone();
+        Self {
+            supervisor,
+            model_pool,
+            config,
+            responses: Arc::new(Mutex::new(ResponseHistory::default())),
+            req_counter: Arc::new(AtomicU64::new(1)),
+            metrics: Arc::new(ServerMetrics::new()),
+            cache_tracker: Arc::new(Mutex::new(ServerCacheTracker::default())),
+        }
+    }
+
+    pub(crate) fn next_id(&self, prefix: &str) -> String {
         let n = self.req_counter.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}_{n}")
     }
@@ -191,6 +391,8 @@ impl AppState {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(ui_page_handler))
+        .route("/ui", get(ui_page_handler))
         .route("/health", get(health_handler))
         .route("/metrics", get(metrics_handler))
         .route("/v1/models", get(list_models_handler))
@@ -199,12 +401,26 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/models/reload", post(reload_model_handler))
         .route("/v1/chat/completions", post(openai_chat_completions))
         .route("/v1/completions", post(openai_completions))
+        .route("/v1/embeddings", post(openai_embeddings_handler))
+        .route("/v1/rerank", post(rerank_handler))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/responses", get(ws_responses_handler).post(http_responses_create))
         .route("/v1/responses/{id}", get(http_responses_get))
+        .merge(crate::ollama::ollama_routes())
         .layer(middleware::from_fn_with_state(state.clone(), auth_and_cors_middleware))
         .with_state(state)
+}
+
+async fn ui_page_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !state.config.ui_enabled {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "web UI disabled (pass --ui to enable)".to_string(),
+        );
+    }
+    serve_ui_html(&headers)
 }
 
 async fn auth_and_cors_middleware(
@@ -323,7 +539,7 @@ fn json_error_with_code(
     resp
 }
 
-fn json_error(status: StatusCode, err_type: &str, message: String) -> Response {
+pub(crate) fn json_error(status: StatusCode, err_type: &str, message: String) -> Response {
     json_error_with_code(status, err_type, None, message)
 }
 
@@ -343,7 +559,7 @@ fn anthropic_error(status: StatusCode, err_type: &str, message: String) -> Respo
     resp
 }
 
-fn lifecycle_err_response(err: LifecycleError, anthropic_fmt: bool) -> Response {
+pub(crate) fn lifecycle_err_response(err: LifecycleError, anthropic_fmt: bool) -> Response {
     let status = match &err {
         LifecycleError::NoModelConfigured | LifecycleError::PrepareFailed { .. } => {
             StatusCode::BAD_REQUEST
@@ -358,13 +574,13 @@ fn lifecycle_err_response(err: LifecycleError, anthropic_fmt: bool) -> Response 
     }
 }
 
-struct MetricsRequestGuard {
+pub(crate) struct MetricsRequestGuard {
     metrics: Arc<ServerMetrics>,
     failed: bool,
 }
 
 impl MetricsRequestGuard {
-    fn start(metrics: &Arc<ServerMetrics>) -> Self {
+    pub(crate) fn start(metrics: &Arc<ServerMetrics>) -> Self {
         metrics.requests_total.fetch_add(1, Ordering::Relaxed);
         metrics.active_requests.fetch_add(1, Ordering::Relaxed);
         Self {
@@ -373,7 +589,7 @@ impl MetricsRequestGuard {
         }
     }
 
-    fn mark_error(&mut self) {
+    pub(crate) fn mark_error(&mut self) {
         if !self.failed {
             self.failed = true;
             self.metrics.requests_errors.fetch_add(1, Ordering::Relaxed);
@@ -410,9 +626,36 @@ async fn health_handler(State(state): State<AppState>) -> Response {
 
 async fn metrics_handler(State(state): State<AppState>) -> Response {
     let (active_slots, max_slots, model_loaded) = state.supervisor.slot_metrics();
-    let body = state
+    let mut body = state
         .metrics
         .render_prometheus(active_slots, max_slots, model_loaded);
+    let (hits, misses, hit_toks, prompt_toks) = {
+        let tracker = state
+            .cache_tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        (
+            tracker.cache_hits_total,
+            tracker.cache_misses_total,
+            tracker.cache_hit_tokens_total,
+            tracker.cache_prompt_tokens_total,
+        )
+    };
+    body.push_str(&format!(
+        "\n\
+         # HELP athanor_cache_hits_total Total requests with prefix cache hit.\n\
+         # TYPE athanor_cache_hits_total counter\n\
+         athanor_cache_hits_total {hits}\n\
+         # HELP athanor_cache_misses_total Total requests with prefix cache miss.\n\
+         # TYPE athanor_cache_misses_total counter\n\
+         athanor_cache_misses_total {misses}\n\
+         # HELP athanor_cache_hit_tokens_total Cumulative prompt tokens served from prefix cache.\n\
+         # TYPE athanor_cache_hit_tokens_total counter\n\
+         athanor_cache_hit_tokens_total {hit_toks}\n\
+         # HELP athanor_cache_prompt_tokens_total Cumulative prompt tokens evaluated for prefix cache.\n\
+         # TYPE athanor_cache_prompt_tokens_total counter\n\
+         athanor_cache_prompt_tokens_total {prompt_toks}\n"
+    ));
     (
         StatusCode::OK,
         [(
@@ -425,37 +668,38 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
 }
 
 async fn list_models_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let id = state
-        .supervisor
-        .active_model_id()
-        .unwrap_or_else(|| "athanor-unloaded".to_string());
-    let max_seq = state
-        .supervisor
-        .try_acquire_if_serving()
-        .map(|(active, _guard)| active.config.max_seq_len);
+    let created = unix_timestamp();
+    let pool_models = state.model_pool.list_models();
+    let data: Vec<Value> = pool_models
+        .into_iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "object": "model",
+                "created": created,
+                "owned_by": "athanor",
+                "state": m.state,
+                "pinned": m.pinned,
+                "mode": "chat",
+                "max_model_len": m.max_seq_len,
+                "context_length": m.max_seq_len,
+                "context_window": m.max_seq_len,
+                "meta": { "n_ctx": m.max_seq_len },
+                "input_modalities": ["text"],
+                "output_modalities": ["text"],
+                "supported_parameters": [
+                    "tools",
+                    "tool_choice",
+                    "reasoning_effort",
+                    "structured_outputs",
+                    "parallel_tool_calls"
+                ],
+            })
+        })
+        .collect();
     Json(json!({
         "object": "list",
-        "data": [{
-            "id": id,
-            "object": "model",
-            "created": unix_timestamp(),
-            "owned_by": "athanor",
-            "state": state.supervisor.state(),
-            "mode": "chat",
-            "max_model_len": max_seq,
-            "context_length": max_seq,
-            "context_window": max_seq,
-            "meta": { "n_ctx": max_seq },
-            "input_modalities": ["text"],
-            "output_modalities": ["text"],
-            "supported_parameters": [
-                "tools",
-                "tool_choice",
-                "reasoning_effort",
-                "structured_outputs",
-                "parallel_tool_calls"
-            ],
-        }]
+        "data": data,
     }))
 }
 
@@ -544,29 +788,29 @@ struct StreamOptions {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct ChatMessageInput {
-    role: String,
+pub(crate) struct ChatMessageInput {
+    pub(crate) role: String,
     #[serde(default)]
-    content: Value,
+    pub(crate) content: Value,
     #[serde(default)]
-    name: Option<String>,
+    pub(crate) name: Option<String>,
     #[serde(default)]
-    tool_call_id: Option<String>,
+    pub(crate) tool_call_id: Option<String>,
     #[serde(default)]
-    tool_calls: Option<Vec<Value>>,
+    pub(crate) tool_calls: Option<Vec<Value>>,
     #[serde(default)]
-    reasoning_content: Option<String>,
+    pub(crate) reasoning_content: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
-enum StringOrVec {
+pub(crate) enum StringOrVec {
     One(String),
     Many(Vec<String>),
 }
 
 impl StringOrVec {
-    fn into_vec(self) -> Vec<String> {
+    pub(crate) fn into_vec(self) -> Vec<String> {
         match self {
             Self::One(s) => vec![s],
             Self::Many(v) => v,
@@ -597,22 +841,22 @@ struct AnthropicThinkingSpec {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct SamplingOverrides {
-    top_p: Option<f32>,
-    top_k: Option<usize>,
-    seed: Option<u64>,
-    repetition_penalty: Option<f32>,
-    presence_penalty: Option<f32>,
-    frequency_penalty: Option<f32>,
-    min_p: Option<f32>,
-    dry_multiplier: Option<f32>,
-    dry_base: Option<f32>,
-    dry_allowed_length: Option<usize>,
-    dry_count_multiplier: Option<f32>,
-    dry_count_base: Option<f32>,
-    dry_count_allowed: Option<usize>,
-    dry_count_min_match: Option<usize>,
-    dry_penalty_last_n: Option<usize>,
+pub(crate) struct SamplingOverrides {
+    pub(crate) top_p: Option<f32>,
+    pub(crate) top_k: Option<usize>,
+    pub(crate) seed: Option<u64>,
+    pub(crate) repetition_penalty: Option<f32>,
+    pub(crate) presence_penalty: Option<f32>,
+    pub(crate) frequency_penalty: Option<f32>,
+    pub(crate) min_p: Option<f32>,
+    pub(crate) dry_multiplier: Option<f32>,
+    pub(crate) dry_base: Option<f32>,
+    pub(crate) dry_allowed_length: Option<usize>,
+    pub(crate) dry_count_multiplier: Option<f32>,
+    pub(crate) dry_count_base: Option<f32>,
+    pub(crate) dry_count_allowed: Option<usize>,
+    pub(crate) dry_count_min_match: Option<usize>,
+    pub(crate) dry_penalty_last_n: Option<usize>,
 }
 
 impl SamplingOverrides {
@@ -1143,7 +1387,7 @@ pub fn normalize_tool_history(messages: &[ChatMessage]) -> Vec<ChatMessage> {
     out
 }
 
-fn format_openai_prompt(
+pub(crate) fn format_openai_prompt(
     active: &ActiveModel,
     messages: &[ChatMessageInput],
     tools: Option<&[Value]>,
@@ -1427,7 +1671,7 @@ impl Drop for SequenceLease {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StopReason {
+pub(crate) enum StopReason {
     Eos,
     Length,
     StopSequence,
@@ -1435,32 +1679,32 @@ enum StopReason {
     RepetitionDetected,
 }
 
-struct GenerationRequestCfg<'a> {
-    prompt_tokens: &'a [u32],
-    max_new_tokens: u32,
-    temperature: f32,
-    sampling: SamplingOverrides,
-    stop_sequences: &'a [String],
-    schema_json: Option<&'a str>,
-    defer_schema_until_answer: bool,
-    loop_guard_enabled: bool,
-    thinking_budget: Option<usize>,
-    starts_in_thinking: bool,
-    cancel: Option<&'a AtomicBool>,
+pub(crate) struct GenerationRequestCfg<'a> {
+    pub(crate) prompt_tokens: &'a [u32],
+    pub(crate) max_new_tokens: u32,
+    pub(crate) temperature: f32,
+    pub(crate) sampling: SamplingOverrides,
+    pub(crate) stop_sequences: &'a [String],
+    pub(crate) schema_json: Option<&'a str>,
+    pub(crate) defer_schema_until_answer: bool,
+    pub(crate) loop_guard_enabled: bool,
+    pub(crate) thinking_budget: Option<usize>,
+    pub(crate) starts_in_thinking: bool,
+    pub(crate) cancel: Option<&'a AtomicBool>,
 }
 
-struct GenerationOutcome {
-    text: String,
-    prompt_tokens: usize,
-    prefix_cached_tokens: usize,
-    completion_tokens: usize,
-    stop_reason: StopReason,
-    matched_stop_sequence: Option<String>,
-    ttft_ms: f64,
-    drafted_tokens: usize,
-    accepted_tokens: usize,
-    loop_events: Vec<LoopEvent>,
-    loop_event_header: Option<&'static str>,
+pub(crate) struct GenerationOutcome {
+    pub(crate) text: String,
+    pub(crate) prompt_tokens: usize,
+    pub(crate) prefix_cached_tokens: usize,
+    pub(crate) completion_tokens: usize,
+    pub(crate) stop_reason: StopReason,
+    pub(crate) matched_stop_sequence: Option<String>,
+    pub(crate) ttft_ms: f64,
+    pub(crate) drafted_tokens: usize,
+    pub(crate) accepted_tokens: usize,
+    pub(crate) loop_events: Vec<LoopEvent>,
+    pub(crate) loop_event_header: Option<&'static str>,
 }
 
 fn count_reasoning_tokens(
@@ -1479,7 +1723,7 @@ fn count_reasoning_tokens(
         .clamp(1, completion_tokens)
 }
 
-fn record_outcome_metrics(metrics: &ServerMetrics, out: &GenerationOutcome) {
+pub(crate) fn record_outcome_metrics(metrics: &ServerMetrics, out: &GenerationOutcome) {
     metrics
         .prompt_tokens_total
         .fetch_add(out.prompt_tokens as u64, Ordering::Relaxed);
@@ -1525,7 +1769,7 @@ fn attach_loop_event_header(resp: &mut Response, header_val: Option<&'static str
     }
 }
 
-struct ToolFeed {
+pub(crate) struct ToolFeed {
     emitter: ToolStreamEmitter,
     inject_on_brace: bool,
     in_thinking: bool,
@@ -1536,7 +1780,7 @@ struct ToolFeed {
 }
 
 impl ToolFeed {
-    fn new(
+    pub(crate) fn new(
         active: &ActiveModel,
         starts_in_thinking: bool,
         tools_enabled: bool,
@@ -1569,7 +1813,7 @@ impl ToolFeed {
         }
     }
 
-    fn push_str(&mut self, piece: &str) -> Vec<ToolStreamEvent> {
+    pub(crate) fn push_str(&mut self, piece: &str) -> Vec<ToolStreamEvent> {
         if piece.is_empty() {
             return Vec::new();
         }
@@ -1633,7 +1877,7 @@ impl ToolFeed {
         }
     }
 
-    fn finish(mut self) -> (Vec<ToolStreamEvent>, Vec<crate::tool_stream::ParsedToolCall>) {
+    pub(crate) fn finish(mut self) -> (Vec<ToolStreamEvent>, Vec<crate::tool_stream::ParsedToolCall>) {
         let mut evs = if !self.ws_buf.is_empty() {
             self.emitter.push_str(&std::mem::take(&mut self.ws_buf))
         } else {
@@ -1644,7 +1888,7 @@ impl ToolFeed {
     }
 }
 
-fn run_generation_sync(
+pub(crate) fn run_generation_sync(
     active: &Arc<ActiveModel>,
     req_cfg: &GenerationRequestCfg<'_>,
     mut on_piece: impl FnMut(&str) -> bool,
@@ -2657,7 +2901,12 @@ async fn openai_chat_completions(
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
     let mut req_metrics = MetricsRequestGuard::start(&state.metrics);
-    let (active, in_use_guard) = match state.supervisor.acquire_for_request().await {
+    let requested_model = req.model.clone();
+    let (active, in_use_guard) = match state
+        .model_pool
+        .acquire_for_model(requested_model.as_deref())
+        .await
+    {
         Ok(pair) => pair,
         Err(err) => {
             req_metrics.mark_error();
@@ -2808,6 +3057,13 @@ async fn openai_chat_completions(
         .and_then(|o| o.include_usage)
         .unwrap_or(false);
     let tools_owned: Option<Vec<Value>> = effective_tools.map(|t| t.to_vec());
+    let has_cc = req.cache_control.is_some()
+        || req
+            .messages
+            .iter()
+            .any(|m| value_has_cache_control(&m.content));
+    let (cache_prio, cache_sess) = resolve_cache_priority(req.prompt_cache_key.as_deref(), has_cc);
+    let cache_diag = record_and_diagnose_cache(&state, &active, &prompt_tokens, cache_prio, cache_sess);
 
     if req.stream.unwrap_or(false) {
         let pre_loop_header = (loop_guard_enabled && starts_in_thinking && thinking_budget == Some(0))
@@ -2949,6 +3205,7 @@ async fn openai_chat_completions(
             .keep_alive(KeepAlive::default())
             .into_response();
         attach_loop_event_header(&mut resp, pre_loop_header);
+        attach_cache_diag_headers(&mut resp, &cache_diag);
         return resp;
     }
 
@@ -3067,6 +3324,7 @@ async fn openai_chat_completions(
     )
         .into_response();
     attach_loop_event_header(&mut resp, outcome.loop_event_header);
+    attach_cache_diag_headers(&mut resp, &cache_diag);
     resp
 }
 
@@ -3075,7 +3333,12 @@ async fn openai_completions(
     Json(req): Json<CompletionRequest>,
 ) -> Response {
     let mut req_metrics = MetricsRequestGuard::start(&state.metrics);
-    let (active, in_use_guard) = match state.supervisor.acquire_for_request().await {
+    let requested_model = req.model.clone();
+    let (active, in_use_guard) = match state
+        .model_pool
+        .acquire_for_model(requested_model.as_deref())
+        .await
+    {
         Ok(pair) => pair,
         Err(err) => {
             req_metrics.mark_error();
@@ -3135,6 +3398,13 @@ async fn openai_completions(
         .as_ref()
         .and_then(|o| o.include_usage)
         .unwrap_or(false);
+    let cache_diag = record_and_diagnose_cache(
+        &state,
+        &active,
+        &prompt_tokens,
+        CachePriority::Normal,
+        None,
+    );
 
     if req.stream.unwrap_or(false) {
         let pre_loop_header = (loop_guard_enabled && starts_in_thinking && thinking_budget == Some(0))
@@ -3246,6 +3516,7 @@ async fn openai_completions(
             .keep_alive(KeepAlive::default())
             .into_response();
         attach_loop_event_header(&mut resp, pre_loop_header);
+        attach_cache_diag_headers(&mut resp, &cache_diag);
         return resp;
     }
 
@@ -3305,6 +3576,7 @@ async fn openai_completions(
             )
                 .into_response();
             attach_loop_event_header(&mut resp, outcome.loop_event_header);
+            attach_cache_diag_headers(&mut resp, &cache_diag);
             resp
         }
         Ok(Err(msg)) => {
@@ -3318,6 +3590,339 @@ async fn openai_completions(
                 "server_error",
                 err.to_string(),
             )
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct EmbeddingsRequest {
+    #[serde(default)]
+    model: Option<String>,
+    input: StringOrVec,
+    #[serde(default)]
+    dimensions: Option<usize>,
+    #[serde(default)]
+    truncate: Option<bool>,
+}
+
+pub(crate) fn compute_embeddings_batch(
+    active: &ActiveModel,
+    inputs: &[String],
+    dimensions: Option<usize>,
+    truncate: bool,
+) -> Result<(Vec<Vec<f32>>, usize), String> {
+    let hidden = active.config.hidden_size as usize;
+    let max_ctx = (active.config.max_seq_len as usize).max(1);
+    let mut model = active.model.lock().unwrap_or_else(|p| p.into_inner());
+    let mut out_vecs = Vec::with_capacity(inputs.len());
+    let mut total_tokens = 0usize;
+
+    for text in inputs {
+        let mut toks = model.tokenizer().encode(text, true);
+        if toks.is_empty() {
+            toks.push(active.config.bos_token_id.unwrap_or(0));
+        }
+        if toks.len() > max_ctx {
+            if truncate {
+                toks.truncate(max_ctx);
+            } else {
+                return Err(format!(
+                    "embedding input exceeds context length: {} > {max_ctx}",
+                    toks.len()
+                ));
+            }
+        }
+        total_tokens += toks.len();
+        let raw_hidden = model
+            .extract_hidden_states(&toks)
+            .map_err(|e| format!("embedding extraction failed: {e}"))?;
+        let seq_len = raw_hidden.len() / hidden.max(1);
+        if seq_len == 0 || hidden == 0 {
+            return Err("model produced empty hidden states for embedding".to_string());
+        }
+        let mut pooled = vec![0.0f32; hidden];
+        for t in 0..seq_len {
+            let row = &raw_hidden[t * hidden..(t + 1) * hidden];
+            for (dst, &val) in pooled.iter_mut().zip(row) {
+                *dst += val;
+            }
+        }
+        let inv = 1.0f32 / (seq_len as f32);
+        for v in &mut pooled {
+            *v *= inv;
+        }
+        if let Some(dim) = dimensions.filter(|&d| d > 0 && d < pooled.len()) {
+            pooled.truncate(dim);
+        }
+        let norm_sq: f64 = pooled.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        let norm = norm_sq.sqrt();
+        if norm > 0.0 {
+            let inv_norm = (1.0 / norm) as f32;
+            for v in &mut pooled {
+                *v *= inv_norm;
+            }
+        }
+        out_vecs.push(pooled);
+    }
+
+    Ok((out_vecs, total_tokens))
+}
+
+async fn openai_embeddings_handler(
+    State(state): State<AppState>,
+    Json(req): Json<EmbeddingsRequest>,
+) -> Response {
+    let mut req_metrics = MetricsRequestGuard::start(&state.metrics);
+    let requested_model = req.model.clone();
+    let (active, in_use_guard) = match state
+        .model_pool
+        .acquire_for_model(requested_model.as_deref())
+        .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            req_metrics.mark_error();
+            return lifecycle_err_response(err, false);
+        }
+    };
+
+    let inputs = req.input.into_vec();
+    if inputs.is_empty() {
+        req_metrics.mark_error();
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "input must contain at least one string".to_string(),
+        );
+    }
+
+    let model_name = req.model.unwrap_or_else(|| active.id.clone());
+    let truncate = req.truncate.unwrap_or(true);
+    let dimensions = req.dimensions;
+    let active_c = Arc::clone(&active);
+    let res = tokio::task::spawn_blocking(move || {
+        let _hold = in_use_guard;
+        compute_embeddings_batch(&active_c, &inputs, dimensions, truncate)
+    })
+    .await;
+
+    match res {
+        Ok(Ok((vectors, total_tokens))) => {
+            let data: Vec<Value> = vectors
+                .into_iter()
+                .enumerate()
+                .map(|(index, embedding)| {
+                    json!({
+                        "object": "embedding",
+                        "embedding": embedding,
+                        "index": index,
+                    })
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "object": "list",
+                    "data": data,
+                    "model": model_name,
+                    "usage": {
+                        "prompt_tokens": total_tokens,
+                        "total_tokens": total_tokens,
+                    }
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(msg)) => {
+            req_metrics.mark_error();
+            json_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
+        }
+        Err(err) => {
+            req_metrics.mark_error();
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", err.to_string())
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum RerankDocInput {
+    Text(String),
+    Obj { text: String },
+}
+
+impl RerankDocInput {
+    fn into_text(self) -> String {
+        match self {
+            Self::Text(s) => s,
+            Self::Obj { text } => text,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RerankRequest {
+    #[serde(default)]
+    model: Option<String>,
+    query: String,
+    documents: Vec<RerankDocInput>,
+    #[serde(default)]
+    top_n: Option<usize>,
+    #[serde(default)]
+    return_documents: Option<bool>,
+}
+
+fn find_yes_no_token_ids(tok: &Tokenizer) -> (u32, u32) {
+    let yes_ids = tok.encode("yes", false);
+    let no_ids = tok.encode("no", false);
+    if let (Some(&y), Some(&n)) = (yes_ids.first(), no_ids.first())
+        && y != n
+    {
+        return (y, n);
+    }
+    let yes_sp = tok.encode(" yes", false);
+    let no_sp = tok.encode(" no", false);
+    if let (Some(&y), Some(&n)) = (yes_sp.first(), no_sp.first())
+        && y != n
+    {
+        return (y, n);
+    }
+    let vocab = tok.vocab_size().max(2) as u32;
+    (0, 1 % vocab)
+}
+
+async fn rerank_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RerankRequest>,
+) -> Response {
+    let mut req_metrics = MetricsRequestGuard::start(&state.metrics);
+    let requested_model = req.model.clone();
+    let (active, in_use_guard) = match state
+        .model_pool
+        .acquire_for_model(requested_model.as_deref())
+        .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            req_metrics.mark_error();
+            return lifecycle_err_response(err, false);
+        }
+    };
+
+    if req.documents.is_empty() {
+        req_metrics.mark_error();
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "documents must be non-empty".to_string(),
+        );
+    }
+
+    let model_name = req.model.unwrap_or_else(|| active.id.clone());
+    let rerank_id = state.next_id("rerank");
+    let query = req.query;
+    let docs: Vec<String> = req.documents.into_iter().map(RerankDocInput::into_text).collect();
+    let top_n = req.top_n;
+    let return_docs = req.return_documents.unwrap_or(true);
+    let active_c = Arc::clone(&active);
+
+    let res = tokio::task::spawn_blocking(move || -> Result<Vec<(usize, f64, String)>, String> {
+        let _hold = in_use_guard;
+        let slot = active_c.checkout_slot();
+        let lease = SequenceLease {
+            active: Arc::clone(&active_c),
+            slot,
+        };
+        let max_ctx = (active_c.config.max_seq_len as usize).max(1);
+        let mut model = active_c.model.lock().unwrap_or_else(|p| p.into_inner());
+        let (yes_tok, no_tok) = find_yes_no_token_ids(model.tokenizer());
+        let mut scored = Vec::with_capacity(docs.len());
+
+        for (idx, doc_text) in docs.into_iter().enumerate() {
+            let prompt = format!(
+                "Query: {query}\nDocument: {doc_text}\nRelevant (yes or no):"
+            );
+            let mut toks = model.tokenizer().encode(&prompt, true);
+            if toks.is_empty() {
+                toks.push(active_c.config.bos_token_id.unwrap_or(0));
+            }
+            if toks.len() > max_ctx {
+                toks.truncate(max_ctx);
+            }
+            let pre = model
+                .prefill(lease.slot, &toks)
+                .map_err(|e| format!("rerank prefill failed: {e}"))?;
+            let _ = model.reset_sequence(lease.slot); // ignore: zero-KV rerank clears sequence state immediately.
+            let y_logit = pre
+                .logits
+                .get(yes_tok as usize)
+                .copied()
+                .unwrap_or(0.0);
+            let n_logit = pre
+                .logits
+                .get(no_tok as usize)
+                .copied()
+                .unwrap_or(0.0);
+            let diff = f64::from(n_logit) - f64::from(y_logit);
+            let score = if diff.is_finite() {
+                1.0 / (1.0 + diff.exp())
+            } else if diff.is_sign_positive() {
+                0.0
+            } else {
+                1.0
+            };
+            scored.push((idx, score, doc_text));
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if let Some(limit) = top_n {
+            scored.truncate(limit);
+        }
+        Ok(scored)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(scored)) => {
+            let doc_units = scored.len();
+            let results: Vec<Value> = scored
+                .into_iter()
+                .map(|(index, relevance_score, text)| {
+                    if return_docs {
+                        json!({
+                            "index": index,
+                            "relevance_score": relevance_score,
+                            "document": { "text": text },
+                        })
+                    } else {
+                        json!({
+                            "index": index,
+                            "relevance_score": relevance_score,
+                        })
+                    }
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "id": rerank_id,
+                    "model": model_name,
+                    "results": results,
+                    "meta": {
+                        "billed_units": {
+                            "search_units": doc_units,
+                        }
+                    }
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(msg)) => {
+            req_metrics.mark_error();
+            json_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
+        }
+        Err(err) => {
+            req_metrics.mark_error();
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", err.to_string())
         }
     }
 }
@@ -3375,7 +3980,12 @@ async fn anthropic_messages(
     Json(req): Json<AnthropicMessagesRequest>,
 ) -> Response {
     let mut req_metrics = MetricsRequestGuard::start(&state.metrics);
-    let (active, in_use_guard) = match state.supervisor.acquire_for_request().await {
+    let requested_model = req.model.clone();
+    let (active, in_use_guard) = match state
+        .model_pool
+        .acquire_for_model(requested_model.as_deref())
+        .await
+    {
         Ok(pair) => pair,
         Err(err) => {
             req_metrics.mark_error();
@@ -3494,6 +4104,14 @@ async fn anthropic_messages(
     let model_name = req.model.unwrap_or_else(|| active.id.clone());
     let msg_id = state.next_id("msg");
     let tools_owned: Option<Vec<Value>> = effective_tools.map(|t| t.to_vec());
+    let has_cc = req.cache_control.is_some()
+        || req.system.as_ref().is_some_and(value_has_cache_control)
+        || req
+            .messages
+            .iter()
+            .any(|m| value_has_cache_control(&m.content));
+    let (cache_prio, cache_sess) = resolve_cache_priority(None, has_cc);
+    let cache_diag = record_and_diagnose_cache(&state, &active, &prompt_tokens, cache_prio, cache_sess);
 
     if req.stream.unwrap_or(false) {
         let pre_loop_header = (loop_guard_enabled && starts_in_thinking && thinking_budget == Some(0))
@@ -3759,6 +4377,7 @@ async fn anthropic_messages(
             .keep_alive(KeepAlive::default())
             .into_response();
         attach_loop_event_header(&mut resp, pre_loop_header);
+        attach_cache_diag_headers(&mut resp, &cache_diag);
         return resp;
     }
 
@@ -3861,6 +4480,7 @@ async fn anthropic_messages(
     )
         .into_response();
     attach_loop_event_header(&mut resp, outcome.loop_event_header);
+    attach_cache_diag_headers(&mut resp, &cache_diag);
     resp
 }
 
@@ -4841,7 +5461,12 @@ async fn http_responses_create(
     Json(req): Json<ResponsesCreateRequest>,
 ) -> Response {
     let mut req_metrics = MetricsRequestGuard::start(&state.metrics);
-    let (active, in_use_guard) = match state.supervisor.acquire_for_request().await {
+    let requested_model = req.model.clone();
+    let (active, in_use_guard) = match state
+        .model_pool
+        .acquire_for_model(requested_model.as_deref())
+        .await
+    {
         Ok(pair) => pair,
         Err(err) => {
             req_metrics.mark_error();
@@ -5010,6 +5635,9 @@ async fn http_responses_create(
     let created_at = unix_timestamp();
     let should_store = req.store.unwrap_or(true);
     let tools_owned: Option<Vec<Value>> = effective_tools.map(|t| t.to_vec());
+    let has_cc = req.cache_control.is_some() || value_has_cache_control(&req.input);
+    let (cache_prio, cache_sess) = resolve_cache_priority(req.prompt_cache_key.as_deref(), has_cc);
+    let cache_diag = record_and_diagnose_cache(&state, &active, &prompt_tokens, cache_prio, cache_sess);
 
     if req.stream.unwrap_or(false) {
         let pre_loop_header = (loop_guard_enabled && starts_in_thinking && thinking_budget == Some(0))
@@ -5328,6 +5956,7 @@ async fn http_responses_create(
             .keep_alive(KeepAlive::default())
             .into_response();
         attach_loop_event_header(&mut resp, pre_loop_header);
+        attach_cache_diag_headers(&mut resp, &cache_diag);
         return resp;
     }
 
@@ -5431,5 +6060,6 @@ async fn http_responses_create(
 
     let mut resp = (StatusCode::OK, Json(final_obj)).into_response();
     attach_loop_event_header(&mut resp, outcome.loop_event_header);
+    attach_cache_diag_headers(&mut resp, &cache_diag);
     resp
 }

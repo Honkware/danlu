@@ -783,3 +783,359 @@ fn apply_so4_rotation(vec: &mut [f32], seed: u64, inverse: bool) {
         chunk.copy_from_slice(&rot);
     }
 }
+
+/// Optimal 8-level (3-bit super-constellation) Gaussian Lloyd-Max centroids for 2-bit TCQ.
+const TCQ2_LEVELS: [f32; 8] = [
+    -2.1519, -1.3439, -0.756, -0.2451, 0.2451, 0.756, 1.3439, 2.1519,
+];
+
+/// Pure-Rust 2/4-bit Viterbi trellis KV codec (`SealKV` / `trellis-kv` pattern).
+/// Combines SO(4) pre-rotation, RMS normalization, a 4-state Ungerboeck convolutional trellis
+/// over an expanded 2^(bits+1) Gaussian Lloyd-Max constellation, and optimal scale refit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrellisKvCodec {
+    pub k_bits: u8,
+    pub v_bits: u8,
+    pub seed: u64,
+}
+
+impl Default for TrellisKvCodec {
+    fn default() -> Self {
+        Self {
+            k_bits: 2,
+            v_bits: 2,
+            seed: 0x5E4C_4B56_0002_0004,
+        }
+    }
+}
+
+impl TrellisKvCodec {
+    pub fn new(bits: u8, seed: u64) -> Result<Self, QuantError> {
+        Self::new_asymmetric(bits, bits, seed)
+    }
+
+    pub fn new_asymmetric(k_bits: u8, v_bits: u8, seed: u64) -> Result<Self, QuantError> {
+        if (k_bits != 2 && k_bits != 4) || (v_bits != 2 && v_bits != 4) {
+            return Err(QuantError::CodecError(format!(
+                "TrellisKvCodec supports 2 or 4 bits, got ({k_bits}, {v_bits})"
+            )));
+        }
+        Ok(Self {
+            k_bits,
+            v_bits,
+            seed,
+        })
+    }
+
+    #[inline]
+    fn vec_encoded_bytes(head_dim: usize, bits: u8) -> usize {
+        4 + (head_dim * bits as usize).div_ceil(8)
+    }
+
+    /// Encodes a single K or V head vector using exact Viterbi trellis search.
+    pub fn encode_vec(&self, src: &[f32], bits: u8, out: &mut [u8]) -> Result<(), QuantError> {
+        if bits != 2 && bits != 4 {
+            return Err(QuantError::CodecError(format!(
+                "TrellisKvCodec bits must be 2 or 4, got {bits}"
+            )));
+        }
+        let d = src.len();
+        if d == 0 || !d.is_multiple_of(4) {
+            return Err(QuantError::InvalidShape(
+                "TrellisKvCodec requires non-empty head_dim % 4 == 0".into(),
+            ));
+        }
+        let need = Self::vec_encoded_bytes(d, bits);
+        if out.len() != need {
+            return Err(QuantError::InvalidShape(format!(
+                "TrellisKvCodec output len {} != expected {need}",
+                out.len()
+            )));
+        }
+
+        let mut rotated = src.to_vec();
+        apply_so4_rotation(&mut rotated, self.seed, false);
+        encode_trellis_vec(&rotated, bits, out)
+    }
+
+    /// Decodes a single K or V head vector encoded by [`Self::encode_vec`].
+    pub fn decode_vec(&self, encoded: &[u8], bits: u8, out: &mut [f32]) -> Result<(), QuantError> {
+        if bits != 2 && bits != 4 {
+            return Err(QuantError::CodecError(format!(
+                "TrellisKvCodec bits must be 2 or 4, got {bits}"
+            )));
+        }
+        let d = out.len();
+        if d == 0 || !d.is_multiple_of(4) {
+            return Err(QuantError::InvalidShape(
+                "TrellisKvCodec requires non-empty head_dim % 4 == 0".into(),
+            ));
+        }
+        let need = Self::vec_encoded_bytes(d, bits);
+        if encoded.len() != need {
+            return Err(QuantError::InvalidShape(format!(
+                "TrellisKvCodec input len {} != expected {need}",
+                encoded.len()
+            )));
+        }
+        decode_trellis_vec(encoded, bits, out)?;
+        apply_so4_rotation(out, self.seed, true);
+        Ok(())
+    }
+}
+
+impl KvCodec for TrellisKvCodec {
+    fn kind(&self) -> KvCodecKind {
+        KvCodecKind::IsoRot {
+            k_bits: self.k_bits,
+            v_bits: self.v_bits,
+        }
+    }
+
+    fn encoded_bytes(&self, head_dim: usize) -> Result<usize, QuantError> {
+        if head_dim == 0 || !head_dim.is_multiple_of(4) {
+            return Err(QuantError::InvalidShape(
+                "TrellisKvCodec requires head_dim % 4 == 0".into(),
+            ));
+        }
+        Ok(Self::vec_encoded_bytes(head_dim, self.k_bits)
+            + Self::vec_encoded_bytes(head_dim, self.v_bits))
+    }
+
+    fn encode_kv_head(&self, k: &[f32], v: &[f32], out: &mut [u8]) -> Result<(), QuantError> {
+        let d = k.len();
+        let total = self.encoded_bytes(d)?;
+        if v.len() != d || out.len() != total {
+            return Err(QuantError::InvalidShape("TrellisKvCodec encode mismatch".into()));
+        }
+        let k_len = Self::vec_encoded_bytes(d, self.k_bits);
+        let (k_dst, v_dst) = out.split_at_mut(k_len);
+        self.encode_vec(k, self.k_bits, k_dst)?;
+        self.encode_vec(v, self.v_bits, v_dst)
+    }
+
+    fn decode_kv_head(
+        &self,
+        encoded: &[u8],
+        k_out: &mut [f32],
+        v_out: &mut [f32],
+    ) -> Result<(), QuantError> {
+        let d = k_out.len();
+        let total = self.encoded_bytes(d)?;
+        if v_out.len() != d || encoded.len() != total {
+            return Err(QuantError::InvalidShape("TrellisKvCodec decode mismatch".into()));
+        }
+        let k_len = Self::vec_encoded_bytes(d, self.k_bits);
+        let (k_src, v_src) = encoded.split_at(k_len);
+        self.decode_vec(k_src, self.k_bits, k_out)?;
+        self.decode_vec(v_src, self.v_bits, v_out)
+    }
+}
+
+#[inline]
+fn trellis_coset_parity(state: usize) -> usize {
+    usize::from(state == 1 || state == 2)
+}
+
+fn encode_trellis_vec(src: &[f32], bits: u8, dst: &mut [u8]) -> Result<(), QuantError> {
+    let d = src.len();
+    let mean_sq = src.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / (d as f64);
+    let rms = mean_sq.sqrt() as f32;
+    if rms <= 1e-12 || !rms.is_finite() {
+        dst.fill(0);
+        return Ok(());
+    }
+
+    let levels: &[f32] = if bits == 2 {
+        &TCQ2_LEVELS
+    } else {
+        &crate::tq::TQ5_CENTROIDS
+    };
+    let n_q = 1usize << bits;
+    let inv_rms = 1.0f32 / rms;
+
+    let mut dp = [0.0f64; 4];
+    let mut back = vec![[(0u8, 0u8); 4]; d];
+    for t in 0..d {
+        let u = src[t] * inv_rms;
+        let mut ndp = [f64::INFINITY; 4];
+        for (s, &cost_s) in dp.iter().enumerate() {
+            if !cost_s.is_finite() {
+                continue;
+            }
+            let parity = trellis_coset_parity(s);
+            for q in 0..n_q {
+                let ns = ((s << 1) | (q & 1)) & 3;
+                let lvl = levels[q * 2 + parity];
+                let err = (u - lvl) as f64;
+                let cand = cost_s + err * err;
+                if cand < ndp[ns] {
+                    ndp[ns] = cand;
+                    back[t][ns] = (s as u8, q as u8);
+                }
+            }
+        }
+        dp = ndp;
+    }
+
+    let mut cur_s = 0usize;
+    let mut best_cost = dp[0];
+    for (s, &c) in dp.iter().enumerate().skip(1) {
+        if c < best_cost {
+            best_cost = c;
+            cur_s = s;
+        }
+    }
+
+    let mut qs = vec![0u8; d];
+    for t in (0..d).rev() {
+        let (ps, q) = back[t][cur_s];
+        qs[t] = q;
+        cur_s = ps as usize;
+    }
+    let init_s = cur_s as u8;
+
+    let mut s_dec = init_s as usize;
+    let mut dot_xy = 0.0f64;
+    let mut dot_yy = 0.0f64;
+    for (t, &q) in qs.iter().enumerate() {
+        let parity = trellis_coset_parity(s_dec);
+        let c = levels[(q as usize) * 2 + parity] as f64;
+        dot_xy += (src[t] as f64) * c;
+        dot_yy += c * c;
+        s_dec = ((s_dec << 1) | ((q as usize) & 1)) & 3;
+    }
+    let refit_scale = if dot_yy > 1e-12 {
+        ((dot_xy / dot_yy) as f32).max(0.0)
+    } else {
+        rms
+    };
+    let scale_f16 = f16::from_f32(refit_scale);
+    dst[0..2].copy_from_slice(&scale_f16.to_le_bytes());
+    dst[2] = init_s & 3;
+    dst[3] = bits;
+
+    let payload = &mut dst[4..];
+    payload.fill(0);
+    for (t, &q) in qs.iter().enumerate() {
+        write_bits_lsb(payload, t * bits as usize, bits as usize, q as u32);
+    }
+    Ok(())
+}
+
+fn decode_trellis_vec(src: &[u8], bits: u8, out: &mut [f32]) -> Result<(), QuantError> {
+    let hdr_bytes: [u8; 2] = src[0..2]
+        .try_into()
+        .map_err(|_| QuantError::InvalidShape("TrellisKvCodec header truncated".into()))?;
+    let scale = f16::from_le_bytes(hdr_bytes).to_f32();
+    let mut state = (src[2] & 3) as usize;
+    let levels: &[f32] = if bits == 2 {
+        &TCQ2_LEVELS
+    } else {
+        &crate::tq::TQ5_CENTROIDS
+    };
+    let payload = &src[4..];
+    for (t, slot) in out.iter_mut().enumerate() {
+        let q = read_bits_lsb(payload, t * bits as usize, bits as usize) as usize;
+        let parity = trellis_coset_parity(state);
+        *slot = scale * levels[q * 2 + parity];
+        state = ((state << 1) | (q & 1)) & 3;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_gaussian(n: usize, seed: u64) -> Vec<f32> {
+        (0..n)
+            .map(|i| gaussian_entry(seed, i, 7) as f32)
+            .collect()
+    }
+
+    fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let xd = x as f64;
+            let yd = y as f64;
+            dot += xd * yd;
+            na += xd * xd;
+            nb += yd * yd;
+        }
+        (dot / (na.sqrt() * nb.sqrt()).max(1e-12)) as f32
+    }
+
+    fn mse(a: &[f32], b: &[f32]) -> f32 {
+        let s: f64 = a
+            .iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| {
+                let d = (x - y) as f64;
+                d * d
+            })
+            .sum();
+        (s / a.len() as f64) as f32
+    }
+
+    #[test]
+    fn trellis_kv_2bit_and_4bit_roundtrip_and_beat_scalar_uniform() {
+        let d = 128usize;
+        let k = synthetic_gaussian(d, 0x1122_3344_5566_7788);
+        let v = synthetic_gaussian(d, 0x8877_6655_4433_2211);
+
+        let c2 = TrellisKvCodec::new(2, 0xA7A0_0002).unwrap();
+        let mut buf2 = vec![0u8; c2.encoded_bytes(d).unwrap()];
+        assert_eq!(buf2.len(), 2 * (4 + 32));
+        c2.encode_kv_head(&k, &v, &mut buf2).unwrap();
+        let mut k2 = vec![0.0f32; d];
+        let mut v2 = vec![0.0f32; d];
+        c2.decode_kv_head(&buf2, &mut k2, &mut v2).unwrap();
+
+        let cos_k2 = cosine_sim(&k, &k2);
+        let cos_v2 = cosine_sim(&v, &v2);
+        assert!(cos_k2 > 0.93, "2-bit trellis K cosine {cos_k2} too low");
+        assert!(cos_v2 > 0.93, "2-bit trellis V cosine {cos_v2} too low");
+
+        let mut scalar_buf = vec![0u8; 8 + d / 4];
+        encode_2b_f32_hdr(&k, &mut scalar_buf);
+        let mut k_scalar = vec![0.0f32; d];
+        decode_2b_f32_hdr(&scalar_buf, &mut k_scalar);
+        let mse_tcq2 = mse(&k, &k2);
+        let mse_scalar2 = mse(&k, &k_scalar);
+        assert!(
+            mse_tcq2 < mse_scalar2,
+            "2-bit Viterbi MSE {mse_tcq2} should beat scalar uniform MSE {mse_scalar2}"
+        );
+
+        let c4 = TrellisKvCodec::new(4, 0xA7A0_0004).unwrap();
+        let mut buf4 = vec![0u8; c4.encoded_bytes(d).unwrap()];
+        assert_eq!(buf4.len(), 2 * (4 + 64));
+        c4.encode_kv_head(&k, &v, &mut buf4).unwrap();
+        let mut k4 = vec![0.0f32; d];
+        let mut v4 = vec![0.0f32; d];
+        c4.decode_kv_head(&buf4, &mut k4, &mut v4).unwrap();
+        assert!(
+            cosine_sim(&k, &k4) > 0.994,
+            "4-bit trellis K cosine {} too low",
+            cosine_sim(&k, &k4)
+        );
+        assert!(
+            cosine_sim(&v, &v4) > 0.994,
+            "4-bit trellis V cosine {} too low",
+            cosine_sim(&v, &v4)
+        );
+        assert!(mse(&k, &k4) < mse_tcq2);
+
+        let casym = TrellisKvCodec::new_asymmetric(4, 2, 0xBEEF).unwrap();
+        let mut basym = vec![0u8; casym.encoded_bytes(d).unwrap()];
+        casym.encode_kv_head(&k, &v, &mut basym).unwrap();
+        let mut ko = vec![0.0f32; d];
+        let mut vo = vec![0.0f32; d];
+        casym.decode_kv_head(&basym, &mut ko, &mut vo).unwrap();
+        assert!(cosine_sim(&k, &ko) > 0.994);
+        assert!(cosine_sim(&v, &vo) > 0.93);
+    }
+}

@@ -5,10 +5,13 @@ use crate::metal::MetalKernels;
 use crate::qwen4::DenseQuantMode;
 use crate::unified::weights::{
     DecodedMatrix, effective_quant_mode, load_expert_triples, load_f32_candidates,
-    load_matrix_candidates, nvfp4_layer_modes, nvfp4_lm_head_mode, try_decode_exl3_matrix,
-    try_load_f32_candidates, try_load_matrix_candidates,
+    load_matrix_candidates, matrix_has_super_weight_spike, nvfp4_layer_modes,
+    nvfp4_lm_head_mode, resolve_kv_donor_layer, resolve_smart_tensor_mode,
+    split_hf_mla_kv_b_proj_bf16, try_decode_exl3_matrix, try_load_f32_candidates,
+    try_load_matrix_candidates,
 };
 use athanor_ir::model::{LayerKind, ModelConfig};
+use athanor_ir::quant::SmartQuantPolicy;
 use athanor_quant::blocks::UE4M3_LUT;
 use athanor_quant::msl::MslExl3LinearParams;
 use athanor_quant::{MetalBuffer, MetalContext, MtlSize, TensorSource, encode_ue4m3};
@@ -51,6 +54,11 @@ pub enum MetalLinear {
         rows: u32,
         cols: u32,
     },
+    Iq4Nl {
+        w: MetalBuffer,
+        rows: u32,
+        cols: u32,
+    },
     Iq4Xs {
         w: MetalBuffer,
         rows: u32,
@@ -81,6 +89,7 @@ impl MetalLinear {
             | Self::Nvfp4 { rows, .. }
             | Self::Exl3 { rows, .. }
             | Self::Q4K { rows, .. }
+            | Self::Iq4Nl { rows, .. }
             | Self::Iq4Xs { rows, .. }
             | Self::Q5K { rows, .. }
             | Self::Q6K { rows, .. }
@@ -95,6 +104,7 @@ impl MetalLinear {
             | Self::Nvfp4 { cols, .. }
             | Self::Exl3 { cols, .. }
             | Self::Q4K { cols, .. }
+            | Self::Iq4Nl { cols, .. }
             | Self::Iq4Xs { cols, .. }
             | Self::Q5K { cols, .. }
             | Self::Q6K { cols, .. }
@@ -106,6 +116,7 @@ impl MetalLinear {
         match self {
             Self::Bf16 { w, .. }
             | Self::Q4K { w, .. }
+            | Self::Iq4Nl { w, .. }
             | Self::Iq4Xs { w, .. }
             | Self::Q5K { w, .. }
             | Self::Q6K { w, .. }
@@ -163,6 +174,11 @@ pub enum MetalGatedPair {
         inter: u32,
         cols: u32,
     },
+    Iq4Nl {
+        w: MetalBuffer,
+        inter: u32,
+        cols: u32,
+    },
     Iq4Xs {
         w: MetalBuffer,
         inter: u32,
@@ -190,6 +206,7 @@ impl MetalGatedPair {
         match self {
             Self::Bf16 { w, .. }
             | Self::Q4K { w, .. }
+            | Self::Iq4Nl { w, .. }
             | Self::Iq4Xs { w, .. }
             | Self::Q5K { w, .. }
             | Self::Q6K { w, .. }
@@ -383,6 +400,35 @@ impl MetalGdnWeights {
     }
 }
 
+pub struct MetalMlaWeights {
+    pub kv_layer_idx: usize,
+    pub inv_freq_dev: MetalBuffer,
+    pub q_proj: Option<MetalLinear>,
+    pub q_a_proj: Option<MetalLinear>,
+    pub q_a_norm: Option<MetalBuffer>,
+    pub q_b_proj: Option<MetalLinear>,
+    pub kv_a_proj: MetalLinear,
+    pub kv_a_norm: MetalBuffer,
+    pub w_uk: MetalBuffer,
+    pub w_uv: MetalBuffer,
+    pub o_proj: MetalLinear,
+}
+
+impl MetalMlaWeights {
+    pub fn byte_len(&self) -> usize {
+        self.inv_freq_dev.bytes
+            + self.q_proj.as_ref().map_or(0, MetalLinear::byte_len)
+            + self.q_a_proj.as_ref().map_or(0, MetalLinear::byte_len)
+            + self.q_a_norm.as_ref().map_or(0, |b| b.bytes)
+            + self.q_b_proj.as_ref().map_or(0, MetalLinear::byte_len)
+            + self.kv_a_proj.byte_len()
+            + self.kv_a_norm.bytes
+            + self.w_uk.bytes
+            + self.w_uv.bytes
+            + self.o_proj.byte_len()
+    }
+}
+
 pub enum MetalTokenMixerWeights {
     Attention {
         kv_layer_idx: usize,
@@ -399,6 +445,7 @@ pub enum MetalTokenMixerWeights {
         k_norm: Option<MetalBuffer>,
     },
     Gdn(MetalGdnWeights),
+    Mla(MetalMlaWeights),
 }
 
 impl MetalTokenMixerWeights {
@@ -431,11 +478,13 @@ impl MetalTokenMixerWeights {
                     + k_norm.as_ref().map_or(0, |b| b.bytes)
             }
             Self::Gdn(gdn) => gdn.byte_len(),
+            Self::Mla(mla) => mla.byte_len(),
         }
     }
 }
 
 pub struct MetalLayerWeights {
+    pub shared_kv_source_layer: Option<usize>,
     pub attn_norm: MetalBuffer,
     pub post_attn_norm: Option<MetalBuffer>,
     pub ffn_norm: MetalBuffer,
@@ -1037,73 +1086,28 @@ pub(crate) fn upload_metal_linear_with_gguf(
                 _ => {}
             }
         }
-        if cols >= 32
-            && cols.is_multiple_of(32)
-            && let DecodedMatrix::RawQ8_0 { bytes, .. } = &mat
-        {
-            return Ok(MetalLinear::Q8_0 {
-                w: ctx.upload_bytes(bytes)?,
-                rows: rows as u32,
-                cols: cols as u32,
-            });
+        if cols >= 32 && cols.is_multiple_of(32) {
+            match &mat {
+                DecodedMatrix::RawIq4Nl { bytes, .. } => {
+                    return Ok(MetalLinear::Iq4Nl {
+                        w: ctx.upload_bytes(bytes)?,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                    });
+                }
+                DecodedMatrix::RawQ8_0 { bytes, .. } => {
+                    return Ok(MetalLinear::Q8_0 {
+                        w: ctx.upload_bytes(bytes)?,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                    });
+                }
+                _ => {}
+            }
         }
     }
     let bf16_vec = mat.into_bf16();
     upload_bf16_linear(ctx, &bf16_vec, rows, cols, eff)
-}
-
-pub(crate) fn upload_bf16_gated_pair(
-    ctx: &MetalContext,
-    gate_bf16: &[u16],
-    up_bf16: &[u16],
-    inter: usize,
-    cols: usize,
-    mode: DenseQuantMode,
-) -> Result<MetalGatedPair, RuntimeError> {
-    let eff = effective_quant_mode(mode, cols);
-    match eff {
-        DenseQuantMode::Bf16 => {
-            let mut combined = Vec::with_capacity(gate_bf16.len() + up_bf16.len());
-            combined.extend_from_slice(gate_bf16);
-            combined.extend_from_slice(up_bf16);
-            Ok(MetalGatedPair::Bf16 {
-                w: ctx.upload_pod(&combined)?,
-                inter: inter as u32,
-                cols: cols as u32,
-            })
-        }
-        DenseQuantMode::Fp8 => {
-            let (gw, gs) = quantize_bf16_to_fp8_host(gate_bf16, inter, cols);
-            let (uw, us) = quantize_bf16_to_fp8_host(up_bf16, inter, cols);
-            let mut combined_w = gw;
-            combined_w.extend_from_slice(&uw);
-            let mut combined_s = gs;
-            combined_s.extend_from_slice(&us);
-            Ok(MetalGatedPair::Fp8 {
-                w: ctx.upload_bytes(&combined_w)?,
-                scales: ctx.upload_pod(&combined_s)?,
-                inter: inter as u32,
-                cols: cols as u32,
-            })
-        }
-        DenseQuantMode::Nvfp4 | DenseQuantMode::Nvfp4NoHad => {
-            let use_had = eff == DenseQuantMode::Nvfp4;
-            let (gp, gs, gs2) = quantize_bf16_to_nvfp4_host(gate_bf16, inter, cols, use_had);
-            let (up_p, up_s, us2) = quantize_bf16_to_nvfp4_host(up_bf16, inter, cols, use_had);
-            let mut combined_p = gp;
-            combined_p.extend_from_slice(&up_p);
-            let mut combined_s = gs;
-            combined_s.extend_from_slice(&up_s);
-            Ok(MetalGatedPair::Nvfp4 {
-                packed: ctx.upload_bytes(&combined_p)?,
-                scales: ctx.upload_bytes(&combined_s)?,
-                scale2: ctx.upload_pod(&[gs2, us2])?,
-                inter: inter as u32,
-                cols: cols as u32,
-                use_hadamard: u32::from(use_had),
-            })
-        }
-    }
 }
 
 pub(crate) fn upload_metal_gated_pair(
@@ -1241,6 +1245,19 @@ pub(crate) fn upload_metal_gated_pair_with_gguf(
     let (gate, up) = if allow_native_gguf && inter < 32768 && cols >= 32 && cols.is_multiple_of(32)
     {
         match (gate, up) {
+            (
+                DecodedMatrix::RawIq4Nl {
+                    bytes: mut g_bytes, ..
+                },
+                DecodedMatrix::RawIq4Nl { bytes: u_bytes, .. },
+            ) => {
+                g_bytes.extend_from_slice(&u_bytes);
+                return Ok(MetalGatedPair::Iq4Nl {
+                    w: ctx.upload_bytes(&g_bytes)?,
+                    inter: inter as u32,
+                    cols: cols as u32,
+                });
+            }
             (
                 DecodedMatrix::RawQ8_0 {
                     bytes: mut g_bytes, ..
@@ -1638,6 +1655,26 @@ pub fn load_metal_unified_weights(
     mode: DenseQuantMode,
     preserve_native_gguf: bool,
 ) -> Result<MetalUnifiedWeights, RuntimeError> {
+    load_metal_unified_weights_with_policy(
+        source,
+        cfg,
+        ctx,
+        kernels,
+        mode,
+        preserve_native_gguf,
+        None,
+    )
+}
+
+pub fn load_metal_unified_weights_with_policy(
+    source: &dyn TensorSource,
+    cfg: &ModelConfig,
+    ctx: &MetalContext,
+    kernels: &MetalKernels,
+    mode: DenseQuantMode,
+    preserve_native_gguf: bool,
+    smart_policy: Option<&SmartQuantPolicy>,
+) -> Result<MetalUnifiedWeights, RuntimeError> {
     let hidden = cfg.hidden_size as usize;
     let num_layers = cfg.layer_kinds.len();
 
@@ -1666,7 +1703,10 @@ pub fn load_metal_unified_weights(
     )?;
     let final_norm = ctx.upload_pod(&final_norm_vec)?;
 
-    let lm_mode = nvfp4_lm_head_mode(mode, num_layers, cfg.vocab_size as usize);
+    let lm_mode = match smart_policy {
+        Some(policy) => resolve_smart_tensor_mode(policy, "lm_head.weight", None, num_layers, mode),
+        None => nvfp4_lm_head_mode(mode, num_layers, cfg.vocab_size as usize),
+    };
     let lm_head = match try_load_matrix_candidates(
         source,
         &[
@@ -1695,6 +1735,7 @@ pub fn load_metal_unified_weights(
     let mut layers = Vec::with_capacity(num_layers);
     let mut kv_layer_idx = 0usize;
     let mut gdn_layer_idx = 0usize;
+    let mut layer_kv_slots: Vec<Option<usize>> = Vec::with_capacity(num_layers);
 
     for (l, &kind) in cfg.layer_kinds.iter().enumerate() {
         let attn_norm_v = load_f32_candidates(
@@ -1757,8 +1798,18 @@ pub fn load_metal_unified_weights(
         .unwrap_or(1.0);
 
         let (attn_mode, ffn_mode) = nvfp4_layer_modes(mode, num_layers, l);
+        let select_mode = |tensor_name: &str, fallback: DenseQuantMode| -> DenseQuantMode {
+            match smart_policy {
+                Some(policy) => {
+                    resolve_smart_tensor_mode(policy, tensor_name, Some(l), num_layers, mode)
+                }
+                None => fallback,
+            }
+        };
+        let shared_kv_source_layer = resolve_kv_donor_layer(cfg, l);
 
         let mixer = if matches!(kind, LayerKind::GatedDeltaNet { .. }) {
+            layer_kv_slots.push(None);
             let shape = GdnLayerShape::from_layer_kind(l, kind).ok_or_else(|| {
                 RuntimeError::InvalidArgument(format!("layer {l} has invalid GDN layer shape"))
             })?;
@@ -1943,6 +1994,166 @@ pub fn load_metal_unified_weights(
                 norm_w: ctx.upload_pod(&norm_w_vec)?,
                 out_proj,
             })
+        } else if let Some(mla) = &cfg.mla {
+            let spec = cfg.layer_attn_spec(l);
+            let inv_freq = cfg.compute_rope_inv_freq(l);
+            let inv_freq_dev = ctx.upload_pod(&inv_freq)?;
+
+            let (q_proj, q_a_proj, q_a_norm, q_b_proj) = if mla.q_lora_rank.is_some() {
+                let (_, qa_mat) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["attn_q_a.weight"], &["self_attn.q_a_proj.weight"]),
+                )?;
+                let qa_norm_v = load_f32_candidates(
+                    source,
+                    &layer_candidates(
+                        l,
+                        &["attn_q_a_norm.weight"],
+                        &["self_attn.q_a_layernorm.weight"],
+                    ),
+                )?;
+                let (_, qb_mat) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["attn_q_b.weight"], &["self_attn.q_b_proj.weight"]),
+                )?;
+                let qa_mode = select_mode("attn_q_a.weight", attn_mode);
+                let qb_mode = select_mode("attn_q_b.weight", attn_mode);
+                (
+                    None,
+                    Some(upload_metal_linear_with_gguf(
+                        ctx,
+                        kernels,
+                        qa_mat,
+                        qa_mode,
+                        true,
+                        preserve_native_gguf,
+                    )?),
+                    Some(ctx.upload_pod(&qa_norm_v)?),
+                    Some(upload_metal_linear_with_gguf(
+                        ctx,
+                        kernels,
+                        qb_mat,
+                        qb_mode,
+                        true,
+                        preserve_native_gguf,
+                    )?),
+                )
+            } else {
+                let (_, q_mat) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["attn_q.weight"], &["self_attn.q_proj.weight"]),
+                )?;
+                let q_mode = select_mode("attn_q.weight", attn_mode);
+                (
+                    Some(upload_metal_linear_with_gguf(
+                        ctx,
+                        kernels,
+                        q_mat,
+                        q_mode,
+                        true,
+                        preserve_native_gguf,
+                    )?),
+                    None,
+                    None,
+                    None,
+                )
+            };
+
+            let (_, kv_a_mat) = load_matrix_candidates(
+                source,
+                &layer_candidates(
+                    l,
+                    &["attn_kv_a_mqa.weight", "attn_kv_a_proj_with_mqa.weight"],
+                    &["self_attn.kv_a_proj_with_mqa.weight"],
+                ),
+            )?;
+            let kv_a_mode = select_mode("attn_kv_a_mqa.weight", attn_mode);
+            let kv_a_proj = upload_metal_linear_with_gguf(
+                ctx,
+                kernels,
+                kv_a_mat,
+                kv_a_mode,
+                true,
+                preserve_native_gguf,
+            )?;
+
+            let kv_a_norm_v = load_f32_candidates(
+                source,
+                &layer_candidates(
+                    l,
+                    &["attn_kv_a_norm.weight"],
+                    &["self_attn.kv_a_layernorm.weight"],
+                ),
+            )?;
+            let kv_a_norm = ctx.upload_pod(&kv_a_norm_v)?;
+
+            let (w_uk_bf16, w_uv_bf16) = if let (Some((_, kb_mat)), Some((_, vb_mat))) = (
+                try_load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["attn_k_b.weight"], &["self_attn.k_b_proj.weight"]),
+                )?,
+                try_load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["attn_v_b.weight"], &["self_attn.v_b_proj.weight"]),
+                )?,
+            ) {
+                (kb_mat.to_bf16(), vb_mat.to_bf16())
+            } else {
+                let (_, kv_b_mat) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["attn_kv_b.weight"], &["self_attn.kv_b_proj.weight"]),
+                )?;
+                split_hf_mla_kv_b_proj_bf16(
+                    &kv_b_mat,
+                    spec.num_heads as usize,
+                    mla.qk_nope_head_dim as usize,
+                    mla.v_head_dim as usize,
+                    mla.kv_lora_rank as usize,
+                )?
+            };
+            let w_uk = ctx.upload_pod(&w_uk_bf16)?;
+            let w_uv = ctx.upload_pod(&w_uv_bf16)?;
+
+            let (_, o_mat) = load_matrix_candidates(
+                source,
+                &layer_candidates(l, &["attn_output.weight"], &["self_attn.o_proj.weight"]),
+            )?;
+            let o_mode = select_mode("attn_output.weight", attn_mode);
+            let o_proj = upload_metal_linear_with_gguf(
+                ctx,
+                kernels,
+                o_mat,
+                o_mode,
+                true,
+                preserve_native_gguf,
+            )?;
+
+            max_ffn_cols = max_ffn_cols
+                .max(kv_a_proj.cols() as usize)
+                .max(o_proj.cols() as usize);
+
+            let idx = shared_kv_source_layer
+                .and_then(|d| layer_kv_slots.get(d).copied().flatten())
+                .unwrap_or_else(|| {
+                    let cur = kv_layer_idx;
+                    kv_layer_idx += 1;
+                    cur
+                });
+            layer_kv_slots.push(Some(idx));
+
+            MetalTokenMixerWeights::Mla(MetalMlaWeights {
+                kv_layer_idx: idx,
+                inv_freq_dev,
+                q_proj,
+                q_a_proj,
+                q_a_norm,
+                q_b_proj,
+                kv_a_proj,
+                kv_a_norm,
+                w_uk,
+                w_uv,
+                o_proj,
+            })
         } else {
             let spec = cfg.layer_attn_spec(l);
             let q_dim = (spec.num_heads * spec.head_dim) as usize;
@@ -1951,19 +2162,31 @@ pub fn load_metal_unified_weights(
             let inv_freq = cfg.compute_rope_inv_freq(l);
             let inv_freq_dev = ctx.upload_pod(&inv_freq)?;
 
-            let (q_mat_raw, k_mat, v_mat) = if let Some((_, qm)) = try_load_matrix_candidates(
+            let (q_mat_raw, k_mat_opt, v_mat) = if let Some((_, qm)) = try_load_matrix_candidates(
                 source,
                 &layer_candidates(l, &["attn_q.weight"], &["self_attn.q_proj.weight"]),
             )? {
-                let (_, km) = load_matrix_candidates(
-                    source,
-                    &layer_candidates(l, &["attn_k.weight"], &["self_attn.k_proj.weight"]),
-                )?;
-                let vm = if spec.k_eq_v {
+                let km = if shared_kv_source_layer.is_some() {
+                    try_load_matrix_candidates(
+                        source,
+                        &layer_candidates(l, &["attn_k.weight"], &["self_attn.k_proj.weight"]),
+                    )?
+                    .map(|(_, m)| m)
+                } else {
+                    Some(
+                        load_matrix_candidates(
+                            source,
+                            &layer_candidates(l, &["attn_k.weight"], &["self_attn.k_proj.weight"]),
+                        )?
+                        .1,
+                    )
+                };
+                let vm = if spec.k_eq_v || shared_kv_source_layer.is_some() {
                     try_load_matrix_candidates(
                         source,
                         &layer_candidates(l, &["attn_v.weight"], &["self_attn.v_proj.weight"]),
                     )?
+                    .filter(|_| !spec.k_eq_v)
                     .map(|(_, m)| m)
                 } else {
                     Some(
@@ -1993,7 +2216,7 @@ pub fn load_metal_unified_weights(
                 } else {
                     Some(fused.slice_rows(q_rows + kv_dim, kv_dim)?)
                 };
-                (qm, km, vm)
+                (qm, Some(km), vm)
             };
             let (q_mat, q_gate_mat) = if q_mat_raw.rows() == q_dim * 2 {
                 let q_mat_mat = materialize_matrix_bf16_if_exl3(ctx, kernels, q_mat_raw)?;
@@ -2010,11 +2233,16 @@ pub fn load_metal_unified_weights(
                 &layer_candidates(l, &["attn_output.weight"], &["self_attn.o_proj.weight"]),
             )?;
 
+            let q_mode = select_mode("attn_q.weight", attn_mode);
+            let k_mode = select_mode("attn_k.weight", attn_mode);
+            let v_mode = select_mode("attn_v.weight", attn_mode);
+            let o_mode = select_mode("attn_output.weight", attn_mode);
+
             let q_proj = upload_metal_linear_with_gguf(
                 ctx,
                 kernels,
                 q_mat,
-                attn_mode,
+                q_mode,
                 true,
                 preserve_native_gguf,
             )?;
@@ -2024,27 +2252,34 @@ pub fn load_metal_unified_weights(
                         ctx,
                         kernels,
                         gm,
-                        attn_mode,
+                        q_mode,
                         true,
                         preserve_native_gguf,
                     )
                 })
                 .transpose()?;
-            let k_proj = upload_metal_linear_with_gguf(
-                ctx,
-                kernels,
-                k_mat,
-                attn_mode,
-                true,
-                preserve_native_gguf,
-            )?;
+            let k_proj = match k_mat_opt {
+                Some(km) => upload_metal_linear_with_gguf(
+                    ctx,
+                    kernels,
+                    km,
+                    k_mode,
+                    true,
+                    preserve_native_gguf,
+                )?,
+                None => MetalLinear::Bf16 {
+                    w: ctx.upload_pod(&[0u16])?,
+                    rows: 0,
+                    cols: 0,
+                },
+            };
             let v_proj = v_mat
                 .map(|vm| {
                     upload_metal_linear_with_gguf(
                         ctx,
                         kernels,
                         vm,
-                        attn_mode,
+                        v_mode,
                         true,
                         preserve_native_gguf,
                     )
@@ -2054,7 +2289,7 @@ pub fn load_metal_unified_weights(
                 ctx,
                 kernels,
                 o_mat,
-                attn_mode,
+                o_mode,
                 true,
                 preserve_native_gguf,
             )?;
@@ -2096,8 +2331,14 @@ pub fn load_metal_unified_weights(
             .map(|v| ctx.upload_pod(&v))
             .transpose()?;
 
-            let idx = kv_layer_idx;
-            kv_layer_idx += 1;
+            let idx = shared_kv_source_layer
+                .and_then(|d| layer_kv_slots.get(d).copied().flatten())
+                .unwrap_or_else(|| {
+                    let cur = kv_layer_idx;
+                    kv_layer_idx += 1;
+                    cur
+                });
+            layer_kv_slots.push(Some(idx));
             MetalTokenMixerWeights::Attention {
                 kv_layer_idx: idx,
                 inv_freq_dev,
@@ -2139,6 +2380,7 @@ pub fn load_metal_unified_weights(
                 false,
             )?;
 
+            let exp_mode = select_mode("ffn_gate_exps.weight", ffn_mode);
             let experts = if let Some(exl3_exp) =
                 try_upload_metal_experts_raw_exl3(ctx, source, l, ne, hidden, moe_inter)?
             {
@@ -2146,10 +2388,10 @@ pub fn load_metal_unified_weights(
             } else {
                 let triples =
                     load_expert_triples_metal(ctx, kernels, source, l, ne, hidden, moe_inter)?;
-                upload_metal_experts(ctx, triples, hidden, moe_inter, ffn_mode)?
+                upload_metal_experts(ctx, triples, hidden, moe_inter, exp_mode)?
             };
 
-            let (shared_gate_up, shared_down) = if let Some((_, sg)) = try_load_matrix_candidates(
+            let shared_mats = if let Some((_, sg)) = try_load_matrix_candidates(
                 source,
                 &layer_candidates(
                     l,
@@ -2173,26 +2415,54 @@ pub fn load_metal_unified_weights(
                         &["mlp.shared_expert.down_proj.weight"],
                     ),
                 )?;
-                (
-                    Some(upload_metal_gated_pair_with_gguf(
-                        ctx,
-                        kernels,
-                        sg,
-                        su,
-                        ffn_mode,
-                        preserve_native_gguf,
-                    )?),
-                    Some(upload_metal_linear_with_gguf(
-                        ctx,
-                        kernels,
-                        sd,
-                        ffn_mode,
-                        true,
-                        preserve_native_gguf,
-                    )?),
-                )
+                Some(("ffn_gate_shexp.weight", "ffn_down_shexp.weight", sg, su, sd))
+            } else if let Some((_, sg)) = try_load_matrix_candidates(
+                source,
+                &layer_candidates(l, &["ffn_gate.weight"], &["mlp.gate_proj.weight"]),
+            )? {
+                let (_, su) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["ffn_up.weight"], &["mlp.up_proj.weight"]),
+                )?;
+                let (_, sd) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["ffn_down.weight"], &["mlp.down_proj.weight"]),
+                )?;
+                Some(("ffn_gate.weight", "ffn_down.weight", sg, su, sd))
             } else {
-                (None, None)
+                None
+            };
+            let (shared_gate_up, shared_down) = match shared_mats {
+                Some((sg_name, sd_name, sg, su, sd)) => {
+                    let sg_mode = select_mode(sg_name, ffn_mode);
+                    let mut sd_mode = select_mode(sd_name, ffn_mode);
+                    if smart_policy.is_some()
+                        && l < 8
+                        && sd_mode != DenseQuantMode::Bf16
+                        && matrix_has_super_weight_spike(&sd, 24.0)
+                    {
+                        sd_mode = DenseQuantMode::Bf16;
+                    }
+                    (
+                        Some(upload_metal_gated_pair_with_gguf(
+                            ctx,
+                            kernels,
+                            sg,
+                            su,
+                            sg_mode,
+                            preserve_native_gguf,
+                        )?),
+                        Some(upload_metal_linear_with_gguf(
+                            ctx,
+                            kernels,
+                            sd,
+                            sd_mode,
+                            true,
+                            preserve_native_gguf,
+                        )?),
+                    )
+                }
+                None => (None, None),
             };
 
             let shared_gate_w = try_load_f32_candidates(
@@ -2243,19 +2513,28 @@ pub fn load_metal_unified_weights(
                 source,
                 &layer_candidates(l, &["ffn_down.weight"], &["mlp.down_proj.weight"]),
             )?;
+            let gu_mode = select_mode("ffn_gate.weight", ffn_mode);
+            let mut dn_mode = select_mode("ffn_down.weight", ffn_mode);
+            if smart_policy.is_some()
+                && l < 8
+                && dn_mode != DenseQuantMode::Bf16
+                && matrix_has_super_weight_spike(&dn_mat, 24.0)
+            {
+                dn_mode = DenseQuantMode::Bf16;
+            }
             let gate_up = upload_metal_gated_pair_with_gguf(
                 ctx,
                 kernels,
                 gate_mat,
                 up_mat,
-                ffn_mode,
+                gu_mode,
                 preserve_native_gguf,
             )?;
             let down = upload_metal_linear_with_gguf(
                 ctx,
                 kernels,
                 dn_mat,
-                ffn_mode,
+                dn_mode,
                 true,
                 preserve_native_gguf,
             )?;
@@ -2264,6 +2543,7 @@ pub fn load_metal_unified_weights(
         };
 
         layers.push(MetalLayerWeights {
+            shared_kv_source_layer,
             attn_norm,
             post_attn_norm,
             ffn_norm,
@@ -2390,5 +2670,67 @@ mod tests {
             validate_exl3_dims(128, 256, 4, 3).unwrap_err(),
             RuntimeError::InvalidArgument(_)
         ));
+    }
+
+    #[test]
+    fn metal_smart_quant_and_gemma4_mla_policy_integration() {
+        use crate::unified::weights::{
+            build_smart_quant_policy, matrix_has_super_weight_spike, resolve_kv_donor_layer,
+            resolve_smart_tensor_mode, split_hf_mla_kv_b_proj_bf16,
+        };
+        use athanor_ir::model::{LayerKind, ModelConfig};
+
+        let mut spike = vec![bf16::from_f32(0.02).to_bits(); 4096];
+        spike[255] = bf16::from_f32(48.0).to_bits();
+        let spike_mat = DecodedMatrix::Bf16 {
+            rows: 64,
+            cols: 64,
+            bf16: spike,
+        };
+        assert!(matrix_has_super_weight_spike(&spike_mat, 24.0));
+
+        let policy = build_smart_quant_policy(true, &[2]);
+        assert_eq!(
+            resolve_smart_tensor_mode(&policy, "blk.10.ffn_gate_inp.weight", Some(10), 32, DenseQuantMode::Nvfp4),
+            DenseQuantMode::Bf16
+        );
+        assert_eq!(
+            resolve_smart_tensor_mode(&policy, "blk.5.attn_kv_a_mqa.weight", Some(5), 32, DenseQuantMode::Nvfp4),
+            DenseQuantMode::Fp8
+        );
+        assert_eq!(
+            resolve_smart_tensor_mode(&policy, "blk.2.ffn_down.weight", Some(2), 32, DenseQuantMode::Nvfp4),
+            DenseQuantMode::Fp8
+        );
+        assert_eq!(
+            resolve_smart_tensor_mode(&policy, "blk.15.ffn_down_exps.weight", Some(15), 32, DenseQuantMode::Nvfp4),
+            DenseQuantMode::Nvfp4
+        );
+
+        let mut gemma = ModelConfig::qwen4_35b_a3b();
+        gemma.num_layers = 4;
+        gemma.shared_kv_layers = 2;
+        gemma.layer_kinds = vec![
+            LayerKind::SlidingWindowAttention { window: 512 },
+            LayerKind::FullAttention,
+            LayerKind::SlidingWindowAttention { window: 512 },
+            LayerKind::FullAttention,
+        ];
+        assert_eq!(resolve_kv_donor_layer(&gemma, 2), Some(0));
+        assert_eq!(resolve_kv_donor_layer(&gemma, 3), Some(1));
+
+        let kv_b_raw: Vec<u16> = (1..=8)
+            .map(|v| bf16::from_f32(v as f32).to_bits())
+            .collect();
+        let kv_b_mat = DecodedMatrix::Bf16 {
+            rows: 4,
+            cols: 2,
+            bf16: kv_b_raw,
+        };
+        let (uk, uv) = split_hf_mla_kv_b_proj_bf16(&kv_b_mat, 1, 2, 2, 2).unwrap();
+        let uk_f: Vec<f32> = uk.iter().map(|&b| bf16::from_bits(b).to_f32()).collect();
+        let uv_f: Vec<f32> = uv.iter().map(|&b| bf16::from_bits(b).to_f32()).collect();
+        assert_eq!(uk_f, vec![1.0, 3.0, 2.0, 4.0]);
+        assert_eq!(uv_f, vec![5.0, 6.0, 7.0, 8.0]);
     }
 }

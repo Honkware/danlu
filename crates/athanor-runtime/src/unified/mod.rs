@@ -225,6 +225,77 @@ pub fn resolve_memory_budget_bytes(
     (default_device_bytes > 0).then(|| default_device_bytes.saturating_mul(default_pct) / 100)
 }
 
+/// Gates CUDA Programmatic Dependent Launch (`PDL`) by architecture (`sm_90+`),
+/// SM count, batch regime (`t_count`), and grid CTA count (`ninfer#2855890`).
+#[inline]
+pub fn should_enable_pdl(
+    use_pdl: bool,
+    cc_major: i32,
+    sm_count: u32,
+    t_count: usize,
+    num_ctas: u32,
+) -> bool {
+    if !use_pdl || cc_major < 9 {
+        return false;
+    }
+    let sms = sm_count.max(1);
+    if t_count <= 4 {
+        num_ctas <= sms.saturating_mul(6)
+    } else if t_count < 16 {
+        num_ctas <= sms.saturating_mul(2)
+    } else {
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureCalibratedKvPlan {
+    pub max_pages: usize,
+    pub capture_overhead_bytes: usize,
+    pub kv_budget_bytes: u64,
+}
+
+/// Solves paged KV capacity after subtracting measured CUDA Graph capture overhead
+/// (`ninfer` capture-calibrated solver) and safety headroom from post-weight free VRAM.
+pub fn solve_capture_calibrated_kv_pages(
+    post_weights_free_vram_bytes: u64,
+    memory_budget_bytes: Option<u64>,
+    used_before_kv_bytes: u64,
+    capture_overhead_bytes: u64,
+    per_page_bytes: u64,
+    desired_pages: usize,
+    is_wddm_or_wsl2: bool,
+) -> CaptureCalibratedKvPlan {
+    let safety_floor = if is_wddm_or_wsl2 {
+        512u64 << 20
+    } else {
+        256u64 << 20
+    };
+    let ten_pct = post_weights_free_vram_bytes / 10;
+    let reserve = safety_floor.min(ten_pct.max(32u64 << 20));
+    let mut avail = post_weights_free_vram_bytes
+        .saturating_sub(reserve)
+        .saturating_sub(capture_overhead_bytes);
+    if let Some(budget) = memory_budget_bytes {
+        let budget_avail = budget
+            .saturating_sub(used_before_kv_bytes)
+            .saturating_sub(capture_overhead_bytes);
+        avail = avail.min(budget_avail);
+    }
+    let page_sz = per_page_bytes.max(1);
+    let max_fit = (avail / page_sz) as usize;
+    let max_pages = if desired_pages == 0 {
+        0
+    } else {
+        max_fit.min(desired_pages).max(1)
+    };
+    CaptureCalibratedKvPlan {
+        max_pages,
+        capture_overhead_bytes: capture_overhead_bytes as usize,
+        kv_budget_bytes: avail,
+    }
+}
+
 impl UnifiedOptions {
     pub fn effective_memory_budget_bytes(&self, default_device_bytes: u64, default_pct: u64) -> Option<u64> {
         let env_raw = std::env::var("ATHANOR_MEM_BUDGET_GIB").ok();
@@ -440,6 +511,7 @@ pub struct UnifiedKernels {
     pub moe_down_combine_nvfp4_t1: CudaFunction,
     pub moe_down_combine_nvfp4_dedup: CudaFunction,
     pub moe_down_combine_nvfp4_csr: CudaFunction,
+    pub moe_nvfp4_blockscale_gemm: CudaFunction,
     pub moe_reduce_bf16: CudaFunction,
     pub lm_head_full_argmax_bf16: CudaFunction,
     pub lm_head_full_argmax_fp8: CudaFunction,
@@ -455,18 +527,31 @@ pub struct UnifiedKernels {
     pub dequant_q4k_to_bf16: CudaFunction,
     pub gemv_q4k_t1_bf16: CudaFunction,
     pub gemv_iq4xs_t1_bf16: CudaFunction,
+    pub dequant_q5k_to_bf16: CudaFunction,
+    pub gemv_q5k_t1_bf16: CudaFunction,
+    pub dequant_q6k_to_bf16: CudaFunction,
+    pub gemv_q6k_t1_bf16: CudaFunction,
+    pub dequant_q8_0_to_bf16: CudaFunction,
+    pub gemv_q8_0_t1_bf16: CudaFunction,
     pub dequant_exl3_mul1_tiles_bf16: CudaFunction,
     pub exl3_wht128_rows_suh_bf16: CudaFunction,
     pub exl3_wht128_cols_svh_bf16: CudaFunction,
     pub gemv_exl3_4bit_t1_bf16: CudaFunction,
     pub gemv_exl3_4bit_batch_bf16: CudaFunction,
     pub gemv_exl3_kbit_batch_bf16: CudaFunction,
+    pub gemm_exl3_mt8_bf16: CudaFunction,
     pub exl3_4bit_splitk_part_f32: CudaFunction,
     pub exl3_splitk_wht128_svh_bf16: CudaFunction,
     pub moe_up_act_exl3_t1: CudaFunction,
     pub moe_down_combine_exl3_t1: CudaFunction,
     pub moe_up_act_exl3_dedup: CudaFunction,
     pub moe_down_combine_exl3_dedup: CudaFunction,
+    pub mla_absorb_q_bf16: CudaFunction,
+    pub mla_latent_decode_bf16: CudaFunction,
+    pub mla_project_v_bf16: CudaFunction,
+    pub quest_update_page_bounds_bf16: CudaFunction,
+    pub quest_score_pages_bf16: CudaFunction,
+    pub paged_gqa_quest_decode_bf16: CudaFunction,
 }
 
 impl UnifiedKernels {
@@ -537,6 +622,15 @@ impl UnifiedKernels {
         gemv_q4k_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
         let gemv_iq4xs_t1_bf16 = m_gguf.function("gemv_iq4xs_t1_bf16")?;
         gemv_iq4xs_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
+        let dequant_q5k_to_bf16 = m_gguf.function("dequant_q5k_to_bf16")?;
+        let gemv_q5k_t1_bf16 = m_gguf.function("gemv_q5k_t1_bf16")?;
+        gemv_q5k_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
+        let dequant_q6k_to_bf16 = m_gguf.function("dequant_q6k_to_bf16")?;
+        let gemv_q6k_t1_bf16 = m_gguf.function("gemv_q6k_t1_bf16")?;
+        gemv_q6k_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
+        let dequant_q8_0_to_bf16 = m_gguf.function("dequant_q8_0_to_bf16")?;
+        let gemv_q8_0_t1_bf16 = m_gguf.function("gemv_q8_0_t1_bf16")?;
+        gemv_q8_0_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
 
         let dequant_exl3_mul1_tiles_bf16 = m_exl3.function("dequant_exl3_mul1_tiles_bf16")?;
         let exl3_wht128_rows_suh_bf16 = m_exl3.function("exl3_wht128_rows_suh_bf16")?;
@@ -630,6 +724,7 @@ impl UnifiedKernels {
             moe_down_combine_nvfp4_t1: m_moe.function("moe_down_combine_nvfp4_t1")?,
             moe_down_combine_nvfp4_dedup: m_moe.function("moe_down_combine_nvfp4_dedup")?,
             moe_down_combine_nvfp4_csr: m_moe.function("moe_down_combine_nvfp4_csr")?,
+            moe_nvfp4_blockscale_gemm: m_moe.function("moe_nvfp4_blockscale_gemm")?,
             moe_reduce_bf16: m_moe.function("moe_reduce_bf16")?,
             lm_head_full_argmax_bf16,
             lm_head_full_argmax_fp8,
@@ -645,18 +740,31 @@ impl UnifiedKernels {
             dequant_q4k_to_bf16,
             gemv_q4k_t1_bf16,
             gemv_iq4xs_t1_bf16,
+            dequant_q5k_to_bf16,
+            gemv_q5k_t1_bf16,
+            dequant_q6k_to_bf16,
+            gemv_q6k_t1_bf16,
+            dequant_q8_0_to_bf16,
+            gemv_q8_0_t1_bf16,
             dequant_exl3_mul1_tiles_bf16,
             exl3_wht128_rows_suh_bf16,
             exl3_wht128_cols_svh_bf16,
             gemv_exl3_4bit_t1_bf16,
             gemv_exl3_4bit_batch_bf16: m_exl3.function("gemv_exl3_4bit_batch_bf16")?,
             gemv_exl3_kbit_batch_bf16: m_exl3.function("gemv_exl3_kbit_batch_bf16")?,
+            gemm_exl3_mt8_bf16: m_exl3.function("gemm_exl3_mt8_bf16")?,
             exl3_4bit_splitk_part_f32: m_exl3.function("exl3_4bit_splitk_part_f32")?,
             exl3_splitk_wht128_svh_bf16: m_exl3.function("exl3_splitk_wht128_svh_bf16")?,
             moe_up_act_exl3_t1: m_exl3.function("moe_up_act_exl3_t1")?,
             moe_down_combine_exl3_t1: m_exl3.function("moe_down_combine_exl3_t1")?,
             moe_up_act_exl3_dedup: m_exl3.function("moe_up_act_exl3_dedup")?,
             moe_down_combine_exl3_dedup: m_exl3.function("moe_down_combine_exl3_dedup")?,
+            mla_absorb_q_bf16: m_tr.function("mla_absorb_q_bf16")?,
+            mla_latent_decode_bf16: m_tr.function("mla_latent_decode_bf16")?,
+            mla_project_v_bf16: m_tr.function("mla_project_v_bf16")?,
+            quest_update_page_bounds_bf16: m_tr.function("quest_update_page_bounds_bf16")?,
+            quest_score_pages_bf16: m_tr.function("quest_score_pages_bf16")?,
+            paged_gqa_quest_decode_bf16: m_tr.function("paged_gqa_quest_decode_bf16")?,
             _modules: vec![m_lin, m_moe, m_df, m_tr, m_gguf, m_exl3],
         })
     }
@@ -732,5 +840,48 @@ mod tests {
         assert_eq!(resolve_memory_budget_bytes(None, Some("0"), 100 * gib, 88), None);
         assert_eq!(resolve_memory_budget_bytes(None, Some("24"), 100 * gib, 88), Some(24 * gib));
         assert_eq!(resolve_memory_budget_bytes(None, Some("bad"), 100 * gib, 90), Some(90 * gib));
+    }
+
+    #[test]
+    fn pdl_gate_respects_arch_sm_count_and_batch_regime() {
+        assert!(!should_enable_pdl(false, 12, 128, 1, 64));
+        assert!(!should_enable_pdl(true, 8, 128, 1, 64));
+        assert!(should_enable_pdl(true, 9, 128, 1, 256));
+        assert!(should_enable_pdl(true, 12, 128, 4, 768));
+        assert!(!should_enable_pdl(true, 12, 128, 4, 769));
+        assert!(should_enable_pdl(true, 12, 64, 8, 128));
+        assert!(!should_enable_pdl(true, 12, 64, 8, 129));
+        assert!(!should_enable_pdl(true, 12, 128, 16, 64));
+    }
+
+    #[test]
+    fn capture_calibrated_kv_solver_subtracts_graph_overhead_and_clamps() {
+        let gib = 1024u64 << 20;
+        let mib = 1024u64 << 10;
+        let plan = solve_capture_calibrated_kv_pages(
+            2 * gib,
+            Some(20 * gib),
+            18 * gib,
+            256 * mib,
+            16 * mib,
+            128,
+            false,
+        );
+        // Reserve = min(256 MiB, 10% of 2 GiB = 204.8 MiB) = 204.8 MiB; avail = 2048 - 204.8 - 256 = 1587.2 MiB -> 99 pages.
+        // Budget cap = 20 GiB - 18 GiB - 256 MiB = 1792 MiB (larger), so clamped by free VRAM to 99 pages.
+        assert_eq!(plan.max_pages, 99);
+        assert_eq!(plan.capture_overhead_bytes, (256 * mib) as usize);
+
+        let tight = solve_capture_calibrated_kv_pages(
+            10 * gib,
+            Some(10 * gib),
+            9 * gib,
+            256 * mib,
+            16 * mib,
+            128,
+            false,
+        );
+        // Budget cap = 10 GiB - 9 GiB - 256 MiB = 768 MiB -> 48 pages.
+        assert_eq!(tight.max_pages, 48);
     }
 }

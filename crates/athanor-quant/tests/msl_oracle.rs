@@ -1,13 +1,16 @@
 use athanor_quant::msl::{
     MslAttnParams, MslEmbedParams, MslExl3GatedParams, MslExl3LinearParams, MslExl3MoeParams,
-    MslLinearParams, MslLmHeadParams, MslMlaParams, MslMoeFfnParams, MslMoeReduceParams,
-    MslMoeRouteParams, MslNormParams, MslQkNormRopeParams, MslQkNormRopeTqParams, MslQuestParams,
-    MslQwen4EmbedParams, MslQwen4GdnConvParams, MslQwen4GdnFrontendParams, MslQwen4GdnOutNormParams,
-    MslQwen4GdnRecParams, MslQwen4GrDownParams, MslQwen4GrInjectParams, MslQwen4GrNormParams,
-    MslQwen4GrUpParams, MslQwen4PleConvParams, MslQwen4PleDequantParams, MslQwen4PleGateParams,
-    MslQwen4QsaAttnParams, MslQwen4QsaIdxParams, MslQwen4QsaMergeParams, MslQwen4QsaPrepParams,
-    MslQwen4QsaTopkParams, MslSoftcapParams, MslTqAttnParams, build_all_qwen4_msl_modules,
-    build_all_unified_msl_modules, build_msl_qwen4_module,
+    MslLinearParams, MslLmHeadParams, MslMlaAppendParams, MslMlaParams, MslMlaPrefillParams,
+    MslMoeFfnParams, MslMoeReduceParams, MslMoeRouteParams, MslNormParams, MslQkNormRopeParams,
+    MslQkNormRopeTqParams, MslQuestParams, MslQuestSelectParams, MslQwen4EmbedParams,
+    MslQwen4GdnConvParams, MslQwen4GdnFrontendParams, MslQwen4GdnOutNormParams,
+    MslQwen4GdnRecParams, MslQwen4GdnRingCommitParams, MslQwen4GdnRingVerifyParams,
+    MslQwen4GrDownParams, MslQwen4GrInjectParams, MslQwen4GrNormParams, MslQwen4GrUpParams,
+    MslQwen4PleConvParams, MslQwen4PleDequantParams, MslQwen4PleGateParams, MslQwen4QsaAttnParams,
+    MslQwen4QsaIdxParams, MslQwen4QsaMergeParams, MslQwen4QsaPrepParams, MslQwen4QsaTopkParams,
+    MslSdpa2PassParams, MslSoftcapParams, MslSplitKReduceParams, MslTqAttnParams,
+    build_all_qwen4_msl_modules, build_all_unified_msl_modules, build_msl_nax_module,
+    build_msl_qwen4_module,
 };
 use athanor_quant::{
     MetalContext, MetalEncodeQosGuard, current_thread_qos_class, metal_device_count,
@@ -56,6 +59,9 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
                 "gemv_nvfp4_had",
                 "linear_nvfp4",
                 "gemm_mma_nvfp4",
+                "gemm_mma_few_bf16",
+                "gemm_mma_few_fp8",
+                "splitk_reduce_bf16",
             ],
         ),
         (
@@ -64,6 +70,9 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
                 "gemv_q4k_t1_bf16",
                 "linear_q4k_bf16",
                 "gemm_mma_q4k",
+                "gemv_iq4nl_t1_bf16",
+                "linear_iq4nl_bf16",
+                "gemm_mma_iq4nl",
                 "gemv_iq4xs_t1_bf16",
                 "linear_iq4xs_bf16",
                 "gemm_mma_iq4xs",
@@ -76,6 +85,10 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
                 "gemv_q8_0_t1_bf16",
                 "linear_q8_0_bf16",
                 "gemm_mma_q8_0",
+                "gemm_mma_few_q4k",
+                "gemm_mma_few_q5k",
+                "gemm_mma_few_q6k",
+                "gemm_mma_few_q8_0",
             ],
         ),
         (
@@ -124,6 +137,9 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
                 "paged_gqa_flash_decode",
                 "paged_gqa_flash_decode_batch",
                 "paged_gqa_prefill_causal",
+                "sdpa_vector_2pass_stage1",
+                "sdpa_vector_2pass_reduce",
+                "paged_gqa_steel_prefill",
                 "qk_norm_rope_tq_kv_append",
                 "qk_norm_rope_tq_kv_append_batch",
                 "paged_gqa_tq_decode",
@@ -144,6 +160,12 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
                 "moe_down_combine_bf16",
                 "moe_down_combine_fp8",
                 "moe_down_combine_nvfp4",
+                "moe_up_act_bf16_nr16",
+                "moe_up_act_fp8_nr16",
+                "moe_up_act_nvfp4_nr16",
+                "moe_down_combine_bf16_nr16",
+                "moe_down_combine_fp8_nr16",
+                "moe_down_combine_nvfp4_nr16",
                 "moe_reduce_bf16",
                 "lm_head_logits_bf16",
                 "lm_head_logits_fp8",
@@ -161,8 +183,18 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
                 "mla_latent_decode_bf16",
                 "mla_project_v_bf16",
                 "quest_update_page_bounds_bf16",
+                "quest_append_unrotated_bounds_bf16",
                 "quest_score_pages_bf16",
+                "quest_select_gqa_shared_pages",
                 "paged_gqa_quest_decode_bf16",
+                "swa_qk_norm_rope_ring_write_bf16",
+                "paged_gqa_swa_ring_decode",
+                "paged_gqa_swa_ring_prefill",
+                "mla_kv_rope_append_bf16",
+                "mla_absorb_q_batch_bf16",
+                "mla_latent_prefill_bf16",
+                "mla_project_v_batch_bf16",
+                "mla_split_q_bf16",
             ],
         ),
     ];
@@ -187,7 +219,14 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
             total_kernels += 1;
         }
     }
-    assert_eq!(total_kernels, 92);
+    assert_eq!(total_kernels, 121);
+
+    let nax_src = build_msl_nax_module();
+    assert!(nax_src.contains("#include <metal_stdlib>"));
+    assert!(nax_src.contains("#include <metal_tensor>"));
+    assert!(nax_src.contains("MPPTensorOpsMatMul2d.h"));
+    assert!(nax_src.contains("kernel void gemm_nax_bf16("));
+    check_balanced_delimiters(&nax_src, "msl_nax");
 }
 
 #[test]
@@ -261,6 +300,20 @@ fn msl_param_structs_match_four_byte_aligned_abi() {
     assert_eq!(size_of::<MslMlaParams>(), 32);
     assert_eq!(align_of::<MslQuestParams>(), 4);
     assert_eq!(size_of::<MslQuestParams>(), 32);
+    assert_eq!(align_of::<MslSplitKReduceParams>(), 4);
+    assert_eq!(size_of::<MslSplitKReduceParams>(), 16);
+    assert_eq!(align_of::<MslSdpa2PassParams>(), 4);
+    assert_eq!(size_of::<MslSdpa2PassParams>(), 40);
+    assert_eq!(align_of::<MslQwen4GdnRingVerifyParams>(), 4);
+    assert_eq!(size_of::<MslQwen4GdnRingVerifyParams>(), 32);
+    assert_eq!(align_of::<MslQwen4GdnRingCommitParams>(), 4);
+    assert_eq!(size_of::<MslQwen4GdnRingCommitParams>(), 32);
+    assert_eq!(align_of::<MslQuestSelectParams>(), 4);
+    assert_eq!(size_of::<MslQuestSelectParams>(), 32);
+    assert_eq!(align_of::<MslMlaPrefillParams>(), 4);
+    assert_eq!(size_of::<MslMlaPrefillParams>(), 32);
+    assert_eq!(align_of::<MslMlaAppendParams>(), 4);
+    assert_eq!(size_of::<MslMlaAppendParams>(), 40);
 }
 
 #[test]
@@ -283,6 +336,10 @@ fn qwen4_msl_module_matches_static_oracle_and_exports_all_kernels() {
         "qwen4_gdn_fused_frontend_bf16",
         "qwen4_gdn_recurrent_fp32_prenorm",
         "qwen4_gdn_out_norm_sigmoid",
+        "qwen4_gdn_tree_wy_verify_fp32",
+        "qwen4_gdn_ring_commit_fp32",
+        "qwen4_gdn_conv_ring_commit_bf16",
+        "qwen4_gdn_conv_verify_bf16",
         "qwen4_qsa_qk_norm_rope_kv_append",
         "qwen4_qsa_indexer_update_and_score",
         "qwen4_qsa_indexer_top512",
@@ -308,7 +365,7 @@ fn qwen4_msl_module_matches_static_oracle_and_exports_all_kernels() {
         assert_eq!(src.matches('(').count(), src.matches(')').count(), "{mod_name} unbalanced parens");
         total_kernels += src.matches("kernel void ").count();
     }
-    assert_eq!(total_kernels, 113);
+    assert_eq!(total_kernels, 146);
 }
 
 #[test]
@@ -322,9 +379,15 @@ fn metal_probe_and_open_handle_missing_framework_safely() {
         let info = probe_metal_device(0).expect("macOS with Metal devices must probe ordinal 0");
         assert!(!info.name.is_empty());
         assert_eq!(info.supports_simdgroup_matrix, info.apple_gpu_family >= 7);
-        assert_eq!(info.supports_nax_tensor_ops, info.apple_gpu_family >= 10);
+        if info.supports_nax_tensor_ops {
+            assert!(info.apple_gpu_family >= 10);
+        }
         let ctx = MetalContext::open(0).expect("Metal context opens on active macOS device");
         assert_eq!(ctx.info.registry_id, info.registry_id);
+        let nax_lib = ctx
+            .compile_library_nax(&build_msl_nax_module())
+            .expect("compile_library_nax must not fail gate check");
+        assert_eq!(nax_lib.is_some(), info.supports_nax_tensor_ops);
         let _guard = MetalEncodeQosGuard::enter_user_interactive();
         assert!(current_thread_qos_class().is_some());
     }

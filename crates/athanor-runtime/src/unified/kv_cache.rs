@@ -1085,6 +1085,222 @@ fn try_read_direct_linux(path: &Path) -> std::io::Result<Vec<u8>> {
     out
 }
 
+pub const DEFAULT_GDN_CHECKPOINT_STRIDE: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GdnCheckpointEntry {
+    pub prefix_key: u64,
+    pub token_len: usize,
+    pub conv_state: Vec<u8>,
+    pub s_state: Vec<u8>,
+    pub total_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdnRestorePlan {
+    pub checkpoint_key: u64,
+    pub restored_tokens: usize,
+    pub replay_start: usize,
+    pub replay_end: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GdnCheckpointStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub insertions: u64,
+    pub evictions: u64,
+}
+
+/// Recurrent GDN prefix state checkpoint pool (`--ctx-checkpoints`, `llama.cpp#19408` / `RecoverSSM`).
+/// Captures recurrent state snapshots at fixed token strides (default 256) keyed by salted
+/// prefix-chained xxHash64, enabling O(tail) delta-replay instead of full prompt recomputation.
+pub struct GdnCheckpointPool {
+    stride: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    salt: KvCacheSalt,
+    salt_hash: u64,
+    entries: HashMap<u64, GdnCheckpointEntry>,
+    lru_order: VecDeque<u64>,
+    bytes_used: usize,
+    stats: GdnCheckpointStats,
+}
+
+impl GdnCheckpointPool {
+    pub fn new(
+        stride: usize,
+        max_entries: usize,
+        max_bytes: usize,
+        salt: KvCacheSalt,
+    ) -> Result<Self, RuntimeError> {
+        if stride == 0 {
+            return Err(RuntimeError::InvalidArgument(
+                "GDN checkpoint stride must be > 0".into(),
+            ));
+        }
+        let salt_hash = salt.salt_hash();
+        Ok(Self {
+            stride,
+            max_entries,
+            max_bytes,
+            salt,
+            salt_hash,
+            entries: HashMap::new(),
+            lru_order: VecDeque::new(),
+            bytes_used: 0,
+            stats: GdnCheckpointStats::default(),
+        })
+    }
+
+    pub const fn stride(&self) -> usize {
+        self.stride
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn bytes_used(&self) -> usize {
+        self.bytes_used
+    }
+
+    pub fn stats(&self) -> GdnCheckpointStats {
+        self.stats
+    }
+
+    pub fn salt(&self) -> &KvCacheSalt {
+        &self.salt
+    }
+
+    pub const fn should_checkpoint_at(&self, token_pos: usize) -> bool {
+        token_pos > 0 && token_pos.is_multiple_of(self.stride)
+    }
+
+    pub fn checkpoint_positions_for_len(&self, total_tokens: usize) -> Vec<usize> {
+        let count = total_tokens / self.stride;
+        (1..=count).map(|i| i * self.stride).collect()
+    }
+
+    pub fn prefix_key_for_tokens(&self, tokens: &[u32]) -> u64 {
+        let mut h = self.salt_hash;
+        for chunk in tokens.chunks(self.stride) {
+            h = next_salted_page_key(h, chunk);
+        }
+        h
+    }
+
+    fn touch_lru(&mut self, key: u64) {
+        self.lru_order.retain(|&k| k != key);
+        self.lru_order.push_back(key);
+    }
+
+    fn evict_one(&mut self) -> bool {
+        let Some(victim) = self.lru_order.pop_front() else {
+            return false;
+        };
+        if let Some(removed) = self.entries.remove(&victim) {
+            self.bytes_used = self.bytes_used.saturating_sub(removed.total_bytes);
+            self.stats.evictions += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Inserts a checkpoint for `tokens` when `tokens.len()` aligns to `stride` (and fits
+    /// within capacity). Returns `Some(key)` when retained, `None` when skipped.
+    pub fn insert_checkpoint(
+        &mut self,
+        tokens: &[u32],
+        conv_state: Vec<u8>,
+        s_state: Vec<u8>,
+    ) -> Result<Option<u64>, RuntimeError> {
+        if tokens.is_empty() || !tokens.len().is_multiple_of(self.stride) {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "GDN checkpoint token length {} must be a positive multiple of stride {}",
+                tokens.len(),
+                self.stride
+            )));
+        }
+        let total_bytes = conv_state.len().saturating_add(s_state.len());
+        if self.max_entries == 0 || total_bytes > self.max_bytes {
+            return Ok(None);
+        }
+        let key = self.prefix_key_for_tokens(tokens);
+        if let Some(prev) = self.entries.remove(&key) {
+            self.bytes_used = self.bytes_used.saturating_sub(prev.total_bytes);
+            self.lru_order.retain(|&k| k != key);
+        }
+        while self.entries.len() >= self.max_entries
+            || self.bytes_used.saturating_add(total_bytes) > self.max_bytes
+        {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        let entry = GdnCheckpointEntry {
+            prefix_key: key,
+            token_len: tokens.len(),
+            conv_state,
+            s_state,
+            total_bytes,
+        };
+        self.bytes_used = self.bytes_used.saturating_add(total_bytes);
+        self.entries.insert(key, entry);
+        self.lru_order.push_back(key);
+        self.stats.insertions += 1;
+        Ok(Some(key))
+    }
+
+    /// Finds the deepest checkpoint strictly shorter than `prompt.len()` (leaving at least the
+    /// final token to run forward) and returns the restore plan + delta-replay token range.
+    pub fn find_deepest_restore(
+        &mut self,
+        prompt: &[u32],
+    ) -> Option<(GdnRestorePlan, &GdnCheckpointEntry)> {
+        if prompt.len() <= self.stride || self.entries.is_empty() {
+            self.stats.misses += 1;
+            return None;
+        }
+
+        let max_ckpt_len = prompt.len() - 1;
+        let mut h = self.salt_hash;
+        let mut best_key: Option<(u64, usize)> = None;
+        let mut pos = 0usize;
+        while pos + self.stride <= max_ckpt_len {
+            let chunk = &prompt[pos..pos + self.stride];
+            h = next_salted_page_key(h, chunk);
+            pos += self.stride;
+            if let Some(entry) = self.entries.get(&h)
+                && entry.token_len == pos
+            {
+                best_key = Some((h, pos));
+            }
+        }
+
+        if let Some((key, restored_tokens)) = best_key {
+            self.stats.hits += 1;
+            self.touch_lru(key);
+            let entry = self.entries.get(&key)?;
+            let plan = GdnRestorePlan {
+                checkpoint_key: key,
+                restored_tokens,
+                replay_start: restored_tokens,
+                replay_end: prompt.len(),
+            };
+            Some((plan, entry))
+        } else {
+            self.stats.misses += 1;
+            None
+        }
+    }
+}
+
 pub struct GpuPagedKvLayer {
     pub k_pool: CudaBuffer,
     pub v_pool: CudaBuffer,
@@ -1621,5 +1837,64 @@ mod tests {
         assert_eq!(store.nvme.stats().checksum_failures, 1);
 
         let _ = fs::remove_dir_all(&dir); // ignore: temporary test directory cleanup
+    }
+
+    #[test]
+    fn gdn_checkpoint_pool_stride_lru_eviction_and_delta_replay() {
+        let salt = KvCacheSalt::new("qwen4-35b", "nvfp4", Some("s1".into()));
+        let mut pool = GdnCheckpointPool::new(DEFAULT_GDN_CHECKPOINT_STRIDE, 2, 1024, salt).unwrap();
+        assert_eq!(pool.stride(), 256);
+        assert!(pool.should_checkpoint_at(256));
+        assert!(pool.should_checkpoint_at(512));
+        assert!(!pool.should_checkpoint_at(255));
+        assert_eq!(pool.checkpoint_positions_for_len(600), vec![256, 512]);
+
+        let prompt: Vec<u32> = (0..600).collect();
+        let k256 = pool
+            .insert_checkpoint(&prompt[..256], vec![1; 64], vec![2; 128])
+            .unwrap()
+            .unwrap();
+        let k512 = pool
+            .insert_checkpoint(&prompt[..512], vec![3; 64], vec![4; 128])
+            .unwrap()
+            .unwrap();
+        assert_ne!(k256, k512);
+        assert_eq!(pool.len(), 2);
+
+        // Deepest checkpoint strictly < 600 is 512 -> delta-replay only [512..600).
+        {
+            let (plan, entry) = pool.find_deepest_restore(&prompt).unwrap();
+            assert_eq!(
+                plan,
+                GdnRestorePlan {
+                    checkpoint_key: k512,
+                    restored_tokens: 512,
+                    replay_start: 512,
+                    replay_end: 600,
+                }
+            );
+            assert_eq!(entry.conv_state, vec![3; 64]);
+        }
+
+        // Diverging at token 300 still hits 256 checkpoint and replays [256..600).
+        let mut diverged = prompt.clone();
+        diverged[300] = 999_999;
+        {
+            let (plan, _) = pool.find_deepest_restore(&diverged).unwrap();
+            assert_eq!(plan.checkpoint_key, k256);
+            assert_eq!(plan.restored_tokens, 256);
+            assert_eq!(plan.replay_start, 256);
+            assert_eq!(plan.replay_end, 600);
+        }
+
+        // Touching k256 above made k512 LRU; inserting a 3rd entry evicts k512.
+        let other: Vec<u32> = (1000..1256).collect();
+        pool.insert_checkpoint(&other, vec![5; 64], vec![6; 128])
+            .unwrap()
+            .unwrap();
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.stats().evictions, 1);
+        let (plan_after, _) = pool.find_deepest_restore(&prompt).unwrap();
+        assert_eq!(plan_after.restored_tokens, 256);
     }
 }

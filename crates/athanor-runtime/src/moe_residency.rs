@@ -579,3 +579,435 @@ impl NgramStore {
         Ok(())
     }
 }
+
+/// `-ser K_min, t` Smart Expert Reduction (`ik_llama.cpp#239`):
+/// preserves at least `k_min` top experts per token and prunes tail experts
+/// whose routing probability falls at or below `rel_threshold * p_max`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SmartExpertReduction {
+    pub k_min: usize,
+    pub rel_threshold: f32,
+}
+
+impl Default for SmartExpertReduction {
+    fn default() -> Self {
+        Self {
+            k_min: 2,
+            rel_threshold: 0.25,
+        }
+    }
+}
+
+impl SmartExpertReduction {
+    pub fn new(k_min: usize, rel_threshold: f32) -> Result<Self, RuntimeError> {
+        if k_min == 0 {
+            return Err(RuntimeError::InvalidArgument(
+                "SmartExpertReduction k_min must be >= 1".into(),
+            ));
+        }
+        if !rel_threshold.is_finite() || !(0.0..=1.0).contains(&rel_threshold) {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "SmartExpertReduction rel_threshold {rel_threshold} must be in 0.0..=1.0"
+            )));
+        }
+        Ok(Self {
+            k_min,
+            rel_threshold,
+        })
+    }
+
+    pub fn parse_spec(raw: &str) -> Result<Self, RuntimeError> {
+        let trimmed = raw.trim();
+        let (k_str, t_str) = trimmed
+            .split_once(':')
+            .or_else(|| trimmed.split_once(','))
+            .ok_or_else(|| {
+                RuntimeError::InvalidArgument(format!(
+                    "invalid -ser spec '{raw}': expected <k_min>:<threshold> or <k_min>,<threshold>"
+                ))
+            })?;
+        let k_min = k_str.trim().parse::<usize>().map_err(|_| {
+            RuntimeError::InvalidArgument(format!("invalid -ser k_min '{k_str}'"))
+        })?;
+        let rel_threshold = t_str.trim().parse::<f32>().map_err(|_| {
+            RuntimeError::InvalidArgument(format!("invalid -ser threshold '{t_str}'"))
+        })?;
+        Self::new(k_min, rel_threshold)
+    }
+
+    /// Prunes a single token's top-K routes `(expert_ids, probs)`, returning
+    /// `(kept_ids, kept_probs, pruned_count)`.
+    pub fn reduce_token_routes(
+        &self,
+        expert_ids: &[u32],
+        probs: &[f32],
+        renorm: bool,
+    ) -> Result<(Vec<u32>, Vec<f32>, usize), RuntimeError> {
+        if expert_ids.len() != probs.len() {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "expert_ids len {} != probs len {}",
+                expert_ids.len(),
+                probs.len()
+            )));
+        }
+        if expert_ids.is_empty() {
+            return Ok((Vec::new(), Vec::new(), 0));
+        }
+        let mut pairs: Vec<(u32, f32)> = expert_ids
+            .iter()
+            .copied()
+            .zip(probs.iter().copied())
+            .collect();
+        pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+
+        let p0 = pairs[0].1.max(0.0);
+        let cutoff = self.rel_threshold * p0;
+        let k_floor = self.k_min.min(pairs.len());
+
+        let mut kept_ids = Vec::with_capacity(pairs.len());
+        let mut kept_probs = Vec::with_capacity(pairs.len());
+        for (rank, &(eid, p)) in pairs.iter().enumerate() {
+            if rank < k_floor || p > cutoff {
+                kept_ids.push(eid);
+                kept_probs.push(p);
+            }
+        }
+        let pruned = pairs.len() - kept_ids.len();
+        if renorm {
+            let sum: f32 = kept_probs.iter().sum();
+            if sum > 1e-12 && sum.is_finite() {
+                let inv = 1.0 / sum;
+                for w in &mut kept_probs {
+                    *w *= inv;
+                }
+            }
+        }
+        Ok((kept_ids, kept_probs, pruned))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertByteSpan {
+    pub offset: u64,
+    pub len: usize,
+}
+
+/// Zero-materialization `mmap` backing for out-of-core MoE expert byte ranges.
+pub struct MmapMoeBacking {
+    _file: File,
+    map_ptr: *const u8,
+    map_len: usize,
+    spans: Vec<ExpertByteSpan>,
+}
+
+// SAFETY: `map_ptr` points to a read-only `MAP_PRIVATE` mapping owned for the lifetime of `MmapMoeBacking`.
+unsafe impl Send for MmapMoeBacking {}
+// SAFETY: Shared read-only memory mapping is safe to read concurrently across threads.
+unsafe impl Sync for MmapMoeBacking {}
+
+impl Drop for MmapMoeBacking {
+    fn drop(&mut self) {
+        if !self.map_ptr.is_null() && self.map_len > 0 {
+            // SAFETY: `map_ptr` and `map_len` were returned by a matching `libc::mmap` call.
+            unsafe {
+                libc::munmap(self.map_ptr.cast::<libc::c_void>().cast_mut(), self.map_len);
+            }
+        }
+    }
+}
+
+impl MmapMoeBacking {
+    pub fn open_file(file: File, spans: Vec<ExpertByteSpan>) -> Result<Self, RuntimeError> {
+        let meta = file.metadata()?;
+        let file_len = usize::try_from(meta.len()).map_err(|_| {
+            RuntimeError::InvalidArgument("MoE backing file exceeds addressable space".into())
+        })?;
+        if file_len == 0 {
+            return Err(RuntimeError::InvalidArgument(
+                "MoE backing file must be non-empty".into(),
+            ));
+        }
+        for (idx, sp) in spans.iter().enumerate() {
+            let end = sp
+                .offset
+                .checked_add(sp.len as u64)
+                .ok_or_else(|| RuntimeError::InvalidArgument("expert span overflow".into()))?;
+            if end > meta.len() {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "expert {idx} span [{}, {end}) exceeds file len {}",
+                    sp.offset,
+                    meta.len()
+                )));
+            }
+        }
+        // SAFETY: `file` is an open read-only descriptor with verified non-zero `file_len`.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                file_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(RuntimeError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(Self {
+            _file: file,
+            map_ptr: raw.cast::<u8>(),
+            map_len: file_len,
+            spans,
+        })
+    }
+
+    pub fn num_experts(&self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn expert_span(&self, expert_id: usize) -> Option<ExpertByteSpan> {
+        self.spans.get(expert_id).copied()
+    }
+
+    /// Returns a zero-copy byte slice covering only `expert_id` inside the memory map.
+    pub fn expert_slice(&self, expert_id: usize) -> Result<&[u8], RuntimeError> {
+        let sp = self.spans.get(expert_id).ok_or_else(|| {
+            RuntimeError::InvalidArgument(format!("expert_id {expert_id} out of range"))
+        })?;
+        let off = sp.offset as usize;
+        // SAFETY: `open_file` verified `off + sp.len <= map_len` on the active read-only mapping.
+        let slice = unsafe { std::slice::from_raw_parts(self.map_ptr.add(off), sp.len) };
+        Ok(slice)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HotExpertEntry {
+    expert_id: usize,
+    hits: u32,
+    last_step: u64,
+    bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MmapStreamerStats {
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub promotions: u64,
+    pub evictions: u64,
+    pub hysteresis_skips: u64,
+    pub bytes_streamed: u64,
+}
+
+/// Lazy `mmap` MoE byte-range streamer with a hysteresis hot-slot cache
+/// (`omlx#2595` / `llama.cpp#26563` pattern) avoiding full expert materialization
+/// and preventing one-hit cold spikes from thrashing resident hot experts.
+pub struct MmapMoeStreamer {
+    backing: MmapMoeBacking,
+    capacity: usize,
+    promote_threshold: u32,
+    hot_slots: Vec<Option<HotExpertEntry>>,
+    miss_streaks: Vec<u32>,
+    transient_buf: Vec<u8>,
+    step: u64,
+    stats: MmapStreamerStats,
+}
+
+impl MmapMoeStreamer {
+    pub fn new(
+        backing: MmapMoeBacking,
+        hot_capacity: usize,
+        promote_threshold: u32,
+    ) -> Result<Self, RuntimeError> {
+        let num_experts = backing.num_experts();
+        if hot_capacity == 0 || promote_threshold == 0 {
+            return Err(RuntimeError::InvalidArgument(
+                "MmapMoeStreamer requires hot_capacity >= 1 and promote_threshold >= 1".into(),
+            ));
+        }
+        Ok(Self {
+            backing,
+            capacity: hot_capacity,
+            promote_threshold,
+            hot_slots: vec![None; hot_capacity],
+            miss_streaks: vec![0; num_experts],
+            transient_buf: Vec::new(),
+            step: 0,
+            stats: MmapStreamerStats::default(),
+        })
+    }
+
+    pub fn stats(&self) -> MmapStreamerStats {
+        self.stats
+    }
+
+    pub fn is_resident(&self, expert_id: usize) -> bool {
+        self.hot_slots
+            .iter()
+            .any(|slot| slot.as_ref().is_some_and(|e| e.expert_id == expert_id))
+    }
+
+    /// Streams `expert_id` bytes from either the hot-slot cache or lazily from `mmap`.
+    pub fn stream_expert_bytes(&mut self, expert_id: usize) -> Result<&[u8], RuntimeError> {
+        self.step = self.step.saturating_add(1);
+        if let Some(pos) = self
+            .hot_slots
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|e| e.expert_id == expert_id))
+        {
+            self.stats.cache_hits += 1;
+            let entry = self.hot_slots[pos].as_mut().expect("verified occupied");
+            entry.hits = entry.hits.saturating_add(1);
+            entry.last_step = self.step;
+            return Ok(&self.hot_slots[pos].as_ref().expect("verified occupied").bytes);
+        }
+
+        self.stats.cache_misses += 1;
+        let mapped = self.backing.expert_slice(expert_id)?;
+        self.stats.bytes_streamed += mapped.len() as u64;
+        self.miss_streaks[expert_id] = self.miss_streaks[expert_id].saturating_add(1);
+        let streak = self.miss_streaks[expert_id];
+
+        if let Some(free_idx) = self.hot_slots.iter().position(Option::is_none) {
+            self.miss_streaks[expert_id] = 0;
+            self.stats.promotions += 1;
+            self.hot_slots[free_idx] = Some(HotExpertEntry {
+                expert_id,
+                hits: streak,
+                last_step: self.step,
+                bytes: mapped.to_vec(),
+            });
+            return Ok(&self.hot_slots[free_idx].as_ref().expect("inserted").bytes);
+        }
+
+        if streak < self.promote_threshold {
+            self.stats.hysteresis_skips += 1;
+            self.transient_buf.resize(mapped.len(), 0);
+            self.transient_buf.copy_from_slice(mapped);
+            return Ok(&self.transient_buf);
+        }
+
+        let mut victim_idx = 0usize;
+        let mut victim_key = (u32::MAX, u64::MAX);
+        for (idx, slot) in self.hot_slots.iter().enumerate() {
+            if let Some(entry) = slot {
+                let key = (entry.hits, entry.last_step);
+                if key < victim_key {
+                    victim_key = key;
+                    victim_idx = idx;
+                }
+            }
+        }
+        if victim_key.0 > streak.saturating_add(self.promote_threshold) {
+            // Protect well-established hot slots against transient bursts; decay victim gently.
+            if let Some(ref mut v) = self.hot_slots[victim_idx] {
+                v.hits = v.hits.saturating_sub(1);
+            }
+            self.stats.hysteresis_skips += 1;
+            self.transient_buf.resize(mapped.len(), 0);
+            self.transient_buf.copy_from_slice(mapped);
+            return Ok(&self.transient_buf);
+        }
+
+        self.miss_streaks[expert_id] = 0;
+        self.stats.evictions += 1;
+        self.stats.promotions += 1;
+        self.hot_slots[victim_idx] = Some(HotExpertEntry {
+            expert_id,
+            hits: streak,
+            last_step: self.step,
+            bytes: mapped.to_vec(),
+        });
+        Ok(&self.hot_slots[victim_idx].as_ref().expect("inserted").bytes)
+    }
+
+    pub fn hot_capacity(&self) -> usize {
+        self.capacity
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn smart_expert_reduction_preserves_kmin_and_prunes_weak_tail() {
+        let ser = SmartExpertReduction::parse_spec("2:0.25").unwrap();
+        let ids = [3, 7, 1, 5, 9, 2];
+        let probs = [0.05, 0.50, 0.08, 0.20, 0.14, 0.03];
+        let (kept_ids, kept_probs, pruned) = ser.reduce_token_routes(&ids, &probs, true).unwrap();
+        // p_0 = 0.50 -> cutoff = 0.125; ranks >= 2 with p > 0.125 stay: [7(0.50), 5(0.20), 9(0.14)].
+        assert_eq!(kept_ids, vec![7, 5, 9]);
+        assert_eq!(pruned, 3);
+        let sum: f32 = kept_probs.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6);
+
+        // Even when rank-1 expert is below cutoff, k_min=2 retains top 2.
+        let sharp_ids = [4, 2, 0];
+        let sharp_probs = [0.01, 0.98, 0.01];
+        let (k2_ids, k2_probs, k2_pruned) =
+            ser.reduce_token_routes(&sharp_ids, &sharp_probs, true).unwrap();
+        assert_eq!(k2_ids.len(), 2);
+        assert_eq!(k2_ids[0], 2);
+        assert_eq!(k2_pruned, 1);
+        assert!((k2_probs.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mmap_moe_streamer_hysteresis_protects_hot_slots_and_streams_exact_bytes() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let path = dir.join(format!("athanor_mmap_moe_test_{pid}.bin"));
+        let num_experts = 6usize;
+        let span_len = 256usize;
+        {
+            let mut f = File::create(&path).unwrap();
+            for e in 0..num_experts {
+                let payload = vec![(e as u8).wrapping_mul(17).wrapping_add(3); span_len];
+                f.write_all(&payload).unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+
+        let file = File::open(&path).unwrap();
+        let spans = (0..num_experts)
+            .map(|e| ExpertByteSpan {
+                offset: (e * span_len) as u64,
+                len: span_len,
+            })
+            .collect();
+        let backing = MmapMoeBacking::open_file(file, spans).unwrap();
+        let mut streamer = MmapMoeStreamer::new(backing, 2, 2).unwrap();
+
+        // Warm experts 0 and 1 into the 2 hot slots and build hits.
+        for _ in 0..3 {
+            assert_eq!(streamer.stream_expert_bytes(0).unwrap()[0], 3);
+            assert_eq!(streamer.stream_expert_bytes(1).unwrap()[0], 20);
+        }
+        assert!(streamer.is_resident(0));
+        assert!(streamer.is_resident(1));
+        assert_eq!(streamer.stats().evictions, 0);
+
+        // One-off cold accesses to experts 2, 3, 4 must NOT evict established hot slots.
+        for cold in [2usize, 3, 4] {
+            let expected = (cold as u8).wrapping_mul(17).wrapping_add(3);
+            assert_eq!(streamer.stream_expert_bytes(cold).unwrap()[0], expected);
+            assert!(!streamer.is_resident(cold));
+        }
+        assert!(streamer.is_resident(0));
+        assert!(streamer.is_resident(1));
+        assert_eq!(streamer.stats().evictions, 0);
+        assert!(streamer.stats().hysteresis_skips >= 3);
+
+        // Repeatedly calling expert 5 overcomes hysteresis and promotes cleanly.
+        for _ in 0..4 {
+            assert_eq!(streamer.stream_expert_bytes(5).unwrap()[0], 5 * 17 + 3);
+        }
+        assert!(streamer.is_resident(5));
+        assert_eq!(streamer.stats().evictions, 1);
+
+        std::fs::remove_file(&path).unwrap();
+    }
+}
