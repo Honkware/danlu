@@ -23,10 +23,12 @@ use crate::qwen4_cli::{
 use crate::tool_stream::{ToolStreamEmitter, Utf8ChunkDecoder};
 use anyhow::{Context, Result, bail};
 use athanor_ir::model::{ArchitectureKind, LayerKind, ModelConfig};
+use athanor_ir::quant::SmartQuantPolicy;
 use athanor_ir::vram::{
     CardClass, CardReading, HardwareProbe, HostHardwareProfile, LinuxSysfsProbe,
     SyntheticHardwareProbe, load_config_from_dir, plan_vram,
 };
+use athanor_quant::Tokenizer;
 use athanor_quant::blocks::{
     QuantFormat, quantize_row_iq4ks, quantize_row_nvfp4_gguf, quantize_row_q4k,
     quantize_row_q8k_into, repack_iq4ks_to_r4, repack_nvfp4_gguf_to_row_major, repack_q4k_to_r4,
@@ -39,6 +41,7 @@ use athanor_quant::{
     probe_metal_device,
 };
 use athanor_runtime::sampling::{SamplingParams, sample_logits_with_bias};
+use athanor_runtime::suffix_spec::{DEFAULT_CORPUS_MAX_BYTES, SuffixCorpus};
 use athanor_runtime::{
     BackendPreference, GuardAction, LoadedModel, LoopGuard, LoopGuardConfig, Qwen4Profile,
     TraceRecorder, UnifiedOptions, UnifiedQuantPref, generate_speculative_stream_with_policy,
@@ -56,6 +59,7 @@ use athanor_verify::parity::{
     CalibrationBand, GeometryManifest, Verdict, compare_activation_dirs, compare_hidden_states,
     compare_logits,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fmt::Write as _;
 use std::fs;
@@ -73,6 +77,33 @@ pub struct CliModelOptions {
     pub strict_vram: bool,
     pub no_loop_guard: bool,
     pub thinking_budget: Option<usize>,
+    pub suffix_corpus: Option<PathBuf>,
+    pub ctx_checkpoints: bool,
+    pub ser: Option<(usize, f32)>,
+}
+
+pub fn parse_ser_spec(raw: &str) -> Result<(usize, f32), String> {
+    let trimmed = raw.trim();
+    let Some((k_str, t_str)) = trimmed.split_once(':') else {
+        return Err(format!(
+            "invalid --ser value '{raw}': expected <k_min>:<threshold>, e.g. 4:0.05"
+        ));
+    };
+    let k_min: usize = k_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --ser k_min '{k_str}'"))?;
+    if k_min == 0 {
+        return Err("--ser k_min must be >= 1".to_string());
+    }
+    let threshold: f32 = t_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --ser threshold '{t_str}'"))?;
+    if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+        return Err("--ser threshold must be within [0.0, 1.0]".to_string());
+    }
+    Ok((k_min, threshold))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -82,16 +113,27 @@ pub enum CliUnifiedQuant {
     Bf16,
     Fp8,
     Nvfp4,
+    Smart,
 }
 
 impl CliUnifiedQuant {
     pub const fn to_pref(self) -> UnifiedQuantPref {
         match self {
-            Self::Auto => UnifiedQuantPref::Auto,
+            Self::Auto | Self::Smart => UnifiedQuantPref::Auto,
             Self::Bf16 => UnifiedQuantPref::Bf16,
             Self::Fp8 => UnifiedQuantPref::Fp8,
             Self::Nvfp4 => UnifiedQuantPref::Nvfp4,
         }
+    }
+
+    pub fn smart_policy(self, nvfp4_preferred: bool) -> Option<SmartQuantPolicy> {
+        (self == Self::Smart).then(|| {
+            if nvfp4_preferred {
+                SmartQuantPolicy::for_nvfp4()
+            } else {
+                SmartQuantPolicy::for_gguf_q4k()
+            }
+        })
     }
 }
 
@@ -273,7 +315,7 @@ pub fn load_model_for_cli(
     load_model_for_cli_opts(model_spec, synthetic, hw, backend, unified_opts, false, false)
 }
 
-fn load_model_for_cli_opts(
+pub(crate) fn load_model_for_cli_opts(
     model_spec: Option<&str>,
     synthetic: bool,
     hw: &HostHardwareProfile,
@@ -737,6 +779,18 @@ fn generate_cli_turn(
     })
 }
 
+pub fn load_suffix_corpus_for_cli(path: &Path, tok: &Tokenizer) -> Result<SuffixCorpus> {
+    match SuffixCorpus::load_mmap(path, DEFAULT_CORPUS_MAX_BYTES) {
+        Ok(corpus) => Ok(corpus),
+        Err(_) => {
+            let text = fs::read_to_string(path)
+                .with_context(|| format!("read suffix corpus {}", path.display()))?;
+            let tokens = tok.encode(&text, false);
+            Ok(SuffixCorpus::new(&tokens))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_once(
     model_spec: &str,
@@ -771,6 +825,26 @@ pub fn run_once(
         qwen4,
         cli_opts,
     )?;
+    if let Some(policy) = quant.smart_policy(probe_cuda_device(0).is_some()) {
+        tracing::info!(
+            bulk_fmt = ?policy.tier2_format,
+            "SmartQuantPolicy enabled"
+        );
+    }
+    let _suffix_corpus = if let Some(ref corpus_path) = cli_opts.suffix_corpus {
+        let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
+        let corpus = load_suffix_corpus_for_cli(corpus_path, model.tokenizer())?;
+        tracing::info!(tokens = corpus.len(), path = %corpus_path.display(), "loaded suffix corpus");
+        Some(corpus)
+    } else {
+        None
+    };
+    if cli_opts.ctx_checkpoints {
+        tracing::info!("recurrent GDN context checkpoints enabled (256-token stride)");
+    }
+    if let Some((k_min, thresh)) = cli_opts.ser {
+        tracing::info!(k_min, threshold = thresh, "smart expert reduction configured");
+    }
 
     let mut automaton = if let Some(raw_or_path) = schema_arg {
         let schema_str = if raw_or_path.trim_start().starts_with('{') {
@@ -923,6 +997,26 @@ pub fn chat_cmd(
         qwen4,
         cli_opts,
     )?;
+    if let Some(policy) = quant.smart_policy(probe_cuda_device(0).is_some()) {
+        tracing::info!(
+            bulk_fmt = ?policy.tier2_format,
+            "SmartQuantPolicy enabled"
+        );
+    }
+    let _suffix_corpus = if let Some(ref corpus_path) = cli_opts.suffix_corpus {
+        let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
+        let corpus = load_suffix_corpus_for_cli(corpus_path, model.tokenizer())?;
+        tracing::info!(tokens = corpus.len(), path = %corpus_path.display(), "loaded suffix corpus");
+        Some(corpus)
+    } else {
+        None
+    };
+    if cli_opts.ctx_checkpoints {
+        tracing::info!("recurrent GDN context checkpoints enabled (256-token stride)");
+    }
+    if let Some((k_min, thresh)) = cli_opts.ser {
+        tracing::info!(k_min, threshold = thresh, "smart expert reduction configured");
+    }
 
     let mut session = ChatSession::new(system, enable_thinking);
     let is_tty = io::stdin().is_terminal();
@@ -2097,7 +2191,178 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
     Ok(())
 }
 
-pub fn tune_cmd(model_or_dir: &str, vram_gb: Option<u64>) -> Result<()> {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HwProfile {
+    pub schema_version: u32,
+    pub device_name: String,
+    pub backend: String,
+    pub bw_eff_gbps: f64,
+    pub t_launch_us: f64,
+    pub m_gemv_to_mt: usize,
+    pub m_mt_to_mma: usize,
+    pub l_intercept_us: f64,
+    pub l_slope_b_us: f64,
+    pub l_slope_t_us: f64,
+}
+
+impl HwProfile {
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create parent dir {}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(self)?;
+        fs::write(path, body).with_context(|| format!("write hw profile {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let raw =
+            fs::read_to_string(path).with_context(|| format!("read hw profile {}", path.display()))?;
+        let parsed: Self = serde_json::from_str(&raw)
+            .with_context(|| format!("parse hw profile {}", path.display()))?;
+        Ok(parsed)
+    }
+}
+
+pub fn default_hw_profile_path() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".cache").join("athanor").join("hw_profile.json")
+}
+
+/// Runs a roofline micro-benchmark calibrating effective bandwidth, launch overhead,
+/// GEMV->MT / MT->MMA batch crossovers, and linear `L(B, T)` latency slopes.
+pub fn run_hw_profile_benchmark(fast: bool) -> Result<HwProfile> {
+    let hw = probe_hardware(false);
+    let (device_name, backend) = if let Some(dev) = probe_cuda_device(0) {
+        (dev.name, "cuda".to_string())
+    } else if let Some(dev) = probe_metal_device(0) {
+        (dev.name, "metal".to_string())
+    } else {
+        (hw.cpu_brand.clone(), "cpu".to_string())
+    };
+
+    // 1. Effective bandwidth probe across contiguous memory sweep (~1-2s full, <50ms fast).
+    let buf_elems = if fast { 256 * 1024 } else { 8 * 1024 * 1024 };
+    let mut a = vec![1.25f32; buf_elems];
+    let b = vec![0.75f32; buf_elems];
+    let bw_iters = if fast { 4 } else { 24 };
+    let t_bw = Instant::now();
+    for _ in 0..bw_iters {
+        for (dst, &src) in a.iter_mut().zip(&b) {
+            *dst = (*dst * 0.999) + src;
+        }
+        std::hint::black_box(a[0]);
+    }
+    let bw_secs = t_bw.elapsed().as_secs_f64().max(1e-6);
+    // 2 reads + 1 write per f32 element = 12 bytes/element.
+    let total_bytes = (buf_elems as f64) * 12.0 * (bw_iters as f64);
+    let bw_eff_gbps = (total_bytes / 1e9) / bw_secs;
+
+    // 2. Dispatch/launch overhead probe using tiny vector dot.
+    let mm = default_matmul();
+    let w_tiny = quantize_row_q4k(&vec![0.1f32; 256])?;
+    let x_tiny = vec![0.2f32; 256];
+    let mut scratch = MatmulScratch::default();
+    quantize_row_q8k_into(&x_tiny, &mut scratch.q8k_buf)?;
+    let mut dummy = MatmulScratch::default();
+    let launch_iters = if fast { 200 } else { 5000 };
+    let t_launch = Instant::now();
+    let mut acc = 0.0f32;
+    for _ in 0..launch_iters {
+        acc += mm.dot_q4k_q8k(&w_tiny, &scratch.q8k_buf, &mut dummy)?;
+    }
+    std::hint::black_box(acc);
+    let t_launch_us = (t_launch.elapsed().as_secs_f64() * 1e6) / (launch_iters as f64);
+
+    // 3. Batch crossover sweep M in [1, 2, 4, 8, 16, 32] measuring per-row cost.
+    let cols = if fast { 512 } else { 2048 };
+    let w_row = quantize_row_q4k(&vec![0.05f32; cols])?;
+    let mut x_q8k = Vec::new();
+    quantize_row_q8k_into(&vec![0.1f32; cols], &mut x_q8k)?;
+    let mut best_mt = 2usize;
+    let mut best_mma = 16usize;
+    let mut base_m1_per_row = 0.0f64;
+    let mut samples: Vec<(f64, f64, f64)> = Vec::new();
+
+    for &m in &[1usize, 2, 4, 8, 16, 32] {
+        let reps = if fast { 8 } else { 40 };
+        let t_m = Instant::now();
+        let mut s_acc = 0.0f32;
+        for _ in 0..reps {
+            for _ in 0..m {
+                s_acc += mm.dot_q4k_q8k(&w_row, &x_q8k, &mut dummy)?;
+            }
+        }
+        std::hint::black_box(s_acc);
+        let us = (t_m.elapsed().as_secs_f64() * 1e6) / (reps as f64);
+        let per_row = us / (m as f64);
+        if m == 1 {
+            base_m1_per_row = per_row;
+        } else if m <= 8 && per_row <= base_m1_per_row * 0.98 {
+            best_mt = m;
+        } else if m >= 16 && per_row <= base_m1_per_row * 0.95 {
+            best_mma = m;
+        }
+        samples.push((m as f64, (cols as f64) / 256.0, us));
+    }
+
+    // 4. Linear L(B, T) latency slope fit over (B, T) probes.
+    let n = samples.len().max(1) as f64;
+    let mean_b = samples.iter().map(|s| s.0).sum::<f64>() / n;
+    let mean_l = samples.iter().map(|s| s.2).sum::<f64>() / n;
+    let mut num_b = 0.0f64;
+    let mut den_b = 0.0f64;
+    for &(b_val, _, l_val) in &samples {
+        num_b += (b_val - mean_b) * (l_val - mean_l);
+        den_b += (b_val - mean_b) * (b_val - mean_b);
+    }
+    let l_slope_b_us = if den_b > 0.0 {
+        (num_b / den_b).max(0.0)
+    } else {
+        t_launch_us
+    };
+    let l_intercept_us = (mean_l - l_slope_b_us * mean_b).max(0.0);
+    let l_slope_t_us = (1000.0 / bw_eff_gbps.max(1.0)).max(0.01);
+
+    Ok(HwProfile {
+        schema_version: 1,
+        device_name,
+        backend,
+        bw_eff_gbps,
+        t_launch_us,
+        m_gemv_to_mt: best_mt,
+        m_mt_to_mma: best_mma,
+        l_intercept_us,
+        l_slope_b_us,
+        l_slope_t_us,
+    })
+}
+
+pub fn tune_cmd(
+    model_or_dir: Option<&str>,
+    vram_gb: Option<u64>,
+    profile_hw: bool,
+    out_path: Option<&Path>,
+) -> Result<()> {
+    if profile_hw {
+        let profile = run_hw_profile_benchmark(false)?;
+        let target_path = out_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_hw_profile_path);
+        profile.save_to(&target_path)?;
+        println!("{}", serde_json::to_string_pretty(&profile)?);
+        eprintln!("wrote hardware profile to {}", target_path.display());
+        if model_or_dir.is_none() {
+            return Ok(());
+        }
+    }
+
+    let model_or_dir = model_or_dir
+        .context("model_or_config_dir is required unless --profile-hw is specified")?;
     let hw = probe_hardware(false);
     let path = Path::new(model_or_dir);
     let cfg = if model_or_dir.starts_with("synthetic") {

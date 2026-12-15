@@ -10,12 +10,13 @@ pub mod ptx;
 pub mod tokenizer;
 pub mod tq;
 pub mod vocab_trim;
+pub mod vulkan_driver;
 
 pub use blocks::{
-    BlockIq4Ks, BlockIq4KsR4, BlockIq4Xs, BlockNvfp4Gguf, BlockQ4_0, BlockQ4K, BlockQ4KR4,
-    BlockQ5_0, BlockQ5K, BlockQ6K, BlockQ8_0, BlockQ8K, Exl3Trellis, KVALUES_IQ4NL,
-    KVALUES_MXFP4, Nvfp4RowMajor, QuantFormat, UE4M3_LUT, decode_ue4m3, dequantize_tensor_to_f32,
-    encode_ue4m3, exl3_mul1_codebook, had_128_inplace, repack_iq4ks_to_r4,
+    BlockIq4Ks, BlockIq4KsR4, BlockIq4Nl, BlockIq4Xs, BlockNvfp4Gguf, BlockQ4_0, BlockQ4K,
+    BlockQ4KR4, BlockQ5_0, BlockQ5K, BlockQ6K, BlockQ8_0, BlockQ8K, Exl3Trellis, KVALUES_IQ4NL,
+    KVALUES_MXFP4, Nvfp4RowMajor, QuantFormat, UE4M3_LUT, decode_ue4m3, dequantize_iq4_nl,
+    dequantize_tensor_to_f32, encode_ue4m3, exl3_mul1_codebook, had_128_inplace, repack_iq4ks_to_r4,
     repack_nvfp4_gguf_to_row_major, repack_q4k_to_r4,
 };
 pub use checkpoint::{
@@ -49,4 +50,9 @@ pub use tq::{
 };
 pub use vocab_trim::{
     HyperConeBounds, HyperConeIndex, LmHeadClusterCert, VocabTrimMap, build_hot_vocab_ids,
+};
+pub use vulkan_driver::{
+    SpirvBuilder, SpirvModuleSummary, VulkanBuffer, VulkanContext, VulkanDeviceInfo, VulkanPipeline,
+    emit_gemm_coopmat_f16_spirv, emit_gemv_q8_0_dp4a_spirv, emit_vec_add_f32_spirv,
+    probe_vulkan_device, validate_spirv_module, vulkan_device_count,
 };

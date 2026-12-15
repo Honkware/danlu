@@ -1,18 +1,22 @@
 use crate::engine::RuntimeError;
+use crate::loop_guard::{GuardAction, LoopGuard};
 use crate::qwen4::dflash::DFlash2Module;
 use crate::sampling::{
-    TopKAdjustedOutcome, sample_logits, sample_topk_candidates_with_adjustments,
+    TopKAdjustedOutcome, sample_logits_with_bias, sample_topk_candidates_with_adjustments,
 };
+use crate::unified::forward::decode_guard_piece;
+use crate::unified::should_enable_pdl;
 use crate::qwen4::weights::{AttnBranchWeights, QuantLinear, QuantSwiGlu, Qwen4Kernels, Qwen4Weights};
 use crate::qwen4::{
     CapturedRoundGraph, LmHeadMode, QWEN4_GPU_TOPK, QWEN4_MAX_TOPK_PARTS, QWEN4_PREFILL_T_MAX,
     QWEN4_QSA_SPLITS, QWEN4_T_MAX, Qwen4Dims, Qwen4Engine, Qwen4Options, Qwen4Profile,
-    Qwen4RunStats, Qwen4SamplingParams, SpecMode,
+    Qwen4RunStats, Qwen4SamplingParams, ReplaySsmVerifyRing, SpecMode,
 };
 use athanor_quant::ple::{NgramHistory, PLE_TOKEN_BYTES};
 use athanor_quant::ptx::LinearEpilogue;
 use athanor_quant::{
     CudaBuffer, CudaDriverContext, CudaEvent, CudaPinnedBuf, CudaStream, HostPleStore, QuantError,
+    Tokenizer,
 };
 use athanor_sched::spec::SplitMix64;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
@@ -1288,7 +1292,13 @@ impl Qwen4Engine {
         let eps_f = dims.rms_norm_eps;
         let add_one_f = 1.0f32;
         let w_stride_u = dims.hidden_size as u32;
-        let pdl = opts.use_pdl && ctx.info.cc_major >= 9;
+        let pdl = should_enable_pdl(
+            opts.use_pdl,
+            ctx.info.cc_major,
+            state.sm_count,
+            t_count,
+            h_u.div_ceil(8).saturating_mul(t_u),
+        );
 
         let ple_scale = ple_store.map(|p| p.params().weight_scale).unwrap_or(1.0);
         let timed = prof.is_some();
@@ -1490,6 +1500,7 @@ impl Qwen4Engine {
                         start_pos,
                         scb_pos_ptr,
                         pdl,
+                        prof.is_none(),
                         Some(fused_attn_norm),
                     )?;
                     if let Some((ref s, ref e)) = ev_stage0
@@ -2421,7 +2432,7 @@ impl Qwen4Engine {
             std::ptr::addr_of_mut!(no_fork).cast(),
             std::ptr::addr_of_mut!(no_rest).cast(),
         ];
-        if t_count >= 16 && write_in_place {
+        if ReplaySsmVerifyRing::should_use_tree_wy_chunked_gdn(t_count, write_in_place) {
             let chunk_fn = if opts.gdn_state.is_fp16() {
                 &kernels.gdn_prefill_chunk32_chronostate16
             } else {
@@ -2496,6 +2507,7 @@ impl Qwen4Engine {
         start_pos: u32,
         scb_pos_ptr: u64,
         pdl: bool,
+        async_aux: bool,
         fused_attn_norm: Option<FusedGrNormParams>,
     ) -> Result<bool, RuntimeError> {
         let x_p = state.x.dev_ptr();
@@ -2516,6 +2528,23 @@ impl Qwen4Engine {
             t_count,
             pdl,
         )? {
+            if async_aux {
+                state.ev_aux_start.record(stream)?;
+                state.stream_aux.wait_event(&state.ev_aux_start)?;
+                launch_linear(
+                    &state.stream_aux,
+                    kernels,
+                    &qsa.index_qk_proj,
+                    x_p,
+                    iqk_p,
+                    0,
+                    0,
+                    t_count,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+                state.ev_aux_done.record(&state.stream_aux)?;
+            }
             launch_linear(
                 stream,
                 kernels,
@@ -2552,18 +2581,22 @@ impl Qwen4Engine {
                 LinearEpilogue::StoreBf16,
                 pdl,
             )?;
-            launch_linear(
-                stream,
-                kernels,
-                &qsa.index_qk_proj,
-                x_p,
-                iqk_p,
-                0,
-                0,
-                t_count,
-                LinearEpilogue::StoreBf16,
-                pdl,
-            )?;
+            if async_aux {
+                stream.wait_event(&state.ev_aux_done)?;
+            } else {
+                launch_linear(
+                    stream,
+                    kernels,
+                    &qsa.index_qk_proj,
+                    x_p,
+                    iqk_p,
+                    0,
+                    0,
+                    t_count,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+            }
         }
 
         let mut qg_r = qg_p;
@@ -5152,49 +5185,124 @@ impl Qwen4Engine {
         max_new_tokens: usize,
         stop_on_eos: bool,
         sampling: &Qwen4SamplingParams,
-        mut automaton: Option<&mut JsonSchemaAutomaton>,
+        automaton: Option<&mut JsonSchemaAutomaton>,
         cancel: Option<&AtomicBool>,
-        mut on_token: F,
+        on_token: F,
     ) -> Result<(Vec<u32>, Qwen4RunStats), RuntimeError>
     where
         F: FnMut(u32) -> bool,
     {
-        if max_new_tokens == 0 || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        let (toks, stats, _) = self.generate_stream_with_guard(
+            prompt_ids,
+            max_new_tokens,
+            stop_on_eos,
+            sampling,
+            automaton,
+            false,
+            None,
+            None,
+            cancel,
+            on_token,
+        )?;
+        Ok((toks, stats))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_stream_with_guard<F>(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+        sampling: &Qwen4SamplingParams,
+        mut automaton: Option<&mut JsonSchemaAutomaton>,
+        defer_schema_until_answer: bool,
+        mut guard: Option<&mut LoopGuard>,
+        tokenizer: Option<&Tokenizer>,
+        cancel: Option<&AtomicBool>,
+        mut on_token: F,
+    ) -> Result<(Vec<u32>, Qwen4RunStats, bool), RuntimeError>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        if prompt_ids.is_empty() || max_new_tokens == 0 || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Ok((
                 Vec::new(),
                 self.build_run_stats(prompt_ids.len(), 0, 0.0, 0.0, 0, 0, 0, None, false),
+                false,
             ));
         }
+
+        let mut repetition_stopped = false;
+        let mut utf8_tail = [0u8; 8];
+        let mut utf8_len = 0usize;
+        let mut piece_scratch = [0u8; 64];
+
+        let init_guard_action = guard.as_deref().map(LoopGuard::next_action);
+        if init_guard_action == Some(GuardAction::StopRepetition) {
+            return Ok((
+                Vec::new(),
+                self.build_run_stats(prompt_ids.len(), 0, 0.0, 0.0, 0, 0, 0, None, false),
+                true,
+            ));
+        }
+        let init_schema_active = automaton.is_some()
+            && (!defer_schema_until_answer
+                || !guard.as_deref().is_some_and(LoopGuard::in_thinking));
 
         let greedy_fast_path = sampling.temperature <= 0.0
             && sampling.repetition_penalty == 1.0
             && sampling.top_k == 0
             && (sampling.top_p >= 1.0 || !sampling.top_p.is_finite())
-            && automaton.is_none();
+            && !sampling.has_dry()
+            && !init_schema_active
+            && matches!(init_guard_action, None | Some(GuardAction::Continue));
+
+        let mut prof = self.opts.profile.then(Qwen4Profile::default);
+        self.reset()?;
+        let t0 = Instant::now();
+        let mut greedy_pred = self.prefill_profiled(prompt_ids, prof.as_mut())?;
+        let mut ttft_ms = 0.0_f64;
+        let mut t_dec: Option<Instant> = None;
+
+        let mut generated = Vec::with_capacity(max_new_tokens);
+        let eos = self.dims.eos_token_id;
+        let mut acc_rounds = 0usize;
+        let mut acc_tokens = 0usize;
+        let mut drafted_tokens = 0usize;
 
         if greedy_fast_path {
-            self.reset()?;
-            let mut prof = self.opts.profile.then(Qwen4Profile::default);
-            let t0 = Instant::now();
-            let mut next_tok = self.prefill_profiled(prompt_ids, prof.as_mut())?;
-            let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-            let mut generated = Vec::with_capacity(max_new_tokens);
-            let eos = self.dims.eos_token_id;
-
-            let mut acc_rounds = 0usize;
-            let mut acc_tokens = 0usize;
-            let mut drafted_tokens = 0usize;
+            let mut next_tok = greedy_pred;
+            ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let dec_t0 = Instant::now();
+            t_dec = Some(dec_t0);
 
             let mut keep_going = !cancel.is_some_and(|c| c.load(Ordering::Acquire));
+            let mut guard_handoff = false;
             if keep_going {
                 generated.push(next_tok);
-                keep_going = on_token(next_tok) && !(stop_on_eos && next_tok == eos);
+                let is_eos = stop_on_eos
+                    && (next_tok == eos || tokenizer.is_some_and(|t| t.eos_id() == Some(next_tok)));
+                keep_going = on_token(next_tok) && !is_eos;
+                if let Some(g) = guard.as_deref_mut() {
+                    let piece = decode_guard_piece(
+                        next_tok,
+                        tokenizer,
+                        &mut utf8_tail,
+                        &mut utf8_len,
+                        &mut piece_scratch,
+                    );
+                    if g.observe_token(next_tok, piece, false) == GuardAction::StopRepetition {
+                        repetition_stopped = true;
+                        keep_going = false;
+                    }
+                }
             }
 
-            let t_dec = Instant::now();
             let mut cur_draft_buf: Vec<u32> = Vec::new();
             let mut has_draft = false;
+            let mut prev_dflash_confs: Vec<f32> = Vec::new();
+            let mut has_prev_dflash_confs = false;
+            let mut has_plain_t1_cost = false;
             let mut suffix = crate::suffix_spec::SuffixDrafter::new(prompt_ids, 15);
             suffix.push(next_tok);
 
@@ -5202,11 +5310,24 @@ impl Qwen4Engine {
                 if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                     break;
                 }
+                let schema_now = automaton.is_some()
+                    && (!defer_schema_until_answer
+                        || !guard.as_deref().is_some_and(LoopGuard::in_thinking));
+                let g_act = guard.as_deref().map(LoopGuard::next_action);
+                if g_act == Some(GuardAction::StopRepetition) {
+                    repetition_stopped = true;
+                    break;
+                }
+                if schema_now || !matches!(g_act, None | Some(GuardAction::Continue)) {
+                    guard_handoff = true;
+                    break;
+                }
                 if self.seq_pos + QWEN4_T_MAX >= self.opts.max_seq_len {
                     break;
                 }
+
                 let rem = max_new_tokens - generated.len();
-                let use_spec = if rem < 2 || self.dflash.is_none() {
+                let mut use_spec = if rem < 2 || self.dflash.is_none() {
                     false
                 } else {
                     match self.opts.spec_mode {
@@ -5214,13 +5335,35 @@ impl Qwen4Engine {
                         SpecMode::DFlash2 => true,
                         SpecMode::BayesianCascade => {
                             let df_bs = self.dflash.as_ref().map_or(1, |d| d.block_size);
-                            self.arbiter.choose_verify_block_size(&[1, df_bs]) > 1
+                            let voi_ok = self.arbiter.choose_verify_block_size(&[1, df_bs]) > 1;
+                            if !voi_ok {
+                                false
+                            } else if has_prev_dflash_confs && has_plain_t1_cost {
+                                self.adaptive_policy
+                                    .select_draft_width(&prev_dflash_confs, df_bs.saturating_sub(1))
+                                    >= 1
+                            } else {
+                                true
+                            }
                         }
                     }
                 };
+                if use_spec && rem < 2 {
+                    use_spec = false;
+                }
 
                 if !use_spec && self.dflash.is_none() && self.opts.spec_mode != SpecMode::Off && rem >= 3 {
-                    let sc = suffix.propose(rem.min(15));
+                    let max_suf = rem.min(15);
+                    let mut sc = suffix.propose(max_suf);
+                    if sc.len() >= 2 {
+                        let sc_confs = vec![0.8f32; sc.len()];
+                        if has_plain_t1_cost {
+                            let adapted = self
+                                .adaptive_policy
+                                .select_draft_width(&sc_confs, sc.len());
+                            sc.truncate(adapted);
+                        }
+                    }
                     if sc.len() >= 2 {
                         let bs = 1 + sc.len();
                         let mut block = Vec::with_capacity(bs);
@@ -5231,7 +5374,14 @@ impl Qwen4Engine {
                             self.state.tok_in_pinned.as_mut_slice()[j * 4..(j + 1) * 4]
                                 .copy_from_slice(&t.to_le_bytes());
                         }
-                        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+                        let pdl = should_enable_pdl(
+                            self.opts.use_pdl,
+                            self.ctx.info.cc_major,
+                            self.state.sm_count,
+                            bs,
+                            (self.dims.hidden_size as u32).div_ceil(8).saturating_mul(bs as u32),
+                        );
+                        let round_start = Instant::now();
                         if self.opts.use_graphs && !self.opts.profile {
                             if !self.graphed_suffix.contains_key(&bs) {
                                 self.stream.begin_capture()?;
@@ -5375,6 +5525,7 @@ impl Qwen4Engine {
                             }
                         }
                         self.stream.sync()?;
+                        let round_ms = round_start.elapsed().as_secs_f64() * 1000.0;
                         let scb_bytes = self.state.scb_pinned.as_slice();
                         let rd_u32 = |off: usize| -> u32 {
                             u32::from_le_bytes([
@@ -5398,6 +5549,10 @@ impl Qwen4Engine {
                             committed.push(rd_u32(12 + j * 4));
                         }
                         suffix.record_outcome(bs - 1, acc - 1);
+                        let sc_confs = vec![0.8f32; bs - 1];
+                        self.adaptive_policy
+                            .observe_round(&sc_confs, acc - 1, round_ms);
+                        self.replay_ring.record_commit(self.seq_pos, acc);
                         self.seq_pos += acc;
                         acc_rounds += 1;
                         acc_tokens += acc;
@@ -5410,10 +5565,24 @@ impl Qwen4Engine {
                         for tok in committed {
                             generated.push(tok);
                             suffix.push(tok);
-                            if !on_token(tok)
-                                || generated.len() >= max_new_tokens
-                                || (stop_on_eos && tok == eos)
-                            {
+                            let is_eos = stop_on_eos
+                                && (tok == eos || tokenizer.is_some_and(|t| t.eos_id() == Some(tok)));
+                            let cont = on_token(tok);
+                            if let Some(g) = guard.as_deref_mut() {
+                                let piece = decode_guard_piece(
+                                    tok,
+                                    tokenizer,
+                                    &mut utf8_tail,
+                                    &mut utf8_len,
+                                    &mut piece_scratch,
+                                );
+                                if g.observe_token(tok, piece, false) == GuardAction::StopRepetition {
+                                    repetition_stopped = true;
+                                    keep_going = false;
+                                    break;
+                                }
+                            }
+                            if !cont || generated.len() >= max_new_tokens || is_eos {
                                 next_tok = tok;
                                 keep_going = false;
                                 break;
@@ -5467,6 +5636,8 @@ impl Qwen4Engine {
                     let round_ms = round_start.elapsed().as_secs_f64() * 1000.0;
                     if !self.opts.profile {
                         self.arbiter.update_step_cost(1, round_ms, None);
+                        self.adaptive_policy.observe_plain_step(round_ms);
+                        has_plain_t1_cost = true;
                     }
                     next_tok = u32::from_le_bytes(
                         self.state.scb_pinned.as_slice()[4..8]
@@ -5474,6 +5645,7 @@ impl Qwen4Engine {
                             .map_err(|_| QuantError::CodecError("scb read".into()))?,
                     );
                     self.scb_next_tok_cached = Some(next_tok);
+                    self.replay_ring.record_commit(self.seq_pos, 1);
                     self.seq_pos += 1;
                     generated.push(next_tok);
                     suffix.push(next_tok);
@@ -5484,8 +5656,24 @@ impl Qwen4Engine {
                         p.steps += 1;
                         p.accepted_tokens += 1;
                     }
-                    if !on_token(next_tok) || (stop_on_eos && next_tok == eos) {
+                    let is_eos = stop_on_eos
+                        && (next_tok == eos
+                            || tokenizer.is_some_and(|t| t.eos_id() == Some(next_tok)));
+                    if !on_token(next_tok) || is_eos {
                         break;
+                    }
+                    if let Some(g) = guard.as_deref_mut() {
+                        let piece = decode_guard_piece(
+                            next_tok,
+                            tokenizer,
+                            &mut utf8_tail,
+                            &mut utf8_len,
+                            &mut piece_scratch,
+                        );
+                        if g.observe_token(next_tok, piece, false) == GuardAction::StopRepetition {
+                            repetition_stopped = true;
+                            break;
+                        }
                     }
                 } else {
                     let block_size = self.dflash.as_ref().expect("dflash").block_size;
@@ -5501,7 +5689,13 @@ impl Qwen4Engine {
                         has_draft = true;
                     }
                     if !has_draft {
-                        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+                        let pdl = should_enable_pdl(
+                            self.opts.use_pdl,
+                            self.ctx.info.cc_major,
+                            self.state.sm_count,
+                            1,
+                            (self.dims.hidden_size as u32).div_ceil(8),
+                        );
                         let df = self.dflash.as_ref().expect("dflash");
                         df.draft_block(
                             &self.stream,
@@ -5536,7 +5730,7 @@ impl Qwen4Engine {
                                 &self.dims,
                                 &self.opts,
                                 block_size,
-                                None,
+                               None,
                             )?;
                             let exec = self.stream.end_capture_instantiate()?;
                             self.graphed_spec
@@ -5589,14 +5783,29 @@ impl Qwen4Engine {
                     for (j, slot) in cur_draft_buf.iter_mut().enumerate() {
                         *slot = rd_u32(76 + j * 4);
                     }
+                    prev_dflash_confs.clear();
+                    for j in 0..(block_size - 1) {
+                        let off = 140 + j * 4;
+                        let p = f32::from_le_bytes([
+                            scb_bytes[off],
+                            scb_bytes[off + 1],
+                            scb_bytes[off + 2],
+                            scb_bytes[off + 3],
+                        ]);
+                        prev_dflash_confs.push(if p.is_finite() { p.clamp(0.01, 0.999) } else { 0.5 });
+                    }
+                    has_prev_dflash_confs = !prev_dflash_confs.is_empty();
 
                     self.arbiter.observe_dflash_round(block_size - 1, acc - 1);
                     self.arbiter.observe_round_positions(block_size - 1, acc - 1);
                     if !self.opts.profile {
                         self.arbiter.dflash_round_ms = 0.0;
                         self.arbiter.update_step_cost(block_size, round_ms, None);
+                        self.adaptive_policy
+                            .observe_round(&prev_dflash_confs, acc - 1, round_ms);
                     }
 
+                    self.replay_ring.record_commit(self.seq_pos, acc);
                     self.seq_pos += acc;
                     acc_rounds += 1;
                     acc_tokens += acc;
@@ -5613,10 +5822,24 @@ impl Qwen4Engine {
                     for tok in committed {
                         generated.push(tok);
                         suffix.push(tok);
-                        if !on_token(tok)
-                            || generated.len() >= max_new_tokens
-                            || (stop_on_eos && tok == eos)
-                        {
+                        let is_eos = stop_on_eos
+                            && (tok == eos || tokenizer.is_some_and(|t| t.eos_id() == Some(tok)));
+                        let cont = on_token(tok);
+                        if let Some(g) = guard.as_deref_mut() {
+                            let piece = decode_guard_piece(
+                                tok,
+                                tokenizer,
+                                &mut utf8_tail,
+                                &mut utf8_len,
+                                &mut piece_scratch,
+                            );
+                            if g.observe_token(tok, piece, false) == GuardAction::StopRepetition {
+                                repetition_stopped = true;
+                                keep_going = false;
+                                break;
+                            }
+                        }
+                        if !cont || generated.len() >= max_new_tokens || is_eos {
                             next_tok = tok;
                             keep_going = false;
                             break;
@@ -5626,26 +5849,29 @@ impl Qwen4Engine {
                 }
             }
 
-            let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-            let generated_tokens = generated.len();
-            return Ok((
-                generated,
-                self.build_run_stats(
-                    prompt_ids.len(),
-                    generated_tokens,
-                    ttft_ms,
-                    decode_ms,
-                    acc_rounds,
-                    acc_tokens,
-                    drafted_tokens,
-                    prof,
-                    true,
-                ),
-            ));
+            if !guard_handoff {
+                let decode_ms = dec_t0.elapsed().as_secs_f64() * 1000.0;
+                let generated_tokens = generated.len();
+                return Ok((
+                    generated,
+                    self.build_run_stats(
+                        prompt_ids.len(),
+                        generated_tokens,
+                        ttft_ms,
+                        decode_ms,
+                        acc_rounds,
+                        acc_tokens,
+                        drafted_tokens,
+                        prof,
+                        true,
+                    ),
+                    repetition_stopped,
+                ));
+            }
+            self.scb_next_tok_cached = None;
         }
 
-        // Graphed greedy and top-K paths preserve exact GDN recurrence and 9-frame PLE state while
-        // falling back to single-row full logits only on bitmasks or tail-exceeding adjustments.
+        // Guarded / sampled / schema-constrained decode loop.
         enum MaskChoice {
             None,
             AllAllowed,
@@ -5653,58 +5879,44 @@ impl Qwen4Engine {
             Bitmask,
         }
 
-        let mut prof = self.opts.profile.then(Qwen4Profile::default);
-        self.reset()?;
-        let t0 = Instant::now();
-        let mut greedy_pred = self.prefill(prompt_ids)?;
-
-        let mut generated = Vec::with_capacity(max_new_tokens);
-        let eos = self.dims.eos_token_id;
         let vocab = self.dims.vocab_size;
         let mut bitmask = automaton.as_ref().map(|_| TokenBitmask::new(vocab));
         let mut rng = SplitMix64(sampling.seed);
-        let track_recent = sampling.has_token_penalties() || sampling.has_dry();
+        let track_recent = sampling.has_token_penalties() || sampling.has_dry() || guard.is_some();
         let mut recent = if track_recent {
             let keep = sampling.dry_penalty_last_n.max(64);
             let tail = prompt_ids.len().saturating_sub(keep);
-            prompt_ids[tail..].to_vec()
+            let mut v = prompt_ids[tail..].to_vec();
+            v.extend_from_slice(&generated);
+            v
         } else {
             Vec::new()
         };
 
-        let mut acc_rounds = 0usize;
-        let mut acc_tokens = 0usize;
         let mut cur_row = (prompt_ids.len() - 1) % QWEN4_T_MAX;
         let mut step_topk: Option<(Vec<f32>, Vec<u32>)> = None;
         let mut step_logits: Option<Vec<f32>> = None;
-        let mut ttft_ms = 0.0_f64;
-        let mut t_dec: Option<Instant> = None;
 
         let is_greedy_cfg =
             !sampling.temperature.is_finite() || sampling.temperature <= 0.0 || sampling.top_k == 1;
-        let use_topk_graph =
-            !is_greedy_cfg && automaton.is_none() && sampling.top_k <= QWEN4_GPU_TOPK;
+        let use_topk_graph = !is_greedy_cfg && sampling.top_k <= QWEN4_GPU_TOPK;
 
-        for step in 0..max_new_tokens {
+        while generated.len() < max_new_tokens {
+            let step = generated.len();
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 break;
             }
-            let mask_choice = if let Some(auto) = automaton.as_deref_mut() {
-                let mask_buf = bitmask.as_mut().expect("bitmask initialized");
-                match auto
-                    .compute_mask_into(mask_buf)
-                    .map_err(|e| RuntimeError::InvalidArgument(format!("automaton mask: {e}")))?
-                {
-                    MaskResult::Terminated => break,
-                    MaskResult::AllAllowed => MaskChoice::AllAllowed,
-                    MaskResult::ForcedTokens(ff) => match ff.first().copied() {
-                        Some(tok) => MaskChoice::Forced(tok),
-                        None => break,
-                    },
-                    MaskResult::Bitmask(_) => MaskChoice::Bitmask,
-                }
-            } else {
-                MaskChoice::None
+            let guard_action = guard.as_deref().map(LoopGuard::next_action);
+            if guard_action == Some(GuardAction::StopRepetition) {
+                repetition_stopped = true;
+                break;
+            }
+            let schema_active = automaton.is_some()
+                && (!defer_schema_until_answer
+                    || !guard.as_deref().is_some_and(LoopGuard::in_thinking));
+            let active_bias = match guard_action {
+                Some(GuardAction::BiasToken { token, bias }) => Some((token, bias)),
+                _ => None,
             };
 
             if step > 0 {
@@ -5715,99 +5927,167 @@ impl Qwen4Engine {
                 cur_row = 0;
                 step_topk = None;
                 step_logits = None;
-                if use_topk_graph && !matches!(mask_choice, MaskChoice::Forced(_)) {
+                if use_topk_graph
+                    && !schema_active
+                    && !matches!(guard_action, Some(GuardAction::ForceToken(_)))
+                {
                     let (scores, ids) = self.decode_step_topk_profiled(cur_tok, prof.as_mut())?;
                     greedy_pred = ids.first().copied().unwrap_or(0);
                     step_topk = Some((scores, ids));
                 } else {
                     greedy_pred = self.decode_step_greedy_profiled(cur_tok, prof.as_mut())?;
                 }
+                self.replay_ring.record_commit(self.seq_pos.saturating_sub(1), 1);
                 acc_rounds += 1;
                 acc_tokens += 1;
             }
 
-            let chosen_opt = match mask_choice {
-                MaskChoice::Forced(tok) => ((tok as usize) < vocab).then_some(tok),
-                MaskChoice::Bitmask => {
-                    let mask_buf = bitmask.as_ref().expect("bitmask initialized");
-                    if step_logits.is_none() {
-                        step_logits = Some(self.compute_logits_row(cur_row)?);
+            let (chosen, is_forced_schema) = if let Some(GuardAction::ForceToken(ftok)) = guard_action {
+                if schema_active && let Some(auto) = automaton.as_deref_mut() {
+                    let accepted = auto
+                        .try_accept_token(ftok)
+                        .map_err(|e| RuntimeError::InvalidArgument(format!("automaton accept: {e}")))?;
+                    if !accepted {
+                        break;
                     }
-                    sample_logits(
-                        step_logits.as_ref().expect("step_logits populated"),
-                        Some(mask_buf),
-                        None,
-                        &recent,
-                        sampling,
-                        &mut rng,
-                    )
                 }
-                MaskChoice::None | MaskChoice::AllAllowed => {
-                    if is_greedy_cfg
-                        && sampling.greedy_argmax_unaffected(greedy_pred, &recent, None)
+                (ftok, false)
+            } else {
+                let mask_choice = if schema_active && let Some(auto) = automaton.as_deref_mut() {
+                    let mask_buf = bitmask.as_mut().expect("bitmask initialized");
+                    match auto
+                        .compute_mask_into(mask_buf)
+                        .map_err(|e| RuntimeError::InvalidArgument(format!("automaton mask: {e}")))?
                     {
-                        Some(greedy_pred)
-                    } else {
-                        let mut topk_pick = None;
-                        if sampling.top_k <= QWEN4_GPU_TOPK {
-                            if step_topk.is_none() {
-                                step_topk = Some(self.compute_topk_row(cur_row)?);
-                            }
-                            if let Some((ref scores, ref ids)) = step_topk
-                                && let TopKAdjustedOutcome::Picked(t) =
-                                    sample_topk_candidates_with_adjustments(
-                                        scores,
-                                        ids,
-                                        vocab,
-                                        &recent,
-                                        sampling,
-                                        None,
-                                        &mut rng,
-                                    )
-                            {
-                                topk_pick = Some(t);
-                            }
+                        MaskResult::Terminated => break,
+                        MaskResult::AllAllowed => MaskChoice::AllAllowed,
+                        MaskResult::ForcedTokens(ff) => match ff.first().copied() {
+                            Some(tok) => MaskChoice::Forced(tok),
+                            None => break,
+                        },
+                        MaskResult::Bitmask(_) => MaskChoice::Bitmask,
+                    }
+                } else {
+                    MaskChoice::None
+                };
+
+                let (chosen_opt, forced_flag) = match mask_choice {
+                    MaskChoice::Forced(tok) => {
+                        (((tok as usize) < vocab).then_some(tok), true)
+                    }
+                    MaskChoice::Bitmask => {
+                        let mask_buf = bitmask.as_ref().expect("bitmask initialized");
+                        if step_logits.is_none() {
+                            step_logits = Some(self.compute_logits_row(cur_row)?);
                         }
-                        if let Some(t) = topk_pick {
-                            Some(t)
-                        } else {
-                            if step_logits.is_none() {
-                                step_logits = Some(self.compute_logits_row(cur_row)?);
-                            }
-                            sample_logits(
+                        (
+                            sample_logits_with_bias(
                                 step_logits.as_ref().expect("step_logits populated"),
-                                None,
+                                Some(mask_buf),
                                 None,
                                 &recent,
                                 sampling,
+                                active_bias,
                                 &mut rng,
-                            )
-                        }
+                            ),
+                            false,
+                        )
+                    }
+                    MaskChoice::None | MaskChoice::AllAllowed => {
+                        let c = if is_greedy_cfg
+                            && sampling.greedy_argmax_unaffected(greedy_pred, &recent, active_bias)
+                        {
+                            Some(greedy_pred)
+                        } else {
+                            let mut topk_pick = None;
+                            if sampling.top_k <= QWEN4_GPU_TOPK {
+                                if step_topk.is_none() {
+                                    step_topk = Some(self.compute_topk_row(cur_row)?);
+                                }
+                                if let Some((ref scores, ref ids)) = step_topk
+                                    && let TopKAdjustedOutcome::Picked(t) =
+                                        sample_topk_candidates_with_adjustments(
+                                            scores,
+                                            ids,
+                                            vocab,
+                                            &recent,
+                                            sampling,
+                                            active_bias,
+                                            &mut rng,
+                                        )
+                                {
+                                    topk_pick = Some(t);
+                                }
+                            }
+                            if let Some(t) = topk_pick {
+                                Some(t)
+                            } else {
+                                if step_logits.is_none() {
+                                    step_logits = Some(self.compute_logits_row(cur_row)?);
+                                }
+                                sample_logits_with_bias(
+                                    step_logits.as_ref().expect("step_logits populated"),
+                                    None,
+                                    None,
+                                    &recent,
+                                    sampling,
+                                    active_bias,
+                                    &mut rng,
+                                )
+                            }
+                        };
+                        (c, false)
+                    }
+                };
+                let Some(tok) = chosen_opt else {
+                    break;
+                };
+                if schema_active && let Some(auto) = automaton.as_deref_mut() {
+                    let accepted = auto
+                        .try_accept_token(tok)
+                        .map_err(|e| RuntimeError::InvalidArgument(format!("automaton accept: {e}")))?;
+                    if !accepted {
+                        break;
                     }
                 }
+                (tok, forced_flag)
             };
 
-            let Some(chosen) = chosen_opt else {
-                break;
-            };
             if step == 0 {
                 ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 t_dec = Some(Instant::now());
-            }
-            if let Some(auto) = automaton.as_deref_mut() {
-                let accepted = auto
-                    .try_accept_token(chosen)
-                    .map_err(|e| RuntimeError::InvalidArgument(format!("automaton accept: {e}")))?;
-                if !accepted {
-                    break;
-                }
             }
 
             generated.push(chosen);
             if track_recent {
                 recent.push(chosen);
             }
-            if !on_token(chosen) || (stop_on_eos && chosen == eos) {
+            let is_eos = stop_on_eos
+                && (chosen == eos || tokenizer.is_some_and(|t| t.eos_id() == Some(chosen)));
+            if !on_token(chosen) || is_eos {
+                break;
+            }
+            if let Some(g) = guard.as_deref_mut() {
+                let piece = decode_guard_piece(
+                    chosen,
+                    tokenizer,
+                    &mut utf8_tail,
+                    &mut utf8_len,
+                    &mut piece_scratch,
+                );
+                if g.observe_token(chosen, piece, is_forced_schema) == GuardAction::StopRepetition {
+                    repetition_stopped = true;
+                    break;
+                }
+            }
+            if schema_active
+                && let Some(auto) = automaton.as_deref()
+                && auto.is_accepting()
+                && matches!(
+                    auto.accepted_bytes().iter().rev().find(|b| !b.is_ascii_whitespace()),
+                    Some(b'}' | b']')
+                )
+            {
                 break;
             }
         }
@@ -5823,10 +6103,11 @@ impl Qwen4Engine {
                 decode_ms,
                 acc_rounds,
                 acc_tokens,
-                0,
+                drafted_tokens,
                 prof,
                 true,
             ),
+            repetition_stopped,
         ))
     }
 

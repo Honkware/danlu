@@ -402,7 +402,7 @@ impl HyperConeIndex {
 
     pub fn compute_bounds_cpu_bf16(&self, bf16_weights: &[u16]) -> Result<HyperConeBounds, QuantError> {
         let h = self.hidden_size;
-        if bf16_weights.len() % h != 0 {
+        if !bf16_weights.len().is_multiple_of(h) {
             return Err(QuantError::InvalidShape(format!(
                 "bf16_weights len {} not divisible by hidden_size {h}",
                 bf16_weights.len()

@@ -14,14 +14,17 @@ use crate::unified::weights::{
     UnifiedExperts, UnifiedFfnWeights, UnifiedGatedPair, UnifiedMoeWeights, UnifiedWeights,
     load_unified_weights,
 };
-use crate::unified::{UnifiedKernels, UnifiedOptions, resolve_auto_quant};
+use crate::unified::{
+    UnifiedKernels, UnifiedOptions, resolve_auto_quant, should_enable_pdl,
+    solve_capture_calibrated_kv_pages,
+};
 use athanor_ir::model::{ActivationKind, LayerKind, ModelConfig};
 use athanor_quant::ptx::LinearEpilogue;
 use athanor_quant::{
     CudaBuffer, CudaDriverContext, CudaGraphExec, CudaPinnedBuf, CudaStream, PtxTarget,
     QuantError, TensorSource, Tokenizer,
 };
-use athanor_sched::spec::SplitMix64;
+use athanor_sched::spec::{AdaptiveDraftPolicy, SplitMix64};
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -78,6 +81,13 @@ pub struct UnifiedScratch {
     pub lm_topk_out_ids: CudaBuffer,
     pub lm_logits_dev: CudaBuffer,
     pub exl3_splitk_part: CudaBuffer,
+    pub quest_k_min: CudaBuffer,
+    pub quest_k_max: CudaBuffer,
+    pub quest_page_scores: CudaBuffer,
+    pub quest_selected_pages: CudaBuffer,
+    pub quest_max_pages: usize,
+    pub mla_q_absorbed: CudaBuffer,
+    pub mla_out_latent: CudaBuffer,
     pub batch_slots_dev: CudaBuffer,
     pub batch_pos_dev: CudaBuffer,
     pub batch_seq_lens_dev: CudaBuffer,
@@ -99,12 +109,14 @@ impl UnifiedScratch {
         let mut max_q_dim = (cfg.num_heads * cfg.head_dim).max(1) as usize;
         let mut max_kv_dim = (cfg.num_kv_heads * cfg.head_dim).max(1) as usize;
         let mut max_heads = cfg.num_heads.max(1) as usize;
+        let mut max_kv_heads = cfg.num_kv_heads.max(1) as usize;
         let mut max_hd = cfg.head_dim.max(1) as usize;
         for l in 0..cfg.num_layers as usize {
             let spec = cfg.layer_attn_spec(l);
             max_q_dim = max_q_dim.max((spec.num_heads * spec.head_dim) as usize);
             max_kv_dim = max_kv_dim.max((spec.num_kv_heads * spec.head_dim) as usize);
             max_heads = max_heads.max(spec.num_heads as usize);
+            max_kv_heads = max_kv_heads.max(spec.num_kv_heads as usize);
             max_hd = max_hd.max(spec.head_dim as usize);
         }
 
@@ -175,6 +187,21 @@ impl UnifiedScratch {
         let lm_logits_dev = ctx.alloc(vocab * 4)?;
         let max_exl3_rows = hidden.max(max_q_dim).max(max_kv_dim).max(max_inter);
         let exl3_splitk_part = ctx.alloc((8 * max_exl3_rows * 4).max(4))?;
+        let quest_max_pages = (cfg.max_seq_len as usize)
+            .clamp(64, 32768)
+            .div_ceil(UNIFIED_KV_PAGE_TOKENS)
+            .max(2);
+        let quest_k_min = ctx.alloc(quest_max_pages * max_kv_heads * max_hd * 2)?;
+        let quest_k_max = ctx.alloc(quest_max_pages * max_kv_heads * max_hd * 2)?;
+        let quest_page_scores = ctx.alloc(max_heads * quest_max_pages * 4)?;
+        let quest_selected_pages = ctx.alloc(max_heads * quest_max_pages * 4)?;
+        let mla_latent_bytes = cfg
+            .mla
+            .as_ref()
+            .map_or(0, |m| max_heads * (m.kv_lora_rank as usize) * 2)
+            .max(4);
+        let mla_q_absorbed = ctx.alloc(mla_latent_bytes)?;
+        let mla_out_latent = ctx.alloc(mla_latent_bytes)?;
         let batch_slots_dev = ctx.alloc(32 * 4)?;
         let batch_pos_dev = ctx.alloc(32 * 4)?;
         let batch_seq_lens_dev = ctx.alloc(32 * 4)?;
@@ -226,6 +253,12 @@ impl UnifiedScratch {
             + lm_topk_out_ids.bytes
             + lm_logits_dev.bytes
             + exl3_splitk_part.bytes
+            + quest_k_min.bytes
+            + quest_k_max.bytes
+            + quest_page_scores.bytes
+            + quest_selected_pages.bytes
+            + mla_q_absorbed.bytes
+            + mla_out_latent.bytes
             + batch_slots_dev.bytes
             + batch_pos_dev.bytes
             + batch_seq_lens_dev.bytes;
@@ -274,6 +307,13 @@ impl UnifiedScratch {
             lm_topk_out_ids,
             lm_logits_dev,
             exl3_splitk_part,
+            quest_k_min,
+            quest_k_max,
+            quest_page_scores,
+            quest_selected_pages,
+            quest_max_pages,
+            mla_q_absorbed,
+            mla_out_latent,
             batch_slots_dev,
             batch_pos_dev,
             batch_seq_lens_dev,
@@ -718,6 +758,32 @@ pub(crate) fn launch_linear(
             let mut cb_u = *cb_id;
             let row_blocks = n_u.div_ceil(128);
             let k_tiles = c_u / 128;
+            if t_count >= 2 && n_u.is_multiple_of(128) && c_u.is_multiple_of(128) {
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(tp).cast(),
+                    std::ptr::addr_of_mut!(suhp).cast(),
+                    std::ptr::addr_of_mut!(svhp).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                    std::ptr::addr_of_mut!(kb_u).cast(),
+                    std::ptr::addr_of_mut!(cb_u).cast(),
+                ];
+                // SAFETY: gemm_exl3_mt8_bf16 reuses trellis weights across MT=8 token tiles in 4096 B static SMEM.
+                unsafe {
+                    kernels.gemm_exl3_mt8_bf16.launch(
+                        (row_blocks, t_u.div_ceil(8), 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+                return Ok(());
+            }
             if kb_u != 4 {
                 let mut params = [
                     std::ptr::addr_of_mut!(xp).cast(),
@@ -1003,6 +1069,207 @@ fn launch_linear_kway_nvfp4_unified(
         )?;
     }
     Ok(true)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GgufNativeKind {
+    Q4K,
+    Iq4Xs,
+    Q5K,
+    Q6K,
+    Q8_0,
+}
+
+/// Launches native CUDA PTX GGUF block dequantization into BF16 (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`).
+pub fn launch_gguf_native_dequant(
+    stream: &CudaStream,
+    kernels: &UnifiedKernels,
+    kind: GgufNativeKind,
+    src_ptr: u64,
+    dst_bf16_ptr: u64,
+    num_blocks: u32,
+    pdl: bool,
+) -> Result<(), RuntimeError> {
+    if num_blocks == 0 {
+        return Ok(());
+    }
+    let func = match kind {
+        GgufNativeKind::Q4K => &kernels.dequant_q4k_to_bf16,
+        GgufNativeKind::Q5K => &kernels.dequant_q5k_to_bf16,
+        GgufNativeKind::Q6K => &kernels.dequant_q6k_to_bf16,
+        GgufNativeKind::Q8_0 => &kernels.dequant_q8_0_to_bf16,
+        GgufNativeKind::Iq4Xs => {
+            return Err(RuntimeError::InvalidPlan(
+                "IQ4_XS native CUDA path uses gemv_iq4xs_t1_bf16 directly".into(),
+            ));
+        }
+    };
+    let mut sp = src_ptr;
+    let mut dp = dst_bf16_ptr;
+    let mut nb = num_blocks;
+    let mut params = [
+        std::ptr::addr_of_mut!(sp).cast(),
+        std::ptr::addr_of_mut!(dp).cast(),
+        std::ptr::addr_of_mut!(nb).cast(),
+    ];
+    // SAFETY: dequant_*_to_bf16 kernels process 4 blocks/CTA across (num_blocks.div_ceil(4), 1, 1) x (128, 1, 1).
+    unsafe {
+        func.launch(
+            (num_blocks.div_ceil(4), 1, 1),
+            (128, 1, 1),
+            0,
+            stream,
+            pdl,
+            &mut params,
+        )?;
+    }
+    Ok(())
+}
+
+/// Launches native CUDA PTX `T=1` GGUF Q8_1-x-weight `dp4a` GEMV (`Q4_K`/`IQ4_XS`/`Q5_K`/`Q6_K`/`Q8_0`).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_gguf_native_gemv_t1(
+    stream: &CudaStream,
+    kernels: &UnifiedKernels,
+    kind: GgufNativeKind,
+    x_bf16_ptr: u64,
+    w_ptr: u64,
+    y_bf16_ptr: u64,
+    rows: u32,
+    cols: u32,
+    pdl: bool,
+) -> Result<(), RuntimeError> {
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    let (func, dyn_smem) = match kind {
+        GgufNativeKind::Q4K => (&kernels.gemv_q4k_t1_bf16, cols + (cols / 32) * 8),
+        GgufNativeKind::Q5K => (&kernels.gemv_q5k_t1_bf16, cols + (cols / 32) * 8),
+        GgufNativeKind::Iq4Xs => (&kernels.gemv_iq4xs_t1_bf16, cols + (cols / 32) * 4),
+        GgufNativeKind::Q6K => (&kernels.gemv_q6k_t1_bf16, cols + (cols / 32) * 4),
+        GgufNativeKind::Q8_0 => (&kernels.gemv_q8_0_t1_bf16, cols + (cols / 32) * 4),
+    };
+    if dyn_smem > 49152 {
+        return Err(RuntimeError::InvalidPlan(format!(
+            "native GGUF GEMV dynamic SMEM {dyn_smem} exceeds 49152 B for cols={cols}"
+        )));
+    }
+    let mut xp = x_bf16_ptr;
+    let mut wp = w_ptr;
+    let mut yp = y_bf16_ptr;
+    let mut r_u = rows;
+    let mut c_u = cols;
+    let mut params = [
+        std::ptr::addr_of_mut!(xp).cast(),
+        std::ptr::addr_of_mut!(wp).cast(),
+        std::ptr::addr_of_mut!(yp).cast(),
+        std::ptr::addr_of_mut!(r_u).cast(),
+        std::ptr::addr_of_mut!(c_u).cast(),
+    ];
+    // SAFETY: gemv_*_t1_bf16 stages Q8_1(x) into `dyn_smem` bytes and emits 4 rows/CTA.
+    unsafe {
+        func.launch(
+            (rows.div_ceil(4), 1, 1),
+            (128, 1, 1),
+            dyn_smem,
+            stream,
+            pdl,
+            &mut params,
+        )?;
+    }
+    Ok(())
+}
+
+/// Launches Blackwell `sm_120a` `mxf4nvf4` block-scaled MoE GEMM (with pre-Blackwell `prmt.b32` fallback).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_moe_nvfp4_blockscale_gemm(
+    stream: &CudaStream,
+    kernels: &UnifiedKernels,
+    x_e2m1_ptr: u64,
+    x_scales_ptr: u64,
+    w_e2m1_ptr: u64,
+    w_scales_ptr: u64,
+    scale2_ptr: u64,
+    topk_ids_ptr: u64,
+    out_bf16_ptr: u64,
+    t_count: u32,
+    n_dim: u32,
+    k_dim: u32,
+    top_k: u32,
+    pdl: bool,
+) -> Result<(), RuntimeError> {
+    if t_count == 0 || n_dim == 0 || k_dim == 0 || top_k == 0 {
+        return Ok(());
+    }
+    let mut xe = x_e2m1_ptr;
+    let mut xs = x_scales_ptr;
+    let mut we = w_e2m1_ptr;
+    let mut ws = w_scales_ptr;
+    let mut s2 = scale2_ptr;
+    let mut tids = topk_ids_ptr;
+    let mut out = out_bf16_ptr;
+    let mut t_u = t_count;
+    let mut n_u = n_dim;
+    let mut k_u = k_dim;
+    let mut tk_u = top_k;
+    let mut params = [
+        std::ptr::addr_of_mut!(xe).cast(),
+        std::ptr::addr_of_mut!(xs).cast(),
+        std::ptr::addr_of_mut!(we).cast(),
+        std::ptr::addr_of_mut!(ws).cast(),
+        std::ptr::addr_of_mut!(s2).cast(),
+        std::ptr::addr_of_mut!(tids).cast(),
+        std::ptr::addr_of_mut!(out).cast(),
+        std::ptr::addr_of_mut!(t_u).cast(),
+        std::ptr::addr_of_mut!(n_u).cast(),
+        std::ptr::addr_of_mut!(k_u).cast(),
+        std::ptr::addr_of_mut!(tk_u).cast(),
+    ];
+    // SAFETY: moe_nvfp4_blockscale_gemm uses 128 B static SMEM, 32 threads/CTA across (ceil(n/16), t, top_k).
+    unsafe {
+        kernels.moe_nvfp4_blockscale_gemm.launch(
+            (n_dim.div_ceil(16), t_count, top_k),
+            (32, 1, 1),
+            0,
+            stream,
+            pdl,
+            &mut params,
+        )?;
+    }
+    Ok(())
+}
+
+/// Measures driver-retained CUDA Graph pool VRAM via a dry capture (`ninfer` pattern).
+fn calibrate_graph_capture_overhead_bytes(
+    ctx: &CudaDriverContext,
+    stream: &CudaStream,
+    kernels: &UnifiedKernels,
+) -> Result<usize, RuntimeError> {
+    let tmp = ctx.alloc(16)?;
+    tmp.memset_zero_async(16, stream)?;
+    stream.sync()?;
+    let (free_before, _) = ctx.mem_free_total()?;
+    let mut ptr = tmp.dev_ptr();
+    let mut n_u = 0u32;
+    let mut cap_f = 0.0f32;
+    let mut params = [
+        std::ptr::addr_of_mut!(ptr).cast(),
+        std::ptr::addr_of_mut!(n_u).cast(),
+        std::ptr::addr_of_mut!(cap_f).cast(),
+    ];
+    stream.begin_capture()?;
+    // SAFETY: n_u == 0 makes logit_softcap_f32 exit immediately inside dry graph capture.
+    unsafe {
+        kernels
+            .logit_softcap_f32
+            .launch((1, 1, 1), (256, 1, 1), 0, stream, false, &mut params)?;
+    }
+    let exec = stream.end_capture_instantiate()?;
+    exec.launch(stream)?;
+    stream.sync()?;
+    let (free_after, _) = ctx.mem_free_total()?;
+    drop(exec);
+    Ok(free_before.saturating_sub(free_after))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2065,6 +2332,8 @@ pub struct UnifiedEngine {
     topk_decode_graphs: HashMap<(usize, bool, usize), CudaGraphExec>,
     batch_greedy_graphs: HashMap<usize, CudaGraphExec>,
     batch_topk_graphs: HashMap<(usize, usize), CudaGraphExec>,
+    pub quest_page_budget: Option<usize>,
+    pub calibrated_graph_vram_bytes: usize,
     measured_d2d_gb_s: f64,
     sm_count: u32,
 }
@@ -2088,31 +2357,60 @@ impl UnifiedEngine {
 
         let max_slots = opts.max_slots.clamp(1, 32);
         let max_seq_len = opts.max_seq_len.clamp(64, cfg.max_seq_len.max(64) as usize);
-        let max_pages_per_slot = max_seq_len.div_ceil(UNIFIED_KV_PAGE_TOKENS).max(2);
-        let total_pages = (max_slots * max_pages_per_slot).max(16);
+        let desired_pages_per_slot = max_seq_len.div_ceil(UNIFIED_KV_PAGE_TOKENS).max(2);
+        let desired_total_pages = (max_slots * desired_pages_per_slot).max(16);
 
-        let kv_mgr = SlotPageTable::new(max_slots, total_pages, max_pages_per_slot)?;
+        let calibrated_graph_vram_bytes = if opts.use_graphs {
+            calibrate_graph_capture_overhead_bytes(&ctx, &stream, &kernels).unwrap_or(0)
+        } else {
+            0
+        };
         let (post_free_vram, total_vram) = ctx.mem_free_total().unwrap_or((0, 0));
         let resolved_kv_mode =
             opts.kv_cache
-                .resolve_with_vram(&cfg, total_pages, post_free_vram as u64);
-        if let Some(budget) = opts.effective_memory_budget_bytes(total_vram as u64, 90) {
-            let used_vram = (total_vram.saturating_sub(post_free_vram)) as u64;
+                .resolve_with_vram(&cfg, desired_total_pages, post_free_vram as u64);
+        let per_page_bytes = crate::unified::estimate_kv_cache_bytes_for_mode(
+            &cfg,
+            UNIFIED_KV_PAGE_TOKENS,
+            1,
+            resolved_kv_mode,
+        )
+        .max(1);
+        let memory_budget_bytes = opts.effective_memory_budget_bytes(total_vram as u64, 90);
+        let used_vram = total_vram.saturating_sub(post_free_vram) as u64;
+        let kv_plan = solve_capture_calibrated_kv_pages(
+            post_free_vram as u64,
+            memory_budget_bytes,
+            used_vram,
+            calibrated_graph_vram_bytes as u64,
+            per_page_bytes,
+            desired_total_pages,
+            crate::placement::detect_wddm_or_wsl2(),
+        );
+        if let Some(budget) = memory_budget_bytes {
             let min_kv_bytes = crate::unified::estimate_kv_cache_bytes_for_mode(
                 &cfg,
                 max_seq_len,
                 1,
                 resolved_kv_mode,
             );
-            if used_vram.saturating_add(min_kv_bytes) > budget {
+            if used_vram
+                .saturating_add(calibrated_graph_vram_bytes as u64)
+                .saturating_add(min_kv_bytes)
+                > budget
+            {
                 return Err(RuntimeError::InvalidPlan(format!(
-                    "CUDA memory budget exceeded: used {:.2} GiB + min KV {:.2} GiB > budget {:.2} GiB; lower --max-seq, use compressed --kv-cache, or override --memory-budget-gib 0",
+                    "CUDA memory budget exceeded: used {:.2} GiB + graph_calib {:.2} GiB + min KV {:.2} GiB > budget {:.2} GiB; lower --max-seq, use compressed --kv-cache, or override --memory-budget-gib 0",
                     (used_vram as f64) / (1024.0 * 1024.0 * 1024.0),
+                    (calibrated_graph_vram_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
                     (min_kv_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
                     (budget as f64) / (1024.0 * 1024.0 * 1024.0),
                 )));
             }
         }
+        let total_pages = kv_plan.max_pages.max(max_slots * 2);
+        let max_pages_per_slot = (total_pages / max_slots).clamp(2, desired_pages_per_slot);
+        let kv_mgr = SlotPageTable::new(max_slots, total_pages, max_pages_per_slot)?;
         let kv_pool = GpuPagedKvPool::allocate(
             &ctx,
             &stream,
@@ -2165,6 +2463,8 @@ impl UnifiedEngine {
             topk_decode_graphs: HashMap::new(),
             batch_greedy_graphs: HashMap::new(),
             batch_topk_graphs: HashMap::new(),
+            quest_page_budget: None,
+            calibrated_graph_vram_bytes,
             measured_d2d_gb_s,
             sm_count,
         })
@@ -2212,6 +2512,269 @@ impl UnifiedEngine {
         self.opts.use_graphs = use_graphs;
     }
 
+    pub fn set_quest_page_budget(&mut self, budget: Option<usize>) {
+        self.quest_page_budget = budget.filter(|&b| b >= 3);
+    }
+
+    /// Executes the 3-stage CUDA FlashMLA matrix-absorption latent decode pipeline
+    /// (`mla_absorb_q_bf16` -> `mla_latent_decode_bf16` -> `mla_project_v_bf16`) for one layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_latent_decode_step(
+        &self,
+        q_nope_ptr: u64,
+        q_rope_ptr: u64,
+        w_uk_ptr: u64,
+        w_uv_ptr: u64,
+        latent_kv_ptr: u64,
+        out_v_ptr: u64,
+        num_heads: u32,
+        seq_len: u32,
+        d_nope: u32,
+        d_kv_lora: u32,
+        d_rope: u32,
+        d_v: u32,
+        scale: f32,
+    ) -> Result<(), RuntimeError> {
+        if num_heads == 0 || seq_len == 0 || d_kv_lora == 0 {
+            return Ok(());
+        }
+        let pdl = should_enable_pdl(self.opts.use_pdl, self.ctx.info.cc_major, self.sm_count, 1, num_heads);
+        let mut qn_p = q_nope_ptr;
+        let mut wuk_p = w_uk_ptr;
+        let mut qabs_p = self.scratch.mla_q_absorbed.dev_ptr();
+        let mut qr_p = q_rope_ptr;
+        let mut lkv_p = latent_kv_ptr;
+        let mut olat_p = self.scratch.mla_out_latent.dev_ptr();
+        let mut wuv_p = w_uv_ptr;
+        let mut ov_p = out_v_ptr;
+        let mut nh_u = num_heads;
+        let mut sl_u = seq_len;
+        let mut dn_u = d_nope;
+        let mut dl_u = d_kv_lora;
+        let mut dr_u = d_rope;
+        let mut dv_u = d_v;
+        let mut sc_f = scale;
+
+        let mut abs_params = [
+            std::ptr::addr_of_mut!(qn_p).cast(),
+            std::ptr::addr_of_mut!(wuk_p).cast(),
+            std::ptr::addr_of_mut!(qabs_p).cast(),
+            std::ptr::addr_of_mut!(nh_u).cast(),
+            std::ptr::addr_of_mut!(dn_u).cast(),
+            std::ptr::addr_of_mut!(dl_u).cast(),
+        ];
+        // SAFETY: mla_absorb_q_bf16 writes [num_heads, d_kv_lora] into scratch.mla_q_absorbed.
+        unsafe {
+            self.kernels.mla_absorb_q_bf16.launch(
+                (d_kv_lora.div_ceil(4), num_heads, 1),
+                (128, 1, 1),
+                0,
+                &self.stream,
+                pdl,
+                &mut abs_params,
+            )?;
+        }
+
+        let mut dec_params = [
+            std::ptr::addr_of_mut!(qabs_p).cast(),
+            std::ptr::addr_of_mut!(qr_p).cast(),
+            std::ptr::addr_of_mut!(lkv_p).cast(),
+            std::ptr::addr_of_mut!(olat_p).cast(),
+            std::ptr::addr_of_mut!(nh_u).cast(),
+            std::ptr::addr_of_mut!(sl_u).cast(),
+            std::ptr::addr_of_mut!(dl_u).cast(),
+            std::ptr::addr_of_mut!(dr_u).cast(),
+            std::ptr::addr_of_mut!(sc_f).cast(),
+        ];
+        // SAFETY: mla_latent_decode_bf16 uses 5136 B static SMEM to attend over latent_kv into scratch.mla_out_latent.
+        unsafe {
+            self.kernels.mla_latent_decode_bf16.launch(
+                (num_heads, 1, 1),
+                (128, 1, 1),
+                0,
+                &self.stream,
+                pdl,
+                &mut dec_params,
+            )?;
+        }
+
+        let mut pv_params = [
+            std::ptr::addr_of_mut!(olat_p).cast(),
+            std::ptr::addr_of_mut!(wuv_p).cast(),
+            std::ptr::addr_of_mut!(ov_p).cast(),
+            std::ptr::addr_of_mut!(nh_u).cast(),
+            std::ptr::addr_of_mut!(dv_u).cast(),
+            std::ptr::addr_of_mut!(dl_u).cast(),
+        ];
+        // SAFETY: mla_project_v_bf16 projects out_latent[num_heads, d_kv_lora] into out_v[num_heads, d_v].
+        unsafe {
+            self.kernels.mla_project_v_bf16.launch(
+                (d_v.div_ceil(4), num_heads, 1),
+                (128, 1, 1),
+                0,
+                &self.stream,
+                pdl,
+                &mut pv_params,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Runs CUDA Quest page-bound refresh, upper-bound page scoring, sink+local-pinned
+    /// top-K selection, and sparse paged GQA decode for one attention layer.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_quest_sparse_attention_decode(
+        stream: &CudaStream,
+        kernels: &UnifiedKernels,
+        scratch: &UnifiedScratch,
+        q_ptr: u64,
+        kp_ptr: u64,
+        vp_ptr: u64,
+        pt_ptr: u64,
+        aout_ptr: u64,
+        n_heads: u32,
+        n_kv: u32,
+        hdim: u32,
+        seq_len: u32,
+        num_pages: u32,
+        top_k_pages: u32,
+        scale: f32,
+        pdl: bool,
+    ) -> Result<(), RuntimeError> {
+        let mut q_p = q_ptr;
+        let mut kp_p = kp_ptr;
+        let mut vp_p = vp_ptr;
+        let mut pt_p = pt_ptr;
+        let mut aout_p = aout_ptr;
+        let mut kmin_p = scratch.quest_k_min.dev_ptr();
+        let mut kmax_p = scratch.quest_k_max.dev_ptr();
+        let mut psc_p = scratch.quest_page_scores.dev_ptr();
+        let mut sel_p = scratch.quest_selected_pages.dev_ptr();
+        let mut np_u = num_pages;
+        let mut tk_u = top_k_pages;
+        let mut pt_tok_u = UNIFIED_KV_PAGE_TOKENS as u32;
+        let mut nh_u = n_heads;
+        let mut nkv_u = n_kv;
+        let mut hd_u = hdim;
+        let mut sl_u = seq_len;
+        let mut sc_f = scale;
+
+        let mut bnd_params = [
+            std::ptr::addr_of_mut!(kp_p).cast(),
+            std::ptr::addr_of_mut!(pt_p).cast(),
+            std::ptr::addr_of_mut!(kmin_p).cast(),
+            std::ptr::addr_of_mut!(kmax_p).cast(),
+            std::ptr::addr_of_mut!(np_u).cast(),
+            std::ptr::addr_of_mut!(nkv_u).cast(),
+            std::ptr::addr_of_mut!(pt_tok_u).cast(),
+            std::ptr::addr_of_mut!(hd_u).cast(),
+            std::ptr::addr_of_mut!(sl_u).cast(),
+        ];
+        // SAFETY: quest_update_page_bounds_bf16 writes [num_pages, n_kv, hdim] bounds within scratch buffers.
+        unsafe {
+            kernels.quest_update_page_bounds_bf16.launch(
+                (hdim.div_ceil(64), n_kv, num_pages),
+                (64, 1, 1),
+                0,
+                stream,
+                pdl,
+                &mut bnd_params,
+            )?;
+        }
+
+        let mut sc_params = [
+            std::ptr::addr_of_mut!(q_p).cast(),
+            std::ptr::addr_of_mut!(kmin_p).cast(),
+            std::ptr::addr_of_mut!(kmax_p).cast(),
+            std::ptr::addr_of_mut!(psc_p).cast(),
+            std::ptr::addr_of_mut!(nh_u).cast(),
+            std::ptr::addr_of_mut!(nkv_u).cast(),
+            std::ptr::addr_of_mut!(np_u).cast(),
+            std::ptr::addr_of_mut!(pt_tok_u).cast(),
+            std::ptr::addr_of_mut!(hd_u).cast(),
+            std::ptr::addr_of_mut!(sl_u).cast(),
+        ];
+        // SAFETY: quest_score_pages_bf16 writes [n_heads, num_pages] F32 upper-bound scores.
+        unsafe {
+            kernels.quest_score_pages_bf16.launch(
+                (num_pages.div_ceil(4), n_heads, 1),
+                (128, 1, 1),
+                0,
+                stream,
+                pdl,
+                &mut sc_params,
+            )?;
+        }
+
+        let score_cnt = (n_heads as usize) * (num_pages as usize);
+        let mut host_scores = vec![0.0f32; score_cnt];
+        scratch
+            .quest_page_scores
+            .dtoh_async(&mut host_scores, stream)?;
+        stream.sync()?;
+
+        let np = num_pages as usize;
+        let k_sel = (top_k_pages as usize).min(np);
+        let mut selected = vec![0u32; (n_heads as usize) * k_sel];
+        for h in 0..(n_heads as usize) {
+            let row = &host_scores[h * np..(h + 1) * np];
+            let mut picks = Vec::with_capacity(k_sel);
+            if k_sel >= np {
+                picks.extend(0..np);
+            } else {
+                picks.push(0);
+                if k_sel >= 2 {
+                    picks.push(np - 1);
+                }
+                let mid_budget = k_sel.saturating_sub(picks.len());
+                if mid_budget > 0 && np > 2 {
+                    let mut mid: Vec<(usize, f32)> =
+                        (1..(np - 1)).map(|p| (p, row[p])).collect();
+                    mid.sort_unstable_by(|a, b| {
+                        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                    });
+                    for &(p, _) in mid.iter().take(mid_budget) {
+                        picks.push(p);
+                    }
+                }
+                picks.sort_unstable();
+            }
+            for (j, p) in picks.into_iter().take(k_sel).enumerate() {
+                selected[h * k_sel + j] = p as u32;
+            }
+        }
+        scratch.quest_selected_pages.htod_async(&selected, stream)?;
+
+        let mut dec_params = [
+            std::ptr::addr_of_mut!(q_p).cast(),
+            std::ptr::addr_of_mut!(kp_p).cast(),
+            std::ptr::addr_of_mut!(vp_p).cast(),
+            std::ptr::addr_of_mut!(pt_p).cast(),
+            std::ptr::addr_of_mut!(sel_p).cast(),
+            std::ptr::addr_of_mut!(aout_p).cast(),
+            std::ptr::addr_of_mut!(nh_u).cast(),
+            std::ptr::addr_of_mut!(nkv_u).cast(),
+            std::ptr::addr_of_mut!(np_u).cast(),
+            std::ptr::addr_of_mut!(tk_u).cast(),
+            std::ptr::addr_of_mut!(pt_tok_u).cast(),
+            std::ptr::addr_of_mut!(hd_u).cast(),
+            std::ptr::addr_of_mut!(sl_u).cast(),
+            std::ptr::addr_of_mut!(sc_f).cast(),
+        ];
+        // SAFETY: paged_gqa_quest_decode_bf16 uses 2592 B static SMEM across selected_pages[n_heads, top_k_pages].
+        unsafe {
+            kernels.paged_gqa_quest_decode_bf16.launch(
+                (n_heads, 1, 1),
+                (128, 1, 1),
+                0,
+                stream,
+                pdl,
+                &mut dec_params,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn verify_tokens_with_logits(
         &mut self,
         slot: usize,
@@ -2248,7 +2811,13 @@ impl UnifiedEngine {
             return Ok(Vec::new());
         }
         self.ctx.make_current()?;
-        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        let pdl = should_enable_pdl(
+            self.opts.use_pdl,
+            self.ctx.info.cc_major,
+            self.sm_count,
+            1,
+            self.config.hidden_size.div_ceil(8),
+        );
         let mut draft = Vec::with_capacity(k_draft);
         let mut cur_tok = prev_tok;
         let mut hidden_ptr = self.scratch.x_res.dev_ptr();
@@ -2312,13 +2881,63 @@ impl UnifiedEngine {
         decode_splitk: bool,
         batch_slots: Option<(u64, u64, u64, u32)>,
     ) -> Result<(), RuntimeError> {
+        Self::record_forward_chunk_with_quest(
+            ctx,
+            stream,
+            kernels,
+            weights,
+            kv_pool,
+            scratch,
+            cfg,
+            opts,
+            slot,
+            t_count,
+            tok_ptr,
+            pos_ptr,
+            pos_imm,
+            seq_len_ptr,
+            seq_len_imm,
+            decode_splitk,
+            batch_slots,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_forward_chunk_with_quest(
+        ctx: &CudaDriverContext,
+        stream: &CudaStream,
+        kernels: &UnifiedKernels,
+        weights: &UnifiedWeights,
+        kv_pool: &GpuPagedKvPool,
+        scratch: &UnifiedScratch,
+        cfg: &ModelConfig,
+        opts: &UnifiedOptions,
+        slot: usize,
+        t_count: usize,
+        tok_ptr: u64,
+        pos_ptr: u64,
+        pos_imm: u32,
+        seq_len_ptr: u64,
+        seq_len_imm: u32,
+        decode_splitk: bool,
+        batch_slots: Option<(u64, u64, u64, u32)>,
+        quest_page_budget: Option<usize>,
+    ) -> Result<(), RuntimeError> {
         let t_u = t_count as u32;
         let h_u = cfg.hidden_size;
         let eps = cfg.rms_norm_eps;
         let add_one = if cfg.rms_norm_add_one { 1.0f32 } else { 0.0f32 };
         let embed_scale = cfg.embed_scale.unwrap_or(1.0f32);
         let softcap = cfg.attn_logit_softcapping.unwrap_or(0.0f32);
-        let pdl = opts.use_pdl && ctx.info.cc_major >= 9;
+        let sm_count = ctx.info.sm_count.max(1) as u32;
+        let pdl = should_enable_pdl(
+            opts.use_pdl,
+            ctx.info.cc_major,
+            sm_count,
+            t_count,
+            h_u.div_ceil(8).saturating_mul(t_u),
+        );
         let page_table_ptr = kv_pool.slot_page_table_ptr(slot);
         let act_kind: u32 = match cfg.activation {
             ActivationKind::SiLu => 0,
@@ -2926,6 +3545,36 @@ impl UnifiedEngine {
                         }
                     }
                 }
+            } else if let Some(q_budget) = quest_page_budget
+                && t_count == 1
+                && batch_slots.is_none()
+                && !kv_pool.is_k8v4()
+                && kv_pool.tq_bits().is_none()
+                && seq_len_imm > 0
+                && seq_len_imm.div_ceil(UNIFIED_KV_PAGE_TOKENS as u32) > (q_budget as u32)
+            {
+                let num_pages = seq_len_imm
+                    .div_ceil(UNIFIED_KV_PAGE_TOKENS as u32)
+                    .min(scratch.quest_max_pages as u32);
+                let top_k_pages = (q_budget as u32).min(num_pages);
+                Self::launch_quest_sparse_attention_decode(
+                    stream,
+                    kernels,
+                    scratch,
+                    q_p,
+                    kp_p,
+                    vp_p,
+                    pt_p,
+                    aout_p,
+                    n_heads,
+                    n_kv,
+                    hdim,
+                    seq_len_imm,
+                    num_pages,
+                    top_k_pages,
+                    scale_mut,
+                    pdl,
+                )?;
             } else if !decode_splitk || spec.sliding_window.is_some_and(|w| w <= 128) {
                 let mut slp_mut = seq_len_ptr;
                 let mut sli_mut = seq_len_imm;
@@ -3264,7 +3913,7 @@ impl UnifiedEngine {
                 .sync_slot_page_table(slot, pages, &self.stream)?;
         }
 
-        if t_count == 1 && self.opts.use_graphs {
+        if t_count == 1 && self.opts.use_graphs && self.quest_page_budget.is_none() {
             let kv_gt_128 = end_len > 128;
             self.scratch
                 .write_ctrl_pinned(tokens[0], start_pos as u32, end_len as u32);
@@ -3306,7 +3955,7 @@ impl UnifiedEngine {
             self.decode_graphs[&(slot, kv_gt_128)].launch(&self.stream)?;
         } else {
             self.scratch.tok_dev.htod_async(tokens, &self.stream)?;
-            Self::record_forward_chunk(
+            Self::record_forward_chunk_with_quest(
                 &self.ctx,
                 &self.stream,
                 &self.kernels,
@@ -3324,6 +3973,7 @@ impl UnifiedEngine {
                 end_len as u32,
                 end_len > 128,
                 None,
+                self.quest_page_budget,
             )?;
         }
 
@@ -3331,7 +3981,13 @@ impl UnifiedEngine {
     }
 
     fn launch_lm_head_logits_row(&self, row_idx: usize) -> Result<(), RuntimeError> {
-        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        let pdl = should_enable_pdl(
+            self.opts.use_pdl,
+            self.ctx.info.cc_major,
+            self.sm_count,
+            1,
+            self.config.vocab_size.div_ceil(4),
+        );
         let mut h_p = self
             .scratch
             .x_norm
@@ -3622,7 +4278,13 @@ impl UnifiedEngine {
     }
 
     fn launch_lm_head_topk_row(&self, row_idx: usize, k_top: usize, apply_softcap: bool) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
-        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        let pdl = should_enable_pdl(
+            self.opts.use_pdl,
+            self.ctx.info.cc_major,
+            self.sm_count,
+            1,
+            self.config.vocab_size.div_ceil(128).min(UNIFIED_MAX_TOPK_PARTS as u32),
+        );
         let k_clamped = k_top.clamp(1, UNIFIED_MAX_GPU_TOPK);
         Self::record_lm_head_topk_row(
             &self.stream,
@@ -3668,7 +4330,13 @@ impl UnifiedEngine {
         self.scratch
             .write_ctrl_pinned(token, start_pos as u32, end_len as u32);
 
-        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        let pdl = should_enable_pdl(
+            self.opts.use_pdl,
+            self.ctx.info.cc_major,
+            self.sm_count,
+            1,
+            self.config.hidden_size.div_ceil(8),
+        );
         if let std::collections::hash_map::Entry::Vacant(e) =
             self.topk_decode_graphs.entry((slot, kv_gt_128, k_clamped))
         {
@@ -3931,7 +4599,13 @@ impl UnifiedEngine {
         self.scratch
             .write_ctrl_pinned(token, start_pos as u32, end_len as u32);
 
-        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        let pdl = should_enable_pdl(
+            self.opts.use_pdl,
+            self.ctx.info.cc_major,
+            self.sm_count,
+            1,
+            self.config.hidden_size.div_ceil(8),
+        );
         if let std::collections::hash_map::Entry::Vacant(e) =
             self.greedy_decode_graphs.entry((slot, kv_gt_128))
         {
@@ -4007,7 +4681,13 @@ impl UnifiedEngine {
                 self.scratch.max_t_chunk
             )));
         }
-        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        let pdl = should_enable_pdl(
+            self.opts.use_pdl,
+            self.ctx.info.cc_major,
+            self.sm_count,
+            count,
+            self.config.vocab_size.div_ceil(64).min(self.sm_count * 4),
+        );
         if self.can_use_full_argmax_kernel(count) {
             Self::record_full_argmax_rows(
                 &self.stream,
@@ -4261,7 +4941,13 @@ impl UnifiedEngine {
             if self.opts.use_graphs && b >= 2 && self.can_use_full_argmax_kernel(b) {
                 self.scratch
                     .write_batch_ctrl_pinned(&toks_host, &slots_host, &pos_host, &seq_lens_host);
-                let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+                let pdl = should_enable_pdl(
+                    self.opts.use_pdl,
+                    self.ctx.info.cc_major,
+                    self.sm_count,
+                    b,
+                    self.config.hidden_size.div_ceil(8).saturating_mul(b as u32),
+                );
                 if let std::collections::hash_map::Entry::Vacant(e) =
                     self.batch_greedy_graphs.entry(b)
                 {
@@ -4423,7 +5109,13 @@ impl UnifiedEngine {
         let mut slots_host = Vec::with_capacity(max_chunk);
         let mut pos_host = Vec::with_capacity(max_chunk);
         let mut seq_lens_host = Vec::with_capacity(max_chunk);
-        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        let pdl = should_enable_pdl(
+            self.opts.use_pdl,
+            self.ctx.info.cc_major,
+            self.sm_count,
+            max_chunk,
+            self.config.hidden_size.div_ceil(8).saturating_mul(max_chunk as u32),
+        );
 
         for chunk in batch.chunks(max_chunk) {
             let b = chunk.len();
@@ -4884,6 +5576,7 @@ impl UnifiedEngine {
         let mut utf8_len = 0usize;
         let mut piece_scratch = [0u8; 64];
         let mut suffix_drafter = SuffixDrafter::new(prompt_ids, 6);
+        let mut adaptive_policy = AdaptiveDraftPolicy::default();
         let suffix_spec_eligible = !self
             .config
             .layer_kinds
@@ -4925,13 +5618,30 @@ impl UnifiedEngine {
                     && self.can_use_full_argmax_kernel(1)
                 {
                     let remaining = max_new_tokens - generated.len();
-                    let mut draft = suffix_drafter.propose(remaining.saturating_sub(1).min(6));
+                    let draft_cap = remaining.saturating_sub(1).min(6);
+                    let mut draft = if draft_cap >= 2 {
+                        suffix_drafter.propose(draft_cap)
+                    } else {
+                        Vec::new()
+                    };
                     if draft.len() < 2 && self.mtp_head.is_some() && remaining >= 3 {
                         let prev_tok =
                             *generated.last().expect("step > 0 implies generated non-empty");
                         draft = self.draft_mtp_tokens(prev_tok, remaining.saturating_sub(1).min(3))?;
                     }
+                    let mut draft_confs = vec![0.82f32; draft.len()];
                     if draft.len() >= 2 {
+                        let chosen_w = adaptive_policy.select_draft_width(&draft_confs, draft.len());
+                        if chosen_w < 2 {
+                            draft.clear();
+                            draft_confs.clear();
+                        } else if chosen_w < draft.len() {
+                            draft.truncate(chosen_w);
+                            draft_confs.truncate(chosen_w);
+                        }
+                    }
+                    if draft.len() >= 2 {
+                        let round_t0 = Instant::now();
                         let prev_tok =
                             *generated.last().expect("step > 0 implies generated non-empty");
                         let pos_before = self.kv_mgr.slot_seq_len(slot)?;
@@ -4939,6 +5649,7 @@ impl UnifiedEngine {
                         verify_batch.push(prev_tok);
                         verify_batch.extend_from_slice(&draft);
                         let targets = self.verify_tokens_greedy(slot, &verify_batch)?;
+                        let round_ms = round_t0.elapsed().as_secs_f64() * 1000.0;
                         let mut accepted = 0usize;
                         let mut stopped = false;
                         for (i, &d_tok) in draft.iter().enumerate() {
@@ -5023,19 +5734,22 @@ impl UnifiedEngine {
                         }
                         self.rewind_slot(slot, pos_before + 1 + accepted)?;
                         suffix_drafter.record_outcome(draft.len(), accepted);
+                        adaptive_policy.observe_round(&draft_confs, accepted, round_ms);
                         if stopped {
                             break;
                         }
                         continue;
                     }
                 }
+                let plain_step_t0 = Instant::now();
                 let base_graph_ok = step > 0
                     && !schema_active
                     && matches!(
                         guard_action,
                         None | Some(GuardAction::Continue | GuardAction::BiasToken { .. })
                     )
-                    && self.opts.use_graphs;
+                    && self.opts.use_graphs
+                    && self.quest_page_budget.is_none();
                 let can_fused_greedy_graph =
                     base_graph_ok && is_greedy && self.can_use_full_argmax_kernel(1);
                 let can_fused_topk_graph = base_graph_ok
@@ -5125,6 +5839,8 @@ impl UnifiedEngine {
                 if step == 0 {
                     ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
                     decode_start = Some(Instant::now());
+                } else {
+                    adaptive_policy.observe_plain_step(plain_step_t0.elapsed().as_secs_f64() * 1000.0);
                 }
                 let Some((tok, is_forced_schema)) = picked else {
                     if guard_action == Some(GuardAction::StopRepetition) {

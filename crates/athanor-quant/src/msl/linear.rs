@@ -1104,6 +1104,397 @@ kernel void gemm_mma_nvfp4(
         }
     }
 }
+
+// Lane-direct few-row simdgroup_matrix MMA for BF16 (T=2..15) with dynamic Split-K (p._pad0).
+// BN=64, BK=32, BM=16 (or BM=8 fast-path when t_count <= 8); 13 KB TG memory.
+// Grid: (ceil(rows / 64), 1, max(p._pad0, 1)), Threadgroup: (128, 1, 1).
+kernel void gemm_mma_few_bf16(
+    device const ushort* x [[buffer(0)]],
+    device const ushort* w [[buffer(1)]],
+    device ushort* out_bf16 [[buffer(2)]],
+    device float* out_f32 [[buffer(3)]],
+    constant MslLinearParams& p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half tg_x[16][32];
+    threadgroup half tg_w[32][64];
+    threadgroup float tg_out_g[16][64];
+    threadgroup float tg_out_u[16][64];
+
+    uint r0 = tg_id.x * 64u;
+    uint t_n = min(p.t_count, 16u);
+    if (r0 >= p.rows || t_n == 0u) {
+        return;
+    }
+
+    uint k_splits = max(p._pad0, 1u);
+    uint k_tiles = (p.cols + 31u) >> 5u;
+    uint tiles_per_split = (k_tiles + k_splits - 1u) / k_splits;
+    uint k0_start = min(tg_id.z * tiles_per_split, k_tiles) << 5u;
+    uint k0_end = min((tg_id.z + 1u) * tiles_per_split, k_tiles) << 5u;
+
+    bool has_hi_t = t_n > 8u;
+    bool gated = (k_splits == 1u) && (p.epilogue >= 2u);
+    uint sg_r = simd_id * 16u;
+
+    simdgroup_matrix<float, 8, 8> c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint w_ri = tid >> 1u;
+    uint w_k_half = (tid & 1u) << 4u;
+    uint gr_w = r0 + w_ri;
+    bool valid_w_row = gr_w < p.rows;
+
+    for (uint k0 = k0_start; k0 < k0_end; k0 += 32u) {
+        uint x_total = t_n * 32u;
+        for (uint idx = tid; idx < x_total; idx += 128u) {
+            uint ti = idx >> 5u;
+            uint ki = idx & 31u;
+            uint gk = k0 + ki;
+            tg_x[ti][ki] = (gk < p.cols)
+                ? clamp_f32_to_half(bf16_to_f32(x[ulong(ti) * ulong(p.cols) + ulong(gk)]))
+                : half(0.0f);
+        }
+        if (valid_w_row) {
+            ulong w_off = ulong(gr_w) * ulong(p.cols) + ulong(k0 + w_k_half);
+            for (uint j = 0u; j < 16u; ++j) {
+                uint gk = k0 + w_k_half + j;
+                tg_w[w_k_half + j][w_ri] = (gk < p.cols)
+                    ? clamp_f32_to_half(bf16_to_f32(w[w_off + ulong(j)]))
+                    : half(0.0f);
+            }
+        } else {
+            for (uint j = 0u; j < 16u; ++j) {
+                tg_w[w_k_half + j][w_ri] = half(0.0f);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_matrix<half, 8, 8> a0, b0, b1;
+            simdgroup_load(a0, &tg_x[0][kk], 32);
+            simdgroup_load(b0, &tg_w[kk][sg_r], 64);
+            simdgroup_load(b1, &tg_w[kk][sg_r + 8u], 64);
+            simdgroup_multiply_accumulate(c00, a0, b0, c00);
+            simdgroup_multiply_accumulate(c01, a0, b1, c01);
+            if (has_hi_t) {
+                simdgroup_matrix<half, 8, 8> a1;
+                simdgroup_load(a1, &tg_x[8][kk], 32);
+                simdgroup_multiply_accumulate(c10, a1, b0, c10);
+                simdgroup_multiply_accumulate(c11, a1, b1, c11);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (gated) {
+            if (valid_w_row) {
+                ulong wu_off = ulong(gr_w + p.rows) * ulong(p.cols) + ulong(k0 + w_k_half);
+                for (uint j = 0u; j < 16u; ++j) {
+                    uint gk = k0 + w_k_half + j;
+                    tg_w[w_k_half + j][w_ri] = (gk < p.cols)
+                        ? clamp_f32_to_half(bf16_to_f32(w[wu_off + ulong(j)]))
+                        : half(0.0f);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_matrix<half, 8, 8> a0, b0, b1;
+                simdgroup_load(a0, &tg_x[0][kk], 32);
+                simdgroup_load(b0, &tg_w[kk][sg_r], 64);
+                simdgroup_load(b1, &tg_w[kk][sg_r + 8u], 64);
+                simdgroup_multiply_accumulate(u00, a0, b0, u00);
+                simdgroup_multiply_accumulate(u01, a0, b1, u01);
+                if (has_hi_t) {
+                    simdgroup_matrix<half, 8, 8> a1;
+                    simdgroup_load(a1, &tg_x[8][kk], 32);
+                    simdgroup_multiply_accumulate(u10, a1, b0, u10);
+                    simdgroup_multiply_accumulate(u11, a1, b1, u11);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    simdgroup_store(c00, &tg_out_g[0][sg_r], 64);
+    simdgroup_store(c01, &tg_out_g[0][sg_r + 8u], 64);
+    if (has_hi_t) {
+        simdgroup_store(c10, &tg_out_g[8][sg_r], 64);
+        simdgroup_store(c11, &tg_out_g[8][sg_r + 8u], 64);
+    }
+    if (gated) {
+        simdgroup_store(u00, &tg_out_u[0][sg_r], 64);
+        simdgroup_store(u01, &tg_out_u[0][sg_r + 8u], 64);
+        if (has_hi_t) {
+            simdgroup_store(u10, &tg_out_u[8][sg_r], 64);
+            simdgroup_store(u11, &tg_out_u[8][sg_r + 8u], 64);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint out_elems = t_n * 64u;
+    for (uint idx = tid; idx < out_elems; idx += 128u) {
+        uint ti = idx >> 6u;
+        uint ri = idx & 63u;
+        uint gr = r0 + ri;
+        if (gr < p.rows) {
+            float g_val = tg_out_g[ti][ri];
+            if (k_splits > 1u) {
+                ulong p_idx = (ulong(tg_id.z) * ulong(p.t_count) + ulong(ti)) * ulong(p.rows) + ulong(gr);
+                out_f32[p_idx] = g_val;
+            } else {
+                uint out_idx = ti * p.rows + gr;
+                float u_val = gated ? tg_out_u[ti][ri] : 0.0f;
+                write_linear_epilogue(p.epilogue, out_idx, g_val, u_val, out_bf16, out_f32);
+            }
+        }
+    }
+}
+
+// Lane-direct few-row simdgroup_matrix MMA for FP8 (T=2..15) with dynamic Split-K (p._pad0).
+// Grid: (ceil(rows / 64), 1, max(p._pad0, 1)), Threadgroup: (128, 1, 1).
+kernel void gemm_mma_few_fp8(
+    device const ushort* x [[buffer(0)]],
+    device const uchar* w [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device ushort* out_bf16 [[buffer(3)]],
+    device float* out_f32 [[buffer(4)]],
+    constant MslLinearParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup half tg_x[16][32];
+    threadgroup half tg_w[32][64];
+    threadgroup float tg_out_g[16][64];
+    threadgroup float tg_out_u[16][64];
+
+    uint r0 = tg_id.x * 64u;
+    uint t_n = min(p.t_count, 16u);
+    if (r0 >= p.rows || t_n == 0u) {
+        return;
+    }
+
+    uint k_splits = max(p._pad0, 1u);
+    uint k_tiles = (p.cols + 31u) >> 5u;
+    uint tiles_per_split = (k_tiles + k_splits - 1u) / k_splits;
+    uint k0_start = min(tg_id.z * tiles_per_split, k_tiles) << 5u;
+    uint k0_end = min((tg_id.z + 1u) * tiles_per_split, k_tiles) << 5u;
+
+    bool has_hi_t = t_n > 8u;
+    bool gated = (k_splits == 1u) && (p.epilogue >= 2u);
+    uint sg_r = simd_id * 16u;
+
+    simdgroup_matrix<float, 8, 8> c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> u11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint w_ri = tid >> 1u;
+    uint w_k_half = (tid & 1u) << 4u;
+    uint gr_w = r0 + w_ri;
+    bool valid_w_row = gr_w < p.rows;
+
+    for (uint k0 = k0_start; k0 < k0_end; k0 += 32u) {
+        uint x_total = t_n * 32u;
+        for (uint idx = tid; idx < x_total; idx += 128u) {
+            uint ti = idx >> 5u;
+            uint ki = idx & 31u;
+            uint gk = k0 + ki;
+            tg_x[ti][ki] = (gk < p.cols)
+                ? clamp_f32_to_half(bf16_to_f32(x[ulong(ti) * ulong(p.cols) + ulong(gk)]))
+                : half(0.0f);
+        }
+        if (valid_w_row) {
+            ulong w_off = ulong(gr_w) * ulong(p.cols) + ulong(k0 + w_k_half);
+            for (uint j = 0u; j < 16u; ++j) {
+                uint gk = k0 + w_k_half + j;
+                tg_w[w_k_half + j][w_ri] = (gk < p.cols)
+                    ? half(e4m3_to_f32(w[w_off + ulong(j)]))
+                    : half(0.0f);
+            }
+        } else {
+            for (uint j = 0u; j < 16u; ++j) {
+                tg_w[w_k_half + j][w_ri] = half(0.0f);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_matrix<half, 8, 8> a0, b0, b1;
+            simdgroup_load(a0, &tg_x[0][kk], 32);
+            simdgroup_load(b0, &tg_w[kk][sg_r], 64);
+            simdgroup_load(b1, &tg_w[kk][sg_r + 8u], 64);
+            simdgroup_multiply_accumulate(c00, a0, b0, c00);
+            simdgroup_multiply_accumulate(c01, a0, b1, c01);
+            if (has_hi_t) {
+                simdgroup_matrix<half, 8, 8> a1;
+                simdgroup_load(a1, &tg_x[8][kk], 32);
+                simdgroup_multiply_accumulate(c10, a1, b0, c10);
+                simdgroup_multiply_accumulate(c11, a1, b1, c11);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (gated) {
+            if (valid_w_row) {
+                ulong wu_off = ulong(gr_w + p.rows) * ulong(p.cols) + ulong(k0 + w_k_half);
+                for (uint j = 0u; j < 16u; ++j) {
+                    uint gk = k0 + w_k_half + j;
+                    tg_w[w_k_half + j][w_ri] = (gk < p.cols)
+                        ? half(e4m3_to_f32(w[wu_off + ulong(j)]))
+                        : half(0.0f);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_matrix<half, 8, 8> a0, b0, b1;
+                simdgroup_load(a0, &tg_x[0][kk], 32);
+                simdgroup_load(b0, &tg_w[kk][sg_r], 64);
+                simdgroup_load(b1, &tg_w[kk][sg_r + 8u], 64);
+                simdgroup_multiply_accumulate(u00, a0, b0, u00);
+                simdgroup_multiply_accumulate(u01, a0, b1, u01);
+                if (has_hi_t) {
+                    simdgroup_matrix<half, 8, 8> a1;
+                    simdgroup_load(a1, &tg_x[8][kk], 32);
+                    simdgroup_multiply_accumulate(u10, a1, b0, u10);
+                    simdgroup_multiply_accumulate(u11, a1, b1, u11);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    simdgroup_store(c00, &tg_out_g[0][sg_r], 64);
+    simdgroup_store(c01, &tg_out_g[0][sg_r + 8u], 64);
+    if (has_hi_t) {
+        simdgroup_store(c10, &tg_out_g[8][sg_r], 64);
+        simdgroup_store(c11, &tg_out_g[8][sg_r + 8u], 64);
+    }
+    if (gated) {
+        simdgroup_store(u00, &tg_out_u[0][sg_r], 64);
+        simdgroup_store(u01, &tg_out_u[0][sg_r + 8u], 64);
+        if (has_hi_t) {
+            simdgroup_store(u10, &tg_out_u[8][sg_r], 64);
+            simdgroup_store(u11, &tg_out_u[8][sg_r + 8u], 64);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint out_elems = t_n * 64u;
+    for (uint idx = tid; idx < out_elems; idx += 128u) {
+        uint ti = idx >> 6u;
+        uint ri = idx & 63u;
+        uint gr = r0 + ri;
+        if (gr < p.rows) {
+            float g_val = tg_out_g[ti][ri] * scales[gr];
+            if (k_splits > 1u) {
+                ulong p_idx = (ulong(tg_id.z) * ulong(p.t_count) + ulong(ti)) * ulong(p.rows) + ulong(gr);
+                out_f32[p_idx] = g_val;
+            } else {
+                uint out_idx = ti * p.rows + gr;
+                float u_val = gated ? (tg_out_u[ti][ri] * scales[gr + p.rows]) : 0.0f;
+                write_linear_epilogue(p.epilogue, out_idx, g_val, u_val, out_bf16, out_f32);
+            }
+        }
+    }
+}
+
+// Dynamic Split-K partial F32 reduction across k_splits slices into BF16 or F32.
+// Grid: (ceil(rows / 256), t_count, 1), Threadgroup: (256, 1, 1).
+kernel void splitk_reduce_bf16(
+    device const float* part_f32 [[buffer(0)]],
+    device ushort* out_bf16 [[buffer(1)]],
+    device float* out_f32 [[buffer(2)]],
+    constant MslSplitKReduceParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint row = gid.x;
+    uint t_idx = gid.y;
+    if (row >= p.rows || t_idx >= p.t_count) {
+        return;
+    }
+    float acc = 0.0f;
+    ulong stride = ulong(p.t_count) * ulong(p.rows);
+    ulong base = ulong(t_idx) * ulong(p.rows) + ulong(row);
+    for (uint ks = 0u; ks < p.k_splits; ++ks) {
+        acc += part_f32[ulong(ks) * stride + base];
+    }
+    if (p.epilogue == 1u) {
+        out_f32[base] = acc;
+    } else {
+        out_bf16[base] = f32_to_bf16(acc);
+    }
+}
+"#,
+    );
+    s
+}
+
+/// Optional Metal 4 (Apple10/M5+) NAX `mpp::tensor_ops::matmul2d` library source.
+/// Compiled ONLY when `MetalDeviceInfo::supports_nax_tensor_ops` is true.
+pub fn build_msl_nax_module() -> String {
+    let mut s = String::with_capacity(4096);
+    s.push_str(
+        r#"#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MPPTensorOpsMatMul2d.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+struct MslLinearParams {
+    uint t_count;
+    uint rows;
+    uint cols;
+    uint epilogue;
+    uint use_hadamard;
+    uint _pad0;
+};
+
+// Metal 4 NAX tensor_ops::matmul2d BF16 GEMM (Apple10 / M5+ only).
+// Grid: (ceil(rows / 64), ceil(t_count / 32), 1), Threadgroup: (128, 1, 1).
+kernel void gemm_nax_bf16(
+    device const ushort* x [[buffer(0)]],
+    device const ushort* w [[buffer(1)]],
+    device ushort* out_bf16 [[buffer(2)]],
+    constant MslLinearParams& p [[buffer(3)]],
+    uint2 tg_id [[threadgroup_position_in_grid]]
+) {
+    uint m0 = tg_id.y * 32u;
+    uint n0 = tg_id.x * 64u;
+    if (m0 >= p.t_count || n0 >= p.rows) {
+        return;
+    }
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> t_x(
+        reinterpret_cast<device const bfloat*>(x),
+        dextents<int, 2>(int(p.cols), int(p.t_count))
+    );
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> t_w(
+        reinterpret_cast<device const bfloat*>(w),
+        dextents<int, 2>(int(p.cols), int(p.rows))
+    );
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> t_out(
+        reinterpret_cast<device bfloat*>(out_bf16),
+        dextents<int, 2>(int(p.rows), int(p.t_count))
+    );
+    constexpr matmul2d_descriptor desc(32, 64, dynamic_length_v<int>, false, true, false);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto m_slice = t_out.slice(int(n0), int(m0));
+    op.run(t_x.slice(0, int(m0)), t_w.slice(0, int(n0)), m_slice);
+}
 "#,
     );
     s

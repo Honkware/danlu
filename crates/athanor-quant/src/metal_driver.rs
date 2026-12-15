@@ -9,6 +9,11 @@ use std::time::Duration;
 
 const MTL_RESOURCE_STORAGE_MODE_SHARED: usize = 0;
 const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
+const MTL_DATA_TYPE_BOOL: usize = 53;
+const MTL_DISPATCH_TYPE_CONCURRENT: usize = 1;
+const MTL_BARRIER_SCOPE_BUFFERS: usize = 1;
+const MTL_LANGUAGE_VERSION_4_0: usize = 4usize << 16;
+const MTL_GPU_FAMILY_METAL4: isize = 5002;
 
 type Id = *mut c_void;
 type Sel = *mut c_void;
@@ -61,6 +66,8 @@ struct RawMetalApi {
     mtl_copy_all_devices: Option<FnMtlCopyAllDevices>,
     cls_ns_string: Id,
     cls_residency_set_desc: Id,
+    cls_mtl_compile_options: Id,
+    cls_mtl_function_constant_values: Id,
     sel_retain: Sel,
     sel_release: Sel,
     sel_alloc: Sel,
@@ -81,13 +88,17 @@ struct RawMetalApi {
     sel_new_buffer_with_length_options: Sel,
     sel_contents: Sel,
     sel_new_library_with_source_options_error: Sel,
+    sel_set_language_version: Sel,
+    sel_set_constant_value_type_at_index: Sel,
     sel_new_function_with_name: Sel,
+    sel_new_function_with_name_constant_values_error: Sel,
     sel_new_compute_pipeline_with_function_error: Sel,
     sel_max_total_threads_per_threadgroup: Sel,
     sel_thread_execution_width: Sel,
     sel_command_buffer: Sel,
     sel_command_buffer_with_unretained_references: Sel,
     sel_compute_command_encoder: Sel,
+    sel_compute_command_encoder_with_dispatch_type: Sel,
     sel_blit_command_encoder: Sel,
     sel_fill_buffer_range_value: Sel,
     sel_set_initial_capacity: Sel,
@@ -103,6 +114,7 @@ struct RawMetalApi {
     sel_set_buffer_offset_at_index: Sel,
     sel_set_bytes_length_at_index: Sel,
     sel_set_threadgroup_memory_length_at_index: Sel,
+    sel_memory_barrier_with_scope: Sel,
     sel_dispatch_threadgroups_threads_per_threadgroup: Sel,
     sel_end_encoding: Sel,
     sel_localized_description: Sel,
@@ -182,6 +194,9 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
         }
         let cls_residency_set_desc =
             objc_get_class(b"MTLResidencySetDescriptor\0".as_ptr().cast());
+        let cls_mtl_compile_options = objc_get_class(b"MTLCompileOptions\0".as_ptr().cast());
+        let cls_mtl_function_constant_values =
+            objc_get_class(b"MTLFunctionConstantValues\0".as_ptr().cast());
 
         let sel = |name: &[u8]| sel_reg(name.as_ptr().cast());
 
@@ -196,6 +211,8 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
             mtl_copy_all_devices,
             cls_ns_string,
             cls_residency_set_desc,
+            cls_mtl_compile_options,
+            cls_mtl_function_constant_values,
             sel_retain: sel(b"retain\0"),
             sel_release: sel(b"release\0"),
             sel_alloc: sel(b"alloc\0"),
@@ -218,7 +235,12 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
             sel_new_library_with_source_options_error: sel(
                 b"newLibraryWithSource:options:error:\0",
             ),
+            sel_set_language_version: sel(b"setLanguageVersion:\0"),
+            sel_set_constant_value_type_at_index: sel(b"setConstantValue:type:atIndex:\0"),
             sel_new_function_with_name: sel(b"newFunctionWithName:\0"),
+            sel_new_function_with_name_constant_values_error: sel(
+                b"newFunctionWithName:constantValues:error:\0",
+            ),
             sel_new_compute_pipeline_with_function_error: sel(
                 b"newComputePipelineStateWithFunction:error:\0",
             ),
@@ -229,6 +251,9 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
                 b"commandBufferWithUnretainedReferences\0",
             ),
             sel_compute_command_encoder: sel(b"computeCommandEncoder\0"),
+            sel_compute_command_encoder_with_dispatch_type: sel(
+                b"computeCommandEncoderWithDispatchType:\0",
+            ),
             sel_blit_command_encoder: sel(b"blitCommandEncoder\0"),
             sel_fill_buffer_range_value: sel(b"fillBuffer:range:value:\0"),
             sel_set_initial_capacity: sel(b"setInitialCapacity:\0"),
@@ -248,6 +273,7 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
             sel_set_threadgroup_memory_length_at_index: sel(
                 b"setThreadgroupMemoryLength:atIndex:\0",
             ),
+            sel_memory_barrier_with_scope: sel(b"memoryBarrierWithScope:\0"),
             sel_dispatch_threadgroups_threads_per_threadgroup: sel(
                 b"dispatchThreadgroups:threadsPerThreadgroup:\0",
             ),
@@ -489,7 +515,9 @@ unsafe fn query_device_info(
         }
     }
     let supports_simdgroup_matrix = apple_gpu_family >= 7;
-    let supports_nax_tensor_ops = apple_gpu_family >= 10;
+    // SAFETY: `MTL_GPU_FAMILY_METAL4` (`5002`) + `1010` (`Apple10`) gates Metal 4 NAX TensorOps.
+    let supports_metal4 = unsafe { supports_gpu_family(api, dev, MTL_GPU_FAMILY_METAL4) };
+    let supports_nax_tensor_ops = apple_gpu_family >= 10 && supports_metal4;
     MetalDeviceInfo {
         ordinal,
         registry_id,
@@ -751,9 +779,52 @@ impl MetalContext {
     }
 
     pub fn compile_library(self: &Arc<Self>, source: &str) -> Result<Arc<MetalLibrary>, QuantError> {
+        self.compile_library_with_options(source, false)
+    }
+
+    /// Compiles a Metal 4 (`languageVersion = 4.0`) library strictly on Apple10/M5+ NAX devices.
+    /// Returns `Ok(None)` cleanly on M1-M4 (`apple_gpu_family < 10`) without compiling.
+    pub fn compile_library_nax(
+        self: &Arc<Self>,
+        source: &str,
+    ) -> Result<Option<Arc<MetalLibrary>>, QuantError> {
+        if !self.info.supports_nax_tensor_ops || self.api.cls_mtl_compile_options.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(self.compile_library_with_options(source, true)?))
+    }
+
+    fn compile_library_with_options(
+        self: &Arc<Self>,
+        source: &str,
+        metal4: bool,
+    ) -> Result<Arc<MetalLibrary>, QuantError> {
         let _pool = AutoreleasePool::new(self.api);
         // SAFETY: `_pool` is active.
         let ns_src = unsafe { nsstring_from_str(self.api, source)? };
+        let mut compile_opts: Id = ptr::null_mut();
+        if metal4 && !self.api.cls_mtl_compile_options.is_null() {
+            // SAFETY: `MTLCompileOptions alloc` + `init` yields +1 owned options object.
+            let alloc = unsafe { msg_id(self.api, self.api.cls_mtl_compile_options, self.api.sel_alloc) };
+            if !alloc.is_null() {
+                // SAFETY: `alloc` is freshly allocated and uninitialized.
+                let opts = unsafe { msg_id(self.api, alloc, self.api.sel_init) };
+                if !opts.is_null() {
+                    // SAFETY: `opts` is a valid `MTLCompileOptions`.
+                    let supports_lv = unsafe {
+                        responds_to_selector(self.api, opts, self.api.sel_set_language_version)
+                    };
+                    if supports_lv {
+                        let set_lv: unsafe extern "C" fn(Id, Sel, usize) =
+                            // SAFETY: `objc_msgSend` cast to `-[MTLCompileOptions setLanguageVersion:]`.
+                            unsafe { std::mem::transmute(self.api.objc_msg_send) };
+                        // SAFETY: Sets Metal 4.0 (`4 << 16`) for NAX `mpp::tensor_ops::matmul2d`.
+                        unsafe { set_lv(opts, self.api.sel_set_language_version, MTL_LANGUAGE_VERSION_4_0) };
+                    }
+                    compile_opts = opts;
+                }
+            }
+        }
         let mut err: Id = ptr::null_mut();
         let f: unsafe extern "C" fn(Id, Sel, Id, Id, *mut Id) -> Id =
             // SAFETY: `objc_msgSend` cast to `newLibraryWithSource:options:error:` ABI.
@@ -764,10 +835,14 @@ impl MetalContext {
                 self.device,
                 self.api.sel_new_library_with_source_options_error,
                 ns_src,
-                ptr::null_mut(),
+                compile_opts,
                 &mut err,
             )
         };
+        if !compile_opts.is_null() {
+            // SAFETY: Balance +1 ownership from `MTLCompileOptions init`.
+            unsafe { msg_void(self.api, compile_opts, self.api.sel_release) };
+        }
         if lib.is_null() {
             // SAFETY: `err` is an autoreleased NSError* within `_pool`.
             let msg = unsafe { nserror_description(self.api, err) };
@@ -1198,17 +1273,93 @@ impl Drop for MetalLibrary {
 
 impl MetalLibrary {
     pub fn pipeline(&self, kernel_name: &str) -> Result<MetalPipeline, QuantError> {
+        self.pipeline_with_constants(kernel_name, &[])
+    }
+
+    pub fn pipeline_with_constants(
+        &self,
+        kernel_name: &str,
+        bool_constants: &[(usize, bool)],
+    ) -> Result<MetalPipeline, QuantError> {
         let a = self.ctx.api;
         let _pool = AutoreleasePool::new(a);
         // SAFETY: `_pool` is active.
         let ns_name = unsafe { nsstring_from_str(a, kernel_name)? };
-        // SAFETY: `[library newFunctionWithName:]` returns +1 retained `id<MTLFunction>`.
-        let new_fn: unsafe extern "C" fn(Id, Sel, Id) -> Id =
-            // SAFETY: `objc_msgSend` cast to `newFunctionWithName:` ABI.
-            unsafe { std::mem::transmute(a.objc_msg_send) };
-        // SAFETY: `self.handle` is a valid MTLLibrary and `ns_name` is an autoreleased NSString.
-        let func = unsafe { new_fn(self.handle, a.sel_new_function_with_name, ns_name) };
+        // SAFETY: `self.handle` is a valid MTLLibrary.
+        let use_consts = !bool_constants.is_empty()
+            && !a.cls_mtl_function_constant_values.is_null()
+            && unsafe {
+                responds_to_selector(
+                    a,
+                    self.handle,
+                    a.sel_new_function_with_name_constant_values_error,
+                )
+            };
+
+        let mut func_err: Id = ptr::null_mut();
+        let func = if use_consts {
+            // SAFETY: `MTLFunctionConstantValues alloc` + `init` returns +1 owned object.
+            let c_alloc = unsafe { msg_id(a, a.cls_mtl_function_constant_values, a.sel_alloc) };
+            if c_alloc.is_null() {
+                return Err(QuantError::CodecError(
+                    "MTLFunctionConstantValues::alloc returned nil".into(),
+                ));
+            }
+            // SAFETY: `c_alloc` is freshly allocated and uninitialized.
+            let c_vals = unsafe { msg_id(a, c_alloc, a.sel_init) };
+            if c_vals.is_null() {
+                return Err(QuantError::CodecError(
+                    "MTLFunctionConstantValues::init returned nil".into(),
+                ));
+            }
+            let set_const_fn: unsafe extern "C" fn(Id, Sel, *const c_void, usize, usize) =
+                // SAFETY: `objc_msgSend` cast to `-[MTLFunctionConstantValues setConstantValue:type:atIndex:]`.
+                unsafe { std::mem::transmute(a.objc_msg_send) };
+            for &(idx, val) in bool_constants {
+                let b_val: u8 = u8::from(val);
+                // SAFETY: `&b_val` points to valid `bool`/`u8` for `MTL_DATA_TYPE_BOOL` (`53`).
+                unsafe {
+                    set_const_fn(
+                        c_vals,
+                        a.sel_set_constant_value_type_at_index,
+                        (&raw const b_val).cast(),
+                        MTL_DATA_TYPE_BOOL,
+                        idx,
+                    );
+                }
+            }
+            let new_fn_const: unsafe extern "C" fn(Id, Sel, Id, Id, *mut Id) -> Id =
+                // SAFETY: `objc_msgSend` cast to `newFunctionWithName:constantValues:error:` ABI.
+                unsafe { std::mem::transmute(a.objc_msg_send) };
+            // SAFETY: `self.handle`, `ns_name`, `c_vals` are valid; `&mut func_err` is stack local.
+            let f = unsafe {
+                new_fn_const(
+                    self.handle,
+                    a.sel_new_function_with_name_constant_values_error,
+                    ns_name,
+                    c_vals,
+                    &mut func_err,
+                )
+            };
+            // SAFETY: Balance +1 ownership of `c_vals`.
+            unsafe { msg_void(a, c_vals, a.sel_release) };
+            f
+        } else {
+            // SAFETY: `[library newFunctionWithName:]` returns +1 retained `id<MTLFunction>`.
+            let new_fn: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+                // SAFETY: `objc_msgSend` cast to `newFunctionWithName:` ABI.
+                unsafe { std::mem::transmute(a.objc_msg_send) };
+            // SAFETY: `self.handle` is a valid MTLLibrary and `ns_name` is an autoreleased NSString.
+            unsafe { new_fn(self.handle, a.sel_new_function_with_name, ns_name) }
+        };
         if func.is_null() {
+            if !func_err.is_null() {
+                // SAFETY: `func_err` is autoreleased within `_pool`.
+                let msg = unsafe { nserror_description(a, func_err) };
+                return Err(QuantError::CodecError(format!(
+                    "Metal kernel '{kernel_name}' specialization failed: {msg}"
+                )));
+            }
             return Err(QuantError::CodecError(format!(
                 "Metal kernel '{kernel_name}' not found in compiled library"
             )));
@@ -1294,6 +1445,51 @@ impl Drop for MetalCommandBuffer {
     }
 }
 
+pub struct MetalPendingCommandBuffer {
+    api: &'static RawMetalApi,
+    handle: Id,
+    waited: bool,
+}
+
+// SAFETY: Exclusive ownership wait/drop on committed `MTLCommandBuffer*`.
+unsafe impl Send for MetalPendingCommandBuffer {}
+
+impl MetalPendingCommandBuffer {
+    pub fn wait(mut self) -> Result<(), QuantError> {
+        let _pool = AutoreleasePool::new(self.api);
+        // SAFETY: `self.handle` is a committed `MTLCommandBuffer*`.
+        unsafe { msg_void(self.api, self.handle, self.api.sel_wait_until_completed) };
+        self.waited = true;
+        // SAFETY: Scalar enum getter on completed command buffer.
+        let status = unsafe { msg_usize(self.api, self.handle, self.api.sel_status) };
+        if status != MTL_COMMAND_BUFFER_STATUS_COMPLETED {
+            // SAFETY: Autoreleased `NSError*` valid inside `_pool`.
+            let err = unsafe { msg_id(self.api, self.handle, self.api.sel_error) };
+            // SAFETY: Reads error text within `_pool`.
+            let msg = unsafe { nserror_description(self.api, err) };
+            return Err(QuantError::CodecError(format!(
+                "Metal command buffer failed (status={status}): {msg}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MetalPendingCommandBuffer {
+    fn drop(&mut self) {
+        let _pool = AutoreleasePool::new(self.api);
+        if !self.handle.is_null() {
+            if !self.waited {
+                // SAFETY: Ensure GPU work completes before releasing unretained command buffers.
+                unsafe { msg_void(self.api, self.handle, self.api.sel_wait_until_completed) };
+                self.waited = true;
+            }
+            // SAFETY: `self.handle` is +1 retained from `MetalContext::command_buffer*`.
+            unsafe { msg_void(self.api, self.handle, self.api.sel_release) };
+        }
+    }
+}
+
 impl MetalCommandBuffer {
     pub fn compute_encoder(&mut self) -> Result<MetalComputeEncoder<'_>, QuantError> {
         if self.committed {
@@ -1317,6 +1513,65 @@ impl MetalCommandBuffer {
             api,
             handle: enc,
             ended: false,
+        })
+    }
+
+    pub fn compute_encoder_concurrent(&mut self) -> Result<MetalComputeEncoder<'_>, QuantError> {
+        if self.committed {
+            return Err(QuantError::CodecError(
+                "cannot encode after Metal command buffer commit".into(),
+            ));
+        }
+        let api = self.api;
+        // SAFETY: `self.handle` is a valid uncommitted `MTLCommandBuffer*`.
+        let supported = unsafe {
+            responds_to_selector(
+                api,
+                self.handle,
+                api.sel_compute_command_encoder_with_dispatch_type,
+            )
+        };
+        if !supported {
+            return self.compute_encoder();
+        }
+        let _pool = AutoreleasePool::new(api);
+        let enc_fn: unsafe extern "C" fn(Id, Sel, usize) -> Id =
+            // SAFETY: `objc_msgSend` cast to `-[MTLCommandBuffer computeCommandEncoderWithDispatchType:]`.
+            unsafe { std::mem::transmute(api.objc_msg_send) };
+        // SAFETY: `MTL_DISPATCH_TYPE_CONCURRENT` (`1`) is a valid `MTLDispatchType`.
+        let enc = unsafe {
+            enc_fn(
+                self.handle,
+                api.sel_compute_command_encoder_with_dispatch_type,
+                MTL_DISPATCH_TYPE_CONCURRENT,
+            )
+        };
+        if enc.is_null() {
+            return Err(QuantError::CodecError(
+                "MTLCommandBuffer::computeCommandEncoderWithDispatchType: returned nil".into(),
+            ));
+        }
+        // SAFETY: Retain encoder so lifetime outlives `_pool`.
+        unsafe { msg_id(api, enc, api.sel_retain) };
+        Ok(MetalComputeEncoder {
+            _parent: self,
+            api,
+            handle: enc,
+            ended: false,
+        })
+    }
+
+    pub fn commit_async(mut self) -> Result<MetalPendingCommandBuffer, QuantError> {
+        let _pool = AutoreleasePool::new(self.api);
+        // SAFETY: `self.handle` is a valid uncommitted `MTLCommandBuffer*`.
+        unsafe { msg_void(self.api, self.handle, self.api.sel_commit) };
+        self.committed = true;
+        let handle = self.handle;
+        self.handle = ptr::null_mut();
+        Ok(MetalPendingCommandBuffer {
+            api: self.api,
+            handle,
+            waited: false,
         })
     }
 
@@ -1435,6 +1690,21 @@ impl MetalComputeEncoder<'_> {
                 index,
             )
         };
+    }
+
+    pub fn memory_barrier_buffers(&mut self) {
+        // SAFETY: `self.handle` is an active compute encoder.
+        let supported = unsafe {
+            responds_to_selector(self.api, self.handle, self.api.sel_memory_barrier_with_scope)
+        };
+        if !supported {
+            return;
+        }
+        let f: unsafe extern "C" fn(Id, Sel, usize) =
+            // SAFETY: `objc_msgSend` cast to `-[MTLComputeCommandEncoder memoryBarrierWithScope:]`.
+            unsafe { std::mem::transmute(self.api.objc_msg_send) };
+        // SAFETY: `MTL_BARRIER_SCOPE_BUFFERS` (`1`) orders prior buffer writes before subsequent reads.
+        unsafe { f(self.handle, self.api.sel_memory_barrier_with_scope, MTL_BARRIER_SCOPE_BUFFERS) };
     }
 
     pub fn dispatch_threadgroups(&mut self, grid: MtlSize, threads_per_group: MtlSize) {

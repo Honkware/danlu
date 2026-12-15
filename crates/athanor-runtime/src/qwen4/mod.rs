@@ -3,6 +3,7 @@ use athanor_ir::model::ModelConfig;
 use athanor_quant::{
     CudaBuffer, CudaDriverContext, CudaGraphExec, CudaStream, HostPleStore, PtxTarget, Tokenizer,
 };
+use athanor_sched::spec::AdaptiveDraftPolicy;
 use athanor_sched::voi::BayesianVoiArbiter;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -305,6 +306,53 @@ pub struct CapturedRoundGraph {
     pub exec: CudaGraphExec,
 }
 
+/// ReplaySSM circular ring (`W = 16` slots) tracking speculative verify rounds
+/// and TreeWY chunked GDN state compatibility on CUDA.
+#[derive(Clone, Debug)]
+pub struct ReplaySsmVerifyRing {
+    pub slots_seq_pos: [usize; QWEN4_T_MAX],
+    pub slots_accepted: [usize; QWEN4_T_MAX],
+    pub head: usize,
+    pub total_commits: u64,
+}
+
+impl Default for ReplaySsmVerifyRing {
+    fn default() -> Self {
+        Self {
+            slots_seq_pos: [0; QWEN4_T_MAX],
+            slots_accepted: [0; QWEN4_T_MAX],
+            head: 0,
+            total_commits: 0,
+        }
+    }
+}
+
+impl ReplaySsmVerifyRing {
+    pub fn reset(&mut self) {
+        self.slots_seq_pos = [0; QWEN4_T_MAX];
+        self.slots_accepted = [0; QWEN4_T_MAX];
+        self.head = 0;
+        self.total_commits = 0;
+    }
+
+    pub fn record_commit(&mut self, seq_pos: usize, accepted: usize) -> usize {
+        let clamped = accepted.min(QWEN4_T_MAX);
+        let slot = self.head;
+        self.slots_seq_pos[slot] = seq_pos;
+        self.slots_accepted[slot] = clamped;
+        self.head = (self.head + 1) % QWEN4_T_MAX;
+        self.total_commits = self.total_commits.saturating_add(1);
+        slot
+    }
+
+    /// Returns `true` when TreeWY chunked GDN prefill (`t_count >= 16` in-place)
+    /// can safely execute instead of trace-buffered `W=16` speculative verify.
+    #[inline]
+    pub const fn should_use_tree_wy_chunked_gdn(t_count: usize, write_in_place: bool) -> bool {
+        t_count >= QWEN4_T_MAX && write_in_place
+    }
+}
+
 pub struct Qwen4Engine {
     pub target: PtxTarget,
     pub stream: CudaStream,
@@ -318,6 +366,8 @@ pub struct Qwen4Engine {
     pub ple_store: Option<HostPleStore>,
     pub tokenizer: Tokenizer,
     pub arbiter: BayesianVoiArbiter,
+    pub adaptive_policy: AdaptiveDraftPolicy,
+    pub replay_ring: ReplaySsmVerifyRing,
     pub measured_d2d_gb_s: f64,
     pub seq_pos: usize,
     pub graphed_t1: Option<CapturedRoundGraph>,
@@ -396,6 +446,8 @@ impl Qwen4Engine {
             ple_store,
             tokenizer,
             arbiter: BayesianVoiArbiter::default(),
+            adaptive_policy: AdaptiveDraftPolicy::default(),
+            replay_ring: ReplaySsmVerifyRing::default(),
             measured_d2d_gb_s,
             seq_pos: 0,
             graphed_t1: None,
@@ -437,6 +489,7 @@ impl Qwen4Engine {
         self.last_prefix_pred = None;
         self.scb_next_tok_cached = None;
         self.arbiter = BayesianVoiArbiter::default();
+        self.replay_ring.reset();
         self.state.reset(&self.ctx, &self.stream, &self.dims)?;
         if let Some(df) = &mut self.dflash {
             df.reset(&self.stream)?;
@@ -468,5 +521,25 @@ impl Qwen4Engine {
                 forward::Qwen4State::allocate(&self.ctx, &self.stream, &self.weights, &self.dims, &self.opts)?;
         }
         self.reset()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_ssm_ring_wraps_w16_and_tree_wy_gate_matches_spec() {
+        let mut ring = ReplaySsmVerifyRing::default();
+        for round in 0..24usize {
+            let slot = ring.record_commit(round * 4, (round % 5) + 1);
+            assert_eq!(slot, round % QWEN4_T_MAX);
+        }
+        assert_eq!(ring.total_commits, 24);
+        assert_eq!(ring.head, 24 % QWEN4_T_MAX);
+        assert!(!ReplaySsmVerifyRing::should_use_tree_wy_chunked_gdn(8, true));
+        assert!(!ReplaySsmVerifyRing::should_use_tree_wy_chunked_gdn(16, false));
+        assert!(ReplaySsmVerifyRing::should_use_tree_wy_chunked_gdn(16, true));
+        assert!(ReplaySsmVerifyRing::should_use_tree_wy_chunked_gdn(128, true));
     }
 }
