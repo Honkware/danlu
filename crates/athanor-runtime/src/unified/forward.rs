@@ -2,19 +2,24 @@ use crate::engine::RuntimeError;
 use crate::loop_guard::{GuardAction, LoopGuard};
 use crate::qwen4::{QuantLinear, Qwen4Profile, Qwen4RunStats};
 use crate::sampling::{
-    SamplingParams, sample_logits, sample_logits_with_bias, sample_topk_candidates,
+    SamplingParams, TopKAdjustedOutcome, sample_logits, sample_logits_with_bias,
+    sample_topk_candidates, sample_topk_candidates_with_adjustments,
 };
-use crate::unified::kv_cache::{GpuPagedKvPool, SlotPageTable, UNIFIED_KV_PAGE_TOKENS};
+use crate::suffix_spec::SuffixDrafter;
+use crate::unified::kv_cache::{
+    GpuPagedKvPool, HostKvPageTier, SlotPageTable, UNIFIED_KV_PAGE_TOKENS,
+};
+use crate::unified::mtp::MtpEagleHead;
 use crate::unified::weights::{
     UnifiedExperts, UnifiedFfnWeights, UnifiedGatedPair, UnifiedMoeWeights, UnifiedWeights,
     load_unified_weights,
 };
 use crate::unified::{UnifiedKernels, UnifiedOptions, resolve_auto_quant};
-use athanor_ir::model::{ActivationKind, ModelConfig};
+use athanor_ir::model::{ActivationKind, LayerKind, ModelConfig};
 use athanor_quant::ptx::LinearEpilogue;
 use athanor_quant::{
-    CudaBuffer, CudaDriverContext, CudaGraphExec, CudaStream, PtxTarget, QuantError, TensorSource,
-    Tokenizer,
+    CudaBuffer, CudaDriverContext, CudaGraphExec, CudaPinnedBuf, CudaStream, PtxTarget,
+    QuantError, TensorSource, Tokenizer,
 };
 use athanor_sched::spec::SplitMix64;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
@@ -23,13 +28,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-const UNIFIED_T_CHUNK: usize = 16;
+const UNIFIED_DENSE_T_CHUNK: usize = 128;
+const UNIFIED_MOE_T_CHUNK: usize = 16;
 const UNIFIED_KV_SPLITS: usize = 16;
 const UNIFIED_MAX_TOPK_PARTS: usize = 256;
 const UNIFIED_MAX_GPU_TOPK: usize = 128;
 
 pub struct UnifiedScratch {
+    pub max_t_chunk: usize,
     pub tok_dev: CudaBuffer,
+    pub ctrl_dev: CudaBuffer,
+    pub ctrl_pinned: CudaPinnedBuf,
+    pub argmax_pinned: CudaPinnedBuf,
+    pub topk_scores_pinned: CudaPinnedBuf,
+    pub topk_ids_pinned: CudaPinnedBuf,
     pub x_res: CudaBuffer,
     pub x_norm: CudaBuffer,
     pub q_buf: CudaBuffer,
@@ -47,6 +59,10 @@ pub struct UnifiedScratch {
     pub tok_weights: CudaBuffer,
     pub tok_kslots: CudaBuffer,
     pub uniq_count: CudaBuffer,
+    pub csr_offsets: CudaBuffer,
+    pub csr_toks: CudaBuffer,
+    pub csr_weights: CudaBuffer,
+    pub csr_kslots: CudaBuffer,
     pub moe_h: CudaBuffer,
     pub shared_h: CudaBuffer,
     pub shared_y: CudaBuffer,
@@ -61,6 +77,12 @@ pub struct UnifiedScratch {
     pub lm_topk_out_scores: CudaBuffer,
     pub lm_topk_out_ids: CudaBuffer,
     pub lm_logits_dev: CudaBuffer,
+    pub exl3_splitk_part: CudaBuffer,
+    pub batch_slots_dev: CudaBuffer,
+    pub batch_pos_dev: CudaBuffer,
+    pub batch_seq_lens_dev: CudaBuffer,
+    pub batch_ctrl_pinned: CudaPinnedBuf,
+    pub batch_argmax_pinned: CudaPinnedBuf,
     pub total_vram_bytes: usize,
 }
 
@@ -69,6 +91,7 @@ impl UnifiedScratch {
         ctx: &CudaDriverContext,
         stream: &CudaStream,
         cfg: &ModelConfig,
+        can_use_csr_moe: bool,
     ) -> Result<Self, QuantError> {
         let hidden = (cfg.hidden_size as usize).max(1);
         let vocab = (cfg.vocab_size as usize).max(1);
@@ -94,44 +117,69 @@ impl UnifiedScratch {
             ),
             None => (0, 0, 0, 0),
         };
+        let max_t_chunk = if cfg.moe.is_some() && !can_use_csr_moe {
+            UNIFIED_MOE_T_CHUNK
+        } else {
+            UNIFIED_DENSE_T_CHUNK
+        };
         let max_inter = (cfg.intermediate_size as usize).max(moe_shared_inter).max(1);
-        let max_unique = (UNIFIED_T_CHUNK * moe_tk).max(1);
+        let dedup_t = max_t_chunk.min(UNIFIED_MOE_T_CHUNK);
+        let max_unique = (dedup_t * moe_tk).max(1);
+        let max_csr_slots = (max_t_chunk * moe_tk).max(1);
 
-        let tok_dev = ctx.alloc(UNIFIED_T_CHUNK * 4)?;
-        let x_res = ctx.alloc(UNIFIED_T_CHUNK * hidden * 2)?;
-        let x_norm = ctx.alloc(UNIFIED_T_CHUNK * hidden * 2)?;
-        let q_buf = ctx.alloc(UNIFIED_T_CHUNK * max_q_dim * 2)?;
-        let k_buf = ctx.alloc(UNIFIED_T_CHUNK * max_kv_dim * 2)?;
-        let v_buf = ctx.alloc(UNIFIED_T_CHUNK * max_kv_dim * 2)?;
-        let attn_out = ctx.alloc(UNIFIED_T_CHUNK * max_q_dim * 2)?;
-        let branch_out = ctx.alloc(UNIFIED_T_CHUNK * hidden * 2)?;
-        let ffn_h = ctx.alloc(UNIFIED_T_CHUNK * max_inter * 2)?;
+        let tok_dev = ctx.alloc(max_t_chunk * 4)?;
+        let ctrl_dev = ctx.alloc(16)?;
+        let ctrl_pinned = ctx.alloc_pinned(16)?;
+        let argmax_pinned = ctx.alloc_pinned(4)?;
+        let topk_scores_pinned = ctx.alloc_pinned(32 * UNIFIED_MAX_GPU_TOPK * 4)?;
+        let topk_ids_pinned = ctx.alloc_pinned(32 * UNIFIED_MAX_GPU_TOPK * 4)?;
+        let x_res = ctx.alloc(max_t_chunk * hidden * 2)?;
+        let x_norm = ctx.alloc(max_t_chunk * hidden * 2)?;
+        let q_buf = ctx.alloc(max_t_chunk * max_q_dim * 2)?;
+        let k_buf = ctx.alloc(max_t_chunk * max_kv_dim * 2)?;
+        let v_buf = ctx.alloc(max_t_chunk * max_kv_dim * 2)?;
+        let attn_out = ctx.alloc(max_t_chunk * max_q_dim * 2)?;
+        let branch_out = ctx.alloc(max_t_chunk * hidden * 2)?;
+        let ffn_h = ctx.alloc(max_t_chunk * max_inter * 2)?;
 
-        let router_logits = ctx.alloc((UNIFIED_T_CHUNK * moe_ne * 4).max(4))?;
-        let topk_ids = ctx.alloc((UNIFIED_T_CHUNK * moe_tk * 4).max(4))?;
-        let topk_weights = ctx.alloc((UNIFIED_T_CHUNK * moe_tk * 4).max(4))?;
-        let shared_scale = ctx.alloc((UNIFIED_T_CHUNK * 4).max(4))?;
+        let router_logits = ctx.alloc((max_t_chunk * moe_ne * 4).max(4))?;
+        let topk_ids = ctx.alloc((max_t_chunk * moe_tk * 4).max(4))?;
+        let topk_weights = ctx.alloc((max_t_chunk * moe_tk * 4).max(4))?;
+        let shared_scale = ctx.alloc((max_t_chunk * 4).max(4))?;
         let uniq_ids = ctx.alloc((max_unique * 4).max(4))?;
         let tok_mask = ctx.alloc((max_unique * 4).max(4))?;
-        let tok_weights = ctx.alloc((max_unique * UNIFIED_T_CHUNK * 4).max(4))?;
-        let tok_kslots = ctx.alloc((max_unique * UNIFIED_T_CHUNK * 4).max(4))?;
+        let tok_weights = ctx.alloc((max_unique * dedup_t * 4).max(4))?;
+        let tok_kslots = ctx.alloc((max_unique * dedup_t * 4).max(4))?;
         let uniq_count = ctx.alloc(4)?;
-        let moe_h = ctx.alloc((max_unique * UNIFIED_T_CHUNK * moe_inter * 2).max(4))?;
-        let shared_h = ctx.alloc((UNIFIED_T_CHUNK * moe_shared_inter * 2).max(4))?;
-        let shared_y = ctx.alloc(UNIFIED_T_CHUNK * hidden * 2)?;
-        let y_accum = ctx.alloc((UNIFIED_T_CHUNK * moe_tk * hidden * 4).max(4))?;
+        let csr_offsets = ctx.alloc(((moe_ne + 1) * 4).max(4))?;
+        let csr_toks = ctx.alloc((max_csr_slots * 4).max(4))?;
+        let csr_weights = ctx.alloc((max_csr_slots * 4).max(4))?;
+        let csr_kslots = ctx.alloc((max_csr_slots * 4).max(4))?;
+        let moe_h = ctx.alloc(
+            ((max_unique * dedup_t).max(max_csr_slots) * moe_inter * 2).max(4),
+        )?;
+        let shared_h = ctx.alloc((max_t_chunk * moe_shared_inter * 2).max(4))?;
+        let shared_y = ctx.alloc(max_t_chunk * hidden * 2)?;
+        let y_accum = ctx.alloc((max_t_chunk * moe_tk * hidden * 4).max(4))?;
 
         let splitk_o = ctx.alloc(UNIFIED_KV_SPLITS * max_heads * max_hd * 4)?;
         let splitk_m = ctx.alloc(UNIFIED_KV_SPLITS * max_heads * 4)?;
         let splitk_l = ctx.alloc(UNIFIED_KV_SPLITS * max_heads * 4)?;
 
-        let lm_best_packed = ctx.alloc(UNIFIED_T_CHUNK * 8)?;
-        let lm_argmax_out = ctx.alloc(UNIFIED_T_CHUNK * 4)?;
-        let lm_topk_part_scores = ctx.alloc(UNIFIED_T_CHUNK * UNIFIED_MAX_TOPK_PARTS * 16 * 4)?;
-        let lm_topk_part_ids = ctx.alloc(UNIFIED_T_CHUNK * UNIFIED_MAX_TOPK_PARTS * 16 * 4)?;
-        let lm_topk_out_scores = ctx.alloc(UNIFIED_MAX_GPU_TOPK * 4)?;
-        let lm_topk_out_ids = ctx.alloc(UNIFIED_MAX_GPU_TOPK * 4)?;
+        let lm_best_packed = ctx.alloc(max_t_chunk * 8)?;
+        let lm_argmax_out = ctx.alloc(max_t_chunk * 4)?;
+        let lm_topk_part_scores = ctx.alloc(max_t_chunk * UNIFIED_MAX_TOPK_PARTS * 16 * 4)?;
+        let lm_topk_part_ids = ctx.alloc(max_t_chunk * UNIFIED_MAX_TOPK_PARTS * 16 * 4)?;
+        let lm_topk_out_scores = ctx.alloc(32 * UNIFIED_MAX_GPU_TOPK * 4)?;
+        let lm_topk_out_ids = ctx.alloc(32 * UNIFIED_MAX_GPU_TOPK * 4)?;
         let lm_logits_dev = ctx.alloc(vocab * 4)?;
+        let max_exl3_rows = hidden.max(max_q_dim).max(max_kv_dim).max(max_inter);
+        let exl3_splitk_part = ctx.alloc((8 * max_exl3_rows * 4).max(4))?;
+        let batch_slots_dev = ctx.alloc(32 * 4)?;
+        let batch_pos_dev = ctx.alloc(32 * 4)?;
+        let batch_seq_lens_dev = ctx.alloc(32 * 4)?;
+        let batch_ctrl_pinned = ctx.alloc_pinned(4 * 32 * 4)?;
+        let batch_argmax_pinned = ctx.alloc_pinned(32 * 4)?;
 
         x_res.memset_zero_async(x_res.bytes, stream)?;
         x_norm.memset_zero_async(x_norm.bytes, stream)?;
@@ -141,6 +189,7 @@ impl UnifiedScratch {
         stream.sync()?;
 
         let total_vram_bytes = tok_dev.bytes
+            + ctrl_dev.bytes
             + x_res.bytes
             + x_norm.bytes
             + q_buf.bytes
@@ -158,6 +207,10 @@ impl UnifiedScratch {
             + tok_weights.bytes
             + tok_kslots.bytes
             + uniq_count.bytes
+            + csr_offsets.bytes
+            + csr_toks.bytes
+            + csr_weights.bytes
+            + csr_kslots.bytes
             + moe_h.bytes
             + shared_h.bytes
             + shared_y.bytes
@@ -171,10 +224,20 @@ impl UnifiedScratch {
             + lm_topk_part_ids.bytes
             + lm_topk_out_scores.bytes
             + lm_topk_out_ids.bytes
-            + lm_logits_dev.bytes;
+            + lm_logits_dev.bytes
+            + exl3_splitk_part.bytes
+            + batch_slots_dev.bytes
+            + batch_pos_dev.bytes
+            + batch_seq_lens_dev.bytes;
 
         Ok(Self {
+            max_t_chunk,
             tok_dev,
+            ctrl_dev,
+            ctrl_pinned,
+            argmax_pinned,
+            topk_scores_pinned,
+            topk_ids_pinned,
             x_res,
             x_norm,
             q_buf,
@@ -192,6 +255,10 @@ impl UnifiedScratch {
             tok_weights,
             tok_kslots,
             uniq_count,
+            csr_offsets,
+            csr_toks,
+            csr_weights,
+            csr_kslots,
             moe_h,
             shared_h,
             shared_y,
@@ -206,18 +273,59 @@ impl UnifiedScratch {
             lm_topk_out_scores,
             lm_topk_out_ids,
             lm_logits_dev,
+            exl3_splitk_part,
+            batch_slots_dev,
+            batch_pos_dev,
+            batch_seq_lens_dev,
+            batch_ctrl_pinned,
+            batch_argmax_pinned,
             total_vram_bytes,
         })
+    }
+
+    #[inline]
+    fn write_ctrl_pinned(&mut self, token: u32, pos: u32, seq_len: u32) {
+        let buf = self.ctrl_pinned.as_mut_slice();
+        buf[0..4].copy_from_slice(&token.to_le_bytes());
+        buf[4..8].copy_from_slice(&pos.to_le_bytes());
+        buf[8..12].copy_from_slice(&seq_len.to_le_bytes());
+    }
+
+    #[inline]
+    fn write_batch_ctrl_pinned(
+        &mut self,
+        toks: &[u32],
+        slots: &[u32],
+        pos: &[u32],
+        seq_lens: &[u32],
+    ) {
+        let buf = self.batch_ctrl_pinned.as_mut_slice();
+        for (i, &v) in toks.iter().enumerate() {
+            buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, &v) in slots.iter().enumerate() {
+            let off = 128 + i * 4;
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, &v) in pos.iter().enumerate() {
+            let off = 256 + i * 4;
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, &v) in seq_lens.iter().enumerate() {
+            let off = 384 + i * 4;
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_linear(
+pub(crate) fn launch_linear(
     stream: &CudaStream,
     kernels: &UnifiedKernels,
     mat: &QuantLinear,
     x: u64,
     out: u64,
+    exl3_splitk_part_ptr: u64,
     t_count: usize,
     epi: LinearEpilogue,
     pdl: bool,
@@ -252,7 +360,7 @@ fn launch_linear(
                             (128, 1, 1),
                             smem,
                             stream,
-                            false,
+                            pdl,
                             &mut params,
                         )?;
                     }
@@ -369,6 +477,43 @@ fn launch_linear(
                 return Ok(());
             }
 
+            if t_count >= 16
+                && matches!(
+                    epi,
+                    LinearEpilogue::StoreBf16 | LinearEpilogue::SwiGluPair | LinearEpilogue::GeGluPair
+                )
+            {
+                let func = match epi {
+                    LinearEpilogue::StoreBf16 => &kernels.linear_fp8_t32_bf16,
+                    LinearEpilogue::SwiGluPair => &kernels.linear_fp8_t32_swiglu,
+                    _ => &kernels.linear_fp8_t32_geglu,
+                };
+                let mut t_reg = t_u;
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                ];
+                // SAFETY: linear_fp8_t32_* uses 8832 B static SMEM across (ceil(n/64), ceil(t/32), 1), 128 threads/CTA.
+                unsafe {
+                    func.launch(
+                        (n_u.div_ceil(64), t_u.div_ceil(32), 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+                return Ok(());
+            }
+
             let func = match epi {
                 LinearEpilogue::StoreBf16 => &kernels.linear_fp8_bf16,
                 LinearEpilogue::StoreF32 => &kernels.linear_fp8_f32,
@@ -423,7 +568,7 @@ fn launch_linear(
             let mut n_u = *rows;
             let mut c_u = *cols;
             let mut had_u = *use_hadamard;
-            let gemv_smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
+            let gemv_smem = 16 + c_u * 2;
             if t_count == 1 && gemv_smem <= 49152 {
                 let func = match epi {
                     LinearEpilogue::StoreBf16 => &kernels.gemv_nvfp4_t1_bf16,
@@ -459,6 +604,53 @@ fn launch_linear(
                         &mut params,
                     )?;
                 }
+                return Ok(());
+            }
+
+            if t_count >= 16
+                && matches!(
+                    epi,
+                    LinearEpilogue::StoreBf16 | LinearEpilogue::SwiGluPair | LinearEpilogue::GeGluPair
+                )
+            {
+                let func = match epi {
+                    LinearEpilogue::StoreBf16 => &kernels.linear_nvfp4_t32_bf16,
+                    LinearEpilogue::SwiGluPair => &kernels.linear_nvfp4_t32_swiglu,
+                    _ => &kernels.linear_nvfp4_t32_geglu,
+                };
+                let mut t_reg = t_u;
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(s2p).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                    std::ptr::addr_of_mut!(had_u).cast(),
+                ];
+                // SAFETY: linear_nvfp4_t32_* uses 33408 B static SMEM, grid (ceil(n/64), ceil(t/32), 1), 128 threads/CTA.
+                unsafe {
+                    func.launch(
+                        (n_u.div_ceil(64), t_u.div_ceil(32), 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+                return Ok(());
+            }
+
+            if t_count > 1
+                && epi == LinearEpilogue::StoreBf16
+                && n_u >= 2048
+                && launch_linear_kway_nvfp4_unified(stream, kernels, &[(mat, out)], x, t_count, pdl)?
+            {
                 return Ok(());
             }
 
@@ -500,11 +692,321 @@ fn launch_linear(
             }
             Ok(())
         }
+        QuantLinear::Exl3 {
+            trellis,
+            suh,
+            svh,
+            rows,
+            cols,
+            k_bits,
+            cb_id,
+        } => {
+            if epi != LinearEpilogue::StoreBf16 {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "unsupported EXL3 linear epilogue {epi:?}"
+                )));
+            }
+            let mut xp = x;
+            let mut tp = trellis.dev_ptr();
+            let mut suhp = suh.dev_ptr();
+            let mut svhp = svh.dev_ptr();
+            let mut op = out;
+            let mut t_reg = t_u;
+            let mut n_u = *rows;
+            let mut c_u = *cols;
+            let mut kb_u = *k_bits;
+            let mut cb_u = *cb_id;
+            let row_blocks = n_u.div_ceil(128);
+            let k_tiles = c_u / 128;
+            if kb_u != 4 {
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(tp).cast(),
+                    std::ptr::addr_of_mut!(suhp).cast(),
+                    std::ptr::addr_of_mut!(svhp).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                    std::ptr::addr_of_mut!(kb_u).cast(),
+                    std::ptr::addr_of_mut!(cb_u).cast(),
+                ];
+                // SAFETY: gemv_exl3_kbit_batch_bf16 uses 2560 B static SMEM across (rows/128, t_u, 1), 128 threads/CTA.
+                unsafe {
+                    kernels.gemv_exl3_kbit_batch_bf16.launch(
+                        (row_blocks, t_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut params,
+                    )?;
+                }
+                return Ok(());
+            }
+            if t_count == 1
+                && exl3_splitk_part_ptr != 0
+                && n_u.is_multiple_of(128)
+                && c_u.is_multiple_of(128)
+                && row_blocks < 64
+                && k_tiles >= 2
+            {
+                let mut k_splits = (128u32 / row_blocks.max(1)).clamp(2, 8).min(k_tiles);
+                let mut part_p = exl3_splitk_part_ptr;
+                let mut part_params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(tp).cast(),
+                    std::ptr::addr_of_mut!(suhp).cast(),
+                    std::ptr::addr_of_mut!(part_p).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                    std::ptr::addr_of_mut!(cb_u).cast(),
+                    std::ptr::addr_of_mut!(k_splits).cast(),
+                ];
+                // SAFETY: exl3_4bit_splitk_part_f32 uses 2560 B static SMEM across (rows/128, k_splits, t_u), 128 threads/CTA.
+                unsafe {
+                    kernels.exl3_4bit_splitk_part_f32.launch(
+                        (row_blocks, k_splits, t_u),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut part_params,
+                    )?;
+                }
+                let mut red_params = [
+                    std::ptr::addr_of_mut!(part_p).cast(),
+                    std::ptr::addr_of_mut!(svhp).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(k_splits).cast(),
+                ];
+                // SAFETY: exl3_splitk_wht128_svh_bf16 reduces k_splits partials across (rows/128, t_u, 1), 32 threads/CTA.
+                unsafe {
+                    kernels.exl3_splitk_wht128_svh_bf16.launch(
+                        (row_blocks, t_u, 1),
+                        (32, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut red_params,
+                    )?;
+                }
+                return Ok(());
+            }
+            let mut params = [
+                std::ptr::addr_of_mut!(xp).cast(),
+                std::ptr::addr_of_mut!(tp).cast(),
+                std::ptr::addr_of_mut!(suhp).cast(),
+                std::ptr::addr_of_mut!(svhp).cast(),
+                std::ptr::addr_of_mut!(op).cast(),
+                std::ptr::addr_of_mut!(t_reg).cast(),
+                std::ptr::addr_of_mut!(n_u).cast(),
+                std::ptr::addr_of_mut!(c_u).cast(),
+                std::ptr::addr_of_mut!(cb_u).cast(),
+            ];
+            // SAFETY: gemv_exl3_4bit_batch_bf16 uses 2560 B static SMEM across (rows/128, t_u, 1), 128 threads/CTA.
+            unsafe {
+                kernels.gemv_exl3_4bit_batch_bf16.launch(
+                    (row_blocks, t_u, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    false,
+                    &mut params,
+                )?;
+            }
+            Ok(())
+        }
     }
 }
 
+fn launch_linear_kway_nvfp4_unified(
+    stream: &CudaStream,
+    kernels: &UnifiedKernels,
+    projs: &[(&QuantLinear, u64)],
+    x: u64,
+    t_count: usize,
+    pdl: bool,
+) -> Result<bool, RuntimeError> {
+    if projs.is_empty() || projs.len() > 4 || t_count >= 16 {
+        return Ok(false);
+    }
+    let mut wp = [0u64; 4];
+    let mut ws = [0u64; 4];
+    let mut s2 = [0u64; 4];
+    let mut outs = [0u64; 4];
+    let mut ns = [0u32; 4];
+    let mut ends = [0u32; 4];
+    let mut cols_ref = None;
+    let mut had_ref = None;
+    let mut total_rows = 0u32;
+    for &(mat, _) in projs {
+        let QuantLinear::Nvfp4 {
+            rows,
+            cols,
+            use_hadamard,
+            ..
+        } = mat
+        else {
+            return Ok(false);
+        };
+        if let Some(c0) = cols_ref {
+            if c0 != *cols || had_ref != Some(*use_hadamard) {
+                return Ok(false);
+            }
+        } else {
+            cols_ref = Some(*cols);
+            had_ref = Some(*use_hadamard);
+        }
+        total_rows += *rows;
+    }
+    let mut c_u = cols_ref.unwrap_or(0);
+    let gemv_smem = 16 + c_u * 2;
+    let use_t1_gemv = t_count == 1 && gemv_smem <= 65536;
+    let mut acc_cta = 0u32;
+    let rows_per_cta = if use_t1_gemv {
+        8u32
+    } else if total_rows >= 2048 {
+        32u32
+    } else {
+        16u32
+    };
+    for (i, &(mat, out_p)) in projs.iter().enumerate() {
+        let QuantLinear::Nvfp4 {
+            packed,
+            scales,
+            scale2,
+            rows,
+            ..
+        } = mat
+        else {
+            return Ok(false);
+        };
+        wp[i] = packed.dev_ptr();
+        ws[i] = scales.dev_ptr();
+        s2[i] = scale2.dev_ptr();
+        outs[i] = out_p;
+        ns[i] = *rows;
+        acc_cta += (*rows).div_ceil(rows_per_cta);
+        ends[i] = acc_cta;
+    }
+    if acc_cta == 0 {
+        return Ok(true);
+    }
+    for i in projs.len()..4 {
+        wp[i] = wp[0];
+        ws[i] = ws[0];
+        s2[i] = s2[0];
+        outs[i] = outs[0];
+        ns[i] = 0;
+        ends[i] = acc_cta;
+    }
+    let mut xp = x;
+    let mut had_u = had_ref.unwrap_or(0);
+    let [mut wp0, mut wp1, mut wp2, mut wp3] = wp;
+    let [mut ws0, mut ws1, mut ws2, mut ws3] = ws;
+    let [mut s20, mut s21, mut s22, mut s23] = s2;
+    let [mut o0, mut o1, mut o2, mut o3] = outs;
+    let [mut n0, mut n1, mut n2, mut n3] = ns;
+    let [mut e0, mut e1, mut e2, mut e3] = ends;
+    if use_t1_gemv {
+        let mut params = [
+            std::ptr::addr_of_mut!(xp).cast(),
+            std::ptr::addr_of_mut!(wp0).cast(),
+            std::ptr::addr_of_mut!(ws0).cast(),
+            std::ptr::addr_of_mut!(s20).cast(),
+            std::ptr::addr_of_mut!(o0).cast(),
+            std::ptr::addr_of_mut!(n0).cast(),
+            std::ptr::addr_of_mut!(e0).cast(),
+            std::ptr::addr_of_mut!(wp1).cast(),
+            std::ptr::addr_of_mut!(ws1).cast(),
+            std::ptr::addr_of_mut!(s21).cast(),
+            std::ptr::addr_of_mut!(o1).cast(),
+            std::ptr::addr_of_mut!(n1).cast(),
+            std::ptr::addr_of_mut!(e1).cast(),
+            std::ptr::addr_of_mut!(wp2).cast(),
+            std::ptr::addr_of_mut!(ws2).cast(),
+            std::ptr::addr_of_mut!(s22).cast(),
+            std::ptr::addr_of_mut!(o2).cast(),
+            std::ptr::addr_of_mut!(n2).cast(),
+            std::ptr::addr_of_mut!(e2).cast(),
+            std::ptr::addr_of_mut!(wp3).cast(),
+            std::ptr::addr_of_mut!(ws3).cast(),
+            std::ptr::addr_of_mut!(s23).cast(),
+            std::ptr::addr_of_mut!(o3).cast(),
+            std::ptr::addr_of_mut!(n3).cast(),
+            std::ptr::addr_of_mut!(e3).cast(),
+            std::ptr::addr_of_mut!(c_u).cast(),
+            std::ptr::addr_of_mut!(had_u).cast(),
+        ];
+        // SAFETY: linear_nvfp4_4way_t1 uses gemv_smem dynamic SMEM across (acc_cta, 1, 1), 128 threads/CTA.
+        unsafe {
+            kernels.linear_nvfp4_4way_t1.launch(
+                (acc_cta, 1, 1),
+                (128, 1, 1),
+                gemv_smem,
+                stream,
+                pdl,
+                &mut params,
+            )?;
+        }
+        return Ok(true);
+    }
+    let mut t_u = t_count as u32;
+    let mut params = [
+        std::ptr::addr_of_mut!(xp).cast(),
+        std::ptr::addr_of_mut!(wp0).cast(),
+        std::ptr::addr_of_mut!(ws0).cast(),
+        std::ptr::addr_of_mut!(s20).cast(),
+        std::ptr::addr_of_mut!(o0).cast(),
+        std::ptr::addr_of_mut!(n0).cast(),
+        std::ptr::addr_of_mut!(e0).cast(),
+        std::ptr::addr_of_mut!(wp1).cast(),
+        std::ptr::addr_of_mut!(ws1).cast(),
+        std::ptr::addr_of_mut!(s21).cast(),
+        std::ptr::addr_of_mut!(o1).cast(),
+        std::ptr::addr_of_mut!(n1).cast(),
+        std::ptr::addr_of_mut!(e1).cast(),
+        std::ptr::addr_of_mut!(wp2).cast(),
+        std::ptr::addr_of_mut!(ws2).cast(),
+        std::ptr::addr_of_mut!(s22).cast(),
+        std::ptr::addr_of_mut!(o2).cast(),
+        std::ptr::addr_of_mut!(n2).cast(),
+        std::ptr::addr_of_mut!(e2).cast(),
+        std::ptr::addr_of_mut!(wp3).cast(),
+        std::ptr::addr_of_mut!(ws3).cast(),
+        std::ptr::addr_of_mut!(s23).cast(),
+        std::ptr::addr_of_mut!(o3).cast(),
+        std::ptr::addr_of_mut!(n3).cast(),
+        std::ptr::addr_of_mut!(e3).cast(),
+        std::ptr::addr_of_mut!(t_u).cast(),
+        std::ptr::addr_of_mut!(c_u).cast(),
+        std::ptr::addr_of_mut!(had_u).cast(),
+    ];
+    let k_4way = if rows_per_cta == 32 {
+        &kernels.linear_nvfp4_4way_32r_t8
+    } else {
+        &kernels.linear_nvfp4_4way_t8
+    };
+    // SAFETY: linear_nvfp4_4way_{t8,32r_t8} use static 16576 B SMEM across (acc_cta, ceil(t/8), 1).
+    unsafe {
+        k_4way.launch(
+            (acc_cta, t_u.div_ceil(8), 1),
+            (256, 1, 1),
+            0,
+            stream,
+            pdl,
+            &mut params,
+        )?;
+    }
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn launch_gated_pair(
+pub(crate) fn launch_gated_pair(
     stream: &CudaStream,
     kernels: &UnifiedKernels,
     pair: &UnifiedGatedPair,
@@ -617,6 +1119,36 @@ fn launch_gated_pair(
                 }
                 return Ok(());
             }
+            if t_count >= 16 {
+                let func = match epi {
+                    LinearEpilogue::GeGluPair => &kernels.linear_fp8_t32_geglu,
+                    _ => &kernels.linear_fp8_t32_swiglu,
+                };
+                let mut t_reg = t_u;
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                ];
+                // SAFETY: linear_fp8_t32_{swiglu,geglu} computes 64 pairs/CTA across 32-token chunks.
+                unsafe {
+                    func.launch(
+                        (n_u.div_ceil(64), t_u.div_ceil(32), 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+                return Ok(());
+            }
             let func = match epi {
                 LinearEpilogue::GeGluPair => &kernels.linear_fp8_geglu,
                 _ => &kernels.linear_fp8_swiglu,
@@ -660,7 +1192,7 @@ fn launch_gated_pair(
             let mut n_u = *inter;
             let mut c_u = *cols;
             let mut had_u = *use_hadamard;
-            let gemv_smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
+            let gemv_smem = 16 + c_u * 2;
             if t_count == 1 && gemv_smem <= 49152 {
                 let func = match epi {
                     LinearEpilogue::GeGluPair => &kernels.gemv_nvfp4_t1_geglu,
@@ -684,6 +1216,38 @@ fn launch_gated_pair(
                         (n_u.div_ceil(4), 1, 1),
                         (128, 1, 1),
                         gemv_smem,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+                return Ok(());
+            }
+            if t_count >= 16 {
+                let func = match epi {
+                    LinearEpilogue::GeGluPair => &kernels.linear_nvfp4_t32_geglu,
+                    _ => &kernels.linear_nvfp4_t32_swiglu,
+                };
+                let mut t_reg = t_u;
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(s2p).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                    std::ptr::addr_of_mut!(had_u).cast(),
+                ];
+                // SAFETY: linear_nvfp4_t32_{swiglu,geglu} computes 64 pairs/CTA across 32-token chunks.
+                unsafe {
+                    func.launch(
+                        (n_u.div_ceil(64), t_u.div_ceil(32), 1),
+                        (128, 1, 1),
+                        0,
                         stream,
                         pdl,
                         &mut params,
@@ -751,6 +1315,7 @@ fn launch_moe_ffn(
         &moe.router_w,
         x_p,
         rl_p,
+        0,
         t_count,
         LinearEpilogue::StoreF32,
         pdl,
@@ -923,10 +1488,10 @@ fn launch_moe_ffn(
                     std::ptr::addr_of_mut!(inter_u_mut).cast(),
                     std::ptr::addr_of_mut!(act_u).cast(),
                 ];
-                // SAFETY: moe_up_act_nvfp4_t1 processes 8 rows/CTA with 8192 B static SMEM.
+                // SAFETY: moe_up_act_nvfp4_t1 processes 16 rows/CTA with 16608 B static SMEM.
                 unsafe {
                     kernels.moe_up_act_nvfp4_t1.launch(
-                        (inter_u.div_ceil(8), tk_u, 1),
+                        (inter_u.div_ceil(16), tk_u, 1),
                         (256, 1, 1),
                         0,
                         stream,
@@ -948,10 +1513,10 @@ fn launch_moe_ffn(
                     std::ptr::addr_of_mut!(h_u_mut).cast(),
                     std::ptr::addr_of_mut!(inter_u_mut).cast(),
                 ];
-                // SAFETY: moe_down_combine_nvfp4_t1 processes 16 rows/CTA with 2048 B static SMEM.
+                // SAFETY: moe_down_combine_nvfp4_t1 processes 32 rows/CTA with 8384 B static SMEM.
                 unsafe {
                     kernels.moe_down_combine_nvfp4_t1.launch(
-                        (h_u.div_ceil(16), tk_u, 1),
+                        (h_u.div_ceil(32), tk_u, 1),
                         (256, 1, 1),
                         0,
                         stream,
@@ -960,6 +1525,174 @@ fn launch_moe_ffn(
                     )?;
                 }
             }
+            UnifiedExperts::Exl3 {
+                gate_trellis,
+                gate_suh,
+                gate_svh,
+                up_trellis,
+                up_suh,
+                up_svh,
+                down_trellis,
+                down_suh,
+                down_svh,
+                cb_id,
+            } => {
+                let mut gtr_p = gate_trellis.dev_ptr();
+                let mut gsu_p = gate_suh.dev_ptr();
+                let mut gsv_p = gate_svh.dev_ptr();
+                let mut utr_p = up_trellis.dev_ptr();
+                let mut usu_p = up_suh.dev_ptr();
+                let mut usv_p = up_svh.dev_ptr();
+                let mut cb_u = *cb_id;
+                let mut up_params = [
+                    std::ptr::addr_of_mut!(x_p).cast(),
+                    std::ptr::addr_of_mut!(tids_p).cast(),
+                    std::ptr::addr_of_mut!(gtr_p).cast(),
+                    std::ptr::addr_of_mut!(gsu_p).cast(),
+                    std::ptr::addr_of_mut!(gsv_p).cast(),
+                    std::ptr::addr_of_mut!(utr_p).cast(),
+                    std::ptr::addr_of_mut!(usu_p).cast(),
+                    std::ptr::addr_of_mut!(usv_p).cast(),
+                    std::ptr::addr_of_mut!(moeh_p).cast(),
+                    std::ptr::addr_of_mut!(h_u_mut).cast(),
+                    std::ptr::addr_of_mut!(inter_u_mut).cast(),
+                    std::ptr::addr_of_mut!(act_u).cast(),
+                    std::ptr::addr_of_mut!(cb_u).cast(),
+                ];
+                // SAFETY: moe_up_act_exl3_t1 processes 128 rows/CTA with 3072 B static SMEM.
+                unsafe {
+                    kernels.moe_up_act_exl3_t1.launch(
+                        (inter_u.div_ceil(128), tk_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut up_params,
+                    )?;
+                }
+                let mut dtr_p = down_trellis.dev_ptr();
+                let mut dsu_p = down_suh.dev_ptr();
+                let mut dsv_p = down_svh.dev_ptr();
+                let mut dn_params = [
+                    std::ptr::addr_of_mut!(moeh_p).cast(),
+                    std::ptr::addr_of_mut!(tids_p).cast(),
+                    std::ptr::addr_of_mut!(tw_p).cast(),
+                    std::ptr::addr_of_mut!(dtr_p).cast(),
+                    std::ptr::addr_of_mut!(dsu_p).cast(),
+                    std::ptr::addr_of_mut!(dsv_p).cast(),
+                    std::ptr::addr_of_mut!(yacc_p).cast(),
+                    std::ptr::addr_of_mut!(h_u_mut).cast(),
+                    std::ptr::addr_of_mut!(inter_u_mut).cast(),
+                    std::ptr::addr_of_mut!(cb_u).cast(),
+                ];
+                // SAFETY: moe_down_combine_exl3_t1 processes 128 rows/CTA with 2560 B static SMEM.
+                unsafe {
+                    kernels.moe_down_combine_exl3_t1.launch(
+                        (h_u.div_ceil(128), tk_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut dn_params,
+                    )?;
+                }
+            }
+        }
+    } else if t_count > UNIFIED_MOE_T_CHUNK {
+        let UnifiedExperts::Nvfp4 {
+            gate_up_packed,
+            gate_up_scales,
+            gate_scale2,
+            up_scale2,
+            down_packed,
+            down_scales,
+            down_scale2,
+        } = &moe.experts
+        else {
+            return Err(RuntimeError::InvalidArgument(
+                "CSR MoE prefill requires NVFP4 experts".into(),
+            ));
+        };
+        let mut off_p = scratch.csr_offsets.dev_ptr();
+        let mut ctok_p = scratch.csr_toks.dev_ptr();
+        let mut cw_p = scratch.csr_weights.dev_ptr();
+        let mut cks_p = scratch.csr_kslots.dev_ptr();
+        let mut csr_params = [
+            std::ptr::addr_of_mut!(tids_p).cast(),
+            std::ptr::addr_of_mut!(tw_p).cast(),
+            std::ptr::addr_of_mut!(off_p).cast(),
+            std::ptr::addr_of_mut!(ctok_p).cast(),
+            std::ptr::addr_of_mut!(cw_p).cast(),
+            std::ptr::addr_of_mut!(cks_p).cast(),
+            std::ptr::addr_of_mut!(t_u_mut).cast(),
+            std::ptr::addr_of_mut!(tk_u_mut).cast(),
+            std::ptr::addr_of_mut!(ne_u_mut).cast(),
+        ];
+        // SAFETY: moe_build_csr groups [t_u, top_k] into CSR buffers sized for max_t_chunk * top_k.
+        unsafe {
+            kernels.moe_build_csr.launch(
+                (1, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                pdl,
+                &mut csr_params,
+            )?;
+        }
+        let mut gup_p = gate_up_packed.dev_ptr();
+        let mut gus_p = gate_up_scales.dev_ptr();
+        let mut gs2_p = gate_scale2.dev_ptr();
+        let mut us2_p = up_scale2.dev_ptr();
+        let mut up_params = [
+            std::ptr::addr_of_mut!(x_p).cast(),
+            std::ptr::addr_of_mut!(off_p).cast(),
+            std::ptr::addr_of_mut!(ctok_p).cast(),
+            std::ptr::addr_of_mut!(gup_p).cast(),
+            std::ptr::addr_of_mut!(gus_p).cast(),
+            std::ptr::addr_of_mut!(gs2_p).cast(),
+            std::ptr::addr_of_mut!(us2_p).cast(),
+            std::ptr::addr_of_mut!(moeh_p).cast(),
+            std::ptr::addr_of_mut!(h_u_mut).cast(),
+            std::ptr::addr_of_mut!(inter_u_mut).cast(),
+        ];
+        // SAFETY: moe_up_swiglu_nvfp4_csr iterates expert CSR ranges in 8-token MMA waves.
+        unsafe {
+            kernels.moe_up_swiglu_nvfp4_csr.launch(
+                (inter_u.div_ceil(16), ne_u, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                pdl,
+                &mut up_params,
+            )?;
+        }
+        let mut dnp_p = down_packed.dev_ptr();
+        let mut dns_p = down_scales.dev_ptr();
+        let mut ds2_p = down_scale2.dev_ptr();
+        let mut dn_params = [
+            std::ptr::addr_of_mut!(moeh_p).cast(),
+            std::ptr::addr_of_mut!(off_p).cast(),
+            std::ptr::addr_of_mut!(ctok_p).cast(),
+            std::ptr::addr_of_mut!(cw_p).cast(),
+            std::ptr::addr_of_mut!(cks_p).cast(),
+            std::ptr::addr_of_mut!(dnp_p).cast(),
+            std::ptr::addr_of_mut!(dns_p).cast(),
+            std::ptr::addr_of_mut!(ds2_p).cast(),
+            std::ptr::addr_of_mut!(yacc_p).cast(),
+            std::ptr::addr_of_mut!(h_u_mut).cast(),
+            std::ptr::addr_of_mut!(inter_u_mut).cast(),
+            std::ptr::addr_of_mut!(tk_u_mut).cast(),
+        ];
+        // SAFETY: moe_down_combine_nvfp4_csr scatters weighted expert outputs into y_accum[t, k, h].
+        unsafe {
+            kernels.moe_down_combine_nvfp4_csr.launch(
+                (h_u.div_ceil(32), ne_u, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                pdl,
+                &mut dn_params,
+            )?;
         }
     } else {
         let mut uid_p = scratch.uniq_ids.dev_ptr();
@@ -1176,6 +1909,86 @@ fn launch_moe_ffn(
                     )?;
                 }
             }
+            UnifiedExperts::Exl3 {
+                gate_trellis,
+                gate_suh,
+                gate_svh,
+                up_trellis,
+                up_suh,
+                up_svh,
+                down_trellis,
+                down_suh,
+                down_svh,
+                cb_id,
+            } => {
+                let mut gtr_p = gate_trellis.dev_ptr();
+                let mut gsu_p = gate_suh.dev_ptr();
+                let mut gsv_p = gate_svh.dev_ptr();
+                let mut utr_p = up_trellis.dev_ptr();
+                let mut usu_p = up_suh.dev_ptr();
+                let mut usv_p = up_svh.dev_ptr();
+                let mut cb_u = *cb_id;
+                let mut up_params = [
+                    std::ptr::addr_of_mut!(x_p).cast(),
+                    std::ptr::addr_of_mut!(uid_p).cast(),
+                    std::ptr::addr_of_mut!(tmask_p).cast(),
+                    std::ptr::addr_of_mut!(ucnt_p).cast(),
+                    std::ptr::addr_of_mut!(gtr_p).cast(),
+                    std::ptr::addr_of_mut!(gsu_p).cast(),
+                    std::ptr::addr_of_mut!(gsv_p).cast(),
+                    std::ptr::addr_of_mut!(utr_p).cast(),
+                    std::ptr::addr_of_mut!(usu_p).cast(),
+                    std::ptr::addr_of_mut!(usv_p).cast(),
+                    std::ptr::addr_of_mut!(moeh_p).cast(),
+                    std::ptr::addr_of_mut!(t_u_mut).cast(),
+                    std::ptr::addr_of_mut!(h_u_mut).cast(),
+                    std::ptr::addr_of_mut!(inter_u_mut).cast(),
+                    std::ptr::addr_of_mut!(act_u).cast(),
+                    std::ptr::addr_of_mut!(cb_u).cast(),
+                ];
+                // SAFETY: moe_up_act_exl3_dedup processes 128 rows/CTA with 3072 B static SMEM.
+                unsafe {
+                    kernels.moe_up_act_exl3_dedup.launch(
+                        (inter_u.div_ceil(128), max_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut up_params,
+                    )?;
+                }
+                let mut dtr_p = down_trellis.dev_ptr();
+                let mut dsu_p = down_suh.dev_ptr();
+                let mut dsv_p = down_svh.dev_ptr();
+                let mut dn_params = [
+                    std::ptr::addr_of_mut!(moeh_p).cast(),
+                    std::ptr::addr_of_mut!(uid_p).cast(),
+                    std::ptr::addr_of_mut!(tmask_p).cast(),
+                    std::ptr::addr_of_mut!(uwt_p).cast(),
+                    std::ptr::addr_of_mut!(uks_p).cast(),
+                    std::ptr::addr_of_mut!(ucnt_p).cast(),
+                    std::ptr::addr_of_mut!(dtr_p).cast(),
+                    std::ptr::addr_of_mut!(dsu_p).cast(),
+                    std::ptr::addr_of_mut!(dsv_p).cast(),
+                    std::ptr::addr_of_mut!(yacc_p).cast(),
+                    std::ptr::addr_of_mut!(t_u_mut).cast(),
+                    std::ptr::addr_of_mut!(h_u_mut).cast(),
+                    std::ptr::addr_of_mut!(inter_u_mut).cast(),
+                    std::ptr::addr_of_mut!(tk_u_mut).cast(),
+                    std::ptr::addr_of_mut!(cb_u).cast(),
+                ];
+                // SAFETY: moe_down_combine_exl3_dedup processes 128 rows/CTA with 2560 B static SMEM.
+                unsafe {
+                    kernels.moe_down_combine_exl3_dedup.launch(
+                        (h_u.div_ceil(128), max_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut dn_params,
+                    )?;
+                }
+            }
         }
     }
 
@@ -1203,6 +2016,7 @@ fn launch_moe_ffn(
             shared_dn,
             scratch.shared_h.dev_ptr(),
             sy_p,
+            scratch.exl3_splitk_part.dev_ptr(),
             t_count,
             LinearEpilogue::StoreBf16,
             pdl,
@@ -1243,8 +2057,14 @@ pub struct UnifiedEngine {
     pub weights: UnifiedWeights,
     pub kv_mgr: SlotPageTable,
     pub kv_pool: GpuPagedKvPool,
+    pub host_kv_tier: HostKvPageTier,
+    pub mtp_head: Option<MtpEagleHead>,
     pub scratch: UnifiedScratch,
     decode_graphs: HashMap<(usize, bool), CudaGraphExec>,
+    greedy_decode_graphs: HashMap<(usize, bool), CudaGraphExec>,
+    topk_decode_graphs: HashMap<(usize, bool, usize), CudaGraphExec>,
+    batch_greedy_graphs: HashMap<usize, CudaGraphExec>,
+    batch_topk_graphs: HashMap<(usize, usize), CudaGraphExec>,
     measured_d2d_gb_s: f64,
     sm_count: u32,
 }
@@ -1272,6 +2092,10 @@ impl UnifiedEngine {
         let total_pages = (max_slots * max_pages_per_slot).max(16);
 
         let kv_mgr = SlotPageTable::new(max_slots, total_pages, max_pages_per_slot)?;
+        let (post_free_vram, _) = ctx.mem_free_total().unwrap_or((0, 0));
+        let resolved_kv_mode =
+            opts.kv_cache
+                .resolve_with_vram(&cfg, total_pages, post_free_vram as u64);
         let kv_pool = GpuPagedKvPool::allocate(
             &ctx,
             &stream,
@@ -1279,9 +2103,32 @@ impl UnifiedEngine {
             total_pages,
             max_slots,
             max_pages_per_slot,
+            resolved_kv_mode,
         )?;
-        let scratch = UnifiedScratch::allocate(&ctx, &stream, &cfg)?;
+        let has_exl3_moe = weights.layers.iter().any(|lw| {
+            matches!(
+                lw.ffn,
+                UnifiedFfnWeights::Moe(ref m) if matches!(m.experts, UnifiedExperts::Exl3 { .. })
+            )
+        });
+        let can_use_csr_moe = !has_exl3_moe
+            && cfg.moe.as_ref().is_some_and(|m| m.num_experts <= 256)
+            && cfg.activation == athanor_ir::model::ActivationKind::SiLu
+            && matches!(
+                weights.quant_mode,
+                crate::DenseQuantMode::Nvfp4 | crate::DenseQuantMode::Nvfp4NoHad
+            );
+        let mtp_head = MtpEagleHead::try_load(source, &cfg, &ctx, &stream, &kernels, quant_mode)?;
+        let scratch = UnifiedScratch::allocate(&ctx, &stream, &cfg, can_use_csr_moe)?;
         let sm_count = ctx.info.sm_count.max(1) as u32;
+        if ctx.info.persisting_l2_max_bytes > 0 {
+            let persist_cap = ctx.info.persisting_l2_max_bytes.min(48 * 1024 * 1024);
+            ctx.set_persisting_l2_cache_size(persist_cap)?;
+            let pin_bytes = scratch.x_res.bytes.min(persist_cap);
+            if pin_bytes > 0 {
+                stream.set_l2_persisting_window(scratch.x_res.dev_ptr(), pin_bytes, 1.0)?;
+            }
+        }
 
         Ok(Self {
             ctx,
@@ -1293,8 +2140,14 @@ impl UnifiedEngine {
             weights,
             kv_mgr,
             kv_pool,
+            host_kv_tier: HostKvPageTier::new(1024 * 1024 * 1024),
+            mtp_head,
             scratch,
             decode_graphs: HashMap::new(),
+            greedy_decode_graphs: HashMap::new(),
+            topk_decode_graphs: HashMap::new(),
+            batch_greedy_graphs: HashMap::new(),
+            batch_topk_graphs: HashMap::new(),
             measured_d2d_gb_s,
             sm_count,
         })
@@ -1347,8 +2200,9 @@ impl UnifiedEngine {
             return Ok(Vec::new());
         }
         let vocab = self.config.vocab_size as usize;
+        let chunk_cap = self.scratch.max_t_chunk;
         let mut out = Vec::with_capacity(tokens.len());
-        for chunk in tokens.chunks(UNIFIED_T_CHUNK) {
+        for chunk in tokens.chunks(chunk_cap) {
             let start_pos = self.kv_mgr.slot_seq_len(slot)?;
             let _last_row = self.run_hidden_forward_chunk(slot, chunk, start_pos)?;
             for row_idx in 0..chunk.len() {
@@ -1360,6 +2214,43 @@ impl UnifiedEngine {
         Ok(out)
     }
 
+    /// Proposes up to `k_draft` speculative tokens using the built-in MTP or EAGLE-3 head.
+    pub fn draft_mtp_tokens(
+        &mut self,
+        prev_tok: u32,
+        k_draft: usize,
+    ) -> Result<Vec<u32>, RuntimeError> {
+        let Some(ref head) = self.mtp_head else {
+            return Ok(Vec::new());
+        };
+        if k_draft == 0 {
+            return Ok(Vec::new());
+        }
+        self.ctx.make_current()?;
+        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        let mut draft = Vec::with_capacity(k_draft);
+        let mut cur_tok = prev_tok;
+        let mut hidden_ptr = self.scratch.x_res.dev_ptr();
+        for _ in 0..k_draft {
+            head.record_draft_step(
+                &self.stream,
+                &self.kernels,
+                &self.weights,
+                &self.scratch,
+                &self.config,
+                cur_tok,
+                hidden_ptr,
+                pdl,
+            )?;
+            let raw_id = self.greedy_argmax_row(0)?;
+            let mapped = head.map_draft_token(raw_id);
+            draft.push(mapped);
+            cur_tok = mapped;
+            hidden_ptr = head.h_state.dev_ptr();
+        }
+        Ok(draft)
+    }
+
     pub fn verify_tokens_greedy(
         &mut self,
         slot: usize,
@@ -1368,8 +2259,9 @@ impl UnifiedEngine {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
+        let chunk_cap = self.scratch.max_t_chunk;
         let mut out = Vec::with_capacity(tokens.len());
-        for chunk in tokens.chunks(UNIFIED_T_CHUNK) {
+        for chunk in tokens.chunks(chunk_cap) {
             let start_pos = self.kv_mgr.slot_seq_len(slot)?;
             let _last_row = self.run_hidden_forward_chunk(slot, chunk, start_pos)?;
             let old_len = out.len();
@@ -1391,11 +2283,13 @@ impl UnifiedEngine {
         opts: &UnifiedOptions,
         slot: usize,
         t_count: usize,
+        tok_ptr: u64,
         pos_ptr: u64,
         pos_imm: u32,
         seq_len_ptr: u64,
         seq_len_imm: u32,
         decode_splitk: bool,
+        batch_slots: Option<(u64, u64, u64, u32)>,
     ) -> Result<(), RuntimeError> {
         let t_u = t_count as u32;
         let h_u = cfg.hidden_size;
@@ -1415,7 +2309,7 @@ impl UnifiedEngine {
             ActivationKind::GeLuTanh | ActivationKind::GeLu => LinearEpilogue::GeGluPair,
         };
 
-        let mut tok_p = scratch.tok_dev.dev_ptr();
+        let mut tok_p = tok_ptr;
         let mut emb_p = weights.embed_bf16.dev_ptr();
         let mut res_p = scratch.x_res.dev_ptr();
         let mut xnorm_p = scratch.x_norm.dev_ptr();
@@ -1483,37 +2377,62 @@ impl UnifiedEngine {
             let mut q_p = scratch.q_buf.dev_ptr();
             let mut k_p = scratch.k_buf.dev_ptr();
             let mut v_p = scratch.v_buf.dev_ptr();
-            launch_linear(
-                stream,
-                kernels,
-                &lw.q_proj,
-                xnorm_p,
-                q_p,
-                t_count,
-                LinearEpilogue::StoreBf16,
-                pdl,
-            )?;
-            launch_linear(
-                stream,
-                kernels,
-                &lw.k_proj,
-                xnorm_p,
-                k_p,
-                t_count,
-                LinearEpilogue::StoreBf16,
-                pdl,
-            )?;
-            if let Some(ref vp) = lw.v_proj {
+            let fused_qkv = if let Some(ref vp) = lw.v_proj {
+                launch_linear_kway_nvfp4_unified(
+                    stream,
+                    kernels,
+                    &[(&lw.q_proj, q_p), (&lw.k_proj, k_p), (vp, v_p)],
+                    xnorm_p,
+                    t_count,
+                    pdl,
+                )?
+            } else {
+                launch_linear_kway_nvfp4_unified(
+                    stream,
+                    kernels,
+                    &[(&lw.q_proj, q_p), (&lw.k_proj, k_p)],
+                    xnorm_p,
+                    t_count,
+                    pdl,
+                )?
+            };
+            if !fused_qkv {
+                let exl3_sk = scratch.exl3_splitk_part.dev_ptr();
                 launch_linear(
                     stream,
                     kernels,
-                    vp,
+                    &lw.q_proj,
                     xnorm_p,
-                    v_p,
+                    q_p,
+                    exl3_sk,
                     t_count,
                     LinearEpilogue::StoreBf16,
                     pdl,
                 )?;
+                launch_linear(
+                    stream,
+                    kernels,
+                    &lw.k_proj,
+                    xnorm_p,
+                    k_p,
+                    exl3_sk,
+                    t_count,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+                if let Some(ref vp) = lw.v_proj {
+                    launch_linear(
+                        stream,
+                        kernels,
+                        vp,
+                        xnorm_p,
+                        v_p,
+                        exl3_sk,
+                        t_count,
+                        LinearEpilogue::StoreBf16,
+                        pdl,
+                    )?;
+                }
             }
 
             let mut qb_p = lw.q_bias.as_ref().map_or(0u64, CudaBuffer::dev_ptr);
@@ -1525,7 +2444,16 @@ impl UnifiedEngine {
             let (kp_raw, vp_raw) = kv_pool.layer_kv_ptrs(lw.kv_layer_idx);
             let mut kp_p = kp_raw;
             let mut vp_p = vp_raw;
-            let mut pt_p = page_table_ptr;
+            let k8v4_scales = if kv_pool.is_k8v4() {
+                kv_pool.layer_kv_scale_ptrs(lw.kv_layer_idx)
+            } else {
+                None
+            };
+            let mut pt_p = if batch_slots.is_some() {
+                kv_pool.page_table_dev.dev_ptr()
+            } else {
+                page_table_ptr
+            };
             let mut pp_mut = pos_ptr;
             let mut pi_mut = pos_imm;
             let mut nh_mut = n_heads;
@@ -1533,102 +2461,373 @@ impl UnifiedEngine {
             let mut hd_mut = hdim;
             let mut rd_mut = rotary_dim;
 
-            let mut qk_params = [
-                std::ptr::addr_of_mut!(q_p).cast(),
-                std::ptr::addr_of_mut!(k_p).cast(),
-                std::ptr::addr_of_mut!(v_p).cast(),
-                std::ptr::addr_of_mut!(qb_p).cast(),
-                std::ptr::addr_of_mut!(kb_p).cast(),
-                std::ptr::addr_of_mut!(vb_p).cast(),
-                std::ptr::addr_of_mut!(qn_p).cast(),
-                std::ptr::addr_of_mut!(kn_p).cast(),
-                std::ptr::addr_of_mut!(inv_p).cast(),
-                std::ptr::addr_of_mut!(kp_p).cast(),
-                std::ptr::addr_of_mut!(vp_p).cast(),
-                std::ptr::addr_of_mut!(pt_p).cast(),
-                std::ptr::addr_of_mut!(pp_mut).cast(),
-                std::ptr::addr_of_mut!(pi_mut).cast(),
-                std::ptr::addr_of_mut!(t_mut).cast(),
-                std::ptr::addr_of_mut!(nh_mut).cast(),
-                std::ptr::addr_of_mut!(nkv_mut).cast(),
-                std::ptr::addr_of_mut!(hd_mut).cast(),
-                std::ptr::addr_of_mut!(rd_mut).cast(),
-                std::ptr::addr_of_mut!(eps_mut).cast(),
-                std::ptr::addr_of_mut!(add1_mut).cast(),
-                std::ptr::addr_of_mut!(flags_u).cast(),
-            ];
-            // SAFETY: qk_norm_rope_paged_kv_append updates q_buf in-place and appends K/V to paged pool.
-            unsafe {
-                kernels.qk_norm_rope_paged_kv_append.launch(
-                    (n_heads + 2 * n_kv, t_u, 1),
-                    (128, 1, 1),
-                    0,
-                    stream,
-                    pdl,
-                    &mut qk_params,
-                )?;
+            if let Some((mut bs_p, mut bp_p, _, mut mpps_u)) = batch_slots {
+                if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
+                    let mut qk_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(k_p).cast(),
+                        std::ptr::addr_of_mut!(v_p).cast(),
+                        std::ptr::addr_of_mut!(qb_p).cast(),
+                        std::ptr::addr_of_mut!(kb_p).cast(),
+                        std::ptr::addr_of_mut!(vb_p).cast(),
+                        std::ptr::addr_of_mut!(qn_p).cast(),
+                        std::ptr::addr_of_mut!(kn_p).cast(),
+                        std::ptr::addr_of_mut!(inv_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(ks_p).cast(),
+                        std::ptr::addr_of_mut!(vs_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(bs_p).cast(),
+                        std::ptr::addr_of_mut!(bp_p).cast(),
+                        std::ptr::addr_of_mut!(mpps_u).cast(),
+                        std::ptr::addr_of_mut!(t_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(rd_mut).cast(),
+                        std::ptr::addr_of_mut!(eps_mut).cast(),
+                        std::ptr::addr_of_mut!(add1_mut).cast(),
+                        std::ptr::addr_of_mut!(flags_u).cast(),
+                    ];
+                    // SAFETY: qk_norm_rope_paged_kv_append_batch_k8v4 appends multi-slot K8/V4-Hadamard KV + scales.
+                    unsafe {
+                        kernels.qk_norm_rope_paged_kv_append_batch_k8v4.launch(
+                            (n_heads + 2 * n_kv, t_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut qk_params,
+                        )?;
+                    }
+                } else {
+                    let mut qk_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(k_p).cast(),
+                        std::ptr::addr_of_mut!(v_p).cast(),
+                        std::ptr::addr_of_mut!(qb_p).cast(),
+                        std::ptr::addr_of_mut!(kb_p).cast(),
+                        std::ptr::addr_of_mut!(vb_p).cast(),
+                        std::ptr::addr_of_mut!(qn_p).cast(),
+                        std::ptr::addr_of_mut!(kn_p).cast(),
+                        std::ptr::addr_of_mut!(inv_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(bs_p).cast(),
+                        std::ptr::addr_of_mut!(bp_p).cast(),
+                        std::ptr::addr_of_mut!(mpps_u).cast(),
+                        std::ptr::addr_of_mut!(t_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(rd_mut).cast(),
+                        std::ptr::addr_of_mut!(eps_mut).cast(),
+                        std::ptr::addr_of_mut!(add1_mut).cast(),
+                        std::ptr::addr_of_mut!(flags_u).cast(),
+                    ];
+                    // SAFETY: qk_norm_rope_paged_kv_append_batch appends multi-slot BF16 KV pages.
+                    unsafe {
+                        kernels.qk_norm_rope_paged_kv_append_batch.launch(
+                            (n_heads + 2 * n_kv, t_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut qk_params,
+                        )?;
+                    }
+                }
+            } else if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
+                let mut qk_params = [
+                    std::ptr::addr_of_mut!(q_p).cast(),
+                    std::ptr::addr_of_mut!(k_p).cast(),
+                    std::ptr::addr_of_mut!(v_p).cast(),
+                    std::ptr::addr_of_mut!(qb_p).cast(),
+                    std::ptr::addr_of_mut!(kb_p).cast(),
+                    std::ptr::addr_of_mut!(vb_p).cast(),
+                    std::ptr::addr_of_mut!(qn_p).cast(),
+                    std::ptr::addr_of_mut!(kn_p).cast(),
+                    std::ptr::addr_of_mut!(inv_p).cast(),
+                    std::ptr::addr_of_mut!(kp_p).cast(),
+                    std::ptr::addr_of_mut!(vp_p).cast(),
+                    std::ptr::addr_of_mut!(ks_p).cast(),
+                    std::ptr::addr_of_mut!(vs_p).cast(),
+                    std::ptr::addr_of_mut!(pt_p).cast(),
+                    std::ptr::addr_of_mut!(pp_mut).cast(),
+                    std::ptr::addr_of_mut!(pi_mut).cast(),
+                    std::ptr::addr_of_mut!(t_mut).cast(),
+                    std::ptr::addr_of_mut!(nh_mut).cast(),
+                    std::ptr::addr_of_mut!(nkv_mut).cast(),
+                    std::ptr::addr_of_mut!(hd_mut).cast(),
+                    std::ptr::addr_of_mut!(rd_mut).cast(),
+                    std::ptr::addr_of_mut!(eps_mut).cast(),
+                    std::ptr::addr_of_mut!(add1_mut).cast(),
+                    std::ptr::addr_of_mut!(flags_u).cast(),
+                ];
+                // SAFETY: qk_norm_rope_paged_kv_append_k8v4 updates q_buf in-place and appends K8/V4-Hadamard KV + scales.
+                unsafe {
+                    kernels.qk_norm_rope_paged_kv_append_k8v4.launch(
+                        (n_heads + 2 * n_kv, t_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut qk_params,
+                    )?;
+                }
+            } else {
+                let mut qk_params = [
+                    std::ptr::addr_of_mut!(q_p).cast(),
+                    std::ptr::addr_of_mut!(k_p).cast(),
+                    std::ptr::addr_of_mut!(v_p).cast(),
+                    std::ptr::addr_of_mut!(qb_p).cast(),
+                    std::ptr::addr_of_mut!(kb_p).cast(),
+                    std::ptr::addr_of_mut!(vb_p).cast(),
+                    std::ptr::addr_of_mut!(qn_p).cast(),
+                    std::ptr::addr_of_mut!(kn_p).cast(),
+                    std::ptr::addr_of_mut!(inv_p).cast(),
+                    std::ptr::addr_of_mut!(kp_p).cast(),
+                    std::ptr::addr_of_mut!(vp_p).cast(),
+                    std::ptr::addr_of_mut!(pt_p).cast(),
+                    std::ptr::addr_of_mut!(pp_mut).cast(),
+                    std::ptr::addr_of_mut!(pi_mut).cast(),
+                    std::ptr::addr_of_mut!(t_mut).cast(),
+                    std::ptr::addr_of_mut!(nh_mut).cast(),
+                    std::ptr::addr_of_mut!(nkv_mut).cast(),
+                    std::ptr::addr_of_mut!(hd_mut).cast(),
+                    std::ptr::addr_of_mut!(rd_mut).cast(),
+                    std::ptr::addr_of_mut!(eps_mut).cast(),
+                    std::ptr::addr_of_mut!(add1_mut).cast(),
+                    std::ptr::addr_of_mut!(flags_u).cast(),
+                ];
+                // SAFETY: qk_norm_rope_paged_kv_append updates q_buf in-place and appends K/V to paged pool.
+                unsafe {
+                    kernels.qk_norm_rope_paged_kv_append.launch(
+                        (n_heads + 2 * n_kv, t_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut qk_params,
+                    )?;
+                }
             }
 
             let mut aout_p = scratch.attn_out.dev_ptr();
             let mut win_mut = spec.sliding_window.unwrap_or(0);
             let mut scale_mut = cfg.attn_scale(l);
             let mut cap_mut = softcap;
-            if t_count > 1 {
+            if let Some((mut bs_p, _, mut bsl_p, mut mpps_u)) = batch_slots {
+                if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
+                    let mut dec_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(ks_p).cast(),
+                        std::ptr::addr_of_mut!(vs_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(bs_p).cast(),
+                        std::ptr::addr_of_mut!(bsl_p).cast(),
+                        std::ptr::addr_of_mut!(mpps_u).cast(),
+                        std::ptr::addr_of_mut!(t_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_direct_batch_k8v4 decodes B slots concurrently in one launch.
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_direct_batch_k8v4.launch(
+                            (n_heads, t_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut dec_params,
+                        )?;
+                    }
+                } else {
+                    let mut dec_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(bs_p).cast(),
+                        std::ptr::addr_of_mut!(bsl_p).cast(),
+                        std::ptr::addr_of_mut!(mpps_u).cast(),
+                        std::ptr::addr_of_mut!(t_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_direct_batch decodes B slots concurrently in one launch.
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_direct_batch.launch(
+                            (n_heads, t_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut dec_params,
+                        )?;
+                    }
+                }
+            } else if t_count > 1 {
                 let mut sp_mut = pos_imm;
-                let mut pf_params = [
-                    std::ptr::addr_of_mut!(q_p).cast(),
-                    std::ptr::addr_of_mut!(kp_p).cast(),
-                    std::ptr::addr_of_mut!(vp_p).cast(),
-                    std::ptr::addr_of_mut!(pt_p).cast(),
-                    std::ptr::addr_of_mut!(aout_p).cast(),
-                    std::ptr::addr_of_mut!(sp_mut).cast(),
-                    std::ptr::addr_of_mut!(t_mut).cast(),
-                    std::ptr::addr_of_mut!(nh_mut).cast(),
-                    std::ptr::addr_of_mut!(nkv_mut).cast(),
-                    std::ptr::addr_of_mut!(hd_mut).cast(),
-                    std::ptr::addr_of_mut!(win_mut).cast(),
-                    std::ptr::addr_of_mut!(scale_mut).cast(),
-                    std::ptr::addr_of_mut!(cap_mut).cast(),
-                ];
-                // SAFETY: paged_gqa_prefill_causal reads paged KV pool [0..=pos] for each causal prefill token.
-                unsafe {
-                    kernels.paged_gqa_prefill_causal.launch(
-                        (n_heads, t_u, 1),
-                        (128, 1, 1),
-                        0,
-                        stream,
-                        pdl,
-                        &mut pf_params,
-                    )?;
+                let use_sage2pp = kernels.supports_fp8_mma && hdim == 128 && t_count >= 16;
+                if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
+                    let mut pf_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(ks_p).cast(),
+                        std::ptr::addr_of_mut!(vs_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(sp_mut).cast(),
+                        std::ptr::addr_of_mut!(t_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    if use_sage2pp {
+                        // SAFETY: sage2pp_prefill_causal_k8v4 tiles 64 Q rows x 32 KV rows with INT8 QK^T + FP8-F16 PV.
+                        unsafe {
+                            kernels.sage2pp_prefill_causal_k8v4.launch(
+                                (n_heads, t_u.div_ceil(64), 1),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                pdl,
+                                &mut pf_params,
+                            )?;
+                        }
+                    } else {
+                        // SAFETY: paged_gqa_prefill_causal_k8v4 reads K8/V4-Hadamard paged KV [0..=pos] for causal prefill.
+                        unsafe {
+                            kernels.paged_gqa_prefill_causal_k8v4.launch(
+                                (n_heads, t_u, 1),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                pdl,
+                                &mut pf_params,
+                            )?;
+                        }
+                    }
+                } else {
+                    let mut pf_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(sp_mut).cast(),
+                        std::ptr::addr_of_mut!(t_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    if use_sage2pp {
+                        // SAFETY: sage2pp_prefill_causal tiles 64 Q rows x 32 KV rows with INT8 QK^T + FP8-F16 PV.
+                        unsafe {
+                            kernels.sage2pp_prefill_causal.launch(
+                                (n_heads, t_u.div_ceil(64), 1),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                pdl,
+                                &mut pf_params,
+                            )?;
+                        }
+                    } else {
+                        // SAFETY: paged_gqa_prefill_causal reads paged KV pool [0..=pos] for each causal prefill token.
+                        unsafe {
+                            kernels.paged_gqa_prefill_causal.launch(
+                                (n_heads, t_u, 1),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                pdl,
+                                &mut pf_params,
+                            )?;
+                        }
+                    }
                 }
             } else if !decode_splitk || spec.sliding_window.is_some_and(|w| w <= 128) {
                 let mut slp_mut = seq_len_ptr;
                 let mut sli_mut = seq_len_imm;
-                let mut dec_params = [
-                    std::ptr::addr_of_mut!(q_p).cast(),
-                    std::ptr::addr_of_mut!(kp_p).cast(),
-                    std::ptr::addr_of_mut!(vp_p).cast(),
-                    std::ptr::addr_of_mut!(pt_p).cast(),
-                    std::ptr::addr_of_mut!(aout_p).cast(),
-                    std::ptr::addr_of_mut!(slp_mut).cast(),
-                    std::ptr::addr_of_mut!(sli_mut).cast(),
-                    std::ptr::addr_of_mut!(nh_mut).cast(),
-                    std::ptr::addr_of_mut!(nkv_mut).cast(),
-                    std::ptr::addr_of_mut!(hd_mut).cast(),
-                    std::ptr::addr_of_mut!(win_mut).cast(),
-                    std::ptr::addr_of_mut!(scale_mut).cast(),
-                    std::ptr::addr_of_mut!(cap_mut).cast(),
-                ];
-                // SAFETY: paged_gqa_flash_decode_direct reduces context with online softmax per head.
-                unsafe {
-                    kernels.paged_gqa_flash_decode_direct.launch(
-                        (n_heads, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        stream,
-                        pdl,
-                        &mut dec_params,
-                    )?;
+                if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
+                    let mut dec_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(ks_p).cast(),
+                        std::ptr::addr_of_mut!(vs_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(slp_mut).cast(),
+                        std::ptr::addr_of_mut!(sli_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_direct_k8v4 reduces K8/V4-Hadamard KV context with online softmax per head.
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_direct_k8v4.launch(
+                            (n_heads, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut dec_params,
+                        )?;
+                    }
+                } else {
+                    let mut dec_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(slp_mut).cast(),
+                        std::ptr::addr_of_mut!(sli_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_direct reduces context with online softmax per head.
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_direct.launch(
+                            (n_heads, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut dec_params,
+                        )?;
+                    }
                 }
             } else {
                 let mut po_p = scratch.splitk_o.dev_ptr();
@@ -1637,54 +2836,108 @@ impl UnifiedEngine {
                 let mut slp_mut = seq_len_ptr;
                 let mut sli_mut = seq_len_imm;
                 let mut ns_mut = UNIFIED_KV_SPLITS as u32;
-                let mut sk_params = [
-                    std::ptr::addr_of_mut!(q_p).cast(),
-                    std::ptr::addr_of_mut!(kp_p).cast(),
-                    std::ptr::addr_of_mut!(vp_p).cast(),
-                    std::ptr::addr_of_mut!(pt_p).cast(),
-                    std::ptr::addr_of_mut!(po_p).cast(),
-                    std::ptr::addr_of_mut!(pm_p).cast(),
-                    std::ptr::addr_of_mut!(pl_p).cast(),
-                    std::ptr::addr_of_mut!(slp_mut).cast(),
-                    std::ptr::addr_of_mut!(sli_mut).cast(),
-                    std::ptr::addr_of_mut!(nh_mut).cast(),
-                    std::ptr::addr_of_mut!(nkv_mut).cast(),
-                    std::ptr::addr_of_mut!(hd_mut).cast(),
-                    std::ptr::addr_of_mut!(win_mut).cast(),
-                    std::ptr::addr_of_mut!(ns_mut).cast(),
-                    std::ptr::addr_of_mut!(scale_mut).cast(),
-                    std::ptr::addr_of_mut!(cap_mut).cast(),
-                ];
-                // SAFETY: paged_gqa_flash_decode_splitk writes partial accumulators across num_splits CTAs/head.
-                unsafe {
-                    kernels.paged_gqa_flash_decode_splitk.launch(
-                        (n_heads, UNIFIED_KV_SPLITS as u32, 1),
-                        (128, 1, 1),
-                        0,
-                        stream,
-                        pdl,
-                        &mut sk_params,
-                    )?;
-                }
-                let mut mg_params = [
-                    std::ptr::addr_of_mut!(po_p).cast(),
-                    std::ptr::addr_of_mut!(pm_p).cast(),
-                    std::ptr::addr_of_mut!(pl_p).cast(),
-                    std::ptr::addr_of_mut!(aout_p).cast(),
-                    std::ptr::addr_of_mut!(nh_mut).cast(),
-                    std::ptr::addr_of_mut!(hd_mut).cast(),
-                    std::ptr::addr_of_mut!(ns_mut).cast(),
-                ];
-                // SAFETY: paged_gqa_flash_decode_merge reduces splitk partitions into attn_out[n_heads, hdim].
-                unsafe {
-                    kernels.paged_gqa_flash_decode_merge.launch(
-                        (n_heads, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        stream,
-                        pdl,
-                        &mut mg_params,
-                    )?;
+                if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
+                    let mut sk_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(ks_p).cast(),
+                        std::ptr::addr_of_mut!(vs_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(po_p).cast(),
+                        std::ptr::addr_of_mut!(pm_p).cast(),
+                        std::ptr::addr_of_mut!(pl_p).cast(),
+                        std::ptr::addr_of_mut!(slp_mut).cast(),
+                        std::ptr::addr_of_mut!(sli_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(ns_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_splitk_k8v4 writes Hadamard-domain partial accumulators across num_splits CTAs/head.
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_splitk_k8v4.launch(
+                            (n_heads, UNIFIED_KV_SPLITS as u32, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut sk_params,
+                        )?;
+                    }
+                    let mut mg_params = [
+                        std::ptr::addr_of_mut!(po_p).cast(),
+                        std::ptr::addr_of_mut!(pm_p).cast(),
+                        std::ptr::addr_of_mut!(pl_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(ns_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_merge_k8v4 merges splitk partitions and applies inverse H_128 once before BF16 store.
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_merge_k8v4.launch(
+                            (n_heads, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut mg_params,
+                        )?;
+                    }
+                } else {
+                    let mut sk_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(po_p).cast(),
+                        std::ptr::addr_of_mut!(pm_p).cast(),
+                        std::ptr::addr_of_mut!(pl_p).cast(),
+                        std::ptr::addr_of_mut!(slp_mut).cast(),
+                        std::ptr::addr_of_mut!(sli_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(ns_mut).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_splitk writes partial accumulators across num_splits CTAs/head.
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_splitk.launch(
+                            (n_heads, UNIFIED_KV_SPLITS as u32, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut sk_params,
+                        )?;
+                    }
+                    let mut mg_params = [
+                        std::ptr::addr_of_mut!(po_p).cast(),
+                        std::ptr::addr_of_mut!(pm_p).cast(),
+                        std::ptr::addr_of_mut!(pl_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(ns_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_flash_decode_merge reduces splitk partitions into attn_out[n_heads, hdim].
+                    unsafe {
+                        kernels.paged_gqa_flash_decode_merge.launch(
+                            (n_heads, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut mg_params,
+                        )?;
+                    }
                 }
             }
 
@@ -1695,6 +2948,7 @@ impl UnifiedEngine {
                 &lw.o_proj,
                 aout_p,
                 bout_p,
+                scratch.exl3_splitk_part.dev_ptr(),
                 t_count,
                 LinearEpilogue::StoreBf16,
                 pdl,
@@ -1762,6 +3016,7 @@ impl UnifiedEngine {
                         down,
                         ffnh_p,
                         bout_p,
+                        scratch.exl3_splitk_part.dev_ptr(),
                         t_count,
                         LinearEpilogue::StoreBf16,
                         pdl,
@@ -1838,7 +3093,7 @@ impl UnifiedEngine {
         start_pos: usize,
     ) -> Result<usize, RuntimeError> {
         let t_count = tokens.len();
-        if t_count == 0 || t_count > UNIFIED_T_CHUNK {
+        if t_count == 0 || t_count > self.scratch.max_t_chunk {
             return Err(RuntimeError::InvalidArgument(format!(
                 "invalid forward chunk len {t_count}"
             )));
@@ -1852,19 +3107,23 @@ impl UnifiedEngine {
                 .sync_slot_page_table(slot, pages, &self.stream)?;
         }
 
-        self.scratch.tok_dev.htod_async(tokens, &self.stream)?;
-
         if t_count == 1 && self.opts.use_graphs {
             let kv_gt_128 = end_len > 128;
-            let pos_u = [start_pos as u32];
-            let sl_u = [end_len as u32];
-            self.kv_pool.pos_dev.htod_async(&pos_u, &self.stream)?;
-            self.kv_pool.seq_len_dev.htod_async(&sl_u, &self.stream)?;
+            self.scratch
+                .write_ctrl_pinned(tokens[0], start_pos as u32, end_len as u32);
 
             if let std::collections::hash_map::Entry::Vacant(e) =
                 self.decode_graphs.entry((slot, kv_gt_128))
             {
                 self.stream.begin_capture()?;
+                // SAFETY: ctrl_pinned and ctrl_dev hold 12 bytes of [token, pos, seq_len].
+                unsafe {
+                    self.stream.htod_ptr_async(
+                        self.scratch.ctrl_dev.dev_ptr(),
+                        self.scratch.ctrl_pinned.as_ptr(),
+                        12,
+                    )?;
+                }
                 Self::record_forward_chunk(
                     &self.ctx,
                     &self.stream,
@@ -1876,17 +3135,20 @@ impl UnifiedEngine {
                     &self.opts,
                     slot,
                     1,
-                    self.kv_pool.pos_dev.dev_ptr(),
+                    self.scratch.ctrl_dev.dev_ptr(),
+                    self.scratch.ctrl_dev.slice_ptr(4),
                     0,
-                    self.kv_pool.seq_len_dev.dev_ptr(),
+                    self.scratch.ctrl_dev.slice_ptr(8),
                     0,
                     kv_gt_128,
+                    None,
                 )?;
                 let exec = self.stream.end_capture_instantiate()?;
                 e.insert(exec);
             }
             self.decode_graphs[&(slot, kv_gt_128)].launch(&self.stream)?;
         } else {
+            self.scratch.tok_dev.htod_async(tokens, &self.stream)?;
             Self::record_forward_chunk(
                 &self.ctx,
                 &self.stream,
@@ -1898,11 +3160,13 @@ impl UnifiedEngine {
                 &self.opts,
                 slot,
                 t_count,
+                self.scratch.tok_dev.dev_ptr(),
                 0,
                 start_pos as u32,
                 0,
                 end_len as u32,
                 end_len > 128,
+                None,
             )?;
         }
 
@@ -1993,6 +3257,11 @@ impl UnifiedEngine {
                     )?;
                 }
             }
+            QuantLinear::Exl3 { .. } => {
+                return Err(RuntimeError::InvalidArgument(
+                    "lm_head logits require bf16, fp8, or nvfp4".into(),
+                ));
+            }
         }
 
         if let Some(cap) = self.config.final_logit_softcapping
@@ -2030,23 +3299,30 @@ impl UnifiedEngine {
         Ok(())
     }
 
-    fn launch_lm_head_topk_row(&self, row_idx: usize, k_top: usize, apply_softcap: bool) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
-        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
-        let k_clamped = k_top.clamp(1, UNIFIED_MAX_GPU_TOPK);
-        let mut h_p = self
-            .scratch
-            .x_norm
-            .slice_ptr(row_idx * (self.config.hidden_size as usize) * 2);
-        let mut ps_p = self.scratch.lm_topk_part_scores.dev_ptr();
-        let mut pi_p = self.scratch.lm_topk_part_ids.dev_ptr();
-        let mut os_p = self.scratch.lm_topk_out_scores.dev_ptr();
-        let mut oi_p = self.scratch.lm_topk_out_ids.dev_ptr();
-        let mut t_u = 1u32;
-        let mut v_u = self.config.vocab_size;
-        let mut h_u = self.config.hidden_size;
+    #[allow(clippy::too_many_arguments)]
+    fn record_lm_head_topk_rows(
+        stream: &CudaStream,
+        kernels: &UnifiedKernels,
+        weights: &UnifiedWeights,
+        scratch: &UnifiedScratch,
+        cfg: &ModelConfig,
+        pdl: bool,
+        start_row: usize,
+        count: usize,
+        k_clamped: usize,
+        apply_softcap: bool,
+    ) -> Result<(), RuntimeError> {
+        let mut h_p = scratch.x_norm.slice_ptr(start_row * (cfg.hidden_size as usize) * 2);
+        let mut ps_p = scratch.lm_topk_part_scores.dev_ptr();
+        let mut pi_p = scratch.lm_topk_part_ids.dev_ptr();
+        let mut os_p = scratch.lm_topk_out_scores.dev_ptr();
+        let mut oi_p = scratch.lm_topk_out_ids.dev_ptr();
+        let mut t_u = count as u32;
+        let mut v_u = cfg.vocab_size;
+        let mut h_u = cfg.hidden_size;
         let mut n_parts = v_u.div_ceil(64).clamp(1, UNIFIED_MAX_TOPK_PARTS as u32);
 
-        match &self.weights.lm_head {
+        match &weights.lm_head {
             QuantLinear::Bf16 { w, .. } => {
                 let mut w_p = w.dev_ptr();
                 let mut params = [
@@ -2059,13 +3335,13 @@ impl UnifiedEngine {
                     std::ptr::addr_of_mut!(h_u).cast(),
                     std::ptr::addr_of_mut!(n_parts).cast(),
                 ];
-                // SAFETY: lm_head_topk_bf16 writes n_parts * 16 candidate scores/IDs.
+                // SAFETY: lm_head_topk_bf16 writes count * n_parts * 16 candidate scores/IDs.
                 unsafe {
-                    self.kernels.lm_head_topk_bf16.launch(
-                        (n_parts, 1, 1),
+                    kernels.lm_head_topk_bf16.launch(
+                        (n_parts, t_u, 1),
                         (128, 1, 1),
                         0,
-                        &self.stream,
+                        stream,
                         pdl,
                         &mut params,
                     )?;
@@ -2085,13 +3361,13 @@ impl UnifiedEngine {
                     std::ptr::addr_of_mut!(h_u).cast(),
                     std::ptr::addr_of_mut!(n_parts).cast(),
                 ];
-                // SAFETY: lm_head_topk_fp8 writes n_parts * 16 candidate scores/IDs.
+                // SAFETY: lm_head_topk_fp8 writes count * n_parts * 16 candidate scores/IDs.
                 unsafe {
-                    self.kernels.lm_head_topk_fp8.launch(
-                        (n_parts, 1, 1),
+                    kernels.lm_head_topk_fp8.launch(
+                        (n_parts, t_u, 1),
                         (128, 1, 1),
                         0,
-                        &self.stream,
+                        stream,
                         pdl,
                         &mut params,
                     )?;
@@ -2100,7 +3376,7 @@ impl UnifiedEngine {
             QuantLinear::Nvfp4 { packed, scales, .. } => {
                 let mut wp_p = packed.dev_ptr();
                 let mut ws_p = scales.dev_ptr();
-                let mut sc2 = self.weights.lm_head_nvfp4_scale2.unwrap_or(1.0);
+                let mut sc2 = weights.lm_head_nvfp4_scale2.unwrap_or(1.0);
                 let mut params = [
                     std::ptr::addr_of_mut!(h_p).cast(),
                     std::ptr::addr_of_mut!(wp_p).cast(),
@@ -2113,23 +3389,28 @@ impl UnifiedEngine {
                     std::ptr::addr_of_mut!(h_u).cast(),
                     std::ptr::addr_of_mut!(n_parts).cast(),
                 ];
-                // SAFETY: lm_head_topk_nvfp4 writes n_parts * 16 candidate scores/IDs.
+                // SAFETY: lm_head_topk_nvfp4 writes count * n_parts * 16 candidate scores/IDs.
                 unsafe {
-                    self.kernels.lm_head_topk_nvfp4.launch(
-                        (n_parts, 1, 1),
+                    kernels.lm_head_topk_nvfp4.launch(
+                        (n_parts, t_u, 1),
                         (128, 1, 1),
                         0,
-                        &self.stream,
+                        stream,
                         pdl,
                         &mut params,
                     )?;
                 }
             }
+            QuantLinear::Exl3 { .. } => {
+                return Err(RuntimeError::InvalidArgument(
+                    "lm_head topk requires bf16, fp8, or nvfp4".into(),
+                ));
+            }
         }
 
         let mut k_u = k_clamped as u32;
         let mut cap_mut = if apply_softcap {
-            self.config.final_logit_softcapping.unwrap_or(0.0)
+            cfg.final_logit_softcapping.unwrap_or(0.0)
         } else {
             0.0
         };
@@ -2143,18 +3424,60 @@ impl UnifiedEngine {
             std::ptr::addr_of_mut!(k_u).cast(),
             std::ptr::addr_of_mut!(cap_mut).cast(),
         ];
-        // SAFETY: lm_head_topk_reduce reduces n_parts*16 entries into k_clamped outputs cleanly.
+        // SAFETY: lm_head_topk_reduce reduces n_parts*16 entries into count * k_clamped outputs cleanly.
         unsafe {
-            self.kernels.lm_head_topk_reduce.launch(
-                (1, 1, 1),
+            kernels.lm_head_topk_reduce.launch(
+                (t_u, 1, 1),
                 (256, 1, 1),
                 0,
-                &self.stream,
+                stream,
                 pdl,
                 &mut red_params,
             )?;
         }
+        Ok(())
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_lm_head_topk_row(
+        stream: &CudaStream,
+        kernels: &UnifiedKernels,
+        weights: &UnifiedWeights,
+        scratch: &UnifiedScratch,
+        cfg: &ModelConfig,
+        pdl: bool,
+        row_idx: usize,
+        k_clamped: usize,
+        apply_softcap: bool,
+    ) -> Result<(), RuntimeError> {
+        Self::record_lm_head_topk_rows(
+            stream,
+            kernels,
+            weights,
+            scratch,
+            cfg,
+            pdl,
+            row_idx,
+            1,
+            k_clamped,
+            apply_softcap,
+        )
+    }
+
+    fn launch_lm_head_topk_row(&self, row_idx: usize, k_top: usize, apply_softcap: bool) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        let k_clamped = k_top.clamp(1, UNIFIED_MAX_GPU_TOPK);
+        Self::record_lm_head_topk_row(
+            &self.stream,
+            &self.kernels,
+            &self.weights,
+            &self.scratch,
+            &self.config,
+            pdl,
+            row_idx,
+            k_clamped,
+            apply_softcap,
+        )?;
         let mut scores = vec![0.0f32; UNIFIED_MAX_GPU_TOPK];
         let mut ids = vec![u32::MAX; UNIFIED_MAX_GPU_TOPK];
         self.scratch
@@ -2169,132 +3492,377 @@ impl UnifiedEngine {
         Ok((scores, ids))
     }
 
+    fn run_topk_decode_graph_step(
+        &mut self,
+        slot: usize,
+        token: u32,
+        start_pos: usize,
+        k_top: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        let end_len = start_pos + 1;
+        let table_grew = self.kv_mgr.advance_seq_len(slot, end_len)?;
+        if table_grew || start_pos == 0 {
+            let pages = self.kv_mgr.slot_pages(slot)?;
+            self.kv_pool
+                .sync_slot_page_table(slot, pages, &self.stream)?;
+        }
+        let kv_gt_128 = end_len > 128;
+        let k_clamped = k_top.clamp(1, UNIFIED_MAX_GPU_TOPK);
+        self.scratch
+            .write_ctrl_pinned(token, start_pos as u32, end_len as u32);
+
+        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        if let std::collections::hash_map::Entry::Vacant(e) =
+            self.topk_decode_graphs.entry((slot, kv_gt_128, k_clamped))
+        {
+            self.stream.begin_capture()?;
+            // SAFETY: ctrl_pinned and ctrl_dev hold 12 bytes of [token, pos, seq_len].
+            unsafe {
+                self.stream.htod_ptr_async(
+                    self.scratch.ctrl_dev.dev_ptr(),
+                    self.scratch.ctrl_pinned.as_ptr(),
+                    12,
+                )?;
+            }
+            Self::record_forward_chunk(
+                &self.ctx,
+                &self.stream,
+                &self.kernels,
+                &self.weights,
+                &self.kv_pool,
+                &self.scratch,
+                &self.config,
+                &self.opts,
+                slot,
+                1,
+                self.scratch.ctrl_dev.dev_ptr(),
+                self.scratch.ctrl_dev.slice_ptr(4),
+                0,
+                self.scratch.ctrl_dev.slice_ptr(8),
+                0,
+                kv_gt_128,
+                None,
+            )?;
+            Self::record_lm_head_topk_row(
+                &self.stream,
+                &self.kernels,
+                &self.weights,
+                &self.scratch,
+                &self.config,
+                pdl,
+                0,
+                k_clamped,
+                true,
+            )?;
+            // SAFETY: topk_scores_pinned and topk_ids_pinned hold at least k_clamped * 4 bytes.
+            unsafe {
+                self.stream.dtoh_ptr_async(
+                    self.scratch
+                        .topk_scores_pinned
+                        .as_mut_slice()
+                        .as_mut_ptr()
+                        .cast(),
+                    self.scratch.lm_topk_out_scores.dev_ptr(),
+                    k_clamped * 4,
+                )?;
+                self.stream.dtoh_ptr_async(
+                    self.scratch
+                        .topk_ids_pinned
+                        .as_mut_slice()
+                        .as_mut_ptr()
+                        .cast(),
+                    self.scratch.lm_topk_out_ids.dev_ptr(),
+                    k_clamped * 4,
+                )?;
+            }
+            let exec = self.stream.end_capture_instantiate()?;
+            e.insert(exec);
+        }
+        self.topk_decode_graphs[&(slot, kv_gt_128, k_clamped)].launch(&self.stream)?;
+        self.stream.sync()?;
+        let scores: Vec<f32> = self
+            .scratch
+            .topk_scores_pinned
+            .as_slice()
+            .chunks_exact(4)
+            .take(k_clamped)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let ids: Vec<u32> = self
+            .scratch
+            .topk_ids_pinned
+            .as_slice()
+            .chunks_exact(4)
+            .take(k_clamped)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        Ok((scores, ids))
+    }
+
+    fn can_use_full_argmax_kernel(&self, count: usize) -> bool {
+        let h_u = self.config.hidden_size;
+        if !h_u.is_multiple_of(32) || count == 0 {
+            return false;
+        }
+        let t_u = count as u32;
+        let smem = match &self.weights.lm_head {
+            QuantLinear::Bf16 { .. } | QuantLinear::Fp8 { .. } => {
+                if t_u == 1 {
+                    h_u.saturating_mul(2)
+                } else {
+                    h_u.saturating_mul(16)
+                }
+            }
+            QuantLinear::Nvfp4 { .. } | QuantLinear::Exl3 { .. } => {
+                t_u.min(8).saturating_mul(h_u).saturating_mul(2)
+            }
+        };
+        smem <= 49_152
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_full_argmax_rows(
+        stream: &CudaStream,
+        kernels: &UnifiedKernels,
+        weights: &UnifiedWeights,
+        scratch: &UnifiedScratch,
+        cfg: &ModelConfig,
+        sm_count: u32,
+        pdl: bool,
+        start_row: usize,
+        count: usize,
+    ) -> Result<(), RuntimeError> {
+        let h_u = cfg.hidden_size;
+        scratch.lm_best_packed.memset_zero_async(count * 8, stream)?;
+        let mut h_p = scratch.x_norm.slice_ptr(start_row * (h_u as usize) * 2);
+        let mut bp_p = scratch.lm_best_packed.dev_ptr();
+        let mut arg_p = scratch.lm_argmax_out.dev_ptr();
+        let mut t_u = count as u32;
+        let mut v_u = cfg.vocab_size;
+        let mut h_u_mut = h_u;
+        let full_smem = match &weights.lm_head {
+            QuantLinear::Bf16 { .. } | QuantLinear::Fp8 { .. } => {
+                if t_u == 1 {
+                    h_u * 2
+                } else {
+                    8 * h_u * 2
+                }
+            }
+            QuantLinear::Nvfp4 { .. } | QuantLinear::Exl3 { .. } => t_u.min(8) * h_u * 2,
+        };
+        let full_ctas = (sm_count * 2).clamp(32, 512);
+        let grid_y = t_u.div_ceil(8);
+
+        match &weights.lm_head {
+            QuantLinear::Bf16 { w, .. } => {
+                let mut w_p = w.dev_ptr();
+                let mut params = [
+                    std::ptr::addr_of_mut!(h_p).cast(),
+                    std::ptr::addr_of_mut!(w_p).cast(),
+                    std::ptr::addr_of_mut!(bp_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(v_u).cast(),
+                    std::ptr::addr_of_mut!(h_u_mut).cast(),
+                ];
+                // SAFETY: lm_head_full_argmax_bf16 computes row argmax into lm_best_packed[0..t_u].
+                unsafe {
+                    kernels.lm_head_full_argmax_bf16.launch(
+                        (full_ctas, grid_y, 1),
+                        (128, 1, 1),
+                        full_smem,
+                        stream,
+                        false,
+                        &mut params,
+                    )?;
+                }
+            }
+            QuantLinear::Fp8 { w, scales, .. } => {
+                let mut w_p = w.dev_ptr();
+                let mut s_p = scales.dev_ptr();
+                let mut params = [
+                    std::ptr::addr_of_mut!(h_p).cast(),
+                    std::ptr::addr_of_mut!(w_p).cast(),
+                    std::ptr::addr_of_mut!(s_p).cast(),
+                    std::ptr::addr_of_mut!(bp_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(v_u).cast(),
+                    std::ptr::addr_of_mut!(h_u_mut).cast(),
+                ];
+                // SAFETY: lm_head_full_argmax_fp8 computes row argmax into lm_best_packed[0..t_u].
+                unsafe {
+                    kernels.lm_head_full_argmax_fp8.launch(
+                        (full_ctas, grid_y, 1),
+                        (128, 1, 1),
+                        full_smem,
+                        stream,
+                        false,
+                        &mut params,
+                    )?;
+                }
+            }
+            QuantLinear::Nvfp4 {
+                packed,
+                scales,
+                scale2,
+                ..
+            } => {
+                let mut wp_p = packed.dev_ptr();
+                let mut ws_p = scales.dev_ptr();
+                let mut s2_p = scale2.dev_ptr();
+                let mut params = [
+                    std::ptr::addr_of_mut!(h_p).cast(),
+                    std::ptr::addr_of_mut!(wp_p).cast(),
+                    std::ptr::addr_of_mut!(ws_p).cast(),
+                    std::ptr::addr_of_mut!(s2_p).cast(),
+                    std::ptr::addr_of_mut!(bp_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(v_u).cast(),
+                    std::ptr::addr_of_mut!(h_u_mut).cast(),
+                ];
+                // SAFETY: lm_head_full_argmax_nvfp4 computes row argmax into lm_best_packed[0..t_u].
+                unsafe {
+                    kernels.lm_head_full_argmax_nvfp4.launch(
+                        (full_ctas, grid_y, 1),
+                        (128, 1, 1),
+                        full_smem,
+                        stream,
+                        false,
+                        &mut params,
+                    )?;
+                }
+            }
+            QuantLinear::Exl3 { .. } => {
+                return Err(RuntimeError::InvalidArgument(
+                    "lm_head argmax requires bf16, fp8, or nvfp4".into(),
+                ));
+            }
+        }
+
+        let mut unpk_params = [
+            std::ptr::addr_of_mut!(bp_p).cast(),
+            std::ptr::addr_of_mut!(arg_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+        ];
+        // SAFETY: lm_head_unpack_argmax extracts best token IDs to lm_argmax_out[0..t_u].
+        unsafe {
+            kernels.lm_head_unpack_argmax.launch(
+                (1, 1, 1),
+                (64, 1, 1),
+                0,
+                stream,
+                pdl,
+                &mut unpk_params,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_greedy_decode_graph_step(
+        &mut self,
+        slot: usize,
+        token: u32,
+        start_pos: usize,
+    ) -> Result<u32, RuntimeError> {
+        let end_len = start_pos + 1;
+        let table_grew = self.kv_mgr.advance_seq_len(slot, end_len)?;
+        if table_grew || start_pos == 0 {
+            let pages = self.kv_mgr.slot_pages(slot)?;
+            self.kv_pool
+                .sync_slot_page_table(slot, pages, &self.stream)?;
+        }
+        let kv_gt_128 = end_len > 128;
+        self.scratch
+            .write_ctrl_pinned(token, start_pos as u32, end_len as u32);
+
+        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        if let std::collections::hash_map::Entry::Vacant(e) =
+            self.greedy_decode_graphs.entry((slot, kv_gt_128))
+        {
+            self.stream.begin_capture()?;
+            // SAFETY: ctrl_pinned and ctrl_dev hold 12 bytes of [token, pos, seq_len].
+            unsafe {
+                self.stream.htod_ptr_async(
+                    self.scratch.ctrl_dev.dev_ptr(),
+                    self.scratch.ctrl_pinned.as_ptr(),
+                    12,
+                )?;
+            }
+            Self::record_forward_chunk(
+                &self.ctx,
+                &self.stream,
+                &self.kernels,
+                &self.weights,
+                &self.kv_pool,
+                &self.scratch,
+                &self.config,
+                &self.opts,
+                slot,
+                1,
+                self.scratch.ctrl_dev.dev_ptr(),
+                self.scratch.ctrl_dev.slice_ptr(4),
+                0,
+                self.scratch.ctrl_dev.slice_ptr(8),
+                0,
+                kv_gt_128,
+                None,
+            )?;
+            Self::record_full_argmax_rows(
+                &self.stream,
+                &self.kernels,
+                &self.weights,
+                &self.scratch,
+                &self.config,
+                self.sm_count,
+                pdl,
+                0,
+                1,
+            )?;
+            // SAFETY: argmax_pinned holds 4 bytes for the single u32 argmax token ID.
+            unsafe {
+                self.stream.dtoh_ptr_async(
+                    self.scratch
+                        .argmax_pinned
+                        .as_mut_slice()
+                        .as_mut_ptr()
+                        .cast(),
+                    self.scratch.lm_argmax_out.dev_ptr(),
+                    4,
+                )?;
+            }
+            let exec = self.stream.end_capture_instantiate()?;
+            e.insert(exec);
+        }
+        self.greedy_decode_graphs[&(slot, kv_gt_128)].launch(&self.stream)?;
+        self.stream.sync()?;
+        let b = self.scratch.argmax_pinned.as_slice();
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
     fn greedy_argmax_rows_into(&self, start_row: usize, out: &mut [u32]) -> Result<(), RuntimeError> {
         let count = out.len();
         if count == 0 {
             return Ok(());
         }
-        if start_row + count > UNIFIED_T_CHUNK {
+        if start_row + count > self.scratch.max_t_chunk {
             return Err(RuntimeError::InvalidArgument(format!(
-                "greedy_argmax_rows range [{start_row}..{}) exceeds chunk limit {UNIFIED_T_CHUNK}",
-                start_row + count
+                "greedy_argmax_rows range [{start_row}..{}) exceeds chunk limit {}",
+                start_row + count,
+                self.scratch.max_t_chunk
             )));
         }
         let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
-        let h_u = self.config.hidden_size;
-        if h_u <= 3072 && h_u.is_multiple_of(32) {
-            self.scratch
-                .lm_best_packed
-                .memset_zero_async(count * 8, &self.stream)?;
-            let mut h_p = self
-                .scratch
-                .x_norm
-                .slice_ptr(start_row * (h_u as usize) * 2);
-            let mut bp_p = self.scratch.lm_best_packed.dev_ptr();
-            let mut arg_p = self.scratch.lm_argmax_out.dev_ptr();
-            let mut t_u = count as u32;
-            let mut v_u = self.config.vocab_size;
-            let mut h_u_mut = h_u;
-            let full_smem = 8 * h_u * 2;
-            let full_ctas = (self.sm_count * 2).clamp(32, 512);
-            let grid_y = t_u.div_ceil(8);
-
-            match &self.weights.lm_head {
-                QuantLinear::Bf16 { w, .. } => {
-                    let mut w_p = w.dev_ptr();
-                    let mut params = [
-                        std::ptr::addr_of_mut!(h_p).cast(),
-                        std::ptr::addr_of_mut!(w_p).cast(),
-                        std::ptr::addr_of_mut!(bp_p).cast(),
-                        std::ptr::addr_of_mut!(t_u).cast(),
-                        std::ptr::addr_of_mut!(v_u).cast(),
-                        std::ptr::addr_of_mut!(h_u_mut).cast(),
-                    ];
-                    // SAFETY: lm_head_full_argmax_bf16 computes row argmax into lm_best_packed[0..t_u].
-                    unsafe {
-                        self.kernels.lm_head_full_argmax_bf16.launch(
-                            (full_ctas, grid_y, 1),
-                            (128, 1, 1),
-                            full_smem,
-                            &self.stream,
-                            false,
-                            &mut params,
-                        )?;
-                    }
-                }
-                QuantLinear::Fp8 { w, scales, .. } => {
-                    let mut w_p = w.dev_ptr();
-                    let mut s_p = scales.dev_ptr();
-                    let mut params = [
-                        std::ptr::addr_of_mut!(h_p).cast(),
-                        std::ptr::addr_of_mut!(w_p).cast(),
-                        std::ptr::addr_of_mut!(s_p).cast(),
-                        std::ptr::addr_of_mut!(bp_p).cast(),
-                        std::ptr::addr_of_mut!(t_u).cast(),
-                        std::ptr::addr_of_mut!(v_u).cast(),
-                        std::ptr::addr_of_mut!(h_u_mut).cast(),
-                    ];
-                    // SAFETY: lm_head_full_argmax_fp8 computes row argmax into lm_best_packed[0..t_u].
-                    unsafe {
-                        self.kernels.lm_head_full_argmax_fp8.launch(
-                            (full_ctas, grid_y, 1),
-                            (128, 1, 1),
-                            full_smem,
-                            &self.stream,
-                            false,
-                            &mut params,
-                        )?;
-                    }
-                }
-                QuantLinear::Nvfp4 {
-                    packed,
-                    scales,
-                    scale2,
-                    ..
-                } => {
-                    let mut wp_p = packed.dev_ptr();
-                    let mut ws_p = scales.dev_ptr();
-                    let mut s2_p = scale2.dev_ptr();
-                    let mut params = [
-                        std::ptr::addr_of_mut!(h_p).cast(),
-                        std::ptr::addr_of_mut!(wp_p).cast(),
-                        std::ptr::addr_of_mut!(ws_p).cast(),
-                        std::ptr::addr_of_mut!(s2_p).cast(),
-                        std::ptr::addr_of_mut!(bp_p).cast(),
-                        std::ptr::addr_of_mut!(t_u).cast(),
-                        std::ptr::addr_of_mut!(v_u).cast(),
-                        std::ptr::addr_of_mut!(h_u_mut).cast(),
-                    ];
-                    // SAFETY: lm_head_full_argmax_nvfp4 computes row argmax into lm_best_packed[0..t_u].
-                    unsafe {
-                        self.kernels.lm_head_full_argmax_nvfp4.launch(
-                            (full_ctas, grid_y, 1),
-                            (128, 1, 1),
-                            full_smem,
-                            &self.stream,
-                            false,
-                            &mut params,
-                        )?;
-                    }
-                }
-            }
-
-            let mut unpk_params = [
-                std::ptr::addr_of_mut!(bp_p).cast(),
-                std::ptr::addr_of_mut!(arg_p).cast(),
-                std::ptr::addr_of_mut!(t_u).cast(),
-            ];
-            // SAFETY: lm_head_unpack_argmax extracts best token IDs to lm_argmax_out[0..t_u].
-            unsafe {
-                self.kernels.lm_head_unpack_argmax.launch(
-                    (1, 1, 1),
-                    (64, 1, 1),
-                    0,
-                    &self.stream,
-                    pdl,
-                    &mut unpk_params,
-                )?;
-            }
+        if self.can_use_full_argmax_kernel(count) {
+            Self::record_full_argmax_rows(
+                &self.stream,
+                &self.kernels,
+                &self.weights,
+                &self.scratch,
+                &self.config,
+                self.sm_count,
+                pdl,
+                start_row,
+                count,
+            )?;
             self.scratch.lm_argmax_out.dtoh_async(out, &self.stream)?;
             self.stream.sync()?;
             return Ok(());
@@ -2323,20 +3891,119 @@ impl UnifiedEngine {
         Ok(tok[0])
     }
 
-    fn run_prefill_sequence(&mut self, slot: usize, tokens: &[u32]) -> Result<usize, RuntimeError> {
-        let matched = self.kv_mgr.prepare_prefill(slot, tokens)?;
-        let pages = self.kv_mgr.slot_pages(slot)?;
+    /// Prepares `slot` for prefilling `tokens`, restoring any VRAM-evicted 64-token radix pages
+    /// from `host_kv_tier` via `htod_async`, and returns the starting token cursor for compute.
+    pub fn prefill_prepare_range(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+    ) -> Result<usize, RuntimeError> {
+        self.ctx.make_current()?;
+        let mut matched = self.kv_mgr.prepare_prefill(slot, tokens)?;
+        let pages = self.kv_mgr.slot_pages(slot)?.to_vec();
         self.kv_pool
-            .sync_slot_page_table(slot, pages, &self.stream)?;
+            .sync_slot_page_table(slot, &pages, &self.stream)?;
 
+        // Restore any full 64-token radix pages strictly before the last token from Host RAM tier.
+        let share_pages = (tokens.len().saturating_sub(1)) / UNIFIED_KV_PAGE_TOKENS;
+        let mut pg_idx = matched / UNIFIED_KV_PAGE_TOKENS;
+        while pg_idx < share_pages {
+            let end_tok = (pg_idx + 1) * UNIFIED_KV_PAGE_TOKENS;
+            if let Some(host_page) = self.host_kv_tier.get(&tokens[..end_tok]) {
+                self.kv_pool
+                    .restore_page_from_host(pages[pg_idx], host_page, &self.stream)?;
+                matched = end_tok;
+                pg_idx += 1;
+            } else {
+                break;
+            }
+        }
+        if matched > 0 {
+            self.kv_mgr.advance_seq_len(slot, matched)?;
+        }
+        Ok(matched)
+    }
+
+    /// Runs a slice of prefill tokens `[start_pos..start_pos + tokens.len()]` on `slot`,
+    /// snapshotting any newly completed full 64-token radix pages into `host_kv_tier`.
+    pub fn prefill_slice_hidden(
+        &mut self,
+        slot: usize,
+        full_prompt: &[u32],
+        start_pos: usize,
+        end_pos: usize,
+    ) -> Result<usize, RuntimeError> {
+        self.ctx.make_current()?;
         let mut last_row = 0usize;
-        let mut cursor = matched;
-        while cursor < tokens.len() {
-            let chunk_end = (cursor + UNIFIED_T_CHUNK).min(tokens.len());
-            last_row = self.run_hidden_forward_chunk(slot, &tokens[cursor..chunk_end], cursor)?;
+        let mut cursor = start_pos;
+        let chunk_cap = self.scratch.max_t_chunk;
+        while cursor < end_pos {
+            let chunk_end = (cursor + chunk_cap).min(end_pos);
+            last_row =
+                self.run_hidden_forward_chunk(slot, &full_prompt[cursor..chunk_end], cursor)?;
             cursor = chunk_end;
         }
+
+        // Snapshot any newly computed full 64-token radix pages into the Host RAM tier.
+        let share_end = (full_prompt.len().saturating_sub(1) / UNIFIED_KV_PAGE_TOKENS)
+            * UNIFIED_KV_PAGE_TOKENS;
+        let snap_end = end_pos.min(share_end);
+        let first_pg = start_pos / UNIFIED_KV_PAGE_TOKENS;
+        let last_pg = snap_end / UNIFIED_KV_PAGE_TOKENS;
+        if last_pg > first_pg {
+            let pages = self.kv_mgr.slot_pages(slot)?.to_vec();
+            for pg_idx in first_pg..last_pg {
+                let tok_end = (pg_idx + 1) * UNIFIED_KV_PAGE_TOKENS;
+                if !self.host_kv_tier.contains_prefix(&full_prompt[..tok_end]) {
+                    let host_page = self.kv_pool.dump_page_to_host(
+                        pages[pg_idx],
+                        full_prompt[..tok_end].to_vec(),
+                        &self.stream,
+                    )?;
+                    self.host_kv_tier.insert(host_page);
+                }
+            }
+        }
         Ok(last_row)
+    }
+
+    pub fn finish_prefill_greedy(&mut self, last_row: usize) -> Result<u32, RuntimeError> {
+        self.ctx.make_current()?;
+        self.greedy_argmax_row(last_row)
+    }
+
+    pub fn finish_prefill_topk(
+        &mut self,
+        last_row: usize,
+        k_top: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        self.ctx.make_current()?;
+        self.launch_lm_head_topk_row(last_row, k_top, true)
+    }
+
+    pub fn finish_prefill_logits(
+        &mut self,
+        last_row: usize,
+    ) -> Result<(u32, Vec<f32>), RuntimeError> {
+        self.ctx.make_current()?;
+        let vocab = self.config.vocab_size as usize;
+        let mut logits = vec![0.0f32; vocab];
+        self.read_logits_row(last_row, &mut logits)?;
+        let next_tok = sample_logits(
+            &logits,
+            None,
+            None,
+            &[],
+            &SamplingParams::default(),
+            &mut SplitMix64(1),
+        )
+        .unwrap_or(0);
+        Ok((next_tok, logits))
+    }
+
+    fn run_prefill_sequence(&mut self, slot: usize, tokens: &[u32]) -> Result<usize, RuntimeError> {
+        let matched = self.prefill_prepare_range(slot, tokens)?;
+        self.prefill_slice_hidden(slot, tokens, matched, tokens.len())
     }
 
     pub fn prefill_with_logits(
@@ -2344,6 +4011,7 @@ impl UnifiedEngine {
         slot: usize,
         tokens: &[u32],
     ) -> Result<(u32, Vec<f32>), RuntimeError> {
+        self.ctx.make_current()?;
         let last_row = self.run_prefill_sequence(slot, tokens)?;
         let vocab = self.config.vocab_size as usize;
         let mut logits = vec![0.0f32; vocab];
@@ -2366,6 +4034,7 @@ impl UnifiedEngine {
         token: u32,
         out_logits: &mut [f32],
     ) -> Result<u32, RuntimeError> {
+        self.ctx.make_current()?;
         let start_pos = self.kv_mgr.slot_seq_len(slot)?;
         let last_row = self.run_hidden_forward_chunk(slot, &[token], start_pos)?;
         self.read_logits_row(last_row, out_logits)?;
@@ -2383,9 +4052,439 @@ impl UnifiedEngine {
     }
 
     pub fn decode_step_greedy(&mut self, slot: usize, token: u32) -> Result<u32, RuntimeError> {
+        self.ctx.make_current()?;
         let start_pos = self.kv_mgr.slot_seq_len(slot)?;
+        if self.opts.use_graphs && self.can_use_full_argmax_kernel(1) {
+            return self.run_greedy_decode_graph_step(slot, token, start_pos);
+        }
         let last_row = self.run_hidden_forward_chunk(slot, &[token], start_pos)?;
         self.greedy_argmax_row(last_row)
+    }
+
+    pub fn decode_batch_greedy(&mut self, batch: &[(usize, u32)]) -> Result<Vec<u32>, RuntimeError> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ctx.make_current()?;
+        if batch.len() == 1 {
+            let (slot, tok) = batch[0];
+            return Ok(vec![self.decode_step_greedy(slot, tok)?]);
+        }
+
+        let max_chunk = self.scratch.max_t_chunk.min(32);
+        let mut results = Vec::with_capacity(batch.len());
+        let mut toks_host = Vec::with_capacity(max_chunk);
+        let mut slots_host = Vec::with_capacity(max_chunk);
+        let mut pos_host = Vec::with_capacity(max_chunk);
+        let mut seq_lens_host = Vec::with_capacity(max_chunk);
+
+        for chunk in batch.chunks(max_chunk) {
+            let b = chunk.len();
+            toks_host.clear();
+            slots_host.clear();
+            pos_host.clear();
+            seq_lens_host.clear();
+
+            for &(slot, tok) in chunk {
+                let pos = self.kv_mgr.slot_seq_len(slot)?;
+                let end_len = pos + 1;
+                let grew = self.kv_mgr.advance_seq_len(slot, end_len)?;
+                if grew || pos == 0 {
+                    let pages = self.kv_mgr.slot_pages(slot)?;
+                    self.kv_pool
+                        .sync_slot_page_table(slot, pages, &self.stream)?;
+                }
+                toks_host.push(tok);
+                slots_host.push(slot as u32);
+                pos_host.push(pos as u32);
+                seq_lens_host.push(end_len as u32);
+            }
+
+            if self.opts.use_graphs && b >= 2 && self.can_use_full_argmax_kernel(b) {
+                self.scratch
+                    .write_batch_ctrl_pinned(&toks_host, &slots_host, &pos_host, &seq_lens_host);
+                let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    self.batch_greedy_graphs.entry(b)
+                {
+                    self.stream.begin_capture()?;
+                    // SAFETY: batch_ctrl_pinned holds 4 contiguous 128-byte lanes for [toks, slots, pos, seq_lens].
+                    unsafe {
+                        let base = self.scratch.batch_ctrl_pinned.as_ptr();
+                        self.stream
+                            .htod_ptr_async(self.scratch.tok_dev.dev_ptr(), base, b * 4)?;
+                        self.stream.htod_ptr_async(
+                            self.scratch.batch_slots_dev.dev_ptr(),
+                            base.add(128),
+                            b * 4,
+                        )?;
+                        self.stream.htod_ptr_async(
+                            self.scratch.batch_pos_dev.dev_ptr(),
+                            base.add(256),
+                            b * 4,
+                        )?;
+                        self.stream.htod_ptr_async(
+                            self.scratch.batch_seq_lens_dev.dev_ptr(),
+                            base.add(384),
+                            b * 4,
+                        )?;
+                    }
+                    Self::record_forward_chunk(
+                        &self.ctx,
+                        &self.stream,
+                        &self.kernels,
+                        &self.weights,
+                        &self.kv_pool,
+                        &self.scratch,
+                        &self.config,
+                        &self.opts,
+                        0,
+                        b,
+                        self.scratch.tok_dev.dev_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        false,
+                        Some((
+                            self.scratch.batch_slots_dev.dev_ptr(),
+                            self.scratch.batch_pos_dev.dev_ptr(),
+                            self.scratch.batch_seq_lens_dev.dev_ptr(),
+                            self.kv_pool.max_pages_per_slot as u32,
+                        )),
+                    )?;
+                    Self::record_full_argmax_rows(
+                        &self.stream,
+                        &self.kernels,
+                        &self.weights,
+                        &self.scratch,
+                        &self.config,
+                        self.sm_count,
+                        pdl,
+                        0,
+                        b,
+                    )?;
+                    // SAFETY: batch_argmax_pinned holds 32 u32 token IDs (>= b * 4 bytes).
+                    unsafe {
+                        self.stream.dtoh_ptr_async(
+                            self.scratch
+                                .batch_argmax_pinned
+                                .as_mut_slice()
+                                .as_mut_ptr()
+                                .cast(),
+                            self.scratch.lm_argmax_out.dev_ptr(),
+                            b * 4,
+                        )?;
+                    }
+                    let exec = self.stream.end_capture_instantiate()?;
+                    e.insert(exec);
+                }
+                self.batch_greedy_graphs[&b].launch(&self.stream)?;
+                self.stream.sync()?;
+                let raw = self.scratch.batch_argmax_pinned.as_slice();
+                for i in 0..b {
+                    let off = i * 4;
+                    results.push(u32::from_le_bytes([
+                        raw[off],
+                        raw[off + 1],
+                        raw[off + 2],
+                        raw[off + 3],
+                    ]));
+                }
+            } else {
+                self.scratch.tok_dev.htod_async(&toks_host, &self.stream)?;
+                self.scratch
+                    .batch_slots_dev
+                    .htod_async(&slots_host, &self.stream)?;
+                self.scratch
+                    .batch_pos_dev
+                    .htod_async(&pos_host, &self.stream)?;
+                self.scratch
+                    .batch_seq_lens_dev
+                    .htod_async(&seq_lens_host, &self.stream)?;
+
+                Self::record_forward_chunk(
+                    &self.ctx,
+                    &self.stream,
+                    &self.kernels,
+                    &self.weights,
+                    &self.kv_pool,
+                    &self.scratch,
+                    &self.config,
+                    &self.opts,
+                    0,
+                    b,
+                    self.scratch.tok_dev.dev_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                    Some((
+                        self.scratch.batch_slots_dev.dev_ptr(),
+                        self.scratch.batch_pos_dev.dev_ptr(),
+                        self.scratch.batch_seq_lens_dev.dev_ptr(),
+                        self.kv_pool.max_pages_per_slot as u32,
+                    )),
+                )?;
+
+                let mut out_chunk = vec![0u32; b];
+                self.greedy_argmax_rows_into(0, &mut out_chunk)?;
+                results.extend_from_slice(&out_chunk);
+            }
+        }
+
+        Ok(results)
+    }
+
+    pub fn decode_batch_topk(
+        &mut self,
+        batch: &[(usize, u32)],
+        k_top: usize,
+    ) -> Result<Vec<(Vec<f32>, Vec<u32>)>, RuntimeError> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.ctx.make_current()?;
+        let k_clamped = k_top.clamp(1, UNIFIED_MAX_GPU_TOPK);
+        if batch.len() == 1 {
+            let (slot, tok) = batch[0];
+            let start_pos = self.kv_mgr.slot_seq_len(slot)?;
+            let pair = if self.opts.use_graphs {
+                self.run_topk_decode_graph_step(slot, tok, start_pos, k_clamped)?
+            } else {
+                let last_row = self.run_hidden_forward_chunk(slot, &[tok], start_pos)?;
+                self.launch_lm_head_topk_row(last_row, k_clamped, true)?
+            };
+            return Ok(vec![pair]);
+        }
+
+        let max_chunk = self.scratch.max_t_chunk.min(32);
+        let mut results = Vec::with_capacity(batch.len());
+        let mut toks_host = Vec::with_capacity(max_chunk);
+        let mut slots_host = Vec::with_capacity(max_chunk);
+        let mut pos_host = Vec::with_capacity(max_chunk);
+        let mut seq_lens_host = Vec::with_capacity(max_chunk);
+        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+
+        for chunk in batch.chunks(max_chunk) {
+            let b = chunk.len();
+            toks_host.clear();
+            slots_host.clear();
+            pos_host.clear();
+            seq_lens_host.clear();
+
+            for &(slot, tok) in chunk {
+                let pos = self.kv_mgr.slot_seq_len(slot)?;
+                let end_len = pos + 1;
+                let grew = self.kv_mgr.advance_seq_len(slot, end_len)?;
+                if grew || pos == 0 {
+                    let pages = self.kv_mgr.slot_pages(slot)?;
+                    self.kv_pool
+                        .sync_slot_page_table(slot, pages, &self.stream)?;
+                }
+                toks_host.push(tok);
+                slots_host.push(slot as u32);
+                pos_host.push(pos as u32);
+                seq_lens_host.push(end_len as u32);
+            }
+
+            let total_elems = b * k_clamped;
+            if self.opts.use_graphs && b >= 2 {
+                self.scratch
+                    .write_batch_ctrl_pinned(&toks_host, &slots_host, &pos_host, &seq_lens_host);
+                if let std::collections::hash_map::Entry::Vacant(e) =
+                    self.batch_topk_graphs.entry((b, k_clamped))
+                {
+                    self.stream.begin_capture()?;
+                    // SAFETY: batch_ctrl_pinned holds 4 contiguous 128-byte lanes for [toks, slots, pos, seq_lens].
+                    unsafe {
+                        let base = self.scratch.batch_ctrl_pinned.as_ptr();
+                        self.stream
+                            .htod_ptr_async(self.scratch.tok_dev.dev_ptr(), base, b * 4)?;
+                        self.stream.htod_ptr_async(
+                            self.scratch.batch_slots_dev.dev_ptr(),
+                            base.add(128),
+                            b * 4,
+                        )?;
+                        self.stream.htod_ptr_async(
+                            self.scratch.batch_pos_dev.dev_ptr(),
+                            base.add(256),
+                            b * 4,
+                        )?;
+                        self.stream.htod_ptr_async(
+                            self.scratch.batch_seq_lens_dev.dev_ptr(),
+                            base.add(384),
+                            b * 4,
+                        )?;
+                    }
+                    Self::record_forward_chunk(
+                        &self.ctx,
+                        &self.stream,
+                        &self.kernels,
+                        &self.weights,
+                        &self.kv_pool,
+                        &self.scratch,
+                        &self.config,
+                        &self.opts,
+                        0,
+                        b,
+                        self.scratch.tok_dev.dev_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        false,
+                        Some((
+                            self.scratch.batch_slots_dev.dev_ptr(),
+                            self.scratch.batch_pos_dev.dev_ptr(),
+                            self.scratch.batch_seq_lens_dev.dev_ptr(),
+                            self.kv_pool.max_pages_per_slot as u32,
+                        )),
+                    )?;
+                    Self::record_lm_head_topk_rows(
+                        &self.stream,
+                        &self.kernels,
+                        &self.weights,
+                        &self.scratch,
+                        &self.config,
+                        pdl,
+                        0,
+                        b,
+                        k_clamped,
+                        true,
+                    )?;
+                    // SAFETY: topk_scores_pinned and topk_ids_pinned hold 32 * 128 * 4 bytes (>= total_elems * 4).
+                    unsafe {
+                        self.stream.dtoh_ptr_async(
+                            self.scratch
+                                .topk_scores_pinned
+                                .as_mut_slice()
+                                .as_mut_ptr()
+                                .cast(),
+                            self.scratch.lm_topk_out_scores.dev_ptr(),
+                            total_elems * 4,
+                        )?;
+                        self.stream.dtoh_ptr_async(
+                            self.scratch
+                                .topk_ids_pinned
+                                .as_mut_slice()
+                                .as_mut_ptr()
+                                .cast(),
+                            self.scratch.lm_topk_out_ids.dev_ptr(),
+                            total_elems * 4,
+                        )?;
+                    }
+                    let exec = self.stream.end_capture_instantiate()?;
+                    e.insert(exec);
+                }
+                self.batch_topk_graphs[&(b, k_clamped)].launch(&self.stream)?;
+                self.stream.sync()?;
+                let sc_raw = self.scratch.topk_scores_pinned.as_slice();
+                let id_raw = self.scratch.topk_ids_pinned.as_slice();
+                for row in 0..b {
+                    let mut scores = Vec::with_capacity(k_clamped);
+                    let mut ids = Vec::with_capacity(k_clamped);
+                    for j in 0..k_clamped {
+                        let off = (row * k_clamped + j) * 4;
+                        scores.push(f32::from_le_bytes([
+                            sc_raw[off],
+                            sc_raw[off + 1],
+                            sc_raw[off + 2],
+                            sc_raw[off + 3],
+                        ]));
+                        ids.push(u32::from_le_bytes([
+                            id_raw[off],
+                            id_raw[off + 1],
+                            id_raw[off + 2],
+                            id_raw[off + 3],
+                        ]));
+                    }
+                    results.push((scores, ids));
+                }
+            } else {
+                self.scratch.tok_dev.htod_async(&toks_host, &self.stream)?;
+                self.scratch
+                    .batch_slots_dev
+                    .htod_async(&slots_host, &self.stream)?;
+                self.scratch
+                    .batch_pos_dev
+                    .htod_async(&pos_host, &self.stream)?;
+                self.scratch
+                    .batch_seq_lens_dev
+                    .htod_async(&seq_lens_host, &self.stream)?;
+                Self::record_forward_chunk(
+                    &self.ctx,
+                    &self.stream,
+                    &self.kernels,
+                    &self.weights,
+                    &self.kv_pool,
+                    &self.scratch,
+                    &self.config,
+                    &self.opts,
+                    0,
+                    b,
+                    self.scratch.tok_dev.dev_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                    Some((
+                        self.scratch.batch_slots_dev.dev_ptr(),
+                        self.scratch.batch_pos_dev.dev_ptr(),
+                        self.scratch.batch_seq_lens_dev.dev_ptr(),
+                        self.kv_pool.max_pages_per_slot as u32,
+                    )),
+                )?;
+                Self::record_lm_head_topk_rows(
+                    &self.stream,
+                    &self.kernels,
+                    &self.weights,
+                    &self.scratch,
+                    &self.config,
+                    pdl,
+                    0,
+                    b,
+                    k_clamped,
+                    true,
+                )?;
+                let mut scores_flat = vec![0.0f32; total_elems];
+                let mut ids_flat = vec![u32::MAX; total_elems];
+                self.scratch
+                    .lm_topk_out_scores
+                    .dtoh_async(&mut scores_flat, &self.stream)?;
+                self.scratch
+                    .lm_topk_out_ids
+                    .dtoh_async(&mut ids_flat, &self.stream)?;
+                self.stream.sync()?;
+                for row in 0..b {
+                    let s0 = row * k_clamped;
+                    results.push((
+                        scores_flat[s0..s0 + k_clamped].to_vec(),
+                        ids_flat[s0..s0 + k_clamped].to_vec(),
+                    ));
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    pub fn prefill_topk(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        k_top: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        if tokens.is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "prefill_topk requires non-empty tokens".into(),
+            ));
+        }
+        self.ctx.make_current()?;
+        let last_row = self.run_prefill_sequence(slot, tokens)?;
+        self.launch_lm_head_topk_row(last_row, k_top, true)
     }
 
     pub fn prefill_greedy(&mut self, slot: usize, tokens: &[u32]) -> Result<u32, RuntimeError> {
@@ -2394,6 +4493,7 @@ impl UnifiedEngine {
                 "prefill_greedy requires non-empty tokens".into(),
             ));
         }
+        self.ctx.make_current()?;
         let last_row = self.run_prefill_sequence(slot, tokens)?;
         self.greedy_argmax_row(last_row)
     }
@@ -2402,12 +4502,14 @@ impl UnifiedEngine {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
+        self.ctx.make_current()?;
         self.kv_mgr.reset_slot(0)?;
         let hidden = self.config.hidden_size as usize;
+        let chunk_cap = self.scratch.max_t_chunk;
         let mut out = Vec::with_capacity(tokens.len() * hidden);
-        let mut bf16_buf = vec![0u16; tokens.len().min(UNIFIED_T_CHUNK) * hidden];
+        let mut bf16_buf = vec![0u16; tokens.len().min(chunk_cap) * hidden];
         let mut cursor = 0usize;
-        for chunk in tokens.chunks(UNIFIED_T_CHUNK) {
+        for chunk in tokens.chunks(chunk_cap) {
             let _last_row = self.run_hidden_forward_chunk(0, chunk, cursor)?;
             let elem_count = chunk.len() * hidden;
             self.scratch
@@ -2480,6 +4582,7 @@ impl UnifiedEngine {
                 "generate_stream requires non-empty prompt".into(),
             ));
         }
+        self.ctx.make_current()?;
 
         let t0 = Instant::now();
         let vocab = self.config.vocab_size as usize;
@@ -2622,10 +4725,17 @@ impl UnifiedEngine {
         let mut utf8_tail = [0u8; 8];
         let mut utf8_len = 0usize;
         let mut piece_scratch = [0u8; 64];
+        let mut suffix_drafter = SuffixDrafter::new(prompt_ids, 6);
+        let suffix_spec_eligible = !self
+            .config
+            .layer_kinds
+            .iter()
+            .any(|k| matches!(k, LayerKind::GatedDeltaNet { .. }));
 
         if max_new_tokens > 0 && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             let mut row_idx = last_row;
-            for step in 0..max_new_tokens {
+            while generated.len() < max_new_tokens {
+                let step = generated.len();
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     break;
                 }
@@ -2638,23 +4748,222 @@ impl UnifiedEngine {
                     && (!defer_schema_until_answer
                         || !guard.as_deref().is_some_and(LoopGuard::in_thinking));
 
-                if step > 0 {
+                let active_bias = match guard_action {
+                    Some(GuardAction::BiasToken { token, bias }) => Some((token, bias)),
+                    _ => None,
+                };
+                let need_full = sampling.needs_full_logits(&history, active_bias);
+                let is_greedy = !sampling.temperature.is_finite()
+                    || sampling.temperature <= 0.0
+                    || sampling.top_k == 1;
+
+                // Model-free lossless SuffixDecoding fast path: verifies K+1 tokens in 1 forward pass.
+                if step > 0
+                    && suffix_spec_eligible
+                    && is_greedy
+                    && !need_full
+                    && !schema_active
+                    && matches!(guard_action, None | Some(GuardAction::Continue))
+                    && self.can_use_full_argmax_kernel(1)
+                {
+                    let remaining = max_new_tokens - generated.len();
+                    let mut draft = suffix_drafter.propose(remaining.saturating_sub(1).min(6));
+                    if draft.len() < 2 && self.mtp_head.is_some() && remaining >= 3 {
+                        let prev_tok =
+                            *generated.last().expect("step > 0 implies generated non-empty");
+                        draft = self.draft_mtp_tokens(prev_tok, remaining.saturating_sub(1).min(3))?;
+                    }
+                    if draft.len() >= 2 {
+                        let prev_tok =
+                            *generated.last().expect("step > 0 implies generated non-empty");
+                        let pos_before = self.kv_mgr.slot_seq_len(slot)?;
+                        let mut verify_batch = Vec::with_capacity(draft.len() + 1);
+                        verify_batch.push(prev_tok);
+                        verify_batch.extend_from_slice(&draft);
+                        let targets = self.verify_tokens_greedy(slot, &verify_batch)?;
+                        let mut accepted = 0usize;
+                        let mut stopped = false;
+                        for (i, &d_tok) in draft.iter().enumerate() {
+                            let t_tok = targets[i];
+                            let matched = t_tok == d_tok;
+                            let is_eos_stop = stop_on_eos
+                                && (self.config.eos_token_ids.contains(&t_tok)
+                                    || tokenizer.is_some_and(|t| t.eos_id() == Some(t_tok)));
+                            generated.push(t_tok);
+                            suffix_drafter.push(t_tok);
+                            if track_history {
+                                history.push(t_tok);
+                            }
+                            let cont = on_token(t_tok);
+                            if matched {
+                                accepted += 1;
+                            }
+                            let mut guard_stop = false;
+                            if let Some(g) = guard.as_deref_mut() {
+                                let piece = decode_guard_piece(
+                                    t_tok,
+                                    tokenizer,
+                                    &mut utf8_tail,
+                                    &mut utf8_len,
+                                    &mut piece_scratch,
+                                );
+                                match g.observe_token(t_tok, piece, false) {
+                                    GuardAction::StopRepetition => {
+                                        repetition_stopped = true;
+                                        guard_stop = true;
+                                    }
+                                    GuardAction::Continue => {}
+                                    GuardAction::ForceToken(_) | GuardAction::BiasToken { .. } => {
+                                        break;
+                                    }
+                                }
+                            }
+                            if !cont || is_eos_stop || guard_stop || generated.len() >= max_new_tokens {
+                                stopped = true;
+                                break;
+                            }
+                            if !matched {
+                                break;
+                            }
+                        }
+                        if !stopped
+                            && accepted == draft.len()
+                            && generated.len() < max_new_tokens
+                            && matches!(
+                                guard.as_deref().map(LoopGuard::next_action),
+                                None | Some(GuardAction::Continue)
+                            )
+                        {
+                            let bonus = targets[draft.len()];
+                            let is_eos_stop = stop_on_eos
+                                && (self.config.eos_token_ids.contains(&bonus)
+                                    || tokenizer.is_some_and(|t| t.eos_id() == Some(bonus)));
+                            generated.push(bonus);
+                            suffix_drafter.push(bonus);
+                            if track_history {
+                                history.push(bonus);
+                            }
+                            let cont = on_token(bonus);
+                            if let Some(g) = guard.as_deref_mut() {
+                                let piece = decode_guard_piece(
+                                    bonus,
+                                    tokenizer,
+                                    &mut utf8_tail,
+                                    &mut utf8_len,
+                                    &mut piece_scratch,
+                                );
+                                if g.observe_token(bonus, piece, false)
+                                    == GuardAction::StopRepetition
+                                {
+                                    repetition_stopped = true;
+                                    stopped = true;
+                                }
+                            }
+                            if !cont || is_eos_stop {
+                                stopped = true;
+                            }
+                        }
+                        self.rewind_slot(slot, pos_before + 1 + accepted)?;
+                        suffix_drafter.record_outcome(draft.len(), accepted);
+                        if stopped {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                let base_graph_ok = step > 0
+                    && !schema_active
+                    && matches!(
+                        guard_action,
+                        None | Some(GuardAction::Continue | GuardAction::BiasToken { .. })
+                    )
+                    && self.opts.use_graphs;
+                let can_fused_greedy_graph =
+                    base_graph_ok && is_greedy && self.can_use_full_argmax_kernel(1);
+                let can_fused_topk_graph = base_graph_ok
+                    && !is_greedy
+                    && sampling.top_k > 1
+                    && sampling.top_k <= UNIFIED_MAX_GPU_TOPK;
+
+                let picked = if can_fused_greedy_graph {
                     let prev_tok = *generated.last().expect("step > 0 implies generated non-empty");
                     let start_pos = self.kv_mgr.slot_seq_len(slot)?;
-                    row_idx = self.run_hidden_forward_chunk(slot, &[prev_tok], start_pos)?;
-                }
-
-                let picked = pick_token(
-                    self,
-                    row_idx,
-                    &history,
-                    &mut automaton,
-                    &mut bitmask,
-                    &mut logits_buf,
-                    guard_action,
-                    schema_active,
-                    &mut rng,
-                )?;
+                    let tok = self.run_greedy_decode_graph_step(slot, prev_tok, start_pos)?;
+                    if !need_full || sampling.greedy_argmax_unaffected(tok, &history, active_bias) {
+                        Some((tok, false))
+                    } else {
+                        if logits_buf.len() != vocab {
+                            logits_buf.resize(vocab, 0.0);
+                        }
+                        self.read_logits_row(0, &mut logits_buf)?;
+                        let fallback_tok = sample_logits_with_bias(
+                            &logits_buf,
+                            None,
+                            None,
+                            &history,
+                            sampling,
+                            active_bias,
+                            &mut rng,
+                        )
+                        .unwrap_or(tok);
+                        Some((fallback_tok, false))
+                    }
+                } else if can_fused_topk_graph {
+                    let prev_tok = *generated.last().expect("step > 0 implies generated non-empty");
+                    let start_pos = self.kv_mgr.slot_seq_len(slot)?;
+                    let (scores, ids) =
+                        self.run_topk_decode_graph_step(slot, prev_tok, start_pos, sampling.top_k)?;
+                    if !need_full {
+                        Some((sample_topk_candidates(&scores, &ids, sampling, &mut rng), false))
+                    } else {
+                        match sample_topk_candidates_with_adjustments(
+                            &scores,
+                            &ids,
+                            vocab,
+                            &history,
+                            sampling,
+                            active_bias,
+                            &mut rng,
+                        ) {
+                            TopKAdjustedOutcome::Picked(tok) => Some((tok, false)),
+                            TopKAdjustedOutcome::NeedFullLogits => {
+                                if logits_buf.len() != vocab {
+                                    logits_buf.resize(vocab, 0.0);
+                                }
+                                self.read_logits_row(0, &mut logits_buf)?;
+                                let fallback_tok = sample_logits_with_bias(
+                                    &logits_buf,
+                                    None,
+                                    None,
+                                    &history,
+                                    sampling,
+                                    active_bias,
+                                    &mut rng,
+                                )
+                                .unwrap_or(0);
+                                Some((fallback_tok, false))
+                            }
+                        }
+                    }
+                } else {
+                    if step > 0 {
+                        let prev_tok =
+                            *generated.last().expect("step > 0 implies generated non-empty");
+                        let start_pos = self.kv_mgr.slot_seq_len(slot)?;
+                        row_idx = self.run_hidden_forward_chunk(slot, &[prev_tok], start_pos)?;
+                    }
+                    pick_token(
+                        self,
+                        row_idx,
+                        &history,
+                        &mut automaton,
+                        &mut bitmask,
+                        &mut logits_buf,
+                        guard_action,
+                        schema_active,
+                        &mut rng,
+                    )?
+                };
                 if step == 0 {
                     ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
                     decode_start = Some(Instant::now());
@@ -2670,6 +4979,7 @@ impl UnifiedEngine {
                     && (self.config.eos_token_ids.contains(&tok)
                         || tokenizer.is_some_and(|t| t.eos_id() == Some(tok)));
                 generated.push(tok);
+                suffix_drafter.push(tok);
                 if track_history {
                     history.push(tok);
                 }

@@ -938,6 +938,12 @@ impl UnifiedMetalEngine {
                 "UnifiedMetalEngine supports transformer and dense+GDN architectures only (Qwen4 uses Qwen4MetalEngine)".into(),
             ));
         }
+        if cfg.mla.is_some() {
+            return Err(RuntimeError::InvalidArgument(
+                "MLA latent attention models are not yet supported on the Metal MSL backend"
+                    .into(),
+            ));
+        }
 
         let ordinal = opts.device_ordinal.max(0) as usize;
         let ctx = MetalContext::open(ordinal)?;
@@ -2878,5 +2884,28 @@ mod tests {
             assert!(cos >= 0.999, "decode step {step} cosine {cos} < 0.999");
             prev_tok = cpu_step.next_token;
         }
+    }
+
+    #[test]
+    fn mla_config_fails_closed_before_metal_load() {
+        let mut cfg = ModelConfig::tiny_dense();
+        cfg.mla = Some(athanor_ir::model::MlaConfig {
+            kv_lora_rank: 64,
+            q_lora_rank: Some(32),
+            qk_nope_head_dim: 16,
+            qk_rope_head_dim: 8,
+            v_head_dim: 16,
+        });
+        let dir = std::env::temp_dir().join("athanor_mla_guard_unused.gguf");
+        let bytes = crate::engine::build_synthetic_gguf_bytes(&ModelConfig::tiny_dense(), 1).unwrap();
+        std::fs::write(&dir, bytes).unwrap();
+        let gguf = GgufArchive::open(&dir).unwrap();
+        std::fs::remove_file(&dir).unwrap();
+        let err = match UnifiedMetalEngine::open_from_source(&gguf, cfg, UnifiedOptions::default())
+        {
+            Ok(_) => panic!("expected MLA config to fail closed on Metal"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, RuntimeError::InvalidArgument(_)));
     }
 }

@@ -24,6 +24,7 @@ pub use weights::{
 };
 
 pub const QWEN4_T_MAX: usize = 16;
+pub const QWEN4_PREFILL_T_MAX: usize = 128;
 pub const QWEN4_HC_STREAMS: usize = 4;
 pub const QWEN4_DEFAULT_HOT_VOCAB: usize = 4096;
 pub const QWEN4_DEFAULT_CONES: usize = 512;
@@ -132,7 +133,7 @@ impl Default for Qwen4Options {
             use_pdl: true,
             spec_mode: SpecMode::BayesianCascade,
             dflash_dir: None,
-            dflash_block_size: 4,
+            dflash_block_size: 8,
             dflash_tap_scale: 0.25,
             ple_host: true,
             ple_post_mlp: false,
@@ -322,6 +323,7 @@ pub struct Qwen4Engine {
     pub graphed_t1: Option<CapturedRoundGraph>,
     pub graphed_t1_topk: Option<CapturedRoundGraph>,
     pub graphed_spec: HashMap<usize, CapturedRoundGraph>,
+    pub graphed_suffix: HashMap<usize, CapturedRoundGraph>,
     pub logits_dev: Option<CudaBuffer>,
     pub logits_nvfp4_scale: Option<f32>,
     pub last_prefix_tokens: Vec<u32>,
@@ -331,7 +333,7 @@ pub struct Qwen4Engine {
 }
 
 impl Qwen4Engine {
-    pub fn open(model_dir: impl AsRef<Path>, opts: Qwen4Options) -> Result<Self, RuntimeError> {
+    pub fn open(model_dir: impl AsRef<Path>, mut opts: Qwen4Options) -> Result<Self, RuntimeError> {
         let dir = model_dir.as_ref();
         let cfg_path = dir.join("config.json");
         let cfg_raw = std::fs::read_to_string(&cfg_path)?;
@@ -342,6 +344,34 @@ impl Qwen4Engine {
 
         let ctx = CudaDriverContext::open(opts.device_ordinal)?;
         ctx.make_current()?;
+        let (free_vram, total_vram) = ctx
+            .mem_free_total()
+            .unwrap_or((ctx.info.total_vram_bytes, ctx.info.total_vram_bytes));
+        let embed_bf16_bytes = (dims.vocab_size as u64) * (dims.hidden_size as u64) * 2;
+        let lm_nvfp4_bytes = ((dims.vocab_size as u64) * (dims.hidden_size as u64) * 9) / 16;
+        let has_dflash = opts.dflash_dir.is_some();
+        let placement = crate::placement::VramPlacementPlan::solve(
+            &crate::placement::VramPlacementRequest {
+                free_vram_bytes: free_vram as u64,
+                total_vram_bytes: total_vram as u64,
+                is_wddm_or_wsl2: crate::placement::detect_wddm_or_wsl2(),
+                base_weights_bytes: crate::placement::estimate_qwen4_body_bytes(
+                    dims.num_layers,
+                    dims.hidden_size,
+                    dims.num_experts,
+                    dims.moe_inter,
+                    dims.shared_inter,
+                ),
+                embed_bf16_bytes,
+                lm_head_bf16_bytes: embed_bf16_bytes,
+                lm_head_nvfp4_bytes: lm_nvfp4_bytes,
+                dflash_body_bytes: if has_dflash { 260 << 20 } else { 0 },
+                dflash_codebook_bytes: if has_dflash { 243 << 20 } else { 0 },
+                kv_and_state_bytes: 900 << 20,
+                requested_lm_head_quant: opts.lm_head_quant,
+            },
+        );
+        opts.lm_head_quant = placement.lm_head_quant;
         let target = PtxTarget::from_device(&ctx.info);
         let stream = ctx.new_stream()?;
 
@@ -371,6 +401,7 @@ impl Qwen4Engine {
             graphed_t1: None,
             graphed_t1_topk: None,
             graphed_spec: HashMap::new(),
+            graphed_suffix: HashMap::new(),
             logits_dev: None,
             logits_nvfp4_scale: None,
             last_prefix_tokens: Vec::new(),

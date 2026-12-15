@@ -357,6 +357,7 @@ async fn main() -> Result<()> {
                 max_seq_len: qwen4.max_seq,
                 max_slots: max_slots.clamp(1, 32),
                 quant: quant.to_pref(),
+                kv_cache: qwen4.kv_cache.to_unified(),
                 use_graphs: !qwen4.no_graphs,
                 use_pdl: !qwen4.no_pdl,
             };

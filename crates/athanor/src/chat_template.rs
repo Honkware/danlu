@@ -3,6 +3,7 @@ use minijinja::Environment;
 use minijinja::syntax::SyntaxConfig;
 use minijinja_contrib::pycompat::unknown_method_callback;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,9 +17,33 @@ pub enum ChatTemplateFamily {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatToolCall {
+    pub id: Option<String>,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    pub reasoning_content: Option<String>,
+    pub tool_calls: Vec<ChatToolCall>,
+    pub tool_call_id: Option<String>,
+    pub name: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +58,7 @@ pub struct ResolvedChatTemplate {
 pub struct ChatRenderOptions<'a> {
     pub tools: Option<&'a [Value]>,
     pub enable_thinking: Option<bool>,
+    pub reasoning_effort: Option<&'a str>,
     pub add_generation_prompt: bool,
 }
 
@@ -41,6 +67,7 @@ impl Default for ChatRenderOptions<'_> {
         Self {
             tools: None,
             enable_thinking: None,
+            reasoning_effort: None,
             add_generation_prompt: true,
         }
     }
@@ -268,42 +295,171 @@ fn json_to_jinja(v: &Value) -> minijinja::Value {
     }
 }
 
+/// Strip HuggingFace `{% generation %}` / `{% endgeneration %}` extension tags
+/// (including whitespace-control `-` variants) that standard MiniJinja does not parse.
+fn strip_hf_generation_tags(source: &str) -> Cow<'_, str> {
+    if !source.contains("generation") {
+        return Cow::Borrowed(source);
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    let mut modified = false;
+    while let Some(open) = rest.find("{%") {
+        let after_open = &rest[open + 2..];
+        if let Some(close_rel) = after_open.find("%}") {
+            let inner = after_open[..close_rel]
+                .trim_start_matches('-')
+                .trim_end_matches('-')
+                .trim();
+            if inner == "generation" || inner == "endgeneration" {
+                out.push_str(&rest[..open]);
+                rest = &after_open[close_rel + 2..];
+                modified = true;
+                continue;
+            }
+            out.push_str(&rest[..open + 2 + close_rel + 2]);
+            rest = &after_open[close_rel + 2..];
+        } else {
+            break;
+        }
+    }
+    if !modified {
+        return Cow::Borrowed(source);
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// Normalize Anthropic-style `{name, description, input_schema}` tool definitions
+/// into OpenAI/Jinja-compatible `{type: "function", function: {name, description, parameters}}`.
+pub fn normalize_tools_for_template(tools: &[Value]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|tool| {
+            let Some(obj) = tool.as_object() else {
+                return tool.clone();
+            };
+            if obj.get("type").and_then(Value::as_str) == Some("function")
+                && let Some(func) = obj.get("function").and_then(Value::as_object)
+            {
+                if func.contains_key("parameters") || !func.contains_key("input_schema") {
+                    return tool.clone();
+                }
+                let mut new_func = func.clone();
+                if let Some(schema) = new_func.remove("input_schema") {
+                    new_func.insert("parameters".to_string(), schema);
+                }
+                let mut new_obj = obj.clone();
+                new_obj.insert("function".to_string(), Value::Object(new_func));
+                return Value::Object(new_obj);
+            }
+            if let Some(name) = obj.get("name").and_then(Value::as_str) {
+                let mut func = serde_json::Map::new();
+                func.insert("name".to_string(), Value::String(name.to_string()));
+                if let Some(desc) = obj.get("description") {
+                    func.insert("description".to_string(), desc.clone());
+                }
+                if let Some(params) = obj.get("parameters").or_else(|| obj.get("input_schema")) {
+                    func.insert("parameters".to_string(), params.clone());
+                } else {
+                    func.insert(
+                        "parameters".to_string(),
+                        serde_json::json!({ "type": "object", "properties": {} }),
+                    );
+                }
+                let mut wrapped = serde_json::Map::new();
+                wrapped.insert("type".to_string(), Value::String("function".to_string()));
+                wrapped.insert("function".to_string(), Value::Object(func));
+                return Value::Object(wrapped);
+            }
+            tool.clone()
+        })
+        .collect()
+}
+
+fn tool_call_to_jinja(call: &ChatToolCall) -> minijinja::Value {
+    let args_val = match &call.arguments {
+        Value::Object(_) => json_to_jinja(&call.arguments),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                minijinja::Value::from_pairs(std::iter::empty::<(&str, minijinja::Value)>())
+            } else if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+                json_to_jinja(&parsed)
+            } else {
+                minijinja::Value::from(s.as_str())
+            }
+        }
+        Value::Null => minijinja::Value::from_pairs(std::iter::empty::<(&str, minijinja::Value)>()),
+        other => json_to_jinja(other),
+    };
+    let func = minijinja::Value::from_pairs([
+        ("name", minijinja::Value::from(call.name.as_str())),
+        ("arguments", args_val),
+    ]);
+    let mut pairs: Vec<(&str, minijinja::Value)> = vec![
+        ("type", minijinja::Value::from("function")),
+        ("function", func),
+    ];
+    if let Some(id) = call.id.as_deref() {
+        pairs.push(("id", minijinja::Value::from(id)));
+    }
+    minijinja::Value::from_pairs(pairs)
+}
+
+fn message_to_jinja(m: &ChatMessage) -> minijinja::Value {
+    let mut pairs: Vec<(&str, minijinja::Value)> = vec![
+        ("role", minijinja::Value::from(m.role.as_str())),
+        ("content", minijinja::Value::from(m.content.as_str())),
+    ];
+    if let Some(rc) = m.reasoning_content.as_deref() {
+        pairs.push(("reasoning_content", minijinja::Value::from(rc)));
+    }
+    if let Some(tc_id) = m.tool_call_id.as_deref() {
+        pairs.push(("tool_call_id", minijinja::Value::from(tc_id)));
+    }
+    if let Some(name) = m.name.as_deref() {
+        pairs.push(("name", minijinja::Value::from(name)));
+    }
+    if !m.tool_calls.is_empty() {
+        let calls: Vec<minijinja::Value> = m.tool_calls.iter().map(tool_call_to_jinja).collect();
+        pairs.push(("tool_calls", minijinja::Value::from(calls)));
+    }
+    minijinja::Value::from_pairs(pairs)
+}
+
 pub fn render_chat_prompt(
     tmpl: &ResolvedChatTemplate,
     messages: &[ChatMessage],
     opts: &ChatRenderOptions<'_>,
 ) -> String {
-    if let Some(source) = tmpl.jinja_source.as_deref()
-        && let Ok(compiled) = chat_jinja_env().template_from_str(source)
-    {
-        let msg_vals: Vec<minijinja::Value> = messages
-            .iter()
-            .map(|m| {
-                minijinja::Value::from_pairs([
-                    ("role", minijinja::Value::from(m.role.as_str())),
-                    ("content", minijinja::Value::from(m.content.as_str())),
-                ])
-            })
-            .collect();
+    if let Some(raw_source) = tmpl.jinja_source.as_deref() {
+        let source = strip_hf_generation_tags(raw_source);
+        if let Ok(compiled) = chat_jinja_env().template_from_str(source.as_ref()) {
+            let msg_vals: Vec<minijinja::Value> = messages.iter().map(message_to_jinja).collect();
 
-        let mut ctx_pairs: Vec<(&str, minijinja::Value)> = vec![
-            ("messages", minijinja::Value::from(msg_vals)),
-            (
-                "add_generation_prompt",
-                minijinja::Value::from(opts.add_generation_prompt),
-            ),
-            ("bos_token", minijinja::Value::from(tmpl.bos_token.as_str())),
-            ("eos_token", minijinja::Value::from(tmpl.eos_token.as_str())),
-        ];
-        if let Some(enable_thinking) = opts.enable_thinking {
-            ctx_pairs.push(("enable_thinking", minijinja::Value::from(enable_thinking)));
-        }
-        if let Some(tools) = opts.tools.filter(|t| !t.is_empty()) {
-            let tool_vals: Vec<minijinja::Value> = tools.iter().map(json_to_jinja).collect();
-            ctx_pairs.push(("tools", minijinja::Value::from(tool_vals)));
-        }
-        if let Ok(rendered) = compiled.render(minijinja::Value::from_pairs(ctx_pairs)) {
-            return rendered;
+            let mut ctx_pairs: Vec<(&str, minijinja::Value)> = vec![
+                ("messages", minijinja::Value::from(msg_vals)),
+                (
+                    "add_generation_prompt",
+                    minijinja::Value::from(opts.add_generation_prompt),
+                ),
+                ("bos_token", minijinja::Value::from(tmpl.bos_token.as_str())),
+                ("eos_token", minijinja::Value::from(tmpl.eos_token.as_str())),
+            ];
+            if let Some(enable_thinking) = opts.enable_thinking {
+                ctx_pairs.push(("enable_thinking", minijinja::Value::from(enable_thinking)));
+            }
+            if let Some(effort) = opts.reasoning_effort {
+                ctx_pairs.push(("reasoning_effort", minijinja::Value::from(effort)));
+            }
+            if let Some(tools) = opts.tools.filter(|t| !t.is_empty()) {
+                let tool_vals: Vec<minijinja::Value> = tools.iter().map(json_to_jinja).collect();
+                ctx_pairs.push(("tools", minijinja::Value::from(tool_vals)));
+            }
+            if let Ok(rendered) = compiled.render(minijinja::Value::from_pairs(ctx_pairs)) {
+                return rendered;
+            }
         }
     }
 
@@ -324,26 +480,62 @@ pub fn stop_strings(family: ChatTemplateFamily) -> &'static [&'static str] {
     }
 }
 
+fn render_fallback_message_body(msg: &ChatMessage) -> String {
+    if msg.tool_calls.is_empty() {
+        return msg.content.clone();
+    }
+    let mut out = msg.content.clone();
+    for call in &msg.tool_calls {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("<tool_call>\n<function=");
+        out.push_str(&call.name);
+        out.push_str(">\n");
+        if let Some(map) = call.arguments.as_object() {
+            for (k, v) in map {
+                out.push_str("<parameter=");
+                out.push_str(k);
+                out.push_str(">\n");
+                match v {
+                    Value::String(s) => out.push_str(s),
+                    other => out.push_str(&other.to_string()),
+                }
+                out.push_str("\n</parameter>\n");
+            }
+        }
+        out.push_str("</function>\n</tool_call>");
+    }
+    out
+}
+
 fn prepare_messages(messages: &[ChatMessage], tools_json: Option<&str>) -> Vec<ChatMessage> {
-    let mut out = messages.to_vec();
+    let mut out: Vec<ChatMessage> = messages
+        .iter()
+        .map(|m| {
+            let mut copy = m.clone();
+            if !copy.tool_calls.is_empty() {
+                copy.content = render_fallback_message_body(&copy);
+                copy.tool_calls.clear();
+            }
+            copy
+        })
+        .collect();
     let Some(tools) = tools_json.map(str::trim).filter(|t| !t.is_empty()) else {
         return out;
     };
     let tool_block = format!("Available tools:\n{tools}");
-    if let Some(first_sys) = out.iter_mut().find(|m| m.role.eq_ignore_ascii_case("system")) {
+    if let Some(first_sys) = out
+        .iter_mut()
+        .find(|m| m.role.eq_ignore_ascii_case("system") || m.role.eq_ignore_ascii_case("developer"))
+    {
         if first_sys.content.trim().is_empty() {
             first_sys.content = tool_block;
         } else {
             first_sys.content = format!("{}\n\n{tool_block}", first_sys.content);
         }
     } else {
-        out.insert(
-            0,
-            ChatMessage {
-                role: "system".to_string(),
-                content: tool_block,
-            },
-        );
+        out.insert(0, ChatMessage::text("system", tool_block));
     }
     out
 }
@@ -359,8 +551,13 @@ pub fn format_chat_prompt(
     match family {
         ChatTemplateFamily::ChatMl => {
             for msg in &prepared {
+                let role = if msg.role.eq_ignore_ascii_case("developer") {
+                    "system"
+                } else {
+                    msg.role.as_str()
+                };
                 prompt.push_str("<|im_start|>");
-                prompt.push_str(&msg.role);
+                prompt.push_str(role);
                 prompt.push('\n');
                 prompt.push_str(&msg.content);
                 prompt.push_str("<|im_end|>\n");
@@ -369,8 +566,13 @@ pub fn format_chat_prompt(
         }
         ChatTemplateFamily::Llama3 => {
             for msg in &prepared {
+                let role = if msg.role.eq_ignore_ascii_case("developer") {
+                    "system"
+                } else {
+                    msg.role.as_str()
+                };
                 prompt.push_str("<|start_header_id|>");
-                prompt.push_str(&msg.role);
+                prompt.push_str(role);
                 prompt.push_str("<|end_header_id|>\n\n");
                 prompt.push_str(&msg.content);
                 prompt.push_str("<|eot_id|>");
@@ -478,10 +680,7 @@ mod tests {
     }
 
     fn msg(role: &str, content: &str) -> ChatMessage {
-        ChatMessage {
-            role: role.to_string(),
-            content: content.to_string(),
-        }
+        ChatMessage::text(role, content)
     }
 
     #[test]
@@ -667,6 +866,7 @@ mod tests {
             &ChatRenderOptions {
                 tools: Some(&tools),
                 enable_thinking: Some(true),
+                reasoning_effort: None,
                 add_generation_prompt: true,
             },
         );
@@ -681,6 +881,7 @@ mod tests {
             &ChatRenderOptions {
                 tools: None,
                 enable_thinking: None,
+                reasoning_effort: None,
                 add_generation_prompt: true,
             },
         );
@@ -692,6 +893,7 @@ mod tests {
             &ChatRenderOptions {
                 tools: None,
                 enable_thinking: Some(false),
+                reasoning_effort: None,
                 add_generation_prompt: true,
             },
         );
@@ -703,6 +905,7 @@ mod tests {
             &ChatRenderOptions {
                 tools: None,
                 enable_thinking: Some(false),
+                reasoning_effort: None,
                 add_generation_prompt: false,
             },
         );
@@ -810,5 +1013,111 @@ mod tests {
             render_chat_prompt(&raises, &msgs, &ChatRenderOptions::default()),
             format_chat_prompt(ChatTemplateFamily::Llama3, &msgs, None)
         );
+    }
+
+    #[test]
+    fn jinja_strips_hf_generation_tags_and_renders_qwen4_multiturn_tools() {
+        let qwen4_like = r#"{{- '<|im_start|>system\nReasoning effort is set to ' + (reasoning_effort | default('high')) + '.' -}}
+{%- if tools -%}
+{{- '\n<tools>\n' -}}
+{%- for tool in tools -%}
+{{- tool | tojson + '\n' -}}
+{%- endfor -%}
+{{- '</tools>' -}}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- for message in messages -%}
+{%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
+{%- if role == 'assistant' -%}
+{{- '<|im_start|>assistant\n<think>' -}}
+{%- generation -%}
+{{- (message.get('reasoning_content') or '') + '</think>' + message.get('content', '') -}}
+{%- for tc in message.get('tool_calls') or [] -%}
+{{- '<tool_call>\n<function=' + tc.function.name + '>\n' -}}
+{%- for k, v in tc.function.arguments | items -%}
+{{- '<parameter=' + k + '>\n' + (v if v is string else v | tojson) + '\n</parameter>\n' -}}
+{%- endfor -%}
+{{- '</function>\n</tool_call>' -}}
+{%- endfor -%}
+{{- '<|im_end|>' -}}
+{%- endgeneration -%}
+{{- '\n' -}}
+{%- elif role == 'tool' -%}
+{{- '<|im_start|>tool\n[' + (message.get('tool_call_id') or '') + '] ' + message.get('content', '') + '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + role + '\n' + message.get('content', '') + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{- '<|im_start|>assistant\n<think>' -}}
+{%- endif -%}"#;
+
+        let resolved = ResolvedChatTemplate {
+            family: ChatTemplateFamily::ChatMl,
+            jinja_source: Some(qwen4_like.to_string()),
+            bos_token: String::new(),
+            eos_token: "<|im_end|>".to_string(),
+        };
+
+        let anth_tools = vec![json!({
+            "name": "read_file",
+            "description": "Read a file",
+            "input_schema": {
+                "type": "object",
+                "properties": { "path": { "type": "string" }, "limit": { "type": "integer" } },
+                "required": ["path"]
+            }
+        })];
+        let normalized_tools = normalize_tools_for_template(&anth_tools);
+        assert_eq!(normalized_tools[0]["type"], "function");
+        assert_eq!(normalized_tools[0]["function"]["name"], "read_file");
+        assert!(normalized_tools[0]["function"]["parameters"].is_object());
+        assert!(normalized_tools[0]["function"].get("input_schema").is_none());
+
+        let msgs = vec![
+            ChatMessage::text("developer", "Follow workspace rules."),
+            ChatMessage::text("user", "Inspect Cargo.toml"),
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: String::new(),
+                reasoning_content: Some("Need to read Cargo.toml first.".to_string()),
+                tool_calls: vec![ChatToolCall {
+                    id: Some("call_0".to_string()),
+                    name: "read_file".to_string(),
+                    arguments: Value::String(r#"{"path":"Cargo.toml","limit":20}"#.to_string()),
+                }],
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                content: "[workspace]\nmembers = []".to_string(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_0".to_string()),
+                name: Some("read_file".to_string()),
+            },
+        ];
+
+        let rendered = render_chat_prompt(
+            &resolved,
+            &msgs,
+            &ChatRenderOptions {
+                tools: Some(&normalized_tools),
+                enable_thinking: Some(true),
+                reasoning_effort: Some("low"),
+                add_generation_prompt: true,
+            },
+        );
+        assert!(rendered.contains("Reasoning effort is set to low."));
+        assert!(rendered.contains("<tools>"));
+        assert!(rendered.contains("\"parameters\""));
+        assert!(rendered.contains("<|im_start|>system\nFollow workspace rules.<|im_end|>"));
+        assert!(rendered.contains("<think>Need to read Cargo.toml first.</think>"));
+        assert!(rendered.contains("<function=read_file>\n"));
+        assert!(rendered.contains("<parameter=path>\nCargo.toml\n</parameter>"));
+        assert!(rendered.contains("<parameter=limit>\n20\n</parameter>"));
+        assert!(rendered.contains("<|im_start|>tool\n[call_0] [workspace]\nmembers = []<|im_end|>"));
+        assert!(rendered.ends_with("<|im_start|>assistant\n<think>"));
     }
 }

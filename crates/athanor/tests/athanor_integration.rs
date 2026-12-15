@@ -1961,6 +1961,239 @@ async fn live_loader_hf_mock_cache_offline_and_metadata_preflight() {
     let uncached = ModelTarget::parse("hf://org/uncached", false);
     assert!(offline_loader.prepare("hf-miss", &uncached, &hw_cpu).is_err());
 
-    let _ = fs::remove_dir_all(&root); // ignore: temp test dir cleanup.
+    let _ = fs::remove_dir_all(&root); // ignore: temp test directory cleanup.
+}
+
+#[tokio::test]
+async fn openai_stream_options_usage_and_anthropic_multiturn_tool_history() {
+    let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+        .probe()
+        .unwrap();
+    let loader = Arc::new(SyntheticTestLoader::new());
+    let supervisor = ModelSupervisor::start_with(
+        loader,
+        hw,
+        "synthetic-dense".into(),
+        ModelTarget::Synthetic(ArchitectureKind::DenseTransformer),
+    )
+    .await
+    .expect("start supervisor");
+
+    let state = AppState::new(supervisor, ServerConfig::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = build_router(state);
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await; // ignore: test server stops on abort.
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. OpenAI chat completions streaming with stream_options.include_usage=true + multi-turn tool history.
+    let sse_text = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "synthetic-dense",
+            "reasoning_effort": "low",
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "max_tokens": 8,
+            "temperature": 0.0,
+            "messages": [
+                { "role": "developer", "content": "Be brief." },
+                { "role": "user", "content": "Read a.rs" },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning_content": "Calling read_file",
+                    "tool_calls": [{
+                        "id": "call_0",
+                        "type": "function",
+                        "function": { "name": "read_file", "arguments": "{\"path\":\"a.rs\"}" }
+                    }]
+                },
+                { "role": "tool", "tool_call_id": "call_0", "name": "read_file", "content": "fn main() {}" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let mut saw_usage_chunk = false;
+    let mut saw_done = false;
+    for line in sse_text.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            saw_done = true;
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(data)
+            && v["choices"].as_array().is_some_and(Vec::is_empty)
+            && v["usage"]["prompt_tokens"].as_u64().is_some_and(|n| n > 0)
+            && v["usage"]["total_tokens"].as_u64().is_some_and(|n| n > 0)
+        {
+            saw_usage_chunk = true;
+        }
+    }
+    assert!(saw_usage_chunk, "missing final usage chunk in SSE: {sse_text}");
+    assert!(saw_done, "missing [DONE] marker in SSE");
+
+    // 2. Anthropic multi-turn tool_use + tool_result (array content + is_error) + count_tokens.
+    let anth_tools = json!([{
+        "name": "rf",
+        "input_schema": { "type": "object" }
+    }]);
+    let anth_messages = json!([
+        { "role": "user", "content": [{ "type": "text", "text": "a" }] },
+        {
+            "role": "assistant",
+            "content": [
+                { "type": "thinking", "thinking": "k" },
+                { "type": "tool_use", "id": "t1", "name": "rf", "input": { "p": "a" } }
+            ]
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "is_error": true,
+                    "content": [{ "type": "text", "text": "e" }]
+                },
+                { "type": "text", "text": "b" }
+            ]
+        }
+    ]);
+    let count_resp: Value = client
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&json!({
+            "model": "synthetic-dense",
+            "system": [{ "type": "text", "text": "sys" }],
+            "tools": anth_tools,
+            "messages": anth_messages
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(count_resp["input_tokens"].as_u64().unwrap_or(0) > 10, "count_resp={count_resp}");
+
+    let anth_resp: Value = client
+        .post(format!("{base}/v1/messages"))
+        .json(&json!({
+            "model": "synthetic-dense",
+            "max_tokens": 8,
+            "temperature": 0.0,
+            "system": [{ "type": "text", "text": "sys" }],
+            "tools": anth_tools,
+            "messages": anth_messages
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(anth_resp["type"], "message", "anth_resp={anth_resp}");
+    assert_eq!(anth_resp["role"], "assistant");
+    assert!(anth_resp["usage"]["input_tokens"].as_u64().unwrap_or(0) > 10);
+    assert!(matches!(
+        anth_resp["stop_reason"].as_str(),
+        Some("end_turn" | "max_tokens" | "tool_use")
+    ));
+
+    // 3. HTTP POST /v1/responses (forced function_call) + GET /v1/responses/{id} + chained SSE function_call_output.
+    let resp_tool = json!({
+        "type": "function",
+        "name": "ping",
+        "parameters": {
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"],
+            "additionalProperties": false
+        }
+    });
+    let r1: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "synthetic-dense",
+            "instructions": "Be brief.",
+            "reasoning": { "effort": "low" },
+            "input": "ping now",
+            "tools": [resp_tool],
+            "tool_choice": { "type": "function", "name": "ping" },
+            "max_output_tokens": 128,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["object"], "response", "r1={r1}");
+    let r1_id = r1["id"].as_str().expect("r1 id");
+    let fc = r1["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .expect("expected function_call output item");
+    assert_eq!(fc["name"], "ping");
+    let call_id = fc["call_id"].as_str().expect("call_id");
+    let fc_args: Value = serde_json::from_str(fc["arguments"].as_str().unwrap()).unwrap();
+    assert!(fc_args["ok"].is_boolean());
+
+    let fetched: Value = client
+        .get(format!("{base}/v1/responses/{r1_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched["id"], r1_id);
+
+    let missing = client
+        .get(format!("{base}/v1/responses/resp_does_not_exist"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let r2_sse = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "synthetic-dense",
+            "previous_response_id": r1_id,
+            "stream": true,
+            "max_output_tokens": 8,
+            "temperature": 0.0,
+            "input": [{
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": "pong"
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(r2_sse.contains("event: response.created"), "r2_sse={r2_sse}");
+    assert!(r2_sse.contains("event: response.in_progress"), "r2_sse={r2_sse}");
+    assert!(r2_sse.contains("event: response.completed"), "r2_sse={r2_sse}");
+
+    srv_handle.abort();
 }
 

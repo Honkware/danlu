@@ -1,5 +1,9 @@
 pub mod forward;
 pub mod kv_cache;
+pub mod mla;
+pub mod moe_cache;
+pub mod mtp;
+pub mod quest;
 pub mod weights;
 
 use crate::qwen4::DenseQuantMode;
@@ -42,12 +46,89 @@ impl UnifiedQuantPref {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnifiedKvCacheMode {
+    #[default]
+    Auto,
+    Bf16,
+    K8V4Hadamard,
+}
+
+impl UnifiedKvCacheMode {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "bf16" => Ok(Self::Bf16),
+            "k8v4" | "k8v4_hadamard" | "k8v4-hadamard" => Ok(Self::K8V4Hadamard),
+            other => Err(format!(
+                "invalid unified kv cache mode '{other}': expected auto, bf16, or k8v4"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Bf16 => "bf16",
+            Self::K8V4Hadamard => "k8v4",
+        }
+    }
+
+    /// Resolves effective KV cache mode for `cfg`, falling back to `Bf16` if any
+    /// attention layer uses `head_dim != 128`.
+    pub fn resolve_for_config(self, cfg: &ModelConfig) -> Self {
+        match self {
+            Self::Bf16 | Self::Auto => Self::Bf16,
+            Self::K8V4Hadamard => {
+                let all_hd128 = (0..cfg.num_layers as usize).all(|l| {
+                    matches!(
+                        cfg.layer_kinds.get(l),
+                        Some(athanor_ir::model::LayerKind::GatedDeltaNet { .. })
+                    ) || cfg.layer_attn_spec(l).head_dim == 128
+                });
+                if all_hd128 {
+                    Self::K8V4Hadamard
+                } else {
+                    Self::Bf16
+                }
+            }
+        }
+    }
+
+    /// Resolves `Auto` against post-weight free VRAM using `choose_unified_kv_k8v4`.
+    pub fn resolve_with_vram(
+        self,
+        cfg: &ModelConfig,
+        total_pages: usize,
+        post_weights_free_vram_bytes: u64,
+    ) -> Self {
+        match self {
+            Self::Bf16 => Self::Bf16,
+            Self::K8V4Hadamard => Self::K8V4Hadamard.resolve_for_config(cfg),
+            Self::Auto => {
+                let total_tokens = total_pages * crate::unified::kv_cache::UNIFIED_KV_PAGE_TOKENS;
+                let bf16_kv_bytes = estimate_kv_cache_bytes(cfg, total_tokens);
+                if crate::placement::choose_unified_kv_k8v4(
+                    post_weights_free_vram_bytes,
+                    bf16_kv_bytes,
+                    crate::placement::detect_wddm_or_wsl2(),
+                ) {
+                    Self::K8V4Hadamard.resolve_for_config(cfg)
+                } else {
+                    Self::Bf16
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct UnifiedOptions {
     pub device_ordinal: i32,
     pub max_seq_len: usize,
     pub max_slots: usize,
     pub quant: UnifiedQuantPref,
+    pub kv_cache: UnifiedKvCacheMode,
     pub use_graphs: bool,
     pub use_pdl: bool,
 }
@@ -59,6 +140,7 @@ impl Default for UnifiedOptions {
             max_seq_len: 8192,
             max_slots: 4,
             quant: UnifiedQuantPref::Auto,
+            kv_cache: UnifiedKvCacheMode::Bf16,
             use_graphs: true,
             use_pdl: true,
         }
@@ -164,6 +246,9 @@ pub struct UnifiedKernels {
     pub linear_fp8_f32: CudaFunction,
     pub linear_fp8_swiglu: CudaFunction,
     pub linear_fp8_geglu: CudaFunction,
+    pub linear_fp8_t32_bf16: CudaFunction,
+    pub linear_fp8_t32_swiglu: CudaFunction,
+    pub linear_fp8_t32_geglu: CudaFunction,
     pub gemv_nvfp4_t1_bf16: CudaFunction,
     pub gemv_nvfp4_t1_f32: CudaFunction,
     pub gemv_nvfp4_t1_swiglu: CudaFunction,
@@ -172,30 +257,51 @@ pub struct UnifiedKernels {
     pub linear_nvfp4_f32: CudaFunction,
     pub linear_nvfp4_swiglu: CudaFunction,
     pub linear_nvfp4_geglu: CudaFunction,
+    pub linear_nvfp4_t32_bf16: CudaFunction,
+    pub linear_nvfp4_t32_swiglu: CudaFunction,
+    pub linear_nvfp4_t32_geglu: CudaFunction,
+    pub linear_nvfp4_4way_t1: CudaFunction,
+    pub linear_nvfp4_4way_t8: CudaFunction,
+    pub linear_nvfp4_4way_32r_t8: CudaFunction,
     pub embed_gather_scaled_bf16: CudaFunction,
     pub rmsnorm_bf16: CudaFunction,
     pub residual_add_rmsnorm_bf16: CudaFunction,
     pub post_norm_residual_pre_norm_bf16: CudaFunction,
     pub qk_norm_rope_paged_kv_append: CudaFunction,
+    pub qk_norm_rope_paged_kv_append_k8v4: CudaFunction,
+    pub qk_norm_rope_paged_kv_append_batch: CudaFunction,
+    pub qk_norm_rope_paged_kv_append_batch_k8v4: CudaFunction,
     pub paged_gqa_flash_decode_direct: CudaFunction,
+    pub paged_gqa_flash_decode_direct_k8v4: CudaFunction,
+    pub paged_gqa_flash_decode_direct_batch: CudaFunction,
+    pub paged_gqa_flash_decode_direct_batch_k8v4: CudaFunction,
     pub paged_gqa_flash_decode_splitk: CudaFunction,
+    pub paged_gqa_flash_decode_splitk_k8v4: CudaFunction,
     pub paged_gqa_flash_decode_merge: CudaFunction,
+    pub paged_gqa_flash_decode_merge_k8v4: CudaFunction,
     pub paged_gqa_prefill_causal: CudaFunction,
+    pub paged_gqa_prefill_causal_k8v4: CudaFunction,
+    pub sage2pp_prefill_causal: CudaFunction,
+    pub sage2pp_prefill_causal_k8v4: CudaFunction,
+    pub supports_fp8_mma: bool,
     pub logit_softcap_f32: CudaFunction,
     pub moe_route_and_shared_gate: CudaFunction,
     pub moe_compact_unique: CudaFunction,
+    pub moe_build_csr: CudaFunction,
     pub moe_up_act_bf16_t1: CudaFunction,
     pub moe_up_act_bf16_dedup: CudaFunction,
     pub moe_up_act_fp8_t1: CudaFunction,
     pub moe_up_act_fp8_dedup: CudaFunction,
     pub moe_up_act_nvfp4_t1: CudaFunction,
     pub moe_up_act_nvfp4_dedup: CudaFunction,
+    pub moe_up_swiglu_nvfp4_csr: CudaFunction,
     pub moe_down_combine_bf16_t1: CudaFunction,
     pub moe_down_combine_bf16_dedup: CudaFunction,
     pub moe_down_combine_fp8_t1: CudaFunction,
     pub moe_down_combine_fp8_dedup: CudaFunction,
     pub moe_down_combine_nvfp4_t1: CudaFunction,
     pub moe_down_combine_nvfp4_dedup: CudaFunction,
+    pub moe_down_combine_nvfp4_csr: CudaFunction,
     pub moe_reduce_bf16: CudaFunction,
     pub lm_head_full_argmax_bf16: CudaFunction,
     pub lm_head_full_argmax_fp8: CudaFunction,
@@ -208,6 +314,21 @@ pub struct UnifiedKernels {
     pub lm_head_topk_fp8: CudaFunction,
     pub lm_head_topk_nvfp4: CudaFunction,
     pub lm_head_topk_reduce: CudaFunction,
+    pub dequant_q4k_to_bf16: CudaFunction,
+    pub gemv_q4k_t1_bf16: CudaFunction,
+    pub gemv_iq4xs_t1_bf16: CudaFunction,
+    pub dequant_exl3_mul1_tiles_bf16: CudaFunction,
+    pub exl3_wht128_rows_suh_bf16: CudaFunction,
+    pub exl3_wht128_cols_svh_bf16: CudaFunction,
+    pub gemv_exl3_4bit_t1_bf16: CudaFunction,
+    pub gemv_exl3_4bit_batch_bf16: CudaFunction,
+    pub gemv_exl3_kbit_batch_bf16: CudaFunction,
+    pub exl3_4bit_splitk_part_f32: CudaFunction,
+    pub exl3_splitk_wht128_svh_bf16: CudaFunction,
+    pub moe_up_act_exl3_t1: CudaFunction,
+    pub moe_down_combine_exl3_t1: CudaFunction,
+    pub moe_up_act_exl3_dedup: CudaFunction,
+    pub moe_down_combine_exl3_dedup: CudaFunction,
 }
 
 impl UnifiedKernels {
@@ -230,6 +351,12 @@ impl UnifiedKernels {
         let m_tr = by_name
             .remove("transformer")
             .ok_or_else(|| QuantError::CodecError("missing transformer module".into()))?;
+        let m_gguf = by_name
+            .remove("gguf_native")
+            .ok_or_else(|| QuantError::CodecError("missing gguf_native module".into()))?;
+        let m_exl3 = by_name
+            .remove("exl3")
+            .ok_or_else(|| QuantError::CodecError("missing exl3 module".into()))?;
 
         let gemv_bf16_t1_bf16 = m_lin.function("gemv_bf16_t1_bf16")?;
         gemv_bf16_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
@@ -257,6 +384,8 @@ impl UnifiedKernels {
         gemv_nvfp4_t1_swiglu.set_max_dynamic_smem_bytes(65536)?;
         let gemv_nvfp4_t1_geglu = m_lin.function("gemv_nvfp4_t1_geglu")?;
         gemv_nvfp4_t1_geglu.set_max_dynamic_smem_bytes(65536)?;
+        let linear_nvfp4_4way_t1 = m_lin.function("linear_nvfp4_4way_t1")?;
+        linear_nvfp4_4way_t1.set_max_dynamic_smem_bytes(65536)?;
 
         let lm_head_full_argmax_bf16 = m_df.function("lm_head_full_argmax_bf16")?;
         lm_head_full_argmax_bf16.set_max_dynamic_smem_bytes(49152)?;
@@ -264,6 +393,18 @@ impl UnifiedKernels {
         lm_head_full_argmax_fp8.set_max_dynamic_smem_bytes(49152)?;
         let lm_head_full_argmax_nvfp4 = m_df.function("lm_head_full_argmax_nvfp4")?;
         lm_head_full_argmax_nvfp4.set_max_dynamic_smem_bytes(49152)?;
+
+        let dequant_q4k_to_bf16 = m_gguf.function("dequant_q4k_to_bf16")?;
+        let gemv_q4k_t1_bf16 = m_gguf.function("gemv_q4k_t1_bf16")?;
+        gemv_q4k_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
+        let gemv_iq4xs_t1_bf16 = m_gguf.function("gemv_iq4xs_t1_bf16")?;
+        gemv_iq4xs_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
+
+        let dequant_exl3_mul1_tiles_bf16 = m_exl3.function("dequant_exl3_mul1_tiles_bf16")?;
+        let exl3_wht128_rows_suh_bf16 = m_exl3.function("exl3_wht128_rows_suh_bf16")?;
+        let exl3_wht128_cols_svh_bf16 = m_exl3.function("exl3_wht128_cols_svh_bf16")?;
+        let gemv_exl3_4bit_t1_bf16 = m_exl3.function("gemv_exl3_4bit_t1_bf16")?;
+        gemv_exl3_4bit_t1_bf16.set_max_dynamic_smem_bytes(65536)?;
 
         Ok(Self {
             reduce_absmax_bf16: m_lin.function("reduce_absmax_bf16")?,
@@ -285,6 +426,9 @@ impl UnifiedKernels {
             linear_fp8_f32: m_lin.function("linear_fp8_f32")?,
             linear_fp8_swiglu: m_lin.function("linear_fp8_swiglu")?,
             linear_fp8_geglu: m_lin.function("linear_fp8_geglu")?,
+            linear_fp8_t32_bf16: m_lin.function("linear_fp8_t32_bf16")?,
+            linear_fp8_t32_swiglu: m_lin.function("linear_fp8_t32_swiglu")?,
+            linear_fp8_t32_geglu: m_lin.function("linear_fp8_t32_geglu")?,
             gemv_nvfp4_t1_bf16,
             gemv_nvfp4_t1_f32,
             gemv_nvfp4_t1_swiglu,
@@ -293,30 +437,58 @@ impl UnifiedKernels {
             linear_nvfp4_f32: m_lin.function("linear_nvfp4_f32")?,
             linear_nvfp4_swiglu: m_lin.function("linear_nvfp4_swiglu")?,
             linear_nvfp4_geglu: m_lin.function("linear_nvfp4_geglu")?,
+            linear_nvfp4_t32_bf16: m_lin.function("linear_nvfp4_t32_bf16")?,
+            linear_nvfp4_t32_swiglu: m_lin.function("linear_nvfp4_t32_swiglu")?,
+            linear_nvfp4_t32_geglu: m_lin.function("linear_nvfp4_t32_geglu")?,
+            linear_nvfp4_4way_t1,
+            linear_nvfp4_4way_t8: m_lin.function("linear_nvfp4_4way_t8")?,
+            linear_nvfp4_4way_32r_t8: m_lin.function("linear_nvfp4_4way_32r_t8")?,
             embed_gather_scaled_bf16: m_tr.function("embed_gather_scaled_bf16")?,
             rmsnorm_bf16: m_tr.function("rmsnorm_bf16")?,
             residual_add_rmsnorm_bf16: m_tr.function("residual_add_rmsnorm_bf16")?,
             post_norm_residual_pre_norm_bf16: m_tr.function("post_norm_residual_pre_norm_bf16")?,
             qk_norm_rope_paged_kv_append: m_tr.function("qk_norm_rope_paged_kv_append")?,
+            qk_norm_rope_paged_kv_append_k8v4: m_tr.function("qk_norm_rope_paged_kv_append_k8v4")?,
+            qk_norm_rope_paged_kv_append_batch: m_tr
+                .function("qk_norm_rope_paged_kv_append_batch")?,
+            qk_norm_rope_paged_kv_append_batch_k8v4: m_tr
+                .function("qk_norm_rope_paged_kv_append_batch_k8v4")?,
             paged_gqa_flash_decode_direct: m_tr.function("paged_gqa_flash_decode_direct")?,
+            paged_gqa_flash_decode_direct_k8v4: m_tr
+                .function("paged_gqa_flash_decode_direct_k8v4")?,
+            paged_gqa_flash_decode_direct_batch: m_tr
+                .function("paged_gqa_flash_decode_direct_batch")?,
+            paged_gqa_flash_decode_direct_batch_k8v4: m_tr
+                .function("paged_gqa_flash_decode_direct_batch_k8v4")?,
             paged_gqa_flash_decode_splitk: m_tr.function("paged_gqa_flash_decode_splitk")?,
+            paged_gqa_flash_decode_splitk_k8v4: m_tr
+                .function("paged_gqa_flash_decode_splitk_k8v4")?,
             paged_gqa_flash_decode_merge: m_tr.function("paged_gqa_flash_decode_merge")?,
+            paged_gqa_flash_decode_merge_k8v4: m_tr
+                .function("paged_gqa_flash_decode_merge_k8v4")?,
             paged_gqa_prefill_causal: m_tr.function("paged_gqa_prefill_causal")?,
+            paged_gqa_prefill_causal_k8v4: m_tr.function("paged_gqa_prefill_causal_k8v4")?,
+            sage2pp_prefill_causal: m_tr.function("sage2pp_prefill_causal")?,
+            sage2pp_prefill_causal_k8v4: m_tr.function("sage2pp_prefill_causal_k8v4")?,
+            supports_fp8_mma: target.supports_fp8_cvt(),
             logit_softcap_f32: m_tr.function("logit_softcap_f32")?,
             moe_route_and_shared_gate: m_moe.function("moe_route_and_shared_gate")?,
             moe_compact_unique: m_moe.function("moe_compact_unique")?,
+            moe_build_csr: m_moe.function("moe_build_csr")?,
             moe_up_act_bf16_t1: m_moe.function("moe_up_act_bf16_t1")?,
             moe_up_act_bf16_dedup: m_moe.function("moe_up_act_bf16_dedup")?,
             moe_up_act_fp8_t1: m_moe.function("moe_up_act_fp8_t1")?,
             moe_up_act_fp8_dedup: m_moe.function("moe_up_act_fp8_dedup")?,
             moe_up_act_nvfp4_t1: m_moe.function("moe_up_act_nvfp4_t1")?,
             moe_up_act_nvfp4_dedup: m_moe.function("moe_up_act_nvfp4_dedup")?,
+            moe_up_swiglu_nvfp4_csr: m_moe.function("moe_up_swiglu_nvfp4_csr")?,
             moe_down_combine_bf16_t1: m_moe.function("moe_down_combine_bf16_t1")?,
             moe_down_combine_bf16_dedup: m_moe.function("moe_down_combine_bf16_dedup")?,
             moe_down_combine_fp8_t1: m_moe.function("moe_down_combine_fp8_t1")?,
             moe_down_combine_fp8_dedup: m_moe.function("moe_down_combine_fp8_dedup")?,
             moe_down_combine_nvfp4_t1: m_moe.function("moe_down_combine_nvfp4_t1")?,
             moe_down_combine_nvfp4_dedup: m_moe.function("moe_down_combine_nvfp4_dedup")?,
+            moe_down_combine_nvfp4_csr: m_moe.function("moe_down_combine_nvfp4_csr")?,
             moe_reduce_bf16: m_moe.function("moe_reduce_bf16")?,
             lm_head_full_argmax_bf16,
             lm_head_full_argmax_fp8,
@@ -329,7 +501,22 @@ impl UnifiedKernels {
             lm_head_topk_fp8: m_df.function("lm_head_topk_fp8")?,
             lm_head_topk_nvfp4: m_df.function("lm_head_topk_nvfp4")?,
             lm_head_topk_reduce: m_df.function("lm_head_topk_reduce")?,
-            _modules: vec![m_lin, m_moe, m_df, m_tr],
+            dequant_q4k_to_bf16,
+            gemv_q4k_t1_bf16,
+            gemv_iq4xs_t1_bf16,
+            dequant_exl3_mul1_tiles_bf16,
+            exl3_wht128_rows_suh_bf16,
+            exl3_wht128_cols_svh_bf16,
+            gemv_exl3_4bit_t1_bf16,
+            gemv_exl3_4bit_batch_bf16: m_exl3.function("gemv_exl3_4bit_batch_bf16")?,
+            gemv_exl3_kbit_batch_bf16: m_exl3.function("gemv_exl3_kbit_batch_bf16")?,
+            exl3_4bit_splitk_part_f32: m_exl3.function("exl3_4bit_splitk_part_f32")?,
+            exl3_splitk_wht128_svh_bf16: m_exl3.function("exl3_splitk_wht128_svh_bf16")?,
+            moe_up_act_exl3_t1: m_exl3.function("moe_up_act_exl3_t1")?,
+            moe_down_combine_exl3_t1: m_exl3.function("moe_down_combine_exl3_t1")?,
+            moe_up_act_exl3_dedup: m_exl3.function("moe_up_act_exl3_dedup")?,
+            moe_down_combine_exl3_dedup: m_exl3.function("moe_down_combine_exl3_dedup")?,
+            _modules: vec![m_lin, m_moe, m_df, m_tr, m_gguf, m_exl3],
         })
     }
 }
@@ -374,5 +561,24 @@ mod tests {
                 DenseQuantMode::Nvfp4
             );
         }
+    }
+
+    #[test]
+    fn kv_cache_mode_falls_back_when_head_dim_ne_128() {
+        let mut cfg = ModelConfig::tiny_qwen3();
+        cfg.head_dim = 128;
+        assert_eq!(
+            UnifiedKvCacheMode::K8V4Hadamard.resolve_for_config(&cfg),
+            UnifiedKvCacheMode::K8V4Hadamard
+        );
+        cfg.head_dim = 64;
+        assert_eq!(
+            UnifiedKvCacheMode::K8V4Hadamard.resolve_for_config(&cfg),
+            UnifiedKvCacheMode::Bf16
+        );
+        assert_eq!(
+            UnifiedKvCacheMode::Bf16.resolve_for_config(&cfg),
+            UnifiedKvCacheMode::Bf16
+        );
     }
 }

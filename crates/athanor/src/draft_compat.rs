@@ -226,7 +226,12 @@ fn vram_budget_bytes(hw: &HostHardwareProfile) -> Option<u64> {
     Some(free.saturating_sub(headroom))
 }
 
-fn estimate_dflash_vram_bytes(cfg_v: &Value, target_cfg: &ModelConfig, n_taps: usize) -> (u64, u64) {
+fn estimate_dflash_vram_bytes(
+    cfg_v: &Value,
+    target_cfg: &ModelConfig,
+    n_taps: usize,
+    host_map_codebooks: bool,
+) -> (u64, u64) {
     let df_cfg = cfg_v.get("dflash_config").unwrap_or(cfg_v);
     let num_layers = cfg_v["num_hidden_layers"].as_u64().unwrap_or(5);
     let hidden = cfg_v["hidden_size"]
@@ -241,11 +246,21 @@ fn estimate_dflash_vram_bytes(cfg_v: &Value, target_cfg: &ModelConfig, n_taps: u
     let sel_rank = df_cfg["selector_rank"].as_u64().unwrap_or(256);
     let taps = (n_taps as u64).max(1);
 
-    let fc_bytes = hidden * hidden * taps;
-    let per_layer_proj = hidden * (n_q * head_dim * 2 + n_kv * head_dim * 2 + inter * 3);
-    let codebook_bytes = 2 * (target_cfg.vocab_size as u64) * sel_rank * 2;
+    // DFlash2 linear projections are quantized to NVFP4 (~0.5625 B/param);
+    // on <= 26 GiB GPUs, candidate selector codebooks stay in mapped host RAM.
+    let fc_bytes = (hidden * hidden * taps * 9) / 16;
+    let per_layer_proj = (hidden * (n_q * head_dim * 2 + n_kv * head_dim * 2 + inter * 3) * 9) / 16;
+    let codebook_bytes = if host_map_codebooks {
+        0
+    } else {
+        2 * (target_cfg.vocab_size as u64) * sel_rank * 2
+    };
     let kv_bytes = num_layers * DFLASH_KV_CAP_TOKENS * n_kv * head_dim * 2 * 2;
-    let total = fc_bytes + num_layers * per_layer_proj + hidden * sel_rank + codebook_bytes + kv_bytes;
+    let total = fc_bytes
+        + num_layers * per_layer_proj
+        + (hidden * sel_rank * 9) / 16
+        + codebook_bytes
+        + kv_bytes;
     (total, kv_bytes)
 }
 
@@ -414,8 +429,33 @@ pub fn validate_draft_compatibility(
                 }
             }
 
-            let (est_total, df_kv_bytes) =
-                estimate_dflash_vram_bytes(&raw, &target.cfg, target_layer_ids.len());
+            let host_map_codebooks = hw.cards.first().is_some_and(|c| {
+                let df_cfg = raw.get("dflash_config").unwrap_or(&raw);
+                let sel_rank = df_cfg["selector_rank"].as_u64().unwrap_or(256);
+                let codebook_bytes = 2 * (target.cfg.vocab_size as u64) * sel_rank * 2;
+                athanor_runtime::placement::VramPlacementPlan::solve(
+                    &athanor_runtime::placement::VramPlacementRequest {
+                        free_vram_bytes: c.free_vram_bytes,
+                        total_vram_bytes: c.total_vram_bytes,
+                        is_wddm_or_wsl2: athanor_runtime::placement::detect_wddm_or_wsl2(),
+                        base_weights_bytes: target_vram_bytes,
+                        embed_bf16_bytes: 0,
+                        lm_head_bf16_bytes: 0,
+                        lm_head_nvfp4_bytes: 0,
+                        dflash_body_bytes: 260 << 20,
+                        dflash_codebook_bytes: codebook_bytes,
+                        kv_and_state_bytes: target_plan.kv_pool_bytes,
+                        requested_lm_head_quant: athanor_runtime::DenseQuantMode::Nvfp4,
+                    },
+                )
+                .host_map_dflash_codebooks
+            });
+            let (est_total, df_kv_bytes) = estimate_dflash_vram_bytes(
+                &raw,
+                &target.cfg,
+                target_layer_ids.len(),
+                host_map_codebooks,
+            );
             draft_vram_bytes = est_total;
 
             if let Some(budget) = vram_budget_bytes(hw) {

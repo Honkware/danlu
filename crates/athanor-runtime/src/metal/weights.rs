@@ -658,11 +658,21 @@ pub(crate) fn upload_bf16_linear(
     }
 }
 
+fn ensure_supported_metal_matrix(mat: &DecodedMatrix) -> Result<(), RuntimeError> {
+    if matches!(mat, DecodedMatrix::RawExl3 { .. }) {
+        return Err(RuntimeError::InvalidArgument(
+            "EXL3 native checkpoints are not yet supported on the Metal MSL backend".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn upload_metal_linear(
     ctx: &MetalContext,
     mat: DecodedMatrix,
     mode: DenseQuantMode,
 ) -> Result<MetalLinear, RuntimeError> {
+    ensure_supported_metal_matrix(&mat)?;
     let rows = mat.rows();
     let cols = mat.cols();
     let eff = effective_quant_mode(mode, cols);
@@ -742,6 +752,8 @@ fn upload_metal_gated_pair(
     up: DecodedMatrix,
     mode: DenseQuantMode,
 ) -> Result<MetalGatedPair, RuntimeError> {
+    ensure_supported_metal_matrix(&gate)?;
+    ensure_supported_metal_matrix(&up)?;
     let inter = gate.rows();
     let cols = gate.cols();
     if up.rows() != inter || up.cols() != cols {
@@ -915,6 +927,7 @@ pub fn load_metal_unified_weights(
             "model.language_model.embed_tokens.weight".into(),
         ],
     )?;
+    ensure_supported_metal_matrix(&embed_mat)?;
     let embed_bf16_host = embed_mat.to_bf16();
     let embed_bf16 = ctx.upload_pod(&embed_bf16_host)?;
 
@@ -1519,5 +1532,20 @@ mod tests {
             let rms = (mse / ((rows * cols) as f64)).sqrt();
             assert!(rms < 0.08, "nvfp4 use_had={use_had} rms too high: {rms}");
         }
+    }
+
+    #[test]
+    fn raw_exl3_matrix_fails_closed_for_metal() {
+        let exl3 = DecodedMatrix::RawExl3 {
+            rows: 16,
+            cols: 16,
+            k_bits: 4,
+            cb_id: 0,
+            trellis: vec![0u8; 32],
+            suh: vec![0u8; 32],
+            svh: vec![0u8; 32],
+        };
+        let err = ensure_supported_metal_matrix(&exl3).unwrap_err();
+        assert!(matches!(err, RuntimeError::InvalidArgument(_)));
     }
 }

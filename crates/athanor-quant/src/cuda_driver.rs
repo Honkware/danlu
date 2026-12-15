@@ -39,6 +39,7 @@ pub const CU_ACCESS_PROPERTY_STREAMING: c_int = 1;
 pub const CU_ACCESS_PROPERTY_PERSISTING: c_int = 2;
 
 pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: c_int = 6;
+const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
 
 const CU_JIT_INFO_LOG_BUFFER: c_int = 3;
 const CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES: c_int = 4;
@@ -97,6 +98,9 @@ type FnCuDeviceTotalMem = unsafe extern "C" fn(*mut usize, CuDevice) -> CuResult
 type FnCuMemAlloc = unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult;
 type FnCuMemFree = unsafe extern "C" fn(CuDevicePtr) -> CuResult;
 type FnCuMemAllocHost = unsafe extern "C" fn(*mut *mut c_void, usize) -> CuResult;
+type FnCuMemHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CuResult;
+type FnCuMemHostGetDevicePointer =
+    unsafe extern "C" fn(*mut CuDevicePtr, *mut c_void, c_uint) -> CuResult;
 type FnCuMemFreeHost = unsafe extern "C" fn(*mut c_void) -> CuResult;
 type FnCuMemsetD8Async = unsafe extern "C" fn(CuDevicePtr, u8, usize, CuStream) -> CuResult;
 type FnCuMemcpyHtoDAsync = unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult;
@@ -160,6 +164,8 @@ struct RawCudaApi {
     cu_mem_alloc: FnCuMemAlloc,
     cu_mem_free: FnCuMemFree,
     cu_mem_alloc_host: FnCuMemAllocHost,
+    cu_mem_host_alloc: Option<FnCuMemHostAlloc>,
+    cu_mem_host_get_device_pointer: Option<FnCuMemHostGetDevicePointer>,
     cu_mem_free_host: FnCuMemFreeHost,
     cu_memset_d8_async: FnCuMemsetD8Async,
     cu_memcpy_htod_async: FnCuMemcpyHtoDAsync,
@@ -263,6 +269,9 @@ fn init_raw_api() -> Result<RawCudaApi, String> {
                 .or_else(|_| load_sym(handle, b"cuMemFree\0"))?,
             cu_mem_alloc_host: load_sym(handle, b"cuMemAllocHost_v2\0")
                 .or_else(|_| load_sym(handle, b"cuMemAllocHost\0"))?,
+            cu_mem_host_alloc: load_opt_sym(handle, b"cuMemHostAlloc\0"),
+            cu_mem_host_get_device_pointer: load_opt_sym(handle, b"cuMemHostGetDevicePointer_v2\0")
+                .or_else(|| load_opt_sym(handle, b"cuMemHostGetDevicePointer\0")),
             cu_mem_free_host: load_sym(handle, b"cuMemFreeHost\0")?,
             cu_memset_d8_async: load_sym(handle, b"cuMemsetD8Async\0")?,
             cu_memcpy_htod_async: load_sym(handle, b"cuMemcpyHtoDAsync_v2\0")
@@ -576,6 +585,83 @@ impl CudaDriverContext {
             api: self.inner.api,
             ptr,
             bytes: sz,
+            host_ptr: 0,
+            _ctx: Arc::clone(&self.inner),
+        })
+    }
+
+    pub fn alloc_mapped_host_bytes(&self, src: &[u8]) -> Result<CudaBuffer, QuantError> {
+        self.make_current()?;
+        let host_alloc = self.inner.api.cu_mem_host_alloc.ok_or_else(|| {
+            QuantError::CodecError("cuMemHostAlloc unavailable in libcuda".into())
+        })?;
+        let get_dev_ptr = self.inner.api.cu_mem_host_get_device_pointer.ok_or_else(|| {
+            QuantError::CodecError("cuMemHostGetDevicePointer unavailable in libcuda".into())
+        })?;
+        let sz = src.len().max(16);
+        let mut host_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: host_ptr is a valid out pointer for pinned device-mapped host allocation.
+        check(
+            unsafe { host_alloc(&mut host_ptr, sz, CU_MEMHOSTALLOC_DEVICEMAP) },
+            "cuMemHostAlloc(DEVICEMAP)",
+        )?;
+        let mut dev_ptr: CuDevicePtr = 0;
+        // SAFETY: host_ptr was allocated with CU_MEMHOSTALLOC_DEVICEMAP on the current context.
+        let rc = unsafe { get_dev_ptr(&mut dev_ptr, host_ptr, 0) };
+        if rc != CUDA_SUCCESS {
+            // SAFETY: host_ptr was allocated by cuMemHostAlloc above.
+            let _ = unsafe { (self.inner.api.cu_mem_free_host)(host_ptr) }; // ignore: cleanup on error path
+            return check(rc, "cuMemHostGetDevicePointer").map(|()| unreachable!());
+        }
+        if !src.is_empty() {
+            // SAFETY: host_ptr holds at least src.len() writable bytes and does not overlap src.
+            unsafe {
+                ptr::copy_nonoverlapping(src.as_ptr(), host_ptr.cast::<u8>(), src.len());
+            }
+        }
+        Ok(CudaBuffer {
+            api: self.inner.api,
+            ptr: dev_ptr,
+            bytes: sz,
+            host_ptr: host_ptr as usize,
+            _ctx: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Allocates zero-initialized page-locked host memory mapped into the GPU address space.
+    /// Ideal for sparse long-context KV caches (`262K-1M` tokens) without consuming VRAM.
+    pub fn alloc_mapped_host_zeroed(&self, bytes: usize) -> Result<CudaBuffer, QuantError> {
+        self.make_current()?;
+        let host_alloc = self.inner.api.cu_mem_host_alloc.ok_or_else(|| {
+            QuantError::CodecError("cuMemHostAlloc unavailable in libcuda".into())
+        })?;
+        let get_dev_ptr = self.inner.api.cu_mem_host_get_device_pointer.ok_or_else(|| {
+            QuantError::CodecError("cuMemHostGetDevicePointer unavailable in libcuda".into())
+        })?;
+        let sz = bytes.max(16);
+        let mut host_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: host_ptr is a valid out pointer for pinned device-mapped host allocation.
+        check(
+            unsafe { host_alloc(&mut host_ptr, sz, CU_MEMHOSTALLOC_DEVICEMAP) },
+            "cuMemHostAlloc(DEVICEMAP)",
+        )?;
+        let mut dev_ptr: CuDevicePtr = 0;
+        // SAFETY: host_ptr was allocated with CU_MEMHOSTALLOC_DEVICEMAP on the current context.
+        let rc = unsafe { get_dev_ptr(&mut dev_ptr, host_ptr, 0) };
+        if rc != CUDA_SUCCESS {
+            // SAFETY: host_ptr was allocated by cuMemHostAlloc above.
+            let _ = unsafe { (self.inner.api.cu_mem_free_host)(host_ptr) }; // ignore: cleanup on error path
+            return check(rc, "cuMemHostGetDevicePointer").map(|()| unreachable!());
+        }
+        // SAFETY: host_ptr points to `sz` writable bytes freshly allocated above.
+        unsafe {
+            ptr::write_bytes(host_ptr.cast::<u8>(), 0, sz);
+        }
+        Ok(CudaBuffer {
+            api: self.inner.api,
+            ptr: dev_ptr,
+            bytes: sz,
+            host_ptr: host_ptr as usize,
             _ctx: Arc::clone(&self.inner),
         })
     }
@@ -693,6 +779,7 @@ pub struct CudaBuffer {
     api: &'static RawCudaApi,
     pub ptr: CuDevicePtr,
     pub bytes: usize,
+    host_ptr: usize,
     _ctx: Arc<RawCudaContext>,
 }
 
@@ -762,6 +849,39 @@ impl CudaBuffer {
         )
     }
 
+    pub fn slice_dtoh_async<T>(
+        &self,
+        byte_offset: usize,
+        dst: &mut [T],
+        stream: &CudaStream,
+    ) -> Result<(), QuantError> {
+        let n = core::mem::size_of_val(dst);
+        let end = byte_offset
+            .checked_add(n)
+            .ok_or_else(|| QuantError::InvalidShape("D2H offset overflow".into()))?;
+        if end > self.bytes {
+            return Err(QuantError::InvalidShape(format!(
+                "D2H slice [{byte_offset}, {end}) > alloc {}",
+                self.bytes
+            )));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        // SAFETY: slice bounds validated above and `dst` is writable host memory for `n` bytes.
+        check(
+            unsafe {
+                (self.api.cu_memcpy_dtoh_async)(
+                    dst.as_mut_ptr().cast(),
+                    self.ptr + byte_offset as u64,
+                    n,
+                    stream.raw,
+                )
+            },
+            "cuMemcpyDtoHAsync",
+        )
+    }
+
     pub fn dtoh_async<T>(&self, dst: &mut [T], stream: &CudaStream) -> Result<(), QuantError> {
         let n = core::mem::size_of_val(dst);
         if n > self.bytes {
@@ -780,7 +900,12 @@ impl CudaBuffer {
 
 impl Drop for CudaBuffer {
     fn drop(&mut self) {
-        if self.ptr != 0 {
+        if self.host_ptr != 0 {
+            // SAFETY: Allocated by `cuMemHostAlloc`.
+            let _ = unsafe { (self.api.cu_mem_free_host)(self.host_ptr as *mut c_void) }; // ignore: best-effort Drop cleanup
+            self.host_ptr = 0;
+            self.ptr = 0;
+        } else if self.ptr != 0 {
             // SAFETY: Allocated by `cuMemAlloc_v2`.
             let _ = unsafe { (self.api.cu_mem_free)(self.ptr) }; // ignore: best-effort Drop cleanup
             self.ptr = 0;
@@ -1128,5 +1253,25 @@ impl CudaFunction {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CudaDriverContext;
+
+    #[test]
+    fn mapped_host_bytes_roundtrip_when_cuda_present() {
+        let Ok(ctx) = CudaDriverContext::open(0) else {
+            return;
+        };
+        let stream = ctx.new_stream().expect("create cuda stream");
+        let src: Vec<u8> = (0..4096usize).map(|i| ((i * 31) ^ 0xA5) as u8).collect();
+        let buf = ctx.alloc_mapped_host_bytes(&src).expect("alloc mapped host");
+        assert_ne!(buf.dev_ptr(), 0);
+        let mut dst = vec![0u8; src.len()];
+        buf.dtoh_async(&mut dst, &stream).expect("dtoh from mapped host");
+        stream.sync().expect("sync stream");
+        assert_eq!(dst, src);
     }
 }

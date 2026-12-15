@@ -1,5 +1,7 @@
 pub mod builder;
+pub mod exl3;
 pub mod gdn;
+pub mod gguf_native;
 pub mod gr_ple;
 pub mod linear;
 pub mod lm_head_dflash;
@@ -8,7 +10,9 @@ pub mod qsa;
 pub mod transformer;
 
 pub use builder::{PtxKernel, PtxModule, PtxParam, PtxReg, PtxTarget, PtxType};
+pub use exl3::build_exl3_module;
 pub use gdn::build_gdn_module;
+pub use gguf_native::build_gguf_native_module;
 pub use gr_ple::{build_gr_ple_module, pack_bf16_mma_16x32};
 pub use linear::{LinearEpilogue, build_linear_module};
 pub use lm_head_dflash::build_lm_head_dflash_module;
@@ -38,5 +42,7 @@ pub fn build_all_unified_modules(target: PtxTarget) -> Vec<(&'static str, String
         ("moe", build_moe_module(target)),
         ("lm_head_dflash", build_lm_head_dflash_module(target)),
         ("transformer", build_transformer_module(target)),
+        ("gguf_native", build_gguf_native_module(target)),
+        ("exl3", build_exl3_module(target)),
     ]
 }

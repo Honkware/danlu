@@ -27,6 +27,9 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "linear_fp8_shared_add",
             "linear_fp8_swiglu",
             "linear_fp8_geglu",
+            "linear_fp8_t32_bf16",
+            "linear_fp8_t32_swiglu",
+            "linear_fp8_t32_geglu",
             "linear_fp8_2way_bf16",
             "gemv_nvfp4_t1_bf16",
             "gemv_nvfp4_t1_f32",
@@ -40,6 +43,9 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "linear_nvfp4_shared_add",
             "linear_nvfp4_swiglu",
             "linear_nvfp4_geglu",
+            "linear_nvfp4_t32_bf16",
+            "linear_nvfp4_t32_swiglu",
+            "linear_nvfp4_t32_geglu",
             "linear_nvfp4_4way_t1",
             "linear_nvfp4_4way_t8",
             "linear_nvfp4_4way_32r_t8",
@@ -63,6 +69,7 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "gr_down_splitk_reduce",
             "gr_down_silu_inject_fp8_t1",
             "gr_down_silu_inject_fp8_batch",
+            "gr_down_silu_inject_fp8_t32",
             "gr_up_mix_reduce",
             "gr_up_mix_reduce_t1",
             "gr_up_mix_reduce_batch",
@@ -70,6 +77,7 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "gr_up_mix_reduce_packed_batch",
             "gr_up_mix_reduce_fp8_t1",
             "gr_up_mix_reduce_fp8_batch",
+            "gr_up_mix_reduce_fp8_t32",
             "gr_residual_inject",
             "ple_dequant_fp8",
             "ple_gate_gv_conv_norm",
@@ -87,6 +95,8 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "gdn_recurrent_fp32",
             "gdn_recurrent_chronostate16_fused",
             "gdn_recurrent_fp32_fused",
+            "gdn_prefill_chunk32_fp32",
+            "gdn_prefill_chunk32_chronostate16",
             "gdn_commit_all_layers",
             "gdn_out_norm_sigmoid",
         ],
@@ -99,6 +109,7 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "qsa_indexer_top512",
             "qsa_attention_splitk",
             "qsa_attention_merge_sigmoid",
+            "qsa_attention_prefill_tiled",
         ],
     ),
     (
@@ -106,9 +117,11 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
         &[
             "moe_route_and_shared_gate",
             "moe_compact_unique",
+            "moe_build_csr",
             "moe_reduce_route_compact_t8",
             "moe_up_swiglu_nvfp4_t1",
             "moe_up_swiglu_nvfp4_dedup",
+            "moe_up_swiglu_nvfp4_csr",
             "moe_up_act_nvfp4_t1",
             "moe_up_act_nvfp4_dedup",
             "moe_up_act_bf16_t1",
@@ -117,6 +130,7 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "moe_up_act_fp8_dedup",
             "moe_down_combine_nvfp4_t1",
             "moe_down_combine_nvfp4_dedup",
+            "moe_down_combine_nvfp4_csr",
             "moe_down_combine_bf16_t1",
             "moe_down_combine_bf16_dedup",
             "moe_down_combine_fp8_t1",
@@ -173,11 +187,43 @@ const EXPECTED_TRANSFORMER_KERNELS: &[&str] = &[
     "residual_add_rmsnorm_bf16",
     "post_norm_residual_pre_norm_bf16",
     "qk_norm_rope_paged_kv_append",
+    "qk_norm_rope_paged_kv_append_k8v4",
+    "qk_norm_rope_paged_kv_append_batch",
+    "qk_norm_rope_paged_kv_append_batch_k8v4",
     "paged_gqa_flash_decode_direct",
+    "paged_gqa_flash_decode_direct_k8v4",
+    "paged_gqa_flash_decode_direct_batch",
+    "paged_gqa_flash_decode_direct_batch_k8v4",
     "paged_gqa_flash_decode_splitk",
+    "paged_gqa_flash_decode_splitk_k8v4",
     "paged_gqa_flash_decode_merge",
+    "paged_gqa_flash_decode_merge_k8v4",
     "paged_gqa_prefill_causal",
+    "paged_gqa_prefill_causal_k8v4",
+    "sage2pp_prefill_causal",
+    "sage2pp_prefill_causal_k8v4",
     "logit_softcap_f32",
+];
+
+const EXPECTED_GGUF_NATIVE_KERNELS: &[&str] = &[
+    "dequant_q4k_to_bf16",
+    "gemv_q4k_t1_bf16",
+    "gemv_iq4xs_t1_bf16",
+];
+
+const EXPECTED_EXL3_KERNELS: &[&str] = &[
+    "dequant_exl3_mul1_tiles_bf16",
+    "exl3_wht128_rows_suh_bf16",
+    "exl3_wht128_cols_svh_bf16",
+    "gemv_exl3_4bit_t1_bf16",
+    "gemv_exl3_4bit_batch_bf16",
+    "gemv_exl3_kbit_batch_bf16",
+    "exl3_4bit_splitk_part_f32",
+    "exl3_splitk_wht128_svh_bf16",
+    "moe_up_act_exl3_t1",
+    "moe_down_combine_exl3_t1",
+    "moe_up_act_exl3_dedup",
+    "moe_down_combine_exl3_dedup",
 ];
 
 struct PtxEntry<'a> {
@@ -813,7 +859,7 @@ fn oracle_unified_ptx_modules_validate_across_targets() {
         PtxTarget::Sm80,
     ] {
         let modules = build_all_unified_modules(target);
-        assert_eq!(modules.len(), EXPECTED_KERNELS.len() + 1);
+        assert_eq!(modules.len(), EXPECTED_KERNELS.len() + 3);
         let expected_target_str = match target {
             PtxTarget::Sm120a => ".target sm_120a",
             PtxTarget::Sm90a => ".target sm_90a",
@@ -860,6 +906,10 @@ fn oracle_unified_ptx_modules_validate_across_targets() {
             let entries = parse_ptx_entries(ptx);
             let expected_list = if *mod_name == "transformer" {
                 EXPECTED_TRANSFORMER_KERNELS
+            } else if *mod_name == "gguf_native" {
+                EXPECTED_GGUF_NATIVE_KERNELS
+            } else if *mod_name == "exl3" {
+                EXPECTED_EXL3_KERNELS
             } else {
                 EXPECTED_KERNELS
                     .iter()

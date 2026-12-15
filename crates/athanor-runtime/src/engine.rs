@@ -1424,6 +1424,184 @@ impl LoadedModel {
         }
     }
 
+    pub fn supports_batch_decode(&self) -> bool {
+        matches!(self.backend, ExecutionBackend::Ptx(_)) && self.max_slots() > 1
+    }
+
+    pub fn decode_batch_greedy(
+        &mut self,
+        batch: &[(u32, u32)],
+    ) -> Result<Vec<u32>, RuntimeError> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => {
+                let pairs: Vec<(usize, u32)> =
+                    batch.iter().map(|&(slot, tok)| (slot as usize, tok)).collect();
+                eng.decode_batch_greedy(&pairs)
+            }
+            _ => {
+                let mut out = Vec::with_capacity(batch.len());
+                for &(slot, tok) in batch {
+                    let (next_tok, _) = self.decode_step_greedy(slot, tok)?;
+                    out.push(next_tok);
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    pub fn decode_batch_topk(
+        &mut self,
+        batch: &[(u32, u32)],
+        k_top: usize,
+    ) -> Result<Vec<(Vec<f32>, Vec<u32>)>, RuntimeError> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        let k = k_top.clamp(1, 128);
+        match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => {
+                let pairs: Vec<(usize, u32)> =
+                    batch.iter().map(|&(slot, tok)| (slot as usize, tok)).collect();
+                eng.decode_batch_topk(&pairs, k)
+            }
+            _ => {
+                let mut out = Vec::with_capacity(batch.len());
+                for &(slot, tok) in batch {
+                    let step = self.decode_step(slot, tok)?;
+                    out.push(Self::extract_top_k_host(&step.logits, k));
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn extract_top_k_host(logits: &[f32], k: usize) -> (Vec<f32>, Vec<u32>) {
+        let mut pairs: Vec<(f32, u32)> = logits
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, s)| (s, i as u32))
+            .collect();
+        let take = k.min(pairs.len());
+        if take < pairs.len() {
+            pairs.select_nth_unstable_by(take, |a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            pairs.truncate(take);
+        }
+        pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let scores = pairs.iter().map(|p| p.0).collect();
+        let ids = pairs.iter().map(|p| p.1).collect();
+        (scores, ids)
+    }
+
+    pub fn prefill_topk(
+        &mut self,
+        slot: u32,
+        tokens: &[u32],
+        k_top: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        if tokens.is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "prefill_topk requires at least one token".into(),
+            ));
+        }
+        let k = k_top.clamp(1, 128);
+        let res = match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => eng.prefill_topk(slot as usize, tokens, k)?,
+            _ => {
+                let pre = self.prefill(slot, tokens)?;
+                return Ok(Self::extract_top_k_host(&pre.logits, k));
+            }
+        };
+        self.register_prefill_prefix(slot, tokens);
+        Ok(res)
+    }
+
+    pub fn prefill_prepare_range(
+        &mut self,
+        slot: u32,
+        tokens: &[u32],
+    ) -> Result<Option<usize>, RuntimeError> {
+        match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => Ok(Some(eng.prefill_prepare_range(slot as usize, tokens)?)),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn prefill_slice_hidden(
+        &mut self,
+        slot: u32,
+        full_prompt: &[u32],
+        start_pos: usize,
+        end_pos: usize,
+    ) -> Result<usize, RuntimeError> {
+        match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => {
+                eng.prefill_slice_hidden(slot as usize, full_prompt, start_pos, end_pos)
+            }
+            _ => Err(RuntimeError::InvalidArgument(
+                "prefill_slice_hidden is only supported on PTX backend".into(),
+            )),
+        }
+    }
+
+    pub fn finish_prefill_greedy(
+        &mut self,
+        slot: u32,
+        full_prompt: &[u32],
+        last_row: usize,
+    ) -> Result<u32, RuntimeError> {
+        let tok = match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => eng.finish_prefill_greedy(last_row)?,
+            _ => {
+                return Err(RuntimeError::InvalidArgument(
+                    "finish_prefill_greedy is only supported on PTX backend".into(),
+                ));
+            }
+        };
+        self.register_prefill_prefix(slot, full_prompt);
+        Ok(tok)
+    }
+
+    pub fn finish_prefill_topk(
+        &mut self,
+        slot: u32,
+        full_prompt: &[u32],
+        last_row: usize,
+        k_top: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        let res = match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => eng.finish_prefill_topk(last_row, k_top)?,
+            _ => {
+                return Err(RuntimeError::InvalidArgument(
+                    "finish_prefill_topk is only supported on PTX backend".into(),
+                ));
+            }
+        };
+        self.register_prefill_prefix(slot, full_prompt);
+        Ok(res)
+    }
+
+    pub fn finish_prefill_logits(
+        &mut self,
+        slot: u32,
+        full_prompt: &[u32],
+        last_row: usize,
+    ) -> Result<(u32, Vec<f32>), RuntimeError> {
+        let res = match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => eng.finish_prefill_logits(last_row)?,
+            _ => {
+                return Err(RuntimeError::InvalidArgument(
+                    "finish_prefill_logits is only supported on PTX backend".into(),
+                ));
+            }
+        };
+        self.register_prefill_prefix(slot, full_prompt);
+        Ok(res)
+    }
+
     pub fn decode_greedy_loop(
         &mut self,
         slot: u32,

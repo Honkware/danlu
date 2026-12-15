@@ -1,6 +1,7 @@
 use athanor_ir::arena::{ARENA_ALIGN, LayoutBuilder};
 use athanor_ir::model::{
-    ActivationKind, ArchitectureKind, DType, GgufMetaValue, LayerKind, ModelConfig, RopeScaling,
+    ActivationKind, ArchitectureKind, AttnOutputGateKind, DType, GgufMetaValue, LayerKind,
+    ModelConfig, Qwen4HyperConnConfig, RopeScaling,
 };
 use athanor_ir::plan::{BatchLadder, ContextBucket, build_decode_plan};
 use athanor_ir::quant::{PrecisionClass, WeightFormat, classify_tensor_name};
@@ -491,4 +492,276 @@ fn oracle_qwen35_gguf_parsing_and_nextn_trim() {
     assert_eq!(cfg12.num_layers, 24);
     assert_eq!(cfg12.gdn_layer_count(), 18);
     assert_eq!(cfg12.kv_layer_count(), 6);
+}
+
+#[test]
+fn oracle_qwen3_6_27b_and_35b_a3b_hf_config() {
+    let qwen3_6_27b_json = r#"{
+        "model_type": "qwen3_5",
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "hidden_size": 5120,
+            "intermediate_size": 17408,
+            "num_hidden_layers": 64,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "vocab_size": 248320,
+            "max_position_embeddings": 262144,
+            "full_attention_interval": 4,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 48,
+            "linear_key_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "output_gate_type": "swish",
+            "mtp_num_hidden_layers": 1
+        }
+    }"#;
+    let cfg_27b = ModelConfig::from_hf_config_json(qwen3_6_27b_json).unwrap();
+    assert!(cfg_27b.has_qk_norm);
+    assert!(!cfg_27b.is_qwen4_moe());
+    assert!(cfg_27b.qsa.is_none());
+    assert_eq!(cfg_27b.attn_output_gate, Some(AttnOutputGateKind::Swish));
+    assert_eq!(cfg_27b.mtp_num_hidden_layers, 1);
+    assert_eq!(cfg_27b.arch, ArchitectureKind::HybridAttentionGdn);
+    assert_eq!(cfg_27b.gdn_layer_count(), 48);
+    assert_eq!(cfg_27b.kv_layer_count(), 16);
+
+    let qwen3_6_35b_json = r#"{
+        "model_type": "qwen3_5_moe",
+        "text_config": {
+            "model_type": "qwen3_5_moe_text",
+            "hidden_size": 2048,
+            "intermediate_size": 8192,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 248320,
+            "full_attention_interval": 4,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "attn_output_gate": true,
+            "num_nextn_predict_layers": 2
+        }
+    }"#;
+    let cfg_35b = ModelConfig::from_hf_config_json(qwen3_6_35b_json).unwrap();
+    assert!(cfg_35b.has_qk_norm);
+    assert!(!cfg_35b.is_qwen4_moe());
+    assert!(cfg_35b.qsa.is_none());
+    assert_eq!(cfg_35b.attn_output_gate, Some(AttnOutputGateKind::Sigmoid));
+    assert_eq!(cfg_35b.mtp_num_hidden_layers, 2);
+    assert_eq!(cfg_35b.arch, ArchitectureKind::HybridAttentionGdn);
+    assert_eq!(cfg_35b.moe.as_ref().unwrap().num_experts, 256);
+
+    let roundtrip: ModelConfig =
+        serde_json::from_str(&serde_json::to_string(&cfg_27b).unwrap()).unwrap();
+    assert_eq!(roundtrip, cfg_27b);
+}
+
+#[test]
+fn oracle_qwen3_8_flash_next_and_qwen4_gguf_metadata() {
+    let qwen3_8_json = r#"{
+        "model_type": "qwen4_exp",
+        "text_config": {
+            "model_type": "qwen4_exp_text",
+            "hidden_size": 2048,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 248320,
+            "full_attention_interval": 4,
+            "hc_count": 4,
+            "hc_lowrank": 256,
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_compress_ratio": 4,
+            "indexer_budget": 2048,
+            "partial_rotary_factor": 0.25,
+            "output_gate_type": "sigmoid",
+            "ngram_vocab_size_base": 10000000,
+            "ple_embed_dim": 2048,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "mtp_num_hidden_layers": 1
+        }
+    }"#;
+    let q38 = ModelConfig::from_hf_config_json(qwen3_8_json).unwrap();
+    assert!(q38.has_qk_norm);
+    assert!(q38.is_qwen4_moe());
+    assert_eq!(q38.attn_output_gate, Some(AttnOutputGateKind::Sigmoid));
+    assert_eq!(q38.mtp_num_hidden_layers, 1);
+    assert_eq!(
+        q38.qwen4_hc,
+        Some(Qwen4HyperConnConfig {
+            hc_count: 4,
+            hc_lowrank: 256,
+        })
+    );
+    assert_eq!(q38.qsa.unwrap().indexer_n_heads, 4);
+    assert_eq!(q38.ple.unwrap().embed_dim, 2048);
+
+    let mut kv_q4 = HashMap::new();
+    kv_q4.insert(
+        "general.architecture".into(),
+        GgufMetaValue::String("qwen4moe".into()),
+    );
+    kv_q4.insert("qwen4moe.embedding_length".into(), GgufMetaValue::U32(2048));
+    kv_q4.insert("qwen4moe.block_count".into(), GgufMetaValue::U32(40));
+    kv_q4.insert(
+        "qwen4moe.attention.head_count".into(),
+        GgufMetaValue::U32(16),
+    );
+    kv_q4.insert(
+        "qwen4moe.attention.head_count_kv".into(),
+        GgufMetaValue::U32(2),
+    );
+    kv_q4.insert(
+        "qwen4moe.attention.key_length".into(),
+        GgufMetaValue::U32(256),
+    );
+    kv_q4.insert(
+        "qwen4moe.rope.dimension_count".into(),
+        GgufMetaValue::U32(64),
+    );
+    kv_q4.insert("qwen4moe.vocab_size".into(), GgufMetaValue::U32(248320));
+    kv_q4.insert(
+        "qwen4moe.full_attention_interval".into(),
+        GgufMetaValue::U32(4),
+    );
+    kv_q4.insert("qwen4moe.ssm.state_size".into(), GgufMetaValue::U32(128));
+    kv_q4.insert("qwen4moe.ssm.group_count".into(), GgufMetaValue::U32(16));
+    kv_q4.insert(
+        "qwen4moe.ssm.time_step_rank".into(),
+        GgufMetaValue::U32(32),
+    );
+    kv_q4.insert("qwen4moe.ssm.conv_kernel".into(), GgufMetaValue::U32(4));
+    kv_q4.insert("qwen4moe.expert_count".into(), GgufMetaValue::U32(256));
+    kv_q4.insert("qwen4moe.expert_used_count".into(), GgufMetaValue::U32(8));
+    kv_q4.insert(
+        "qwen4moe.expert_feed_forward_length".into(),
+        GgufMetaValue::U32(512),
+    );
+    kv_q4.insert("qwen4moe.hc_count".into(), GgufMetaValue::U32(4));
+    kv_q4.insert("qwen4moe.hc_lowrank".into(), GgufMetaValue::U32(256));
+    kv_q4.insert("qwen4moe.indexer_n_heads".into(), GgufMetaValue::U32(4));
+    kv_q4.insert("qwen4moe.indexer_budget".into(), GgufMetaValue::U32(2048));
+    kv_q4.insert(
+        "qwen4moe.ngram_vocab_size_base".into(),
+        GgufMetaValue::U64(10_000_000),
+    );
+    kv_q4.insert(
+        "qwen4moe.nextn_predict_layers".into(),
+        GgufMetaValue::U32(1),
+    );
+    kv_q4.insert(
+        "qwen4moe.attention.output_gate_type".into(),
+        GgufMetaValue::String("sigmoid".into()),
+    );
+    let q4_gguf = ModelConfig::from_gguf_kv(&kv_q4).unwrap();
+    assert!(q4_gguf.has_qk_norm);
+    assert!(q4_gguf.is_qwen4_moe());
+    assert_eq!(q4_gguf.attn_output_gate, Some(AttnOutputGateKind::Sigmoid));
+    assert_eq!(q4_gguf.mtp_num_hidden_layers, 1);
+    assert_eq!(
+        q4_gguf.qwen4_hc,
+        Some(Qwen4HyperConnConfig {
+            hc_count: 4,
+            hc_lowrank: 256,
+        })
+    );
+    let q4_qsa = q4_gguf.qsa.unwrap();
+    assert_eq!(q4_qsa.indexer_n_heads, 4);
+    assert_eq!(q4_qsa.indexer_budget, 2048);
+    assert!((q4_qsa.partial_rotary_factor - 0.25).abs() < 1e-6);
+    assert!(q4_qsa.output_gate_sigmoid);
+    let q4_ple = q4_gguf.ple.unwrap();
+    assert_eq!(q4_ple.ngram_size, 3);
+    assert_eq!(q4_ple.conv_dilation, 3);
+    assert_eq!(q4_ple.embed_dim, 2048);
+
+    let mut kv_exp = HashMap::new();
+    kv_exp.insert(
+        "general.architecture".into(),
+        GgufMetaValue::String("qwen4exp".into()),
+    );
+    kv_exp.insert("qwen4exp.embedding_length".into(), GgufMetaValue::U32(2048));
+    kv_exp.insert("qwen4exp.block_count".into(), GgufMetaValue::U32(8));
+    kv_exp.insert(
+        "qwen4exp.attention.head_count".into(),
+        GgufMetaValue::U32(16),
+    );
+    kv_exp.insert(
+        "qwen4exp.attention.head_count_kv".into(),
+        GgufMetaValue::U32(2),
+    );
+    kv_exp.insert("qwen4exp.vocab_size".into(), GgufMetaValue::U32(248320));
+    kv_exp.insert(
+        "qwen4exp.hyper_connection".into(),
+        GgufMetaValue::Bool(true),
+    );
+    kv_exp.insert("qwen4exp.qsa".into(), GgufMetaValue::Bool(true));
+    kv_exp.insert("qwen4exp.ple".into(), GgufMetaValue::Bool(true));
+    kv_exp.insert(
+        "qwen4exp.mtp_num_hidden_layers".into(),
+        GgufMetaValue::U32(2),
+    );
+    kv_exp.insert(
+        "qwen4exp.attention.output_gate_type".into(),
+        GgufMetaValue::String("swish".into()),
+    );
+    let q4exp_gguf = ModelConfig::from_gguf_kv(&kv_exp).unwrap();
+    assert!(q4exp_gguf.has_qk_norm);
+    assert!(q4exp_gguf.is_qwen4_moe());
+    assert_eq!(
+        q4exp_gguf.attn_output_gate,
+        Some(AttnOutputGateKind::Swish)
+    );
+    assert_eq!(q4exp_gguf.mtp_num_hidden_layers, 2);
+    assert_eq!(q4exp_gguf.qwen4_hc.unwrap().hc_count, 4);
+    assert_eq!(q4exp_gguf.qsa.unwrap().indexer_n_heads, 4);
+    assert!(!q4exp_gguf.qsa.unwrap().output_gate_sigmoid);
+    assert_eq!(q4exp_gguf.ple.unwrap().embed_dim, 2048);
+
+    for arch in ["qwen35", "qwen35moe"] {
+        let mut kv_35 = HashMap::new();
+        kv_35.insert(
+            "general.architecture".into(),
+            GgufMetaValue::String(arch.into()),
+        );
+        kv_35.insert(
+            format!("{arch}.embedding_length"),
+            GgufMetaValue::U32(2048),
+        );
+        kv_35.insert(format!("{arch}.block_count"), GgufMetaValue::U32(4));
+        kv_35.insert(
+            format!("{arch}.attention.head_count"),
+            GgufMetaValue::U32(16),
+        );
+        kv_35.insert(
+            format!("{arch}.attention.head_count_kv"),
+            GgufMetaValue::U32(2),
+        );
+        kv_35.insert(format!("{arch}.vocab_size"), GgufMetaValue::U32(248320));
+        let cfg_35 = ModelConfig::from_gguf_kv(&kv_35).unwrap();
+        assert!(cfg_35.has_qk_norm);
+        assert!(!cfg_35.is_qwen4_moe());
+        assert!(cfg_35.qwen4_hc.is_none());
+        assert!(cfg_35.qsa.is_none());
+        assert!(cfg_35.ple.is_none());
+    }
 }

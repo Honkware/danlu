@@ -6,10 +6,12 @@ pub mod loop_guard;
 pub mod metal;
 pub mod moe_residency;
 pub mod overlap;
+pub mod placement;
 pub mod prefix_cache;
 pub mod qwen4;
 pub mod sampling;
 pub mod speculative;
+pub mod suffix_spec;
 pub mod trace;
 pub mod unified;
 
@@ -28,4 +30,4 @@ pub use qwen4::{
 pub use sampling::SamplingParams;
 pub use speculative::{SpeculativeRunStats, generate_speculative_stream};
 pub use trace::TraceRecorder;
-pub use unified::{UnifiedEngine, UnifiedOptions, UnifiedQuantPref};
+pub use unified::{UnifiedEngine, UnifiedKvCacheMode, UnifiedOptions, UnifiedQuantPref};

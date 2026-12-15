@@ -746,6 +746,7 @@ pub fn run_once(
         quant: quant.to_pref(),
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
+        ..UnifiedOptions::default()
     };
     let active = load_active_for_cli(
         model_spec,
@@ -896,6 +897,7 @@ pub fn chat_cmd(
         quant: quant.to_pref(),
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
+        ..UnifiedOptions::default()
     };
     let active = load_active_for_cli(
         model_spec,
@@ -951,6 +953,7 @@ pub fn chat_cmd(
             &ChatRenderOptions {
                 tools: None,
                 enable_thinking: Some(session.enable_thinking),
+                reasoning_effort: None,
                 add_generation_prompt: true,
             },
         );
@@ -1271,6 +1274,7 @@ pub fn bench_cmd(
         quant: quant.to_pref(),
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
+        ..UnifiedOptions::default()
     };
 
     let t_load = Instant::now();
@@ -1511,6 +1515,7 @@ pub fn parity_cmd(
         quant: quant.to_pref(),
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
+        ..UnifiedOptions::default()
     };
 
     if compare_cpu_gpu {
@@ -1767,6 +1772,7 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
             "ptx.gdn_chronostate_parity",
             "ptx.qsa_sparse_parity",
             "ptx.moe_dedup_parity",
+            "ptx.exl3_moe_parity",
             "ptx.hypercone_exact_parity",
             "ptx.dflash2_block_parity",
             "ptx.transformer_parity",
@@ -1830,9 +1836,9 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
                 PtxTarget::Sm120a,
             ] {
                 let modules = build_all_unified_modules(target);
-                if modules.len() != 7 || modules.iter().any(|(_, ptx)| ptx.is_empty()) {
+                if modules.len() != 9 || modules.iter().any(|(_, ptx)| ptx.is_empty()) {
                     return Err(format!(
-                        "expected 7 non-empty unified PTX modules for {:?}, got {}",
+                        "expected 9 non-empty unified PTX modules for {:?}, got {}",
                         target,
                         modules.len()
                     ));

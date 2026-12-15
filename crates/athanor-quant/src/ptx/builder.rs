@@ -25,8 +25,8 @@ impl PtxTarget {
     pub const fn version_str(self) -> &'static str {
         match self {
             Self::Sm80 => "8.0",
-            Self::Sm89 => "8.1",
-            Self::Sm90a => "8.5",
+            Self::Sm89 => "8.7",
+            Self::Sm90a => "8.7",
             Self::Sm120a => "8.7",
         }
     }
@@ -218,6 +218,10 @@ impl PtxKernel {
         }
     }
 
+    pub fn target(&self) -> PtxTarget {
+        self.target
+    }
+
     pub fn set_maxntid(&mut self, threads: u32) {
         self.maxntid = Some(threads);
     }
@@ -293,6 +297,79 @@ impl PtxKernel {
 
     pub fn emit_label(&mut self, lbl: &str) {
         let _ = writeln!(self.body, "{lbl}:");
+    }
+
+    pub fn bra_uni(&mut self, lbl: &str) {
+        self.emit(format!("bra.uni {lbl};"));
+    }
+
+    pub fn prefetch_l2_256b(&mut self, addr: PtxReg) {
+        self.emit(format!("prefetch.global.L2::256B [{addr}];"));
+    }
+
+    pub fn cp_async_cg_16_zfill(&mut self, smem_u32: PtxReg, gmem_u64: PtxReg, src_bytes: PtxReg) {
+        self.emit(format!(
+            "cp.async.cg.shared.global.L2::128B [{smem_u32}], [{gmem_u64}], 16, {src_bytes};"
+        ));
+    }
+
+    pub fn cp_async_cg_16(&mut self, smem_u32: PtxReg, gmem_u64: PtxReg) {
+        self.emit(format!(
+            "cp.async.cg.shared.global.L2::128B [{smem_u32}], [{gmem_u64}], 16;"
+        ));
+    }
+
+    pub fn cp_async_commit_group(&mut self) {
+        self.emit("cp.async.commit_group;");
+    }
+
+    pub fn cp_async_wait_group(&mut self, n: u32) {
+        self.emit(format!("cp.async.wait_group {n};"));
+    }
+
+    pub fn ldmatrix_x4(&mut self, smem_u32: PtxReg) -> [PtxReg; 4] {
+        let d0 = self.reg(PtxType::B32);
+        let d1 = self.reg(PtxType::B32);
+        let d2 = self.reg(PtxType::B32);
+        let d3 = self.reg(PtxType::B32);
+        self.emit(format!(
+            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{d0}, {d1}, {d2}, {d3}}}, [{smem_u32}];"
+        ));
+        [d0, d1, d2, d3]
+    }
+
+    pub fn ldmatrix_x2(&mut self, smem_u32: PtxReg) -> [PtxReg; 2] {
+        let d0 = self.reg(PtxType::B32);
+        let d1 = self.reg(PtxType::B32);
+        self.emit(format!(
+            "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{{d0}, {d1}}}, [{smem_u32}];"
+        ));
+        [d0, d1]
+    }
+
+    pub fn movmatrix_m8n8_trans(&mut self, src: PtxReg) -> PtxReg {
+        let dst = self.reg(PtxType::B32);
+        self.emit(format!("movmatrix.sync.aligned.m8n8.trans.b16 {dst}, {src};"));
+        dst
+    }
+
+    /// Exact 7-instruction bit-scatter from 8 packed E2M1 nibbles (`q_b32`) to two `.b32` words
+    /// of E4M3 FP8 (`val * 2^-6` exact for all 16 E2M1 values including subnormal +-0.5).
+    /// Returns `(fp8_lo_nibbles, fp8_hi_nibbles)` with zero branches and zero FP ops.
+    pub fn e2m1x8_to_e4m3x8_lop3(&mut self, q_b32: PtxReg) -> (PtxReg, PtxReg) {
+        let t0 = self.reg(PtxType::U32);
+        let t1 = self.reg(PtxType::U32);
+        let t2 = self.reg(PtxType::U32);
+        let fp8_hi = self.reg(PtxType::B32);
+        let fp8_lo = self.reg(PtxType::B32);
+        self.emit(format!("shr.u32 {t1}, {q_b32}, 2;"));
+        self.emit(format!("and.b32 {t1}, {t1}, 0x1c1c1c1c;"));
+        self.emit(format!("lop3.b32 {fp8_hi}, {q_b32}, 0x80808080, {t1}, 0xEA;"));
+        self.emit(format!("shl.b32 {t0}, {q_b32}, 4;"));
+        self.emit(format!("shl.b32 {t2}, {q_b32}, 2;"));
+        self.emit(format!("and.b32 {t2}, {t2}, 0x1c1c1c1c;"));
+        self.emit(format!("lop3.b32 {fp8_lo}, {t0}, 0x80808080, {t2}, 0xEA;"));
+        (fp8_lo, fp8_hi)
     }
 
     pub fn bra(&mut self, lbl: &str) {
@@ -427,7 +504,7 @@ impl PtxKernel {
         let d2 = self.reg(PtxType::B32);
         let d3 = self.reg(PtxType::B32);
         self.emit(format!(
-            "ld.global.nc.L2::cache_hint.v4.b32 {{{d0}, {d1}, {d2}, {d3}}}, [{addr}], {policy};"
+            "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.b32 {{{d0}, {d1}, {d2}, {d3}}}, [{addr}], {policy};"
         ));
         [d0, d1, d2, d3]
     }
@@ -436,9 +513,16 @@ impl PtxKernel {
         let d0 = self.reg(PtxType::B32);
         let d1 = self.reg(PtxType::B32);
         self.emit(format!(
-            "ld.global.nc.L2::cache_hint.v2.b32 {{{d0}, {d1}}}, [{addr}], {policy};"
+            "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.b32 {{{d0}, {d1}}}, [{addr}], {policy};"
         ));
         [d0, d1]
+    }
+
+    pub fn st_global_cs_v4_stream(&mut self, addr: PtxReg, src: [PtxReg; 4], policy: PtxReg) {
+        self.emit(format!(
+            "st.global.cs.L2::cache_hint.v4.b32 [{addr}], {{{}, {}, {}, {}}}, {policy};",
+            src[0], src[1], src[2], src[3]
+        ));
     }
 
     pub fn ld_global_nc_v4_b32(&mut self, addr: PtxReg) -> [PtxReg; 4] {
@@ -1212,6 +1296,78 @@ impl PtxKernel {
             b[0], b[1],
             c[0], c[1], c[2], c[3],
         ));
+    }
+
+    pub fn mma_m16n8k32_e4m3_f16(
+        &mut self,
+        a: [PtxReg; 4],
+        b: [PtxReg; 2],
+        c: [PtxReg; 2],
+        d: [PtxReg; 2],
+    ) {
+        self.emit(format!(
+            "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {{{}, {}}}, {{{}, {}, {}, {}}}, {{{}, {}}}, {{{}, {}}};",
+            d[0], d[1], a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1],
+        ));
+    }
+
+    pub fn mma_m16n8k32_e4m3_f32(
+        &mut self,
+        a: [PtxReg; 4],
+        b: [PtxReg; 2],
+        c: [PtxReg; 4],
+        d: [PtxReg; 4],
+    ) {
+        self.emit(format!(
+            "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {{{}, {}, {}, {}}}, {{{}, {}, {}, {}}}, {{{}, {}}}, {{{}, {}, {}, {}}};",
+            d[0], d[1], d[2], d[3],
+            a[0], a[1], a[2], a[3],
+            b[0], b[1],
+            c[0], c[1], c[2], c[3],
+        ));
+    }
+
+    pub fn mma_m16n8k32_s8_s32(
+        &mut self,
+        a: [PtxReg; 4],
+        b: [PtxReg; 2],
+        c: [PtxReg; 4],
+        d: [PtxReg; 4],
+    ) {
+        self.emit(format!(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{{}, {}, {}, {}}}, {{{}, {}, {}, {}}}, {{{}, {}}}, {{{}, {}, {}, {}}};",
+            d[0], d[1], d[2], d[3],
+            a[0], a[1], a[2], a[3],
+            b[0], b[1],
+            c[0], c[1], c[2], c[3],
+        ));
+    }
+
+    pub fn f32_pair_to_e4m3x2_b16(&mut self, lo: PtxReg, hi: PtxReg) -> PtxReg {
+        let dst = self.reg(PtxType::B16);
+        self.emit(format!("cvt.rn.satfinite.e4m3x2.f32 {dst}, {hi}, {lo};"));
+        dst
+    }
+
+    pub fn f16x2_to_e4m3x2_b16(&mut self, h2: PtxReg) -> PtxReg {
+        let dst = self.reg(PtxType::B16);
+        self.emit(format!("cvt.rn.satfinite.e4m3x2.f16x2 {dst}, {h2};"));
+        dst
+    }
+
+    pub fn halfwarp_reduce_max_f32(&mut self, mut acc: PtxReg) -> PtxReg {
+        let tmp_a = self.reg(PtxType::B32);
+        let tmp_b = self.reg(PtxType::B32);
+        let other = self.reg(PtxType::F32);
+        for offset in [8u32, 4, 2, 1] {
+            self.emit(format!("mov.b32 {tmp_a}, {acc};"));
+            self.emit(format!("shfl.sync.bfly.b32 {tmp_b}, {tmp_a}, {offset}, 31, -1;"));
+            self.emit(format!("mov.b32 {other}, {tmp_b};"));
+            let next = self.reg(PtxType::F32);
+            self.emit(format!("max.f32 {next}, {acc}, {other};"));
+            acc = next;
+        }
+        acc
     }
 
     pub fn warp_reduce_max_f32(&mut self, mut acc: PtxReg) -> PtxReg {
