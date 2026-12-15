@@ -1,12 +1,13 @@
 use athanor_quant::msl::{
     MslAttnParams, MslEmbedParams, MslExl3GatedParams, MslExl3LinearParams, MslExl3MoeParams,
     MslLinearParams, MslLmHeadParams, MslMoeFfnParams, MslMoeReduceParams, MslMoeRouteParams,
-    MslNormParams, MslQkNormRopeParams, MslQwen4EmbedParams, MslQwen4GdnConvParams,
-    MslQwen4GdnOutNormParams, MslQwen4GdnRecParams, MslQwen4GrDownParams, MslQwen4GrInjectParams,
-    MslQwen4GrNormParams, MslQwen4GrUpParams, MslQwen4PleConvParams, MslQwen4PleDequantParams,
-    MslQwen4PleGateParams, MslQwen4QsaAttnParams, MslQwen4QsaIdxParams, MslQwen4QsaMergeParams,
-    MslQwen4QsaPrepParams, MslQwen4QsaTopkParams, MslSoftcapParams, build_all_qwen4_msl_modules,
-    build_all_unified_msl_modules, build_msl_qwen4_module,
+    MslNormParams, MslQkNormRopeParams, MslQkNormRopeTqParams, MslQwen4EmbedParams,
+    MslQwen4GdnConvParams, MslQwen4GdnOutNormParams, MslQwen4GdnRecParams, MslQwen4GrDownParams,
+    MslQwen4GrInjectParams, MslQwen4GrNormParams, MslQwen4GrUpParams, MslQwen4PleConvParams,
+    MslQwen4PleDequantParams, MslQwen4PleGateParams, MslQwen4QsaAttnParams, MslQwen4QsaIdxParams,
+    MslQwen4QsaMergeParams, MslQwen4QsaPrepParams, MslQwen4QsaTopkParams, MslSoftcapParams,
+    MslTqAttnParams, build_all_qwen4_msl_modules, build_all_unified_msl_modules,
+    build_msl_qwen4_module,
 };
 use athanor_quant::{
     MetalContext, MetalEncodeQosGuard, current_thread_qos_class, metal_device_count,
@@ -97,6 +98,9 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
                 "qk_norm_rope_paged_kv_append",
                 "paged_gqa_flash_decode",
                 "paged_gqa_prefill_causal",
+                "qk_norm_rope_tq_kv_append",
+                "paged_gqa_tq_decode",
+                "paged_gqa_tq_prefill",
                 "logit_softcap_f32",
                 "mul_sigmoid_inplace_bf16",
                 "hadamard16_bf16",
@@ -156,6 +160,10 @@ fn msl_param_structs_match_four_byte_aligned_abi() {
     assert_eq!(size_of::<MslQkNormRopeParams>(), 56);
     assert_eq!(align_of::<MslAttnParams>(), 4);
     assert_eq!(size_of::<MslAttnParams>(), 32);
+    assert_eq!(align_of::<MslQkNormRopeTqParams>(), 4);
+    assert_eq!(size_of::<MslQkNormRopeTqParams>(), 64);
+    assert_eq!(align_of::<MslTqAttnParams>(), 4);
+    assert_eq!(size_of::<MslTqAttnParams>(), 40);
     assert_eq!(align_of::<MslSoftcapParams>(), 4);
     assert_eq!(size_of::<MslSoftcapParams>(), 8);
     assert_eq!(align_of::<MslMoeRouteParams>(), 4);
@@ -250,7 +258,7 @@ fn qwen4_msl_module_matches_static_oracle_and_exports_all_kernels() {
         assert_eq!(src.matches('(').count(), src.matches(')').count(), "{mod_name} unbalanced parens");
         total_kernels += src.matches("kernel void ").count();
     }
-    assert_eq!(total_kernels, 79);
+    assert_eq!(total_kernels, 82);
 }
 
 #[test]

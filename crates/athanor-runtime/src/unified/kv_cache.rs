@@ -1,7 +1,10 @@
 use crate::engine::RuntimeError;
 use crate::unified::UnifiedKvCacheMode;
 use athanor_ir::model::{LayerKind, ModelConfig};
-use athanor_quant::{CudaBuffer, CudaDriverContext, CudaStream, QuantError};
+use athanor_quant::{
+    CudaBuffer, CudaDriverContext, CudaStream, QuantError, TQ_SINK_TOKENS, TQ_WINDOW_TOKENS,
+    tq_tables_u32_words,
+};
 use athanor_sched::radix::{
     KV_PAGE_TOKENS, NodeId, PhysicalPagePool, PrefixToken, RadixState, RetainedPayload,
 };
@@ -390,6 +393,10 @@ pub struct GpuPagedKvLayer {
     pub v_pool: CudaBuffer,
     pub k_scales: Option<CudaBuffer>,
     pub v_scales: Option<CudaBuffer>,
+    pub ov_k: Option<CudaBuffer>,
+    pub ov_v: Option<CudaBuffer>,
+    pub ov_tags: Option<CudaBuffer>,
+    pub ov_slot_tag_bytes: usize,
     pub k_page_bytes: usize,
     pub v_page_bytes: usize,
     pub scale_page_bytes: usize,
@@ -399,6 +406,7 @@ pub struct GpuPagedKvLayer {
 pub struct GpuPagedKvPool {
     pub layers: Vec<GpuPagedKvLayer>,
     pub kv_mode: UnifiedKvCacheMode,
+    pub tq_tables: Option<CudaBuffer>,
     pub page_table_dev: CudaBuffer,
     pub pos_dev: CudaBuffer,
     pub seq_len_dev: CudaBuffer,
@@ -448,8 +456,53 @@ impl GpuPagedKvPool {
                     v_pool,
                     k_scales: Some(k_scales),
                     v_scales: Some(v_scales),
+                    ov_k: None,
+                    ov_v: None,
+                    ov_tags: None,
+                    ov_slot_tag_bytes: 0,
                     k_page_bytes,
                     v_page_bytes,
+                    scale_page_bytes,
+                });
+            } else if let Some(bits) = effective_mode.tq_bits() {
+                let words = (spec.head_dim as usize / 32) * (bits as usize);
+                let kv_page_bytes = per_page_rows * words * 4;
+                let scale_page_bytes = per_page_rows * 2;
+                let kv_bytes = rows * words * 4;
+                let scale_bytes = rows * 2;
+                let ov_tokens = TQ_SINK_TOKENS + TQ_WINDOW_TOKENS;
+                let ov_kv_bytes =
+                    max_slots * ov_tokens * (spec.num_kv_heads as usize) * (spec.head_dim as usize) * 2;
+                let ov_slot_tag_bytes = ov_tokens * (spec.num_kv_heads as usize) * 2 * 4;
+                let ov_tag_bytes = max_slots * ov_slot_tag_bytes;
+
+                let k_pool = ctx.alloc(kv_bytes)?;
+                let v_pool = ctx.alloc(kv_bytes)?;
+                let k_scales = ctx.alloc(scale_bytes)?;
+                let v_scales = ctx.alloc(scale_bytes)?;
+                let ov_k = ctx.alloc(ov_kv_bytes)?;
+                let ov_v = ctx.alloc(ov_kv_bytes)?;
+                let ov_tags = ctx.alloc(ov_tag_bytes)?;
+                k_pool.memset_zero_async(kv_bytes, stream)?;
+                v_pool.memset_zero_async(kv_bytes, stream)?;
+                k_scales.memset_zero_async(scale_bytes, stream)?;
+                v_scales.memset_zero_async(scale_bytes, stream)?;
+                ov_k.memset_zero_async(ov_kv_bytes, stream)?;
+                ov_v.memset_zero_async(ov_kv_bytes, stream)?;
+                ov_tags.slice_memset_u8_async(0, ov_tag_bytes, 0xFF, stream)?;
+                total_vram_bytes +=
+                    kv_bytes * 2 + scale_bytes * 2 + ov_kv_bytes * 2 + ov_tag_bytes;
+                layers.push(GpuPagedKvLayer {
+                    k_pool,
+                    v_pool,
+                    k_scales: Some(k_scales),
+                    v_scales: Some(v_scales),
+                    ov_k: Some(ov_k),
+                    ov_v: Some(ov_v),
+                    ov_tags: Some(ov_tags),
+                    ov_slot_tag_bytes,
+                    k_page_bytes: kv_page_bytes,
+                    v_page_bytes: kv_page_bytes,
                     scale_page_bytes,
                 });
             } else {
@@ -465,12 +518,26 @@ impl GpuPagedKvPool {
                     v_pool,
                     k_scales: None,
                     v_scales: None,
+                    ov_k: None,
+                    ov_v: None,
+                    ov_tags: None,
+                    ov_slot_tag_bytes: 0,
                     k_page_bytes: page_bytes,
                     v_page_bytes: page_bytes,
                     scale_page_bytes: 0,
                 });
             }
         }
+
+        let tq_tables = if effective_mode.tq_bits().is_some() {
+            let tbl_words = tq_tables_u32_words();
+            let buf = ctx.alloc(core::mem::size_of_val(&tbl_words))?;
+            buf.htod_async(&tbl_words, stream)?;
+            total_vram_bytes += buf.bytes;
+            Some(buf)
+        } else {
+            None
+        };
 
         let pt_bytes = (max_slots * max_pages_per_slot * 4).max(4);
         let page_table_dev = ctx.alloc(pt_bytes)?;
@@ -485,6 +552,7 @@ impl GpuPagedKvPool {
         Ok(Self {
             layers,
             kv_mode: effective_mode,
+            tq_tables,
             page_table_dev,
             pos_dev,
             seq_len_dev,
@@ -495,6 +563,36 @@ impl GpuPagedKvPool {
 
     pub fn is_k8v4(&self) -> bool {
         self.kv_mode == UnifiedKvCacheMode::K8V4Hadamard
+    }
+
+    pub fn is_tq(&self) -> bool {
+        self.kv_mode.tq_bits().is_some()
+    }
+
+    pub fn tq_bits(&self) -> Option<u32> {
+        self.kv_mode.tq_bits()
+    }
+
+    pub fn tq_tables_ptr(&self) -> Option<u64> {
+        self.tq_tables.as_ref().map(CudaBuffer::dev_ptr)
+    }
+
+    pub fn layer_tq_overlay_ptrs(&self, kv_layer: usize) -> Option<(u64, u64, u64)> {
+        let lay = &self.layers[kv_layer];
+        match (&lay.ov_k, &lay.ov_v, &lay.ov_tags) {
+            (Some(ok), Some(ov), Some(tags)) => Some((ok.dev_ptr(), ov.dev_ptr(), tags.dev_ptr())),
+            _ => None,
+        }
+    }
+
+    pub fn invalidate_slot_overlay(&self, slot: usize, stream: &CudaStream) -> Result<(), QuantError> {
+        for lay in &self.layers {
+            if let Some(ref tags) = lay.ov_tags {
+                let off = slot * lay.ov_slot_tag_bytes;
+                tags.slice_memset_u8_async(off, lay.ov_slot_tag_bytes, 0xFF, stream)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn sync_slot_page_table(

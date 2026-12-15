@@ -1,14 +1,17 @@
 use athanor_quant::blocks::had_128_inplace;
 use athanor_quant::msl::{
     MslAttnParams, MslEmbedParams, MslExl3GatedParams, MslExl3LinearParams, MslExl3MoeParams,
-    MslLinearParams, MslLmHeadParams, MslNormParams, MslQkNormRopeParams, MslQwen4EmbedParams,
-    MslQwen4GdnConvParams, MslQwen4GdnOutNormParams, MslQwen4GdnRecParams, MslQwen4GrDownParams,
-    MslQwen4GrInjectParams, MslQwen4GrNormParams, MslQwen4GrUpParams, MslQwen4PleConvParams,
-    MslQwen4PleDequantParams, MslQwen4PleGateParams, MslQwen4QsaAttnParams, MslQwen4QsaIdxParams,
-    MslQwen4QsaMergeParams, MslQwen4QsaPrepParams, MslQwen4QsaTopkParams, MslSoftcapParams,
-    build_all_qwen4_msl_modules, build_all_unified_msl_modules,
+    MslLinearParams, MslLmHeadParams, MslNormParams, MslQkNormRopeParams, MslQkNormRopeTqParams,
+    MslQwen4EmbedParams, MslQwen4GdnConvParams, MslQwen4GdnOutNormParams, MslQwen4GdnRecParams,
+    MslQwen4GrDownParams, MslQwen4GrInjectParams, MslQwen4GrNormParams, MslQwen4GrUpParams,
+    MslQwen4PleConvParams, MslQwen4PleDequantParams, MslQwen4PleGateParams, MslQwen4QsaAttnParams,
+    MslQwen4QsaIdxParams, MslQwen4QsaMergeParams, MslQwen4QsaPrepParams, MslQwen4QsaTopkParams,
+    MslSoftcapParams, MslTqAttnParams, build_all_qwen4_msl_modules, build_all_unified_msl_modules,
 };
-use athanor_quant::{MetalContext, MtlSize};
+use athanor_quant::tq::tq_packed_words_per_vec;
+use athanor_quant::{
+    MetalContext, MtlSize, TQ_SINK_TOKENS, TQ_WINDOW_TOKENS, tq_rotated_attention_oracle,
+};
 use athanor_runtime::metal::{
     MetalKernels, Qwen4MetalKernels, quantize_bf16_to_fp8_host, quantize_bf16_to_nvfp4_host,
 };
@@ -140,6 +143,9 @@ pub fn run_metal_checks(
         if matches_filter("metal.transformer_parity") {
             tracker.run_cell("metal.transformer_parity", cell_transformer_parity)?;
         }
+        if matches_filter("metal.tq_kv_parity") {
+            tracker.run_cell("metal.tq_kv_parity", cell_tq_kv_parity)?;
+        }
         if matches_filter("metal.qwen4_parity") {
             tracker.run_cell("metal.qwen4_parity", cell_qwen4_parity)?;
         }
@@ -211,6 +217,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "qk_norm_rope_paged_kv_append",
                 "paged_gqa_flash_decode",
                 "paged_gqa_prefill_causal",
+                "qk_norm_rope_tq_kv_append",
+                "paged_gqa_tq_decode",
+                "paged_gqa_tq_prefill",
                 "logit_softcap_f32",
                 "mul_sigmoid_inplace_bf16",
                 "hadamard16_bf16",
@@ -265,8 +274,8 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             total_kernels += 1;
         }
     }
-    if total_kernels != 60 {
-        return Err(format!("expected 60 MSL kernels, verified {total_kernels}"));
+    if total_kernels != 63 {
+        return Err(format!("expected 63 MSL kernels, verified {total_kernels}"));
     }
 
     let qwen4_modules = build_all_qwen4_msl_modules();
@@ -283,9 +292,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
         }
         qwen4_total_kernels += src.matches("kernel void ").count();
     }
-    if qwen4_total_kernels != 79 {
+    if qwen4_total_kernels != 82 {
         return Err(format!(
-            "expected 79 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
+            "expected 82 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
         ));
     }
     Ok(())
@@ -3092,6 +3101,257 @@ fn cell_exl3_parity() -> Result<(), String> {
                     None,
                 )?;
             }
+        }
+    }
+
+    Ok(())
+}
+
+fn cell_tq_kv_parity() -> Result<(), String> {
+    let ctx = MetalContext::open(0).map_err(|e| e.to_string())?;
+    let kernels = MetalKernels::compile_and_load(&ctx).map_err(|e| e.to_string())?;
+
+    let num_heads = 4usize;
+    let num_kv_heads = 2usize;
+    let seq_len = 140usize;
+    let page_table = [2u32, 0u32, 1u32];
+    let total_pages = 3usize;
+    let ov_slots = TQ_SINK_TOKENS + TQ_WINDOW_TOKENS;
+    let dummy_f32 = ctx.alloc_zeroed(256 * 4).map_err(|e| e.to_string())?;
+    let pt_dev = ctx.upload_pod(&page_table).map_err(|e| e.to_string())?;
+
+    for bits in [5u32, 6u32] {
+        for head_dim in [64usize, 128usize, 256usize] {
+            let words_per_vec = tq_packed_words_per_vec(head_dim, bits).map_err(|e| e.to_string())?;
+            let q_seq = make_bf16_vec(seq_len * num_heads * head_dim, 9101 + bits as u64 + head_dim as u64, 0.7);
+            let k_seq = make_bf16_vec(seq_len * num_kv_heads * head_dim, 9201 + bits as u64 + head_dim as u64, 0.8);
+            let v_seq = make_bf16_vec(seq_len * num_kv_heads * head_dim, 9301 + bits as u64 + head_dim as u64, 0.75);
+
+            let total_vecs = total_pages * num_kv_heads * 64;
+            let k_pool_dev = ctx.alloc_zeroed(total_vecs * words_per_vec * 4).map_err(|e| e.to_string())?;
+            let v_pool_dev = ctx.alloc_zeroed(total_vecs * words_per_vec * 4).map_err(|e| e.to_string())?;
+            let k_scales_dev = ctx.alloc_zeroed(total_vecs * 2).map_err(|e| e.to_string())?;
+            let v_scales_dev = ctx.alloc_zeroed(total_vecs * 2).map_err(|e| e.to_string())?;
+
+            let ov_elems = ov_slots * num_kv_heads * head_dim;
+            let ov_k_dev = ctx.alloc_zeroed(ov_elems * 2).map_err(|e| e.to_string())?;
+            let ov_v_dev = ctx.alloc_zeroed(ov_elems * 2).map_err(|e| e.to_string())?;
+            let ov_tag_bytes = ov_slots * num_kv_heads * 2 * 4;
+            let ov_tags_dev = ctx.alloc(ov_tag_bytes).map_err(|e| e.to_string())?;
+            ov_tags_dev
+                .fill_bytes(0, ov_tag_bytes, 0xFF)
+                .map_err(|e| e.to_string())?;
+
+            let q_dev = ctx.upload_pod(&q_seq).map_err(|e| e.to_string())?;
+            let k_dev = ctx.upload_pod(&k_seq).map_err(|e| e.to_string())?;
+            let v_dev = ctx.upload_pod(&v_seq).map_err(|e| e.to_string())?;
+            let prefill_out_dev = ctx.alloc_zeroed(12 * num_heads * head_dim * 2).map_err(|e| e.to_string())?;
+            let decode_out_dev = ctx.alloc_zeroed(num_heads * head_dim * 2).map_err(|e| e.to_string())?;
+            let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
+
+            let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+            {
+                let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                for &(chunk_start, chunk_t) in &[(0usize, 64usize), (64usize, 64usize), (128usize, 12usize)] {
+                    let q_byte_off = chunk_start * num_heads * head_dim * 2;
+                    let kv_byte_off = chunk_start * num_kv_heads * head_dim * 2;
+                    let ap = MslQkNormRopeTqParams {
+                        t_count: chunk_t as u32,
+                        num_heads: num_heads as u32,
+                        num_kv_heads: num_kv_heads as u32,
+                        head_dim: head_dim as u32,
+                        rotary_dim: 0,
+                        pos_start: chunk_start as u32,
+                        flags: 0,
+                        has_q_bias: 0,
+                        has_k_bias: 0,
+                        has_v_bias: 0,
+                        has_q_norm: 0,
+                        has_k_norm: 0,
+                        slot_id: 0,
+                        tq_bits: bits,
+                        eps: 1e-6,
+                        add_one: 0.0,
+                    };
+                    enc.set_pipeline(&kernels.qk_norm_rope_tq_kv_append);
+                    enc.set_buffer(0, &q_dev, q_byte_off);
+                    enc.set_buffer(1, &k_dev, kv_byte_off);
+                    enc.set_buffer(2, &v_dev, kv_byte_off);
+                    enc.set_buffer(3, &dummy_f32, 0);
+                    enc.set_buffer(4, &dummy_f32, 0);
+                    enc.set_buffer(5, &dummy_f32, 0);
+                    enc.set_buffer(6, &dummy_f32, 0);
+                    enc.set_buffer(7, &dummy_f32, 0);
+                    enc.set_buffer(8, &dummy_f32, 0);
+                    enc.set_buffer(9, &pt_dev, 0);
+                    enc.set_buffer(10, &k_pool_dev, 0);
+                    enc.set_buffer(11, &v_pool_dev, 0);
+                    enc.set_buffer(12, &k_scales_dev, 0);
+                    enc.set_buffer(13, &v_scales_dev, 0);
+                    enc.set_buffer(14, &ov_k_dev, 0);
+                    enc.set_buffer(15, &ov_v_dev, 0);
+                    enc.set_buffer(16, &ov_tags_dev, 0);
+                    enc.set_bytes(17, &ap);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d(num_heads + 2 * num_kv_heads, chunk_t),
+                        MtlSize::grid_1d(256),
+                    );
+                }
+
+                let prefill_p = MslTqAttnParams {
+                    t_count: 12,
+                    num_heads: num_heads as u32,
+                    num_kv_heads: num_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    pos_start: 128,
+                    sliding_window: 0,
+                    slot_id: 0,
+                    tq_bits: bits,
+                    scale: attn_scale,
+                    softcap: 0.0,
+                };
+                let prefill_q_off = 128 * num_heads * head_dim * 2;
+                enc.set_pipeline(&kernels.paged_gqa_tq_prefill);
+                enc.set_buffer(0, &q_dev, prefill_q_off);
+                enc.set_buffer(1, &k_pool_dev, 0);
+                enc.set_buffer(2, &v_pool_dev, 0);
+                enc.set_buffer(3, &k_scales_dev, 0);
+                enc.set_buffer(4, &v_scales_dev, 0);
+                enc.set_buffer(5, &pt_dev, 0);
+                enc.set_buffer(6, &ov_k_dev, 0);
+                enc.set_buffer(7, &ov_v_dev, 0);
+                enc.set_buffer(8, &ov_tags_dev, 0);
+                enc.set_buffer(9, &prefill_out_dev, 0);
+                enc.set_bytes(10, &prefill_p);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(num_heads, 12), MtlSize::grid_1d(256));
+
+                let decode_p = MslTqAttnParams {
+                    t_count: 1,
+                    num_heads: num_heads as u32,
+                    num_kv_heads: num_kv_heads as u32,
+                    head_dim: head_dim as u32,
+                    pos_start: (seq_len - 1) as u32,
+                    sliding_window: 0,
+                    slot_id: 0,
+                    tq_bits: bits,
+                    scale: attn_scale,
+                    softcap: 0.0,
+                };
+                let decode_q_off = (seq_len - 1) * num_heads * head_dim * 2;
+                enc.set_pipeline(&kernels.paged_gqa_tq_decode);
+                enc.set_buffer(0, &q_dev, decode_q_off);
+                enc.set_buffer(1, &k_pool_dev, 0);
+                enc.set_buffer(2, &v_pool_dev, 0);
+                enc.set_buffer(3, &k_scales_dev, 0);
+                enc.set_buffer(4, &v_scales_dev, 0);
+                enc.set_buffer(5, &pt_dev, 0);
+                enc.set_buffer(6, &ov_k_dev, 0);
+                enc.set_buffer(7, &ov_v_dev, 0);
+                enc.set_buffer(8, &ov_tags_dev, 0);
+                enc.set_buffer(9, &decode_out_dev, 0);
+                enc.set_bytes(10, &decode_p);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(num_heads, 1), MtlSize::grid_1d(256));
+                enc.end();
+            }
+            cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+            let mut prefill_u16 = vec![0u16; 12 * num_heads * head_dim];
+            prefill_out_dev.read_pod(0, &mut prefill_u16).map_err(|e| e.to_string())?;
+            let mut decode_u16 = vec![0u16; num_heads * head_dim];
+            decode_out_dev.read_pod(0, &mut decode_u16).map_err(|e| e.to_string())?;
+
+            let prefill_last: Vec<f32> = prefill_u16[11 * num_heads * head_dim..]
+                .iter()
+                .map(|&b| bf16_bits_to_f32(b))
+                .collect();
+            let decode_f32: Vec<f32> = decode_u16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+
+            let mut oracle_out = Vec::with_capacity(num_heads * head_dim);
+            let mut exact_out = Vec::with_capacity(num_heads * head_dim);
+            let gqa_group = num_heads / num_kv_heads;
+            for qh in 0..num_heads {
+                let kvh = qh / gqa_group;
+                let q_off = ((seq_len - 1) * num_heads + qh) * head_dim;
+                let q_raw: Vec<f32> = q_seq[q_off..q_off + head_dim]
+                    .iter()
+                    .map(|&b| bf16_bits_to_f32(b))
+                    .collect();
+                let mut k_hist = Vec::with_capacity(seq_len);
+                let mut v_hist = Vec::with_capacity(seq_len);
+                for pos in 0..seq_len {
+                    let kv_off = (pos * num_kv_heads + kvh) * head_dim;
+                    k_hist.push(
+                        k_seq[kv_off..kv_off + head_dim]
+                            .iter()
+                            .map(|&b| bf16_bits_to_f32(b))
+                            .collect::<Vec<f32>>(),
+                    );
+                    v_hist.push(
+                        v_seq[kv_off..kv_off + head_dim]
+                            .iter()
+                            .map(|&b| bf16_bits_to_f32(b))
+                            .collect::<Vec<f32>>(),
+                    );
+                }
+                let ref_vec = tq_rotated_attention_oracle(
+                    &q_raw,
+                    &k_hist,
+                    &v_hist,
+                    bits,
+                    TQ_SINK_TOKENS,
+                    TQ_WINDOW_TOKENS,
+                    attn_scale,
+                )
+                .map_err(|e| e.to_string())?;
+                oracle_out.extend_from_slice(&ref_vec);
+
+                let mut scores = Vec::with_capacity(seq_len);
+                let mut max_s = f32::NEG_INFINITY;
+                for pos in 0..seq_len {
+                    let dot: f32 = q_raw.iter().zip(k_hist[pos].iter()).map(|(&a, &b)| a * b).sum();
+                    let sc = dot * attn_scale;
+                    max_s = max_s.max(sc);
+                    scores.push(sc);
+                }
+                let mut exp_s = Vec::with_capacity(seq_len);
+                let mut denom = 0.0f32;
+                for sc in scores {
+                    let e = (sc - max_s).exp();
+                    denom += e;
+                    exp_s.push(e);
+                }
+                let mut head_exact = vec![0.0f32; head_dim];
+                for pos in 0..seq_len {
+                    let w = exp_s[pos] / denom;
+                    for d in 0..head_dim {
+                        head_exact[d] += w * v_hist[pos][d];
+                    }
+                }
+                exact_out.extend_from_slice(&head_exact);
+            }
+
+            compare_vectors(
+                &format!("tq_prefill_vs_oracle(bits={bits},D={head_dim})"),
+                &prefill_last,
+                &oracle_out,
+                0.998,
+                None,
+            )?;
+            compare_vectors(
+                &format!("tq_decode_vs_oracle(bits={bits},D={head_dim})"),
+                &decode_f32,
+                &oracle_out,
+                0.998,
+                None,
+            )?;
+            let exact_min = if bits == 6 { 0.995 } else { 0.990 };
+            compare_vectors(
+                &format!("tq_decode_vs_exact_bf16(bits={bits},D={head_dim})"),
+                &decode_f32,
+                &exact_out,
+                exact_min,
+                None,
+            )?;
         }
     }
 
