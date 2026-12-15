@@ -1,6 +1,7 @@
 pub mod forward;
 pub mod kv_cache;
 pub mod moe_cache;
+pub mod mtp;
 pub mod weights;
 
 use crate::qwen4::DenseQuantMode;

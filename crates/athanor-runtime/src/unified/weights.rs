@@ -281,7 +281,7 @@ fn find_fp8_scale_tensor(source: &dyn TensorSource, name: &str) -> Option<(Tenso
     None
 }
 
-enum DecodedMatrix {
+pub(crate) enum DecodedMatrix {
     Bf16 {
         rows: usize,
         cols: usize,
@@ -310,7 +310,7 @@ enum DecodedMatrix {
 }
 
 impl DecodedMatrix {
-    fn rows(&self) -> usize {
+    pub(crate) fn rows(&self) -> usize {
         match self {
             Self::Bf16 { rows, .. }
             | Self::PreFp8 { rows, .. }
@@ -319,7 +319,7 @@ impl DecodedMatrix {
         }
     }
 
-    fn cols(&self) -> usize {
+    pub(crate) fn cols(&self) -> usize {
         match self {
             Self::Bf16 { cols, .. }
             | Self::PreFp8 { cols, .. }
@@ -650,7 +650,7 @@ fn load_matrix_candidates(
     Err(RuntimeError::MissingTensor(names.join(" | ")))
 }
 
-fn try_load_matrix_candidates(
+pub(crate) fn try_load_matrix_candidates(
     source: &dyn TensorSource,
     names: &[String],
 ) -> Result<Option<(TensorMeta, DecodedMatrix)>, RuntimeError> {
@@ -673,7 +673,7 @@ fn load_f32_candidates(
     Ok(mat.to_f32())
 }
 
-fn try_load_f32_candidates(
+pub(crate) fn try_load_f32_candidates(
     source: &dyn TensorSource,
     names: &[String],
 ) -> Result<Option<Vec<f32>>, RuntimeError> {
@@ -980,7 +980,7 @@ fn upload_quant_linear_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn upload_quant_linear(
+pub(crate) fn upload_quant_linear(
     ctx: &CudaDriverContext,
     stream: &CudaStream,
     kernels: &UnifiedKernels,
@@ -992,7 +992,7 @@ fn upload_quant_linear(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn upload_gated_pair(
+pub(crate) fn upload_gated_pair(
     ctx: &CudaDriverContext,
     stream: &CudaStream,
     kernels: &UnifiedKernels,

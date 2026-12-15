@@ -9,6 +9,7 @@ use crate::suffix_spec::SuffixDrafter;
 use crate::unified::kv_cache::{
     GpuPagedKvPool, HostKvPageTier, SlotPageTable, UNIFIED_KV_PAGE_TOKENS,
 };
+use crate::unified::mtp::MtpEagleHead;
 use crate::unified::weights::{
     UnifiedExperts, UnifiedFfnWeights, UnifiedGatedPair, UnifiedMoeWeights, UnifiedWeights,
     load_unified_weights,
@@ -318,7 +319,7 @@ impl UnifiedScratch {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_linear(
+pub(crate) fn launch_linear(
     stream: &CudaStream,
     kernels: &UnifiedKernels,
     mat: &QuantLinear,
@@ -977,7 +978,7 @@ fn launch_linear_kway_nvfp4_unified(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_gated_pair(
+pub(crate) fn launch_gated_pair(
     stream: &CudaStream,
     kernels: &UnifiedKernels,
     pair: &UnifiedGatedPair,
@@ -2029,6 +2030,7 @@ pub struct UnifiedEngine {
     pub kv_mgr: SlotPageTable,
     pub kv_pool: GpuPagedKvPool,
     pub host_kv_tier: HostKvPageTier,
+    pub mtp_head: Option<MtpEagleHead>,
     pub scratch: UnifiedScratch,
     decode_graphs: HashMap<(usize, bool), CudaGraphExec>,
     greedy_decode_graphs: HashMap<(usize, bool), CudaGraphExec>,
@@ -2088,6 +2090,7 @@ impl UnifiedEngine {
                 weights.quant_mode,
                 crate::DenseQuantMode::Nvfp4 | crate::DenseQuantMode::Nvfp4NoHad
             );
+        let mtp_head = MtpEagleHead::try_load(source, &cfg, &ctx, &stream, &kernels, quant_mode)?;
         let scratch = UnifiedScratch::allocate(&ctx, &stream, &cfg, can_use_csr_moe)?;
         let sm_count = ctx.info.sm_count.max(1) as u32;
         if ctx.info.persisting_l2_max_bytes > 0 {
@@ -2110,6 +2113,7 @@ impl UnifiedEngine {
             kv_mgr,
             kv_pool,
             host_kv_tier: HostKvPageTier::new(1024 * 1024 * 1024),
+            mtp_head,
             scratch,
             decode_graphs: HashMap::new(),
             greedy_decode_graphs: HashMap::new(),
@@ -2180,6 +2184,43 @@ impl UnifiedEngine {
             }
         }
         Ok(out)
+    }
+
+    /// Proposes up to `k_draft` speculative tokens using the built-in MTP or EAGLE-3 head.
+    pub fn draft_mtp_tokens(
+        &mut self,
+        prev_tok: u32,
+        k_draft: usize,
+    ) -> Result<Vec<u32>, RuntimeError> {
+        let Some(ref head) = self.mtp_head else {
+            return Ok(Vec::new());
+        };
+        if k_draft == 0 {
+            return Ok(Vec::new());
+        }
+        self.ctx.make_current()?;
+        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        let mut draft = Vec::with_capacity(k_draft);
+        let mut cur_tok = prev_tok;
+        let mut hidden_ptr = self.scratch.x_res.dev_ptr();
+        for _ in 0..k_draft {
+            head.record_draft_step(
+                &self.stream,
+                &self.kernels,
+                &self.weights,
+                &self.scratch,
+                &self.config,
+                cur_tok,
+                hidden_ptr,
+                pdl,
+            )?;
+            let raw_id = self.greedy_argmax_row(0)?;
+            let mapped = head.map_draft_token(raw_id);
+            draft.push(mapped);
+            cur_tok = mapped;
+            hidden_ptr = head.h_state.dev_ptr();
+        }
+        Ok(draft)
     }
 
     pub fn verify_tokens_greedy(
@@ -4698,7 +4739,12 @@ impl UnifiedEngine {
                     && self.can_use_full_argmax_kernel(1)
                 {
                     let remaining = max_new_tokens - generated.len();
-                    let draft = suffix_drafter.propose(remaining.saturating_sub(1).min(6));
+                    let mut draft = suffix_drafter.propose(remaining.saturating_sub(1).min(6));
+                    if draft.len() < 2 && self.mtp_head.is_some() && remaining >= 3 {
+                        let prev_tok =
+                            *generated.last().expect("step > 0 implies generated non-empty");
+                        draft = self.draft_mtp_tokens(prev_tok, remaining.saturating_sub(1).min(3))?;
+                    }
                     if draft.len() >= 2 {
                         let prev_tok =
                             *generated.last().expect("step > 0 implies generated non-empty");
