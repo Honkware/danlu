@@ -3,8 +3,8 @@ use crate::chat_template::{
 };
 use crate::draft_compat::{DrafterKind, validate_draft_compatibility};
 use crate::pull::{
-    ResolveHfOptions, bitmap_path_for, fetch_hf_metadata_only, is_mtp_gguf_path, parse_hf_spec,
-    part_path_for, resolve_and_pull_hf,
+    ResolveHfOptions, bitmap_path_for, fetch_hf_metadata_only, is_auxiliary_gguf_path,
+    is_mtp_gguf_path, parse_hf_spec, part_path_for, resolve_and_pull_hf,
 };
 use athanor_ir::model::{ArchitectureKind, ModelConfig};
 use athanor_ir::vram::{HostHardwareProfile, VramPlan, load_config_from_dir, plan_vram};
@@ -698,7 +698,8 @@ where
 }
 
 fn find_gguf_for_config(dir: &Path) -> Option<PathBuf> {
-    let mut ggufs = Vec::new();
+    let mut primary = Vec::new();
+    let mut fallback = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else {
@@ -710,23 +711,43 @@ fn find_gguf_for_config(dir: &Path) -> Option<PathBuf> {
                 stack.push(p);
                 continue;
             }
-            if p.extension()
+            if !p
+                .extension()
                 .and_then(|s| s.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                || part_path_for(&p).exists()
+                || bitmap_path_for(&p).exists()
             {
-                ggufs.push(p);
+                continue;
+            }
+            let rel = p
+                .strip_prefix(dir)
+                .ok()
+                .and_then(|r| r.to_str())
+                .unwrap_or("");
+            if is_auxiliary_gguf_path(rel) {
+                fallback.push(p);
+            } else {
+                primary.push(p);
             }
         }
     }
-    ggufs.sort();
-    ggufs
+    let mut chosen = if primary.is_empty() { fallback } else { primary };
+    chosen.sort_by(|a, b| {
+        let rel_a = a.strip_prefix(dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+        let rel_b = b.strip_prefix(dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+        let nested_a = rel_a.contains('/') || rel_a.contains('\\');
+        let nested_b = rel_b.contains('/') || rel_b.contains('\\');
+        nested_a.cmp(&nested_b).then_with(|| a.cmp(b))
+    });
+    chosen
         .iter()
         .find(|p| {
             p.file_name()
                 .and_then(|s| s.to_str())
                 .is_some_and(|n| n.contains("-00001-of-"))
         })
-        .or_else(|| ggufs.first())
+        .or_else(|| chosen.first())
         .cloned()
 }
 
@@ -1978,5 +1999,43 @@ mod tests {
         assert_eq!(discover_companion_mtp_gguf(&dir), Some(dflash));
 
         let _ = fs::remove_dir_all(&dir); // ignore: cleanup temp companion MTP test dir.
+    }
+
+    #[test]
+    fn find_gguf_for_config_skips_mtp_and_prepare_attaches_companion_mtp() {
+        use super::{EngineSlot, LiveModelLoader, ModelTarget, discover_companion_mtp_gguf, find_gguf_for_config};
+        use crate::draft_compat::DrafterKind;
+        use athanor_ir::vram::{HardwareProbe, SyntheticHardwareProbe};
+
+        let dir = std::env::temp_dir().join(format!(
+            "athanor_find_primary_gguf_{}",
+            std::process::id()
+        ));
+        let mtp_dir = dir.join("MTP");
+        fs::create_dir_all(&mtp_dir).unwrap();
+
+        let primary = dir.join("gemma-4-26B-A4B-it-Q8_0.gguf");
+        let sidecar = mtp_dir.join("mtp-gemma-4-26B-A4B-it-Q8_0.gguf");
+        // Write valid minimal GGUF/file markers; 'M' sorts before 'g' lexicographically.
+        fs::write(&primary, b"PRIMARY_GGUF").unwrap();
+        fs::write(&sidecar, b"MTP_SIDECAR").unwrap();
+
+        assert_eq!(find_gguf_for_config(&dir), Some(primary));
+        assert_eq!(discover_companion_mtp_gguf(&dir), Some(sidecar.clone()));
+
+        let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+            .probe()
+            .unwrap();
+        let loader = LiveModelLoader::default();
+        let prepared = loader
+            .prepare("gemma-4", &ModelTarget::Path(dir.clone()), &hw)
+            .unwrap();
+        assert_eq!(prepared.resolved_target, Some(dir.clone()));
+        assert_eq!(
+            prepared.resolved_draft,
+            Some(("companion-mtp".to_string(), sidecar, DrafterKind::BuiltinMtp))
+        );
+
+        let _ = fs::remove_dir_all(&dir); // ignore: cleanup temp primary GGUF test dir.
     }
 }

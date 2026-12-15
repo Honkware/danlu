@@ -1016,8 +1016,8 @@ fn encode_exl3_matvec_coal_from_rot(
     let k_tiles = cols / 16;
     if t_count == 1 {
         let max_by_buf = (part_out.bytes / ((rows as usize) * 4).max(1)).max(1) as u32;
-        let k_splits = if n_tiles < 76 && k_tiles >= 8 {
-            (76u32 / n_tiles.max(1))
+        let k_splits = if (n_tiles < 76 && k_tiles >= 8) || (k_tiles >= 32 && n_tiles < 1024) {
+            (960u32 / n_tiles.max(1))
                 .clamp(2, 8)
                 .min(k_tiles / 4)
                 .min(max_by_buf)
@@ -1190,6 +1190,107 @@ fn encode_exl3_matvec_coal_from_rot(
         enc.set_bytes(6, &gemv_params);
         enc.dispatch_threadgroups(MtlSize::grid_1d((rows / 128) as usize), tg_1d(128));
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_encode_exl3_linear_pair(
+    enc: &mut MetalComputeEncoder<'_>,
+    kernels: &MetalKernels,
+    exl3_scratch: Exl3ScratchRefs<'_>,
+    dummy: &MetalBuffer,
+    x: &MetalBuffer,
+    mat_a: &MetalLinear,
+    out_a: &MetalBuffer,
+    mat_b: &MetalLinear,
+    out_b: &MetalBuffer,
+    t_count: usize,
+    concurrent: bool,
+) -> bool {
+    let (
+        MetalLinear::Exl3 {
+            trellis: a_tr,
+            suh: a_suh,
+            svh: a_svh,
+            rows: a_rows,
+            cols: a_cols,
+            k_bits: a_kb,
+            cb_id: a_cb,
+        },
+        MetalLinear::Exl3 {
+            trellis: b_tr,
+            suh: b_suh,
+            svh: b_svh,
+            rows: b_rows,
+            cols: b_cols,
+            k_bits: b_kb,
+            cb_id: b_cb,
+        },
+    ) = (mat_a, mat_b)
+    else {
+        return false;
+    };
+    if *a_cols != *b_cols {
+        return false;
+    }
+    let prep_p = MslExl3LinearParams {
+        t_count: t_count as u32,
+        rows: *a_rows,
+        cols: *a_cols,
+        k_bits: *a_kb,
+        cb_id: *a_cb,
+        epilogue: 0,
+        k_splits: 1,
+        _pad0: 0,
+    };
+    enc.set_pipeline(&kernels.exl3_prep_wht128_pair_bf16);
+    enc.set_buffer(0, x, 0);
+    enc.set_buffer(1, a_suh, 0);
+    enc.set_buffer(2, b_suh, 0);
+    enc.set_buffer(3, exl3_scratch.x_rot, 0);
+    enc.set_buffer(4, exl3_scratch.x_rot_b, 0);
+    enc.set_bytes(5, &prep_p);
+    enc.dispatch_threadgroups(
+        MtlSize::grid_2d(((*a_cols / 128) as usize).div_ceil(4), t_count),
+        tg_1d(128),
+    );
+    enc.memory_barrier_buffers();
+    encode_exl3_matvec_coal_from_rot(
+        enc,
+        kernels,
+        a_tr,
+        a_svh,
+        exl3_scratch.x_rot,
+        exl3_scratch.part_a,
+        out_a,
+        dummy,
+        dummy,
+        t_count,
+        *a_rows,
+        *a_cols,
+        *a_kb,
+        *a_cb,
+        0,
+        concurrent,
+    );
+    encode_exl3_matvec_coal_from_rot(
+        enc,
+        kernels,
+        b_tr,
+        b_svh,
+        exl3_scratch.x_rot_b,
+        exl3_scratch.part_b,
+        out_b,
+        dummy,
+        dummy,
+        t_count,
+        *b_rows,
+        *b_cols,
+        *b_kb,
+        *b_cb,
+        0,
+        concurrent,
+    );
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1792,7 +1893,10 @@ fn encode_linear_prehad_opts(
                     MtlSize::grid_2d((rows as usize).div_ceil(64), t_count.div_ceil(32)),
                     tg_1d(128),
                 );
-            } else if (3..16).contains(&t_count) && kernels.supports_simdgroup_matrix {
+            } else if (3..16).contains(&t_count)
+                && kernels.supports_simdgroup_matrix
+                && epilogue != 1
+            {
                 let ks = compute_splitk_factor(
                     allow_splitk,
                     epilogue,
@@ -1844,7 +1948,7 @@ fn encode_linear_prehad_opts(
             } else {
                 let (pso, dispatch_grid, tg) = if t_count == 1 {
                     (&kernels.gemv_bf16, grid, tg_1d(256))
-                } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
+                } else if t_count >= 16 && kernels.supports_simdgroup_matrix && epilogue != 1 {
                     (
                         &kernels.gemm_mma_bf16,
                         MtlSize::grid_2d((rows as usize).div_ceil(32), t_count.div_ceil(32)),
@@ -1924,7 +2028,7 @@ fn encode_linear_prehad_opts(
             } else {
                 let (pso, dispatch_grid, tg) = if t_count == 1 {
                     (&kernels.gemv_fp8, grid, tg_1d(256))
-                } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
+                } else if t_count >= 16 && kernels.supports_simdgroup_matrix && epilogue != 1 {
                     (
                         &kernels.gemm_mma_fp8,
                         MtlSize::grid_2d((rows as usize).div_ceil(32), t_count.div_ceil(32)),
@@ -2026,7 +2130,7 @@ fn encode_linear_prehad_opts(
                         MtlSize::grid_1d((rows as usize).div_ceil(rpt)),
                         tg_1d(128),
                     )
-                } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
+                } else if t_count >= 16 && kernels.supports_simdgroup_matrix && epilogue != 1 {
                     (
                         &kernels.gemm_mma_nvfp4,
                         MtlSize::grid_2d((rows as usize).div_ceil(32), t_count.div_ceil(32)),
@@ -2162,7 +2266,7 @@ fn encode_linear_prehad_opts(
                 Some(&kernels.gemm_mma_few_q5k),
                 &kernels.splitk_reduce_bf16,
                 exl3_scratch.part_a,
-                t_count >= 2 && kernels.supports_simdgroup_matrix && cols.is_multiple_of(256),
+                false,
                 t_count >= 16
                     && kernels.supports_simdgroup_matrix
                     && cols.is_multiple_of(256)
@@ -2188,7 +2292,7 @@ fn encode_linear_prehad_opts(
                 Some(&kernels.gemm_mma_few_q6k),
                 &kernels.splitk_reduce_bf16,
                 exl3_scratch.part_a,
-                t_count >= 2 && kernels.supports_simdgroup_matrix && cols.is_multiple_of(256),
+                false,
                 t_count >= 16
                     && kernels.supports_simdgroup_matrix
                     && cols.is_multiple_of(256)
@@ -2342,7 +2446,7 @@ pub(crate) fn encode_gated_pair_prehad(
             } else {
                 let (pso, dispatch_grid, tg) = if t_count == 1 {
                     (&kernels.gemv_bf16, grid, tg_1d(256))
-                } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
+                } else if t_count >= 16 && kernels.supports_simdgroup_matrix && epilogue != 1 {
                     (
                         &kernels.gemm_mma_bf16,
                         MtlSize::grid_2d((inter as usize).div_ceil(32), t_count.div_ceil(32)),
@@ -2392,7 +2496,7 @@ pub(crate) fn encode_gated_pair_prehad(
             } else {
                 let (pso, dispatch_grid, tg) = if t_count == 1 {
                     (&kernels.gemv_fp8, grid, tg_1d(256))
-                } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
+                } else if t_count >= 16 && kernels.supports_simdgroup_matrix && epilogue != 1 {
                     (
                         &kernels.gemm_mma_fp8,
                         MtlSize::grid_2d((inter as usize).div_ceil(32), t_count.div_ceil(32)),
@@ -2509,31 +2613,99 @@ pub(crate) fn encode_gated_pair_prehad(
                 tg_1d(128),
             );
             enc.memory_barrier_buffers();
-            let params = MslExl3GatedParams {
-                t_count: t_u,
-                inter,
-                cols,
-                gate_k_bits: *gate_k_bits,
-                gate_cb_id: *gate_cb_id,
-                up_k_bits: *up_k_bits,
-                up_cb_id: *up_cb_id,
-                epilogue,
-                _pad0: 1,
-                _pad1: 0,
-            };
-            enc.set_pipeline(&kernels.exl3_gated_coal);
-            enc.set_buffer(0, exl3_scratch.x_rot, 0);
-            enc.set_buffer(1, exl3_scratch.x_rot_b, 0);
-            enc.set_buffer(2, gate_trellis, 0);
-            enc.set_buffer(3, up_trellis, 0);
-            enc.set_buffer(4, gate_svh, 0);
-            enc.set_buffer(5, up_svh, 0);
-            enc.set_buffer(6, out_bf16, 0);
-            enc.set_bytes(7, &params);
-            enc.dispatch_threadgroups(
-                MtlSize::grid_2d((inter / 128) as usize, t_count.div_ceil(4)),
-                tg_1d(256),
-            );
+            if t_count == 1 {
+                let n_tiles = inter / 16;
+                let k_tiles = cols / 16;
+                let max_by_buf = (exl3_scratch.part_a.bytes.min(exl3_scratch.part_b.bytes)
+                    / ((inter as usize) * 4).max(1))
+                .max(1) as u32;
+                let ks = if (n_tiles < 76 && k_tiles >= 8) || (k_tiles >= 32 && n_tiles < 2048) {
+                    (960u32 / n_tiles.max(1))
+                        .clamp(2, 8)
+                        .min(k_tiles / 4)
+                        .min(max_by_buf)
+                        .max(1)
+                } else {
+                    1
+                };
+                let params = MslExl3GatedParams {
+                    t_count: 1,
+                    inter,
+                    cols,
+                    gate_k_bits: *gate_k_bits,
+                    gate_cb_id: *gate_cb_id,
+                    up_k_bits: *up_k_bits,
+                    up_cb_id: *up_cb_id,
+                    epilogue,
+                    _pad0: ks,
+                    _pad1: 0,
+                };
+                enc.set_pipeline(kernels.exl3_gated_t1_pipeline(
+                    *gate_k_bits,
+                    *gate_cb_id,
+                    *up_k_bits,
+                    *up_cb_id,
+                ));
+                enc.set_buffer(0, exl3_scratch.x_rot, 0);
+                enc.set_buffer(1, exl3_scratch.x_rot_b, 0);
+                enc.set_buffer(2, gate_trellis, 0);
+                enc.set_buffer(3, up_trellis, 0);
+                enc.set_buffer(4, gate_svh, 0);
+                enc.set_buffer(5, up_svh, 0);
+                enc.set_buffer(6, out_bf16, 0);
+                enc.set_buffer(7, exl3_scratch.part_a, 0);
+                enc.set_buffer(8, exl3_scratch.part_b, 0);
+                enc.set_bytes(9, &params);
+                if ks > 1 {
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d(n_tiles as usize, ks as usize),
+                        tg_1d(128),
+                    );
+                    enc.memory_barrier_buffers();
+                    enc.set_pipeline(&kernels.exl3_finish_gated_wht128_svh);
+                    enc.set_buffer(0, exl3_scratch.part_a, 0);
+                    enc.set_buffer(1, exl3_scratch.part_b, 0);
+                    enc.set_buffer(2, gate_svh, 0);
+                    enc.set_buffer(3, up_svh, 0);
+                    enc.set_buffer(4, out_bf16, 0);
+                    enc.set_bytes(5, &params);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d((inter / 128) as usize, 1),
+                        tg_1d(32),
+                    );
+                } else {
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d((inter / 128) as usize, 1),
+                        tg_1d(256),
+                    );
+                }
+            } else {
+                let params = MslExl3GatedParams {
+                    t_count: t_u,
+                    inter,
+                    cols,
+                    gate_k_bits: *gate_k_bits,
+                    gate_cb_id: *gate_cb_id,
+                    up_k_bits: *up_k_bits,
+                    up_cb_id: *up_cb_id,
+                    epilogue,
+                    _pad0: 1,
+                    _pad1: 0,
+                };
+                enc.set_pipeline(&kernels.exl3_gated_coal);
+                enc.set_buffer(0, exl3_scratch.x_rot, 0);
+                enc.set_buffer(1, exl3_scratch.x_rot_b, 0);
+                enc.set_buffer(2, gate_trellis, 0);
+                enc.set_buffer(3, up_trellis, 0);
+                enc.set_buffer(4, gate_svh, 0);
+                enc.set_buffer(5, up_svh, 0);
+                enc.set_buffer(6, out_bf16, 0);
+                enc.set_bytes(7, &params);
+                enc.dispatch_threadgroups(
+                    MtlSize::grid_2d((inter / 128) as usize, t_count.div_ceil(4)),
+                    tg_1d(256),
+                );
+            }
         }
         MetalGatedPair::Q4K { w, .. } => {
             encode_gguf_native_op(
@@ -2613,7 +2785,7 @@ pub(crate) fn encode_gated_pair_prehad(
                 Some(&kernels.gemm_mma_few_q5k),
                 &kernels.splitk_reduce_bf16,
                 exl3_scratch.part_a,
-                t_count >= 2 && kernels.supports_simdgroup_matrix && cols.is_multiple_of(256),
+                false,
                 t_count >= 16
                     && kernels.supports_simdgroup_matrix
                     && cols.is_multiple_of(256)
@@ -2639,7 +2811,7 @@ pub(crate) fn encode_gated_pair_prehad(
                 Some(&kernels.gemm_mma_few_q6k),
                 &kernels.splitk_reduce_bf16,
                 exl3_scratch.part_a,
-                t_count >= 2 && kernels.supports_simdgroup_matrix && cols.is_multiple_of(256),
+                false,
                 t_count >= 16
                     && kernels.supports_simdgroup_matrix
                     && cols.is_multiple_of(256)
@@ -4542,38 +4714,56 @@ impl UnifiedMetalEngine {
                         && draft_cap >= 1
                         && (!has_gdn || avail_seq >= 2)
                     {
-                        let mtp_t0 = Instant::now();
-                        let mtp_pairs = mtp.draft_tokens_with_confs_in_ctx(
-                            &self.ctx,
-                            &self.kernels,
-                            &self.weights,
-                            Some(&self.kv_pool),
-                            &self.scratch,
-                            &self.config,
-                            slot,
-                            pos_before,
+                        let mtp_src = if self.mtp_is_companion {
+                            SpecDrafterSource::CompanionDraft
+                        } else {
+                            SpecDrafterSource::Mtp
+                        };
+                        let probe_k = draft_cap.clamp(1, 4);
+                        let probe_toks = [0u32; 4];
+                        let should_run_mtp = SpecTreeCandidate::from_linear(
                             ptok,
-                            last_hidden_row,
-                            draft_cap.min(6),
-                        )?;
-                        mtp_draft_ms = mtp_t0.elapsed().as_secs_f64() * 1000.0;
-                        if !mtp_pairs.is_empty() {
-                            let mtp_toks: Vec<u32> = mtp_pairs.iter().map(|&(t, _)| t).collect();
-                            let mtp_confs: Vec<f32> = mtp_pairs.iter().map(|&(_, c)| c).collect();
-                            let mtp_src = if self.mtp_is_companion {
-                                SpecDrafterSource::CompanionDraft
-                            } else {
-                                SpecDrafterSource::Mtp
-                            };
-                            let mut cand = SpecTreeCandidate::from_linear(
+                            mtp_src,
+                            &probe_toks[..probe_k],
+                            None,
+                        )
+                        .is_ok_and(|probe_cand| {
+                            !self
+                                .voi_arbiter
+                                .choose_optimal_plan(ptok, &[probe_cand])
+                                .bypassed
+                        });
+                        if should_run_mtp {
+                            let mtp_t0 = Instant::now();
+                            let mtp_pairs = mtp.draft_tokens_with_confs_in_ctx(
+                                &self.ctx,
+                                &self.kernels,
+                                &self.weights,
+                                Some(&self.kv_pool),
+                                &self.scratch,
+                                &self.config,
+                                slot,
+                                pos_before,
                                 ptok,
-                                mtp_src,
-                                &mtp_toks,
-                                Some(&mtp_confs),
-                            )
-                            .map_err(|e| RuntimeError::StateError(e.to_string()))?;
-                            cand.draft_cost_ms_override = Some(mtp_draft_ms);
-                            candidates.push(cand);
+                                last_hidden_row,
+                                draft_cap.min(6),
+                            )?;
+                            mtp_draft_ms = mtp_t0.elapsed().as_secs_f64() * 1000.0;
+                            if !mtp_pairs.is_empty() {
+                                let mtp_toks: Vec<u32> =
+                                    mtp_pairs.iter().map(|&(t, _)| t).collect();
+                                let mtp_confs: Vec<f32> =
+                                    mtp_pairs.iter().map(|&(_, c)| c).collect();
+                                let mut cand = SpecTreeCandidate::from_linear(
+                                    ptok,
+                                    mtp_src,
+                                    &mtp_toks,
+                                    Some(&mtp_confs),
+                                )
+                                .map_err(|e| RuntimeError::StateError(e.to_string()))?;
+                                cand.draft_cost_ms_override = Some(mtp_draft_ms);
+                                candidates.push(cand);
+                            }
                         }
                     }
 
@@ -5958,18 +6148,29 @@ impl UnifiedMetalEngine {
                             enc.memory_barrier_buffers();
                         }
 
-                        for (trellis, svh, x_rot_buf, out_buf, rows, kb, cb) in [
+                        for (idx, (trellis, svh, x_rot_buf, out_buf, rows, kb, cb)) in [
                             (q_tr, q_svh, &self.scratch.exl3_x_rot, &self.scratch.q_buf, *q_rows, *q_kb, *q_cb),
                             (k_tr, k_svh, &self.scratch.exl3_x_rot_b, &self.scratch.k_buf, *k_rows, *k_kb, *k_cb),
                             (v_tr, v_svh, &self.scratch.exl3_x_rot_c, &self.scratch.v_buf, *v_rows, *v_kb, *v_cb),
-                        ] {
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let part_buf = if idx == 1 {
+                                &self.scratch.exl3_part_b
+                            } else {
+                                &self.scratch.exl3_part_a
+                            };
+                            if concurrent && idx == 2 {
+                                enc.memory_barrier_buffers();
+                            }
                             encode_exl3_matvec_coal_from_rot(
                                 enc,
                                 &self.kernels,
                                 trellis,
                                 svh,
                                 x_rot_buf,
-                                &self.scratch.exl3_part_a,
+                                part_buf,
                                 out_buf,
                                 &self.scratch.dummy,
                                 &self.scratch.dummy,
@@ -5981,9 +6182,9 @@ impl UnifiedMetalEngine {
                                 0,
                                 concurrent,
                             );
-                            if concurrent {
-                                enc.memory_barrier_buffers();
-                            }
+                        }
+                        if concurrent {
+                            enc.memory_barrier_buffers();
                         }
                         true
                     } else {
@@ -6000,57 +6201,38 @@ impl UnifiedMetalEngine {
                                         .as_ref()
                                         .is_some_and(|m| matches!(m, MetalLinear::Exl3 { .. }))));
                         let allow_sk = !concurrent || !fan_non_exl3;
-                        encode_linear_prehad_opts(
-                            enc,
-                            &self.kernels,
-                            &self.scratch.dummy,
-                            self.scratch.exl3_refs(),
-                            q_proj,
-                            &self.scratch.x_norm,
-                            x_norm_had,
-                            0,
-                            &self.scratch.q_buf,
-                            &self.scratch.dummy,
-                            t_count,
-                            0,
-                            allow_sk,
-                            concurrent,
-                        );
-                        if concurrent && !fan_non_exl3 {
-                            enc.memory_barrier_buffers();
-                        }
-                        if let Some(qg_proj) = q_gate_proj {
-                            encode_linear_prehad_opts(
+                        let q_paired = if let Some(qg_proj) = q_gate_proj {
+                            let paired = try_encode_exl3_linear_pair(
                                 enc,
                                 &self.kernels,
-                                &self.scratch.dummy,
                                 self.scratch.exl3_refs(),
+                                &self.scratch.dummy,
+                                &self.scratch.x_norm,
+                                q_proj,
+                                &self.scratch.q_buf,
                                 qg_proj,
-                                &self.scratch.x_norm,
-                                x_norm_had,
-                                0,
                                 &self.scratch.q_gate_buf,
-                                &self.scratch.dummy,
                                 t_count,
-                                0,
-                                allow_sk,
                                 concurrent,
                             );
-                            if concurrent && !fan_non_exl3 {
+                            if paired && concurrent && !fan_non_exl3 {
                                 enc.memory_barrier_buffers();
                             }
-                        }
-                        if !is_kv_shared {
+                            paired
+                        } else {
+                            false
+                        };
+                        if !q_paired {
                             encode_linear_prehad_opts(
                                 enc,
                                 &self.kernels,
                                 &self.scratch.dummy,
                                 self.scratch.exl3_refs(),
-                                k_proj,
+                                q_proj,
                                 &self.scratch.x_norm,
                                 x_norm_had,
                                 0,
-                                &self.scratch.k_buf,
+                                &self.scratch.q_buf,
                                 &self.scratch.dummy,
                                 t_count,
                                 0,
@@ -6060,17 +6242,17 @@ impl UnifiedMetalEngine {
                             if concurrent && !fan_non_exl3 {
                                 enc.memory_barrier_buffers();
                             }
-                            if let Some(vp) = v_proj {
+                            if let Some(qg_proj) = q_gate_proj {
                                 encode_linear_prehad_opts(
                                     enc,
                                     &self.kernels,
                                     &self.scratch.dummy,
                                     self.scratch.exl3_refs(),
-                                    vp,
+                                    qg_proj,
                                     &self.scratch.x_norm,
                                     x_norm_had,
                                     0,
-                                    &self.scratch.v_buf,
+                                    &self.scratch.q_gate_buf,
                                     &self.scratch.dummy,
                                     t_count,
                                     0,
@@ -6079,6 +6261,68 @@ impl UnifiedMetalEngine {
                                 );
                                 if concurrent && !fan_non_exl3 {
                                     enc.memory_barrier_buffers();
+                                }
+                            }
+                        }
+                        if !is_kv_shared {
+                            if let Some(vp) = v_proj
+                                && try_encode_exl3_linear_pair(
+                                    enc,
+                                    &self.kernels,
+                                    self.scratch.exl3_refs(),
+                                    &self.scratch.dummy,
+                                    &self.scratch.x_norm,
+                                    k_proj,
+                                    &self.scratch.k_buf,
+                                    vp,
+                                    &self.scratch.v_buf,
+                                    t_count,
+                                    concurrent,
+                                )
+                            {
+                                if concurrent && !fan_non_exl3 {
+                                    enc.memory_barrier_buffers();
+                                }
+                            } else {
+                                encode_linear_prehad_opts(
+                                    enc,
+                                    &self.kernels,
+                                    &self.scratch.dummy,
+                                    self.scratch.exl3_refs(),
+                                    k_proj,
+                                    &self.scratch.x_norm,
+                                    x_norm_had,
+                                    0,
+                                    &self.scratch.k_buf,
+                                    &self.scratch.dummy,
+                                    t_count,
+                                    0,
+                                    allow_sk,
+                                    concurrent,
+                                );
+                                if concurrent && !fan_non_exl3 {
+                                    enc.memory_barrier_buffers();
+                                }
+                                if let Some(vp) = v_proj {
+                                    encode_linear_prehad_opts(
+                                        enc,
+                                        &self.kernels,
+                                        &self.scratch.dummy,
+                                        self.scratch.exl3_refs(),
+                                        vp,
+                                        &self.scratch.x_norm,
+                                        x_norm_had,
+                                        0,
+                                        &self.scratch.v_buf,
+                                        &self.scratch.dummy,
+                                        t_count,
+                                        0,
+                                        allow_sk,
+                                        concurrent,
+                                    );
+                                    if concurrent && !fan_non_exl3 {
+                                        enc.memory_barrier_buffers();
+                                    }
                                 }
                             }
                         }
@@ -7210,86 +7454,205 @@ impl UnifiedMetalEngine {
                         }
                         &self.scratch.x_had
                     });
-                    let gdn_fan_non_exl3 = !matches!(gdn.in_proj_qkv, MetalLinear::Exl3 { .. })
-                        && !matches!(gdn.in_proj_z, MetalLinear::Exl3 { .. })
+                    if let (
+                        MetalLinear::Exl3 {
+                            trellis: qkv_tr,
+                            suh: qkv_suh,
+                            svh: qkv_svh,
+                            rows: qkv_rows,
+                            cols: qkv_cols,
+                            k_bits: qkv_kb,
+                            cb_id: qkv_cb,
+                        },
+                        MetalLinear::Exl3 {
+                            trellis: z_tr,
+                            suh: z_suh,
+                            svh: z_svh,
+                            rows: z_rows,
+                            cols: z_cols,
+                            k_bits: z_kb,
+                            cb_id: z_cb,
+                        },
+                    ) = (&gdn.in_proj_qkv, &gdn.in_proj_z)
+                        && *qkv_cols == *z_cols
                         && !matches!(gdn.in_proj_a, MetalLinear::Exl3 { .. })
-                        && !matches!(gdn.in_proj_b, MetalLinear::Exl3 { .. });
-                    let allow_gdn_sk = !concurrent || !gdn_fan_non_exl3;
-                    encode_linear_prehad_opts(
-                        enc,
-                        &self.kernels,
-                        &self.scratch.dummy,
-                        self.scratch.exl3_refs(),
-                        &gdn.in_proj_qkv,
-                        &self.scratch.x_norm,
-                        x_norm_had,
-                        0,
-                        &self.scratch.gdn_qkv,
-                        &self.scratch.dummy,
-                        t_count,
-                        0,
-                        allow_gdn_sk,
-                        concurrent,
-                    );
-                    if concurrent && !gdn_fan_non_exl3 {
+                        && !matches!(gdn.in_proj_b, MetalLinear::Exl3 { .. })
+                    {
+                        let prep_p = MslExl3LinearParams {
+                            t_count: t_count as u32,
+                            rows: *qkv_rows,
+                            cols: *qkv_cols,
+                            k_bits: *qkv_kb,
+                            cb_id: *qkv_cb,
+                            epilogue: 0,
+                            k_splits: 1,
+                            _pad0: 0,
+                        };
+                        enc.set_pipeline(&self.kernels.exl3_prep_wht128_pair_bf16);
+                        enc.set_buffer(0, &self.scratch.x_norm, 0);
+                        enc.set_buffer(1, qkv_suh, 0);
+                        enc.set_buffer(2, z_suh, 0);
+                        enc.set_buffer(3, &self.scratch.exl3_x_rot, 0);
+                        enc.set_buffer(4, &self.scratch.exl3_x_rot_b, 0);
+                        enc.set_bytes(5, &prep_p);
+                        enc.dispatch_threadgroups(
+                            MtlSize::grid_2d(((*qkv_cols / 128) as usize).div_ceil(4), t_count),
+                            tg_1d(128),
+                        );
+                        encode_linear_prehad_opts(
+                            enc,
+                            &self.kernels,
+                            &self.scratch.dummy,
+                            self.scratch.exl3_refs(),
+                            &gdn.in_proj_a,
+                            &self.scratch.x_norm,
+                            x_norm_had,
+                            0,
+                            &self.scratch.gdn_a,
+                            &self.scratch.dummy,
+                            t_count,
+                            0,
+                            false,
+                            concurrent,
+                        );
+                        encode_linear_prehad_opts(
+                            enc,
+                            &self.kernels,
+                            &self.scratch.dummy,
+                            self.scratch.exl3_refs(),
+                            &gdn.in_proj_b,
+                            &self.scratch.x_norm,
+                            x_norm_had,
+                            0,
+                            &self.scratch.gdn_b,
+                            &self.scratch.dummy,
+                            t_count,
+                            0,
+                            false,
+                            concurrent,
+                        );
                         enc.memory_barrier_buffers();
-                    }
-                    encode_linear_prehad_opts(
-                        enc,
-                        &self.kernels,
-                        &self.scratch.dummy,
-                        self.scratch.exl3_refs(),
-                        &gdn.in_proj_z,
-                        &self.scratch.x_norm,
-                        x_norm_had,
-                        0,
-                        &self.scratch.gdn_z,
-                        &self.scratch.dummy,
-                        t_count,
-                        0,
-                        allow_gdn_sk,
-                        concurrent,
-                    );
-                    if concurrent && !gdn_fan_non_exl3 {
-                        enc.memory_barrier_buffers();
-                    }
-                    encode_linear_prehad_opts(
-                        enc,
-                        &self.kernels,
-                        &self.scratch.dummy,
-                        self.scratch.exl3_refs(),
-                        &gdn.in_proj_a,
-                        &self.scratch.x_norm,
-                        x_norm_had,
-                        0,
-                        &self.scratch.gdn_a,
-                        &self.scratch.dummy,
-                        t_count,
-                        0,
-                        allow_gdn_sk,
-                        concurrent,
-                    );
-                    if concurrent && !gdn_fan_non_exl3 {
-                        enc.memory_barrier_buffers();
-                    }
-                    encode_linear_prehad_opts(
-                        enc,
-                        &self.kernels,
-                        &self.scratch.dummy,
-                        self.scratch.exl3_refs(),
-                        &gdn.in_proj_b,
-                        &self.scratch.x_norm,
-                        x_norm_had,
-                        0,
-                        &self.scratch.gdn_b,
-                        &self.scratch.dummy,
-                        t_count,
-                        0,
-                        allow_gdn_sk,
-                        concurrent,
-                    );
-                    if concurrent {
-                        enc.memory_barrier_buffers();
+                        encode_exl3_matvec_coal_from_rot(
+                            enc,
+                            &self.kernels,
+                            qkv_tr,
+                            qkv_svh,
+                            &self.scratch.exl3_x_rot,
+                            &self.scratch.exl3_part_a,
+                            &self.scratch.gdn_qkv,
+                            &self.scratch.dummy,
+                            &self.scratch.dummy,
+                            t_count,
+                            *qkv_rows,
+                            *qkv_cols,
+                            *qkv_kb,
+                            *qkv_cb,
+                            0,
+                            concurrent,
+                        );
+                        encode_exl3_matvec_coal_from_rot(
+                            enc,
+                            &self.kernels,
+                            z_tr,
+                            z_svh,
+                            &self.scratch.exl3_x_rot_b,
+                            &self.scratch.exl3_part_b,
+                            &self.scratch.gdn_z,
+                            &self.scratch.dummy,
+                            &self.scratch.dummy,
+                            t_count,
+                            *z_rows,
+                            *z_cols,
+                            *z_kb,
+                            *z_cb,
+                            0,
+                            concurrent,
+                        );
+                        if concurrent {
+                            enc.memory_barrier_buffers();
+                        }
+                    } else {
+                        let gdn_fan_non_exl3 = !matches!(gdn.in_proj_qkv, MetalLinear::Exl3 { .. })
+                            && !matches!(gdn.in_proj_z, MetalLinear::Exl3 { .. })
+                            && !matches!(gdn.in_proj_a, MetalLinear::Exl3 { .. })
+                            && !matches!(gdn.in_proj_b, MetalLinear::Exl3 { .. });
+                        let allow_gdn_sk = !concurrent || !gdn_fan_non_exl3;
+                        encode_linear_prehad_opts(
+                            enc,
+                            &self.kernels,
+                            &self.scratch.dummy,
+                            self.scratch.exl3_refs(),
+                            &gdn.in_proj_qkv,
+                            &self.scratch.x_norm,
+                            x_norm_had,
+                            0,
+                            &self.scratch.gdn_qkv,
+                            &self.scratch.dummy,
+                            t_count,
+                            0,
+                            allow_gdn_sk,
+                            concurrent,
+                        );
+                        if concurrent && !gdn_fan_non_exl3 {
+                            enc.memory_barrier_buffers();
+                        }
+                        encode_linear_prehad_opts(
+                            enc,
+                            &self.kernels,
+                            &self.scratch.dummy,
+                            self.scratch.exl3_refs(),
+                            &gdn.in_proj_z,
+                            &self.scratch.x_norm,
+                            x_norm_had,
+                            0,
+                            &self.scratch.gdn_z,
+                            &self.scratch.dummy,
+                            t_count,
+                            0,
+                            allow_gdn_sk,
+                            concurrent,
+                        );
+                        if concurrent && !gdn_fan_non_exl3 {
+                            enc.memory_barrier_buffers();
+                        }
+                        encode_linear_prehad_opts(
+                            enc,
+                            &self.kernels,
+                            &self.scratch.dummy,
+                            self.scratch.exl3_refs(),
+                            &gdn.in_proj_a,
+                            &self.scratch.x_norm,
+                            x_norm_had,
+                            0,
+                            &self.scratch.gdn_a,
+                            &self.scratch.dummy,
+                            t_count,
+                            0,
+                            allow_gdn_sk,
+                            concurrent,
+                        );
+                        if concurrent && !gdn_fan_non_exl3 {
+                            enc.memory_barrier_buffers();
+                        }
+                        encode_linear_prehad_opts(
+                            enc,
+                            &self.kernels,
+                            &self.scratch.dummy,
+                            self.scratch.exl3_refs(),
+                            &gdn.in_proj_b,
+                            &self.scratch.x_norm,
+                            x_norm_had,
+                            0,
+                            &self.scratch.gdn_b,
+                            &self.scratch.dummy,
+                            t_count,
+                            0,
+                            allow_gdn_sk,
+                            concurrent,
+                        );
+                        if concurrent {
+                            enc.memory_barrier_buffers();
+                        }
                     }
 
                     let run_gdn_state = |enc: &mut MetalComputeEncoder<'_>,
@@ -7837,52 +8200,81 @@ pub(crate) fn encode_lm_head_logits(
                 tg_1d(128),
             );
 
-            if t_count == 1 {
-                enc.set_pipeline(kernels.exl3_v12_pipeline(*k_bits, *cb_id));
+            if t_count == 1 && rows.is_multiple_of(128) {
+                enc.set_pipeline(kernels.exl3_v12_coal_pipeline(*k_bits, *cb_id));
                 enc.set_buffer(0, exl3_x_rot, 0);
                 enc.set_buffer(1, trellis, 0);
-                enc.set_buffer(2, out_logits, 0);
-                enc.set_bytes(3, &prep_params);
+                enc.set_buffer(2, svh, 0);
+                enc.set_buffer(3, dummy, 0);
+                enc.set_buffer(4, out_logits, 0);
+                enc.set_buffer(5, dummy, 0);
+                enc.set_bytes(6, &prep_params);
                 enc.dispatch_threadgroups(
-                    MtlSize::grid_2d((*rows / 16) as usize, 1),
+                    MtlSize::grid_1d((*rows / 128) as usize),
                     tg_1d(128),
                 );
-            } else if t_count >= 16
-                && kernels.supports_simdgroup_matrix
+            } else if kernels.supports_simdgroup_matrix
                 && rows.is_multiple_of(16)
                 && cols.is_multiple_of(16)
             {
-                enc.set_pipeline(&kernels.exl3_mma_gemm_mt32);
-                enc.set_buffer(0, exl3_x_rot, 0);
-                enc.set_buffer(1, trellis, 0);
-                enc.set_buffer(2, out_logits, 0);
-                enc.set_bytes(3, &prep_params);
+                let n_tiles = (*rows / 16) as usize;
+                let mut t0 = 0usize;
+                while t0 < t_count {
+                    let tc = (t_count - t0).min(16);
+                    let mma_params = MslExl3LinearParams {
+                        t_count: tc as u32,
+                        rows: *rows,
+                        cols: *cols,
+                        k_bits: *k_bits,
+                        cb_id: *cb_id,
+                        epilogue: 0,
+                        k_splits: 1,
+                        _pad0: 0,
+                    };
+                    enc.set_pipeline(&kernels.exl3_mma_few_coal);
+                    enc.set_buffer(0, exl3_x_rot, t0 * (*cols as usize) * 4);
+                    enc.set_buffer(1, trellis, 0);
+                    enc.set_buffer(2, out_logits, t0 * (*rows as usize) * 4);
+                    enc.set_bytes(3, &mma_params);
+                    enc.dispatch_threadgroups(MtlSize::grid_3d(n_tiles, 1, 1), tg_1d(128));
+                    t0 += tc;
+                }
+                enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
+                enc.set_buffer(0, out_logits, 0);
+                enc.set_buffer(1, svh, 0);
+                enc.set_buffer(2, dummy, 0);
+                enc.set_buffer(3, out_logits, 0);
+                enc.set_bytes(4, &prep_params);
                 enc.dispatch_threadgroups(
-                    MtlSize::grid_2d((*rows / 16) as usize, t_count.div_ceil(32)),
-                    tg_1d(128),
+                    MtlSize::grid_2d((*rows / 128) as usize, t_count),
+                    tg_1d(32),
                 );
             } else {
-                enc.set_pipeline(&kernels.exl3_gemm_mt8);
-                enc.set_buffer(0, exl3_x_rot, 0);
-                enc.set_buffer(1, trellis, 0);
-                enc.set_buffer(2, out_logits, 0);
-                enc.set_bytes(3, &prep_params);
-                enc.dispatch_threadgroups(
-                    MtlSize::grid_2d((*rows / 16) as usize, t_count.div_ceil(8)),
-                    tg_1d(128),
-                );
+                for ti in 0..t_count {
+                    let gemv_params = MslExl3LinearParams {
+                        t_count: 1,
+                        rows: *rows,
+                        cols: *cols,
+                        k_bits: *k_bits,
+                        cb_id: *cb_id,
+                        epilogue: 1,
+                        k_splits: 1,
+                        _pad0: 0,
+                    };
+                    enc.set_pipeline(kernels.exl3_v12_coal_pipeline(*k_bits, *cb_id));
+                    enc.set_buffer(0, exl3_x_rot, ti * (*cols as usize) * 4);
+                    enc.set_buffer(1, trellis, 0);
+                    enc.set_buffer(2, svh, 0);
+                    enc.set_buffer(3, dummy, 0);
+                    enc.set_buffer(4, out_logits, ti * (*rows as usize) * 4);
+                    enc.set_buffer(5, dummy, 0);
+                    enc.set_bytes(6, &gemv_params);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_1d((*rows / 128) as usize),
+                        tg_1d(128),
+                    );
+                }
             }
-
-            enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
-            enc.set_buffer(0, out_logits, 0);
-            enc.set_buffer(1, svh, 0);
-            enc.set_buffer(2, dummy, 0);
-            enc.set_buffer(3, out_logits, 0);
-            enc.set_bytes(4, &prep_params);
-            enc.dispatch_threadgroups(
-                MtlSize::grid_2d((*rows / 128) as usize, t_count),
-                tg_1d(32),
-            );
             if softcap > 0.0 {
                 let total = t_count * (*rows as usize);
                 let sc_p = MslSoftcapParams {
@@ -8180,6 +8572,18 @@ impl UnifiedMetalEngine {
         let hidden = self.config.hidden_size as usize;
         let vocab = self.config.vocab_size as usize;
         let k_top = k_top.clamp(1, METAL_TOPK_CANDIDATES).min(vocab);
+        if !self.lm_head_supports_fused_topk() {
+            let logits = self.compute_logits_rows(t_count, start_row)?;
+            let mut scores = Vec::with_capacity(t_count * k_top);
+            let mut ids = Vec::with_capacity(t_count * k_top);
+            for t in 0..t_count {
+                let (s, id) =
+                    Self::extract_top_k_host(&logits[t * vocab..(t + 1) * vocab], k_top);
+                scores.extend_from_slice(&s);
+                ids.extend_from_slice(&id);
+            }
+            return Ok((scores, ids));
+        }
         let n_parts = vocab.div_ceil(8).clamp(1, METAL_TOPK_PARTS_CAP);
         let x_off = start_row * hidden * 2;
         let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
@@ -10337,6 +10741,480 @@ mod tests {
             let ref_f = to_f32(&ref_b);
             let cos = cosine_sim(&grp_f[ti * h_moe..(ti + 1) * h_moe], &ref_f);
             assert!(cos > 0.9999, "grouped Q8_0 MoE T={t_moe} tok={ti} cos={cos}");
+        }
+    }
+
+    #[test]
+    fn exl3_raw_split_and_non256_tail_grouped_q8_0_moe_t8_parity() {
+        use crate::metal::weights;
+        use crate::unified::weights::DecodedMatrix;
+
+        if probe_metal_device(0).is_none() {
+            return;
+        }
+        let ctx = MetalContext::open(0).unwrap();
+        let kernels = MetalKernels::compile_and_load(&ctx).unwrap();
+        let f32_to_bf16_u16 = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let lsb = (bits >> 16) & 1;
+            ((bits.wrapping_add(0x7FFF).wrapping_add(lsb)) >> 16) as u16
+        };
+        let bf16_u16_to_f32 = |b: u16| -> f32 { f32::from_bits((b as u32) << 16) };
+        let to_bf16 = |v: &[f32]| -> Vec<u16> {
+            v.iter().map(|&x| f32_to_bf16_u16(x)).collect()
+        };
+        let to_f32 = |v: &[u16]| -> Vec<f32> {
+            v.iter().map(|&b| bf16_u16_to_f32(b)).collect()
+        };
+
+        // 1. Native RawExl3 interleaved head-half split matches BF16 split_interleaved_head_halves.
+        let (num_heads, head_dim, cols) = (2usize, 128usize, 256usize);
+        let rows = num_heads * 2 * head_dim;
+        let mut seed = 0x51a7_c0de_1234_u64;
+        let k_tiles = cols / 16;
+        let n_tiles = rows / 16;
+        let k_bits = 4u32;
+        let cb_id = 1u32;
+        let mut trellis = vec![0u8; k_tiles * n_tiles * (k_bits as usize) * 8 * 4];
+        for b in &mut trellis {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (seed >> 24) as u8;
+        }
+        let suh_b = to_bf16(&det_f32_vec(cols, &mut seed, 1.0, 0.0));
+        let svh_b = to_bf16(&det_f32_vec(rows, &mut seed, 1.0, 0.0));
+        let suh_bytes: Vec<u8> = bytemuck::cast_slice(&suh_b).to_vec();
+        let svh_bytes: Vec<u8> = bytemuck::cast_slice(&svh_b).to_vec();
+        let raw_mat = DecodedMatrix::RawExl3 {
+            rows,
+            cols,
+            k_bits,
+            cb_id,
+            trellis: trellis.clone(),
+            suh: suh_bytes.clone(),
+            svh: svh_bytes.clone(),
+        };
+        let (q_raw, g_raw) = weights::try_split_raw_exl3_interleaved_head_halves(
+            &raw_mat,
+            num_heads,
+            head_dim,
+        )
+        .unwrap()
+        .expect("head_dim=128 EXL3 split");
+        let full_bf16 = weights::dequant_exl3_to_bf16_metal(
+            &ctx,
+            &kernels,
+            &trellis,
+            &suh_bytes,
+            &svh_bytes,
+            rows,
+            cols,
+            k_bits,
+            cb_id,
+        )
+        .unwrap();
+        let (ref_q, ref_g) = DecodedMatrix::Bf16 {
+            bf16: full_bf16,
+            rows,
+            cols,
+        }
+        .split_interleaved_head_halves(num_heads, head_dim)
+        .unwrap();
+        let q_bf16 = weights::materialize_matrix_bf16_if_exl3(&ctx, &kernels, q_raw)
+            .unwrap()
+            .to_bf16();
+        let g_bf16 = weights::materialize_matrix_bf16_if_exl3(&ctx, &kernels, g_raw)
+            .unwrap()
+            .to_bf16();
+        assert_eq!(q_bf16, ref_q.to_bf16());
+        assert_eq!(g_bf16, ref_g.to_bf16());
+
+        // 2. Grouped Q8_0 MoE with Gemma-4-style h=512, inter=448 (256-tile + 192-tail) at T=8 vs T=1.
+        let (h_moe, inter_moe, n_exp, tk, t_moe) = (512usize, 448usize, 16usize, 4usize, 8usize);
+        let router_f = det_f32_vec(n_exp * h_moe, &mut seed, 0.4, 0.0);
+        let router_b = to_bf16(&router_f);
+        let gu_f = det_f32_vec(n_exp * 2 * inter_moe * h_moe, &mut seed, 0.25, 0.0);
+        let mut gu_q8 = Vec::with_capacity(n_exp * 2 * inter_moe * (h_moe / 32) * 34);
+        for r in 0..(n_exp * 2 * inter_moe) {
+            let blks =
+                athanor_quant::blocks::quantize_row_q8_0(&gu_f[r * h_moe..(r + 1) * h_moe]).unwrap();
+            gu_q8.extend_from_slice(bytemuck::cast_slice(&blks));
+        }
+        let dn_f = det_f32_vec(n_exp * h_moe * inter_moe, &mut seed, 0.25, 0.0);
+        let mut dn_q8 = Vec::with_capacity(n_exp * h_moe * (inter_moe / 32) * 34);
+        for r in 0..(n_exp * h_moe) {
+            let blks =
+                athanor_quant::blocks::quantize_row_q8_0(&dn_f[r * inter_moe..(r + 1) * inter_moe])
+                    .unwrap();
+            dn_q8.extend_from_slice(bytemuck::cast_slice(&blks));
+        }
+        let moe = MetalMoeWeights {
+            router_w: MetalLinear::Bf16 {
+                w: ctx.upload_pod(&router_b).unwrap(),
+                rows: n_exp as u32,
+                cols: h_moe as u32,
+            },
+            router_bias: None,
+            router_norm_w: None,
+            expert_out_scale: None,
+            routed_scaling_factor: 1.0,
+            sigmoid_router: false,
+            experts: MetalExperts::Gguf {
+                gate_up_w: ctx.upload_bytes(&gu_q8).unwrap(),
+                gate_up_fmt: MetalGgufExpertFormat::Q8_0,
+                down_w: ctx.upload_bytes(&dn_q8).unwrap(),
+                down_fmt: MetalGgufExpertFormat::Q8_0,
+            },
+            shared_gate_up: None,
+            shared_down: None,
+            shared_gate_w: None,
+            num_experts: n_exp as u32,
+            top_k: tk as u32,
+            expert_inter: inter_moe as u32,
+            norm_topk_prob: true,
+        };
+        let mut cfg = ModelConfig::tiny_dense();
+        cfg.hidden_size = h_moe as u32;
+        cfg.intermediate_size = inter_moe as u32;
+        cfg.moe = Some(athanor_ir::model::MoeConfig {
+            num_experts: n_exp as u32,
+            num_experts_per_tok: tk as u32,
+            moe_intermediate_size: inter_moe as u32,
+            shared_expert_intermediate_size: None,
+            norm_topk_prob: true,
+        });
+        let scratch = MetalScratch::allocate(&ctx, &cfg, inter_moe).unwrap();
+        let x_moe_b = to_bf16(&det_f32_vec(t_moe * h_moe, &mut seed, 0.5, 0.0));
+        scratch.x_norm.write_pod(0, &x_moe_b).unwrap();
+        {
+            let mut cmd = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd.compute_encoder_concurrent().unwrap();
+                encode_moe_ffn(&mut enc, &kernels, &moe, &scratch.x_norm, &scratch, h_moe, t_moe, 0, true);
+                enc.end();
+            }
+            cmd.commit_and_wait().unwrap();
+        }
+        let mut grp_b = vec![0u16; t_moe * h_moe];
+        scratch.branch_out.read_pod(0, &mut grp_b).unwrap();
+        let grp_f = to_f32(&grp_b);
+
+        for ti in 0..t_moe {
+            scratch
+                .x_norm
+                .write_pod(0, &x_moe_b[ti * h_moe..(ti + 1) * h_moe])
+                .unwrap();
+            let mut cmd = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd.compute_encoder_concurrent().unwrap();
+                encode_moe_ffn(&mut enc, &kernels, &moe, &scratch.x_norm, &scratch, h_moe, 1, 0, true);
+                enc.end();
+            }
+            cmd.commit_and_wait().unwrap();
+            let mut ref_b = vec![0u16; h_moe];
+            scratch.branch_out.read_pod(0, &mut ref_b).unwrap();
+            let ref_f = to_f32(&ref_b);
+            let cos = cosine_sim(&grp_f[ti * h_moe..(ti + 1) * h_moe], &ref_f);
+            assert!(cos > 0.9999, "non-256 tail Q8_0 MoE T={t_moe} tok={ti} cos={cos}");
+        }
+    }
+
+    #[test]
+    fn round3_router_fp32_and_q5k_q6k_exl3_lm_head_t8_parity() {
+        if probe_metal_device(0).is_none() {
+            return;
+        }
+        let ctx = MetalContext::open(0).unwrap();
+        let kernels = MetalKernels::compile_and_load(&ctx).unwrap();
+        let mut seed = 0x524F_554E_4433_0001u64;
+        let f32_to_bf16_u16 = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let lsb = (bits >> 16) & 1;
+            ((bits.wrapping_add(0x7FFF).wrapping_add(lsb)) >> 16) as u16
+        };
+        let to_bf16 = |v: &[f32]| -> Vec<u16> {
+            v.iter().map(|&x| f32_to_bf16_u16(x)).collect()
+        };
+        let to_f32 = |v: &[u16]| -> Vec<f32> {
+            v.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect()
+        };
+
+        let mut cfg = ModelConfig::tiny_dense();
+        cfg.hidden_size = 256;
+        cfg.intermediate_size = 256;
+        cfg.vocab_size = 256;
+        let scratch = MetalScratch::allocate(&ctx, &cfg, 256).unwrap();
+        let exl3 = scratch.exl3_refs();
+
+        // 1. Bf16 epilogue=1 (router_w) at T=8 with magnitudes > FP16_MAX (65504) avoids half overflow.
+        let (rows_r, cols_r, t_n) = (64usize, 256usize, 8usize);
+        let w_r_b = to_bf16(&det_f32_vec(rows_r * cols_r, &mut seed, 400.0, 0.0));
+        let x_r_b = to_bf16(&det_f32_vec(t_n * cols_r, &mut seed, 400.0, 0.0));
+        let w_r_dev = ctx.upload_pod(&w_r_b).unwrap();
+        let x_r_dev = ctx.upload_pod(&x_r_b).unwrap();
+        let r_mat = MetalLinear::Bf16 {
+            w: w_r_dev,
+            rows: rows_r as u32,
+            cols: cols_r as u32,
+        };
+        let out_t8_f32 = ctx.alloc_zeroed(t_n * rows_r * 4).unwrap();
+        let out_t1_f32 = ctx.alloc_zeroed(rows_r * 4).unwrap();
+        {
+            let mut cmd = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd.compute_encoder().unwrap();
+                encode_linear_prehad_opts(
+                    &mut enc,
+                    &kernels,
+                    &scratch.dummy,
+                    exl3,
+                    &r_mat,
+                    &x_r_dev,
+                    None,
+                    0,
+                    &scratch.dummy,
+                    &out_t8_f32,
+                    t_n,
+                    1,
+                    true,
+                    false,
+                );
+                enc.end();
+            }
+            cmd.commit_and_wait().unwrap();
+        }
+        let mut got_r_f32 = vec![0.0f32; t_n * rows_r];
+        out_t8_f32.read_pod(0, &mut got_r_f32).unwrap();
+        for &v in &got_r_f32 {
+            assert!(v.is_finite(), "router_w FP32 output should stay finite");
+        }
+        for ti in 0..t_n {
+            let mut cmd = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd.compute_encoder().unwrap();
+                encode_linear_prehad_opts(
+                    &mut enc,
+                    &kernels,
+                    &scratch.dummy,
+                    exl3,
+                    &r_mat,
+                    &x_r_dev,
+                    None,
+                    ti * cols_r * 2,
+                    &scratch.dummy,
+                    &out_t1_f32,
+                    1,
+                    1,
+                    true,
+                    false,
+                );
+                enc.end();
+            }
+            cmd.commit_and_wait().unwrap();
+            let mut ref_r_f32 = vec![0.0f32; rows_r];
+            out_t1_f32.read_pod(0, &mut ref_r_f32).unwrap();
+            let cos = cosine_sim(&got_r_f32[ti * rows_r..(ti + 1) * rows_r], &ref_r_f32);
+            assert!(cos > 0.99999, "router_w epilogue=1 T={t_n} tok={ti} cos={cos}");
+        }
+
+        // 2. Q6_K and Q5_K T=8 FP32 linear parity vs T=1 gemv.
+        let (rows_q, cols_q) = (64usize, 256usize);
+        let num_blocks = rows_q * (cols_q / 256);
+        let mut q6_blocks = Vec::with_capacity(num_blocks);
+        let mut q5_blocks = Vec::with_capacity(num_blocks);
+        for bi in 0..num_blocks {
+            let mut ql = [0u8; 128];
+            let mut qh6 = [0u8; 64];
+            let mut sc6 = [0i8; 16];
+            for (i, b) in ql.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (seed >> 24) as u8;
+                if i < 64 {
+                    qh6[i] = (seed >> 16) as u8;
+                }
+                if i < 16 {
+                    sc6[i] = ((seed >> 8) as i8).clamp(-32, 32);
+                }
+            }
+            q6_blocks.push(athanor_quant::BlockQ6K {
+                ql,
+                qh: qh6,
+                scales: sc6,
+                d: if bi % 2 == 0 { 0x2800 } else { 0x2900 }, // 0.03125 / 0.0390625
+            });
+            let mut sc5 = [0u8; 12];
+            let mut qh5 = [0u8; 32];
+            let mut qs5 = [0u8; 128];
+            for (i, b) in qs5.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (seed >> 24) as u8;
+                if i < 32 {
+                    qh5[i] = (seed >> 16) as u8;
+                }
+                if i < 12 {
+                    sc5[i] = ((seed >> 8) as u8) & 0x3f;
+                }
+            }
+            q5_blocks.push(athanor_quant::BlockQ5K {
+                d: 0x2800,
+                dmin: 0x2400,
+                scales: sc5,
+                qh: qh5,
+                qs: qs5,
+            });
+        }
+        let q6_bytes = bytemuck::cast_slice(&q6_blocks);
+        let q5_bytes = bytemuck::cast_slice(&q5_blocks);
+        let x_q_b = to_bf16(&det_f32_vec(t_n * cols_q, &mut seed, 0.5, 0.0));
+        let x_q_dev = ctx.upload_pod(&x_q_b).unwrap();
+        let out_q_t8 = ctx.alloc_zeroed(t_n * rows_q * 2).unwrap();
+        let out_q_t1 = ctx.alloc_zeroed(rows_q * 2).unwrap();
+        for (name, mat) in [
+            (
+                "Q6K",
+                MetalLinear::Q6K {
+                    w: ctx.upload_bytes(q6_bytes).unwrap(),
+                    rows: rows_q as u32,
+                    cols: cols_q as u32,
+                },
+            ),
+            (
+                "Q5K",
+                MetalLinear::Q5K {
+                    w: ctx.upload_bytes(q5_bytes).unwrap(),
+                    rows: rows_q as u32,
+                    cols: cols_q as u32,
+                },
+            ),
+        ] {
+            let mut cmd = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd.compute_encoder().unwrap();
+                encode_linear_prehad_opts(
+                    &mut enc,
+                    &kernels,
+                    &scratch.dummy,
+                    exl3,
+                    &mat,
+                    &x_q_dev,
+                    None,
+                    0,
+                    &out_q_t8,
+                    &scratch.dummy,
+                    t_n,
+                    0,
+                    true,
+                    false,
+                );
+                enc.end();
+            }
+            cmd.commit_and_wait().unwrap();
+            let mut got_b = vec![0u16; t_n * rows_q];
+            out_q_t8.read_pod(0, &mut got_b).unwrap();
+            let got_f = to_f32(&got_b);
+            for ti in 0..t_n {
+                let mut cmd = ctx.command_buffer().unwrap();
+                {
+                    let mut enc = cmd.compute_encoder().unwrap();
+                    encode_linear_prehad_opts(
+                        &mut enc,
+                        &kernels,
+                        &scratch.dummy,
+                        exl3,
+                        &mat,
+                        &x_q_dev,
+                        None,
+                        ti * cols_q * 2,
+                        &out_q_t1,
+                        &scratch.dummy,
+                        1,
+                        0,
+                        true,
+                        false,
+                    );
+                    enc.end();
+                }
+                cmd.commit_and_wait().unwrap();
+                let mut ref_b = vec![0u16; rows_q];
+                out_q_t1.read_pod(0, &mut ref_b).unwrap();
+                let ref_f = to_f32(&ref_b);
+                let cos = cosine_sim(&got_f[ti * rows_q..(ti + 1) * rows_q], &ref_f);
+                assert!(cos > 0.99999, "{name} T={t_n} tok={ti} cos={cos}");
+            }
+        }
+
+        // 3. EXL3 encode_lm_head_logits at T=8 (trellis_tn + exl3_mma_few_coal) vs T=1 (exl3_v12_coal).
+        let (rows_ex, cols_ex, k_bits, cb_id) = (256usize, 256usize, 6u32, 1u32);
+        let mut tr_tk = vec![0u8; (rows_ex / 16) * (cols_ex / 16) * (k_bits as usize) * 8 * 4];
+        for b in &mut tr_tk {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (seed >> 24) as u8;
+        }
+        let tr_tn =
+            crate::metal::weights::transpose_exl3_trellis_tk_to_tn(&tr_tk, rows_ex, cols_ex, k_bits).unwrap();
+        let suh_b = to_bf16(&det_f32_vec(cols_ex, &mut seed, 1.0, 0.0));
+        let svh_b = to_bf16(&det_f32_vec(rows_ex, &mut seed, 1.0, 0.0));
+        let lm_exl3 = MetalLinear::Exl3 {
+            trellis: ctx.upload_bytes(&tr_tn).unwrap(),
+            suh: ctx.upload_pod(&suh_b).unwrap(),
+            svh: ctx.upload_pod(&svh_b).unwrap(),
+            rows: rows_ex as u32,
+            cols: cols_ex as u32,
+            k_bits,
+            cb_id,
+        };
+        let x_ex_b = to_bf16(&det_f32_vec(t_n * cols_ex, &mut seed, 0.5, 0.0));
+        let x_ex_dev = ctx.upload_pod(&x_ex_b).unwrap();
+        let logits_t8 = ctx.alloc_zeroed(t_n * rows_ex * 4).unwrap();
+        let logits_t1 = ctx.alloc_zeroed(rows_ex * 4).unwrap();
+        {
+            let mut cmd = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd.compute_encoder().unwrap();
+                encode_lm_head_logits(
+                    &mut enc,
+                    &kernels,
+                    &scratch.dummy,
+                    &scratch.exl3_x_rot,
+                    &lm_exl3,
+                    &x_ex_dev,
+                    0,
+                    &logits_t8,
+                    t_n,
+                    rows_ex,
+                    cols_ex,
+                    30.0,
+                );
+                enc.end();
+            }
+            cmd.commit_and_wait().unwrap();
+        }
+        let mut got_ex = vec![0.0f32; t_n * rows_ex];
+        logits_t8.read_pod(0, &mut got_ex).unwrap();
+        for ti in 0..t_n {
+            let mut cmd = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd.compute_encoder().unwrap();
+                encode_lm_head_logits(
+                    &mut enc,
+                    &kernels,
+                    &scratch.dummy,
+                    &scratch.exl3_x_rot,
+                    &lm_exl3,
+                    &x_ex_dev,
+                    ti * cols_ex * 2,
+                    &logits_t1,
+                    1,
+                    rows_ex,
+                    cols_ex,
+                    30.0,
+                );
+                enc.end();
+            }
+            cmd.commit_and_wait().unwrap();
+            let mut ref_ex = vec![0.0f32; rows_ex];
+            logits_t1.read_pod(0, &mut ref_ex).unwrap();
+            let cos = cosine_sim(&got_ex[ti * rows_ex..(ti + 1) * rows_ex], &ref_ex);
+            assert!(cos > 0.9999, "EXL3 lm_head T={t_n} tok={ti} cos={cos}");
         }
     }
 }

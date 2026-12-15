@@ -1773,7 +1773,7 @@ pub fn is_mtp_gguf_path(path: &str) -> bool {
         || stem.ends_with("_dflash")
 }
 
-fn is_auxiliary_gguf_path(path: &str) -> bool {
+pub fn is_auxiliary_gguf_path(path: &str) -> bool {
     if is_mtp_gguf_path(path) {
         return true;
     }
