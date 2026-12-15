@@ -41,11 +41,11 @@ use athanor_quant::{
 use athanor_runtime::sampling::{SamplingParams, sample_logits_with_bias};
 use athanor_runtime::{
     BackendPreference, GuardAction, LoadedModel, LoopGuard, LoopGuardConfig, Qwen4Profile,
-    TraceRecorder, UnifiedOptions, UnifiedQuantPref, generate_speculative_stream,
+    TraceRecorder, UnifiedOptions, UnifiedQuantPref, generate_speculative_stream_with_policy,
     prompt_opens_thinking,
 };
 use athanor_sched::radix::{KV_PAGE_TOKENS, PhysicalPagePool, RadixState, RetainedPayload};
-use athanor_sched::spec::SplitMix64;
+use athanor_sched::spec::{DraftPolicyKind, SplitMix64};
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask, TokTrie};
 use athanor_verify::bench_guard::{
     BenchGuard, BenchRepInput, BenchSample, DecodeBenchConfig, WARMUP_REPS, WorkloadDigest,
@@ -67,6 +67,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Default)]
 pub struct CliModelOptions {
     pub draft: Option<String>,
+    pub draft_policy: DraftPolicyKind,
     pub offline: bool,
     pub refresh: bool,
     pub strict_vram: bool,
@@ -250,6 +251,11 @@ fn load_active_for_cli(
             ..ResolveHfOptions::default()
         },
         strict_vram: cli_opts.strict_vram,
+        draft_policy: if cli_opts.draft_policy != DraftPolicyKind::default() {
+            cli_opts.draft_policy
+        } else {
+            qwen4.draft_policy.into()
+        },
     };
     let target = ModelTarget::parse_with_draft(model_spec, cli_opts.draft.as_deref(), synthetic);
     let id = target.display_id();
@@ -394,13 +400,14 @@ fn generate_cli_turn(
         let mut draft = draft_mutex.lock().unwrap_or_else(|p| p.into_inner());
         let backend_name = target.backend_name();
         let bos_id = active.config.bos_token_id;
-        let (_toks, stats) = generate_speculative_stream(
+        let (_toks, stats) = generate_speculative_stream_with_policy(
             &mut target,
             &mut draft,
             slot,
             prompt_tokens,
             max_tokens as usize,
             4,
+            active.draft_policy,
             sampling,
             automaton.as_deref_mut(),
             guard.as_deref_mut(),

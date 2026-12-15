@@ -198,6 +198,7 @@ pub struct ActiveModel {
     pub thinking_tags: ThinkingTags,
     pub max_slots: usize,
     pub supports_batch_decode: bool,
+    pub draft_policy: athanor_sched::spec::DraftPolicyKind,
     slot_pool: Mutex<Vec<u32>>,
     slot_cv: Condvar,
     batch_queue: Mutex<BatchQueueState>,
@@ -288,6 +289,7 @@ impl ActiveModel {
             thinking_tags,
             max_slots,
             supports_batch_decode,
+            draft_policy: athanor_sched::spec::DraftPolicyKind::Voi,
             slot_pool: Mutex::new(free_slots),
             slot_cv: Condvar::new(),
             batch_queue: Mutex::new(BatchQueueState::default()),
@@ -534,6 +536,7 @@ pub struct LiveModelLoader {
     pub backend: BackendPreference,
     pub resolve_opts: ResolveHfOptions,
     pub strict_vram: bool,
+    pub draft_policy: athanor_sched::spec::DraftPolicyKind,
 }
 
 impl Default for LiveModelLoader {
@@ -544,6 +547,7 @@ impl Default for LiveModelLoader {
             backend: BackendPreference::Auto,
             resolve_opts: ResolveHfOptions::default(),
             strict_vram: false,
+            draft_policy: athanor_sched::spec::DraftPolicyKind::Voi,
         }
     }
 }
@@ -892,13 +896,15 @@ impl EngineSlot for LiveModelLoader {
             None
         };
 
-        ActiveModel::from_loaded_with_parts(
+        let mut active = ActiveModel::from_loaded_with_parts(
             prepared.id,
             prepared.target,
             loaded,
             prepared.resolved_target.as_deref(),
             draft_loaded,
-        )
+        )?;
+        active.draft_policy = self.draft_policy;
+        Ok(active)
     }
 }
 

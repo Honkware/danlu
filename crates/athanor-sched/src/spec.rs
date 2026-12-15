@@ -2071,3 +2071,526 @@ impl SpeculativeVerifier {
         })
     }
 }
+
+/// Strategy for choosing speculative draft block length per round.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DraftPolicyKind {
+    Static,
+    #[default]
+    Voi,
+    Adaptive,
+}
+
+/// Number of confidence calibration bins over `z = -log10(1 - p)`.
+pub const ADAPTIVE_CONF_BINS: usize = 16;
+
+/// Configuration for [`AdaptiveDraftPolicy`].
+#[derive(Clone, Debug)]
+pub struct AdaptiveDraftConfig {
+    pub max_draft: usize,
+    pub z_max: f64,
+    pub decay: f64,
+    pub prior_strength_n0: f64,
+    pub ridge_lambda: f64,
+    pub refit_interval: usize,
+    pub cost_ema_alpha: f64,
+    pub tie_breaker_tol: f64,
+    pub init_verify_base_ms: f64,
+    pub init_per_draft_ms: f64,
+}
+
+impl Default for AdaptiveDraftConfig {
+    fn default() -> Self {
+        Self {
+            max_draft: 8,
+            z_max: 4.0,
+            decay: 0.985,
+            prior_strength_n0: 4.0,
+            ridge_lambda: 0.25,
+            refit_interval: 8,
+            cost_ema_alpha: 0.15,
+            tie_breaker_tol: 0.02,
+            init_verify_base_ms: 1.0,
+            init_per_draft_ms: 0.18,
+        }
+    }
+}
+
+/// Hardware-agnostic, online-calibrated speculative draft-width policy.
+///
+/// Calibrates draft confidence into acceptance probability using 16 bins over
+/// `z = -log10(1 - conf)` shrunk toward a periodically refitted ridge logistic
+/// prior, and divides expected speculative yield `E[T](R)` by live measured
+/// per-width wall-clock cost `cost(R)`.
+#[derive(Clone, Debug)]
+pub struct AdaptiveDraftPolicy {
+    cfg: AdaptiveDraftConfig,
+    bin_accepts: [f64; ADAPTIVE_CONF_BINS],
+    bin_trials: [f64; ADAPTIVE_CONF_BINS],
+    w0: f64,
+    w1: f64,
+    cost_ema: Vec<f64>,
+    cost_seen: Vec<bool>,
+    rounds: usize,
+}
+
+impl Default for AdaptiveDraftPolicy {
+    fn default() -> Self {
+        Self::new(AdaptiveDraftConfig::default())
+    }
+}
+
+impl AdaptiveDraftPolicy {
+    pub fn new(mut cfg: AdaptiveDraftConfig) -> Self {
+        cfg.max_draft = cfg.max_draft.clamp(1, 16);
+        cfg.z_max = if cfg.z_max.is_finite() && cfg.z_max > 0.1 {
+            cfg.z_max
+        } else {
+            4.0
+        };
+        cfg.decay = if cfg.decay.is_finite() {
+            cfg.decay.clamp(0.5, 1.0)
+        } else {
+            0.985
+        };
+        cfg.prior_strength_n0 = if cfg.prior_strength_n0.is_finite() {
+            cfg.prior_strength_n0.max(0.25)
+        } else {
+            4.0
+        };
+        cfg.ridge_lambda = if cfg.ridge_lambda.is_finite() {
+            cfg.ridge_lambda.max(1e-4)
+        } else {
+            0.25
+        };
+        cfg.refit_interval = cfg.refit_interval.max(1);
+        cfg.cost_ema_alpha = if cfg.cost_ema_alpha.is_finite() {
+            cfg.cost_ema_alpha.clamp(0.01, 1.0)
+        } else {
+            0.15
+        };
+        cfg.tie_breaker_tol = if cfg.tie_breaker_tol.is_finite() {
+            cfg.tie_breaker_tol.clamp(0.0, 0.25)
+        } else {
+            0.02
+        };
+        cfg.init_verify_base_ms = if cfg.init_verify_base_ms.is_finite() && cfg.init_verify_base_ms > 0.0 {
+            cfg.init_verify_base_ms
+        } else {
+            1.0
+        };
+        cfg.init_per_draft_ms = if cfg.init_per_draft_ms.is_finite() && cfg.init_per_draft_ms >= 0.0 {
+            cfg.init_per_draft_ms
+        } else {
+            0.18
+        };
+
+        let cost_ema = (0..=cfg.max_draft)
+            .map(|r| cfg.init_verify_base_ms + (r as f64) * cfg.init_per_draft_ms)
+            .collect();
+        let cost_seen = vec![false; cfg.max_draft + 1];
+
+        Self {
+            cfg,
+            bin_accepts: [0.0; ADAPTIVE_CONF_BINS],
+            bin_trials: [0.0; ADAPTIVE_CONF_BINS],
+            w0: -0.35,
+            w1: 1.35,
+            cost_ema,
+            cost_seen,
+            rounds: 0,
+        }
+    }
+
+    pub fn config(&self) -> &AdaptiveDraftConfig {
+        &self.cfg
+    }
+
+    pub fn prior_weights(&self) -> (f64, f64) {
+        (self.w0, self.w1)
+    }
+
+    pub fn bin_stats(&self) -> (&[f64; ADAPTIVE_CONF_BINS], &[f64; ADAPTIVE_CONF_BINS]) {
+        (&self.bin_accepts, &self.bin_trials)
+    }
+
+    #[inline]
+    pub fn confidence_to_z(conf: f32) -> f64 {
+        let p = if conf.is_finite() {
+            (conf as f64).clamp(1e-6, 1.0 - 1e-6)
+        } else {
+            0.5
+        };
+        (-(1.0 - p).log10()).clamp(0.0, 4.0)
+    }
+
+    #[inline]
+    pub fn bin_index(&self, z: f64) -> usize {
+        let zc = if z.is_finite() {
+            z.clamp(0.0, self.cfg.z_max)
+        } else {
+            0.0
+        };
+        let scaled = (zc / self.cfg.z_max) * (ADAPTIVE_CONF_BINS as f64);
+        scaled.floor().clamp(0.0, (ADAPTIVE_CONF_BINS - 1) as f64) as usize
+    }
+
+    #[inline]
+    pub fn prior_prob(&self, z: f64) -> f64 {
+        let lin = (self.w0 + self.w1 * z).clamp(-20.0, 20.0);
+        1.0 / (1.0 + (-lin).exp())
+    }
+
+    #[inline]
+    pub fn calibrated_prob(&self, conf: f32) -> f64 {
+        let z = Self::confidence_to_z(conf);
+        let b = self.bin_index(z);
+        let p_prior = self.prior_prob(z);
+        let n0 = self.cfg.prior_strength_n0;
+        ((self.bin_accepts[b] + n0 * p_prior) / (self.bin_trials[b] + n0)).clamp(1e-4, 1.0 - 1e-4)
+    }
+
+    pub fn cost_for_width(&self, r: usize) -> f64 {
+        let r_idx = r.min(self.cfg.max_draft);
+        if self.cost_seen[r_idx] {
+            return self.cost_ema[r_idx].max(1e-6);
+        }
+
+        let left = (0..r_idx).rfind(|&i| self.cost_seen[i]);
+        let right = ((r_idx + 1)..=self.cfg.max_draft).find(|&i| self.cost_seen[i]);
+        match (left, right) {
+            (Some(l), Some(ri)) => {
+                let c_l = self.cost_ema[l];
+                let c_r = self.cost_ema[ri];
+                let t = ((r_idx - l) as f64) / ((ri - l) as f64);
+                (c_l + (c_r - c_l) * t).max(1e-6)
+            }
+            (Some(l), None) => {
+                let prev = (0..l).rfind(|&i| self.cost_seen[i]);
+                let slope = match prev {
+                    Some(l2) => ((self.cost_ema[l] - self.cost_ema[l2]) / ((l - l2) as f64))
+                        .max(self.cfg.init_per_draft_ms * 0.25),
+                    None => self.cfg.init_per_draft_ms,
+                };
+                (self.cost_ema[l] + ((r_idx - l) as f64) * slope).max(1e-6)
+            }
+            (None, Some(ri)) => {
+                let next = ((ri + 1)..=self.cfg.max_draft).find(|&i| self.cost_seen[i]);
+                let slope = match next {
+                    Some(r2) => ((self.cost_ema[r2] - self.cost_ema[ri]) / ((r2 - ri) as f64))
+                        .max(0.0),
+                    None => self.cfg.init_per_draft_ms,
+                };
+                (self.cost_ema[ri] - ((ri - r_idx) as f64) * slope).max(self.cost_ema[ri] * 0.25).max(1e-6)
+            }
+            (None, None) => self.cost_ema[r_idx].max(1e-6),
+        }
+    }
+
+    pub fn expected_tokens(&self, confidences: &[f32], r: usize) -> f64 {
+        let r_eff = r.min(confidences.len());
+        let mut sum = 1.0_f64;
+        let mut prod = 1.0_f64;
+        for &c in &confidences[..r_eff] {
+            prod *= self.calibrated_prob(c);
+            sum += prod;
+        }
+        sum
+    }
+
+    #[inline]
+    pub fn expected_rate(&self, confidences: &[f32], r: usize) -> f64 {
+        self.expected_tokens(confidences, r) / self.cost_for_width(r)
+    }
+
+    pub fn select_draft_width(&self, confidences: &[f32], max_r: usize) -> usize {
+        let r_cap = max_r.min(self.cfg.max_draft).min(confidences.len());
+        let mut best_rate = f64::NEG_INFINITY;
+        let mut rates = [0.0_f64; 17];
+        for (r, slot) in rates.iter_mut().enumerate().take(r_cap + 1) {
+            let rate = self.expected_rate(confidences, r);
+            *slot = rate;
+            if rate > best_rate {
+                best_rate = rate;
+            }
+        }
+        let threshold = best_rate * (1.0 - self.cfg.tie_breaker_tol);
+        for (r, &rate) in rates.iter().enumerate().take(r_cap + 1) {
+            if rate >= threshold {
+                return r;
+            }
+        }
+        0
+    }
+
+    /// Evaluates whether autoregressive drafting should extend from `m` to `m + 1` tokens
+    /// conservatively assuming the next draft token maintains the latest confidence.
+    pub fn should_continue_drafting(&self, draft_confidences: &[f32], max_r: usize) -> bool {
+        let m = draft_confidences.len();
+        let cap = max_r.min(self.cfg.max_draft);
+        if m >= cap {
+            return false;
+        }
+        let last_conf = *draft_confidences.last().unwrap_or(&0.5);
+        let mut ext = [0.5_f32; 17];
+        let copy_len = m.min(16);
+        ext[..copy_len].copy_from_slice(&draft_confidences[..copy_len]);
+        ext[copy_len] = last_conf;
+        let cur_rate = self.expected_rate(&ext[..copy_len + 1], copy_len);
+        let next_rate = self.expected_rate(&ext[..copy_len + 1], copy_len + 1);
+        next_rate > cur_rate * (1.0 + self.cfg.tie_breaker_tol)
+    }
+
+    pub fn observe_plain_step(&mut self, plain_ms: f64) {
+        if plain_ms.is_finite() && plain_ms > 0.0 {
+            if !self.cost_seen[0] {
+                self.cost_ema[0] = plain_ms;
+                self.cost_seen[0] = true;
+            } else {
+                let a = self.cfg.cost_ema_alpha;
+                self.cost_ema[0] = (1.0 - a) * self.cost_ema[0] + a * plain_ms;
+            }
+        }
+    }
+
+    pub fn observe_round(&mut self, draft_confidences: &[f32], accepted_count: usize, round_cost_ms: f64) {
+        for b in 0..ADAPTIVE_CONF_BINS {
+            self.bin_accepts[b] *= self.cfg.decay;
+            self.bin_trials[b] *= self.cfg.decay;
+        }
+
+        let n_acc = accepted_count.min(draft_confidences.len());
+        for &conf in &draft_confidences[..n_acc] {
+            let b = self.bin_index(Self::confidence_to_z(conf));
+            self.bin_accepts[b] += 1.0;
+            self.bin_trials[b] += 1.0;
+        }
+        if accepted_count < draft_confidences.len() {
+            let b = self.bin_index(Self::confidence_to_z(draft_confidences[accepted_count]));
+            self.bin_trials[b] += 1.0;
+        }
+
+        let r = draft_confidences.len().min(self.cfg.max_draft);
+        if round_cost_ms.is_finite() && round_cost_ms > 0.0 {
+            if !self.cost_seen[r] {
+                self.cost_ema[r] = round_cost_ms;
+                self.cost_seen[r] = true;
+            } else {
+                let a = self.cfg.cost_ema_alpha;
+                self.cost_ema[r] = (1.0 - a) * self.cost_ema[r] + a * round_cost_ms;
+            }
+        }
+
+        self.rounds += 1;
+        if self.rounds.is_multiple_of(self.cfg.refit_interval) {
+            self.refit_logistic_prior();
+        }
+    }
+
+    fn refit_logistic_prior(&mut self) {
+        let mut w0 = self.w0;
+        let mut w1 = self.w1;
+        let bin_w = self.cfg.z_max / (ADAPTIVE_CONF_BINS as f64);
+        let lambda = self.cfg.ridge_lambda;
+
+        for _ in 0..6 {
+            let mut g0 = lambda * (w0 - 0.0);
+            let mut g1 = lambda * (w1 - 1.0);
+            let mut h00 = lambda;
+            let mut h01 = 0.0_f64;
+            let mut h11 = lambda;
+
+            for b in 0..ADAPTIVE_CONF_BINS {
+                let n = self.bin_trials[b];
+                if n <= 1e-12 {
+                    continue;
+                }
+                let a = self.bin_accepts[b].clamp(0.0, n);
+                let z = ((b as f64) + 0.5) * bin_w;
+                let lin = (w0 + w1 * z).clamp(-20.0, 20.0);
+                let p = 1.0 / (1.0 + (-lin).exp());
+                let diff = n * p - a;
+                let weight = (n * p * (1.0 - p)).max(1e-9);
+                g0 += diff;
+                g1 += z * diff;
+                h00 += weight;
+                h01 += z * weight;
+                h11 += z * z * weight;
+            }
+
+            let det = h00 * h11 - h01 * h01;
+            if !det.is_finite() || det <= 1e-12 {
+                break;
+            }
+            let dw0 = (-(h11 * g0 - h01 * g1) / det).clamp(-1.5, 1.5);
+            let dw1 = (-(h00 * g1 - h01 * g0) / det).clamp(-1.5, 1.5);
+            let next_w0 = (w0 + 0.75 * dw0).clamp(-8.0, 8.0);
+            let next_w1 = (w1 + 0.75 * dw1).clamp(0.0, 8.0);
+            if !next_w0.is_finite() || !next_w1.is_finite() {
+                break;
+            }
+            w0 = next_w0;
+            w1 = next_w1;
+        }
+
+        self.w0 = w0;
+        self.w1 = w1;
+    }
+}
+
+#[cfg(test)]
+mod adaptive_draft_tests {
+    use super::*;
+
+    #[test]
+    fn calibrated_prob_is_monotone_and_selects_wider_block_for_high_conf() {
+        let mut policy = AdaptiveDraftPolicy::default();
+        for round in 0..32 {
+            let (confs, acc) = if round % 2 == 0 {
+                ([0.99f32, 0.99, 0.99, 0.99, 0.99, 0.99], 6)
+            } else {
+                ([0.40f32, 0.40, 0.40, 0.40, 0.40, 0.40], 0)
+            };
+            policy.observe_round(&confs, acc, 1.5);
+        }
+
+        let p_low = policy.calibrated_prob(0.40);
+        let p_mid = policy.calibrated_prob(0.85);
+        let p_high = policy.calibrated_prob(0.99);
+        assert!(p_high > p_mid, "p_high={p_high} <= p_mid={p_mid}");
+        assert!(p_mid > p_low, "p_mid={p_mid} <= p_low={p_low}");
+
+        let w_low = policy.select_draft_width(&[0.35; 6], 6);
+        let w_high = policy.select_draft_width(&[0.99; 6], 6);
+        assert!(w_high > w_low, "expected high-conf width {w_high} > low-conf width {w_low}");
+    }
+
+    #[test]
+    fn tie_breaker_prefers_smaller_r_within_two_percent() {
+        let mut policy = AdaptiveDraftPolicy::new(AdaptiveDraftConfig {
+            max_draft: 2,
+            prior_strength_n0: 10_000.0,
+            tie_breaker_tol: 0.02,
+            ..Default::default()
+        });
+        // Tune prior so calibrated_prob(0.5) ~= 0.50: p0 -> w0 = 0, w1 = 0 -> p = 0.5
+        policy.w0 = 0.0;
+        policy.w1 = 0.0;
+        // At p = 0.5: E[T](1) = 1.50, E[T](2) = 1.75.
+        // Set cost(1) = 1.0 -> rate(1) = 1.50.
+        policy.observe_round(&[0.5], 0, 1.0);
+        // To make rate(2) = 1.50 * 1.01 = 1.515 -> cost(2) = 1.75 / 1.515 = 1.1551155
+        let mut p_one_pct = policy.clone();
+        p_one_pct.observe_round(&[0.5, 0.5], 1, 1.75 / 1.515);
+        p_one_pct.w0 = 0.0;
+        p_one_pct.w1 = 0.0;
+        p_one_pct.bin_accepts = [0.0; ADAPTIVE_CONF_BINS];
+        p_one_pct.bin_trials = [0.0; ADAPTIVE_CONF_BINS];
+        assert_eq!(p_one_pct.select_draft_width(&[0.5, 0.5], 2), 1);
+
+        // Make rate(2) = 1.50 * 1.04 = 1.56 -> cost(2) = 1.75 / 1.56 -> switches to 2
+        let mut p_four_pct = policy;
+        p_four_pct.observe_round(&[0.5, 0.5], 1, 1.75 / 1.56);
+        p_four_pct.w0 = 0.0;
+        p_four_pct.w1 = 0.0;
+        p_four_pct.bin_accepts = [0.0; ADAPTIVE_CONF_BINS];
+        p_four_pct.bin_trials = [0.0; ADAPTIVE_CONF_BINS];
+        assert_eq!(p_four_pct.select_draft_width(&[0.5, 0.5], 2), 2);
+    }
+
+    #[test]
+    fn adapts_across_prose_to_code_and_back_to_prose_regimes() {
+        let mut policy = AdaptiveDraftPolicy::default();
+        policy.observe_plain_step(1.0);
+        for r in 1..=6 {
+            policy.observe_round(&vec![0.8; r], r, 1.0 + 0.14 * (r as f64));
+        }
+        policy.bin_accepts = [0.0; ADAPTIVE_CONF_BINS];
+        policy.bin_trials = [0.0; ADAPTIVE_CONF_BINS];
+
+        let mut rng = SplitMix64(0xACE0_2026);
+        // Regime 1: low-acceptance prose (conf ~ 0.45, p_acc = 0.35)
+        for _ in 0..60 {
+            let confs = [0.45f32; 6];
+            let r = policy.select_draft_width(&confs, 6);
+            let mut acc = 0usize;
+            for _ in 0..r {
+                if rng.next_f64_unit() < 0.35 {
+                    acc += 1;
+                } else {
+                    break;
+                }
+            }
+            policy.observe_round(&confs[..r], acc, 1.0 + 0.14 * (r as f64));
+        }
+        let prose1_width = policy.select_draft_width(&[0.45f32; 6], 6);
+
+        // Regime 2: high-acceptance code (conf ~ 0.96, p_acc = 0.92)
+        for _ in 0..60 {
+            let confs = [0.96f32; 6];
+            let r = policy.select_draft_width(&confs, 6);
+            let mut acc = 0usize;
+            for _ in 0..r {
+                if rng.next_f64_unit() < 0.92 {
+                    acc += 1;
+                } else {
+                    break;
+                }
+            }
+            policy.observe_round(&confs[..r], acc, 1.0 + 0.14 * (r as f64));
+        }
+        let code_width = policy.select_draft_width(&[0.96f32; 6], 6);
+
+        // Regime 3: switch back to prose -> shrinks again
+        for _ in 0..60 {
+            let confs = [0.45f32; 6];
+            let r = policy.select_draft_width(&confs, 6);
+            let mut acc = 0usize;
+            for _ in 0..r {
+                if rng.next_f64_unit() < 0.35 {
+                    acc += 1;
+                } else {
+                    break;
+                }
+            }
+            policy.observe_round(&confs[..r], acc, 1.0 + 0.14 * (r as f64));
+        }
+        let prose2_width = policy.select_draft_width(&[0.45f32; 6], 6);
+
+        assert!(
+            code_width > prose1_width,
+            "code_width ({code_width}) should exceed prose1_width ({prose1_width})"
+        );
+        assert!(
+            prose2_width < code_width,
+            "prose2_width ({prose2_width}) should shrink below code_width ({code_width})"
+        );
+    }
+
+    #[test]
+    fn censored_tail_ignores_unverified_positions_after_rejection() {
+        let mut policy = AdaptiveDraftPolicy::default();
+        policy.observe_round(&[0.99, 0.95, 0.90, 0.85, 0.80, 0.75], 0, 1.8);
+        let (accepts, trials) = policy.bin_stats();
+        let total_accepts: f64 = accepts.iter().sum();
+        let total_trials: f64 = trials.iter().sum();
+        assert!(
+            (total_accepts - 0.0).abs() < 1e-9,
+            "expected 0 accepts on rejection at idx 0, got {total_accepts}"
+        );
+        assert!(
+            (total_trials - 1.0).abs() < 1e-9,
+            "expected 1 verified trial on rejection at idx 0, got {total_trials}"
+        );
+    }
+
+    #[test]
+    fn cost_interpolation_fills_unseen_intermediate_widths() {
+        let mut policy = AdaptiveDraftPolicy::default();
+        policy.observe_round(&[0.9], 1, 1.0);
+        policy.observe_round(&[0.9, 0.9, 0.9], 3, 2.0);
+        let c2 = policy.cost_for_width(2);
+        assert!((c2 - 1.5).abs() < 1e-9, "expected linear interp 1.5, got {c2}");
+    }
+}

@@ -5,7 +5,7 @@ use crate::sampling::{
     verify_constrained_speculative_block, verify_speculative_block,
 };
 use athanor_quant::Tokenizer;
-use athanor_sched::spec::SplitMix64;
+use athanor_sched::spec::{AdaptiveDraftPolicy, DraftPolicyKind, SplitMix64};
 use athanor_sched::voi::BayesianVoiArbiter;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -391,6 +391,42 @@ where
         prompt_ids,
         max_new_tokens,
         draft_k,
+        DraftPolicyKind::Voi,
+        sampling,
+        automaton,
+        false,
+        guard,
+        cancel,
+        on_token,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_speculative_stream_with_policy<F>(
+    target: &mut LoadedModel,
+    draft: &mut LoadedModel,
+    slot: u32,
+    prompt_ids: &[u32],
+    max_new_tokens: usize,
+    draft_k: usize,
+    policy: DraftPolicyKind,
+    sampling: &SamplingParams,
+    automaton: Option<&mut JsonSchemaAutomaton>,
+    guard: Option<&mut LoopGuard>,
+    cancel: Option<&AtomicBool>,
+    on_token: F,
+) -> Result<(Vec<u32>, SpeculativeRunStats), RuntimeError>
+where
+    F: FnMut(u32) -> bool,
+{
+    generate_speculative_inner(
+        target,
+        draft,
+        slot,
+        prompt_ids,
+        max_new_tokens,
+        draft_k,
+        policy,
         sampling,
         automaton,
         false,
@@ -425,6 +461,7 @@ where
         prompt_ids,
         max_new_tokens,
         draft_k,
+        DraftPolicyKind::Voi,
         sampling,
         automaton,
         defer_schema_until_answer,
@@ -435,6 +472,72 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn generate_speculative_stream_deferred_with_policy<F>(
+    target: &mut LoadedModel,
+    draft: &mut LoadedModel,
+    slot: u32,
+    prompt_ids: &[u32],
+    max_new_tokens: usize,
+    draft_k: usize,
+    policy: DraftPolicyKind,
+    sampling: &SamplingParams,
+    automaton: Option<&mut JsonSchemaAutomaton>,
+    defer_schema_until_answer: bool,
+    guard: Option<&mut LoopGuard>,
+    cancel: Option<&AtomicBool>,
+    on_token: F,
+) -> Result<(Vec<u32>, SpeculativeRunStats), RuntimeError>
+where
+    F: FnMut(u32) -> bool,
+{
+    generate_speculative_inner(
+        target,
+        draft,
+        slot,
+        prompt_ids,
+        max_new_tokens,
+        draft_k,
+        policy,
+        sampling,
+        automaton,
+        defer_schema_until_answer,
+        guard,
+        cancel,
+        on_token,
+    )
+}
+
+fn token_softmax_prob(logits: &[f32], tok: u32) -> f32 {
+    let idx = tok as usize;
+    if idx >= logits.len() || logits.is_empty() {
+        return 0.5;
+    }
+    let target = logits[idx];
+    if !target.is_finite() {
+        return 0.0;
+    }
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in logits {
+        if v.is_finite() && v > max_v {
+            max_v = v;
+        }
+    }
+    if !max_v.is_finite() {
+        return 0.5;
+    }
+    let mut sum = 0.0_f64;
+    for &v in logits {
+        if v.is_finite() {
+            sum += ((v - max_v) as f64).exp();
+        }
+    }
+    if !sum.is_finite() || sum <= 0.0 {
+        return 0.5;
+    }
+    (((target - max_v) as f64).exp() / sum).clamp(0.0, 1.0) as f32
+}
+
+#[allow(clippy::too_many_arguments)]
 fn generate_speculative_inner<F>(
     target: &mut LoadedModel,
     draft: &mut LoadedModel,
@@ -442,6 +545,7 @@ fn generate_speculative_inner<F>(
     prompt_ids: &[u32],
     max_new_tokens: usize,
     draft_k: usize,
+    policy: DraftPolicyKind,
     sampling: &SamplingParams,
     mut automaton: Option<&mut JsonSchemaAutomaton>,
     defer_schema_until_answer: bool,
@@ -488,7 +592,11 @@ where
     }
 
     let greedy = !sampling.temperature.is_finite() || sampling.temperature <= 0.0;
-    if greedy && !sampling.has_token_penalties() && automaton.is_none() {
+    if greedy
+        && !sampling.has_token_penalties()
+        && automaton.is_none()
+        && policy != DraftPolicyKind::Adaptive
+    {
         return generate_speculative_greedy_fast(
             target,
             draft,
@@ -496,6 +604,7 @@ where
             prompt_ids,
             max_new_tokens,
             draft_k,
+            policy,
             sampling,
             guard,
             cancel,
@@ -541,6 +650,7 @@ where
     let mut piece_buf = [0u8; 64];
     let mut voi_arbiter = BayesianVoiArbiter::default();
     let mut voi_rounds = 0usize;
+    let mut adaptive_policy = AdaptiveDraftPolicy::default();
 
     let decode_start = Instant::now();
 
@@ -569,7 +679,43 @@ where
             .as_deref()
             .is_some_and(|g| g.next_action() != GuardAction::Continue);
 
-        if remaining_gen == 1 || remaining_ctx <= 2 || guard_intervening {
+        let mut draft_rng = SplitMix64(rng.0 ^ 0xD2AF_7000_0000_0001);
+        let penalty_hist: &[u32] = if sampling.has_token_penalties() || sampling.has_dry() {
+            &history
+        } else {
+            &[]
+        };
+        let mut force_plain_step = remaining_gen == 1 || remaining_ctx <= 2 || guard_intervening;
+        let mut adaptive_seed_draft: Option<(u32, f32, Vec<f32>)> = None;
+        if !force_plain_step && policy == DraftPolicyKind::Adaptive {
+            let d0 = sample_logits_with_bias(
+                &cur_draft_logits,
+                None,
+                None,
+                penalty_hist,
+                sampling,
+                None,
+                &mut draft_rng,
+            )
+            .unwrap_or(eos);
+            let probs_0 = if greedy {
+                Vec::new()
+            } else {
+                target_probs_from_logits(&cur_draft_logits, None, penalty_hist, sampling)
+            };
+            let conf_0 = if greedy {
+                token_softmax_prob(&cur_draft_logits, d0)
+            } else {
+                probs_0.get(d0 as usize).copied().unwrap_or(0.5)
+            };
+            if adaptive_policy.select_draft_width(&[conf_0], 1) == 0 {
+                force_plain_step = true;
+            } else {
+                adaptive_seed_draft = Some((d0, conf_0, probs_0));
+            }
+        }
+
+        if force_plain_step {
             let aut_opt = if schema_active {
                 automaton.as_deref_mut()
             } else {
@@ -634,56 +780,110 @@ where
             if committed_len + 1 >= max_ctx {
                 break;
             }
+            let t_plain = Instant::now();
             cur_target_logits = target.decode_step(slot, tok)?.logits;
+            let plain_ms = t_plain.elapsed().as_secs_f64() * 1000.0;
             cur_draft_logits = draft.decode_step(draft_slot, tok)?.logits;
+            if policy == DraftPolicyKind::Adaptive {
+                adaptive_policy.observe_plain_step(plain_ms);
+            }
             continue;
         }
 
         let max_block = max_draft_tokens.min(remaining_gen - 1).min(remaining_ctx - 1);
-        let block_k = if voi_rounds == 0 {
-            max_block.min(4).max(1)
-        } else {
-            voi_arbiter.recommended_draft_k(1, max_block)
-        };
         let t_draft = Instant::now();
-        let mut draft_tokens = Vec::with_capacity(block_k);
-        let mut draft_probs: Vec<Vec<f32>> = Vec::with_capacity(block_k);
+        let mut draft_tokens = Vec::with_capacity(max_block);
+        let mut draft_probs: Vec<Vec<f32>> = Vec::with_capacity(max_block);
+        let mut draft_confs: Vec<f32> = Vec::with_capacity(max_block);
         let mut draft_history = if sampling.has_token_penalties() || sampling.has_dry() {
             history.clone()
         } else {
             Vec::new()
         };
-        let mut draft_rng = SplitMix64(rng.0 ^ 0xD2AF_7000_0000_0001);
 
-        for step in 0..block_k {
-            let d_tok = sample_logits_with_bias(
-                &cur_draft_logits,
-                None,
-                None,
-                &draft_history,
-                sampling,
-                None,
-                &mut draft_rng,
-            )
-            .unwrap_or(eos);
-            if greedy {
-                draft_probs.push(Vec::new());
-            } else {
-                draft_probs.push(target_probs_from_logits(
+        if policy == DraftPolicyKind::Adaptive {
+            let (d0, conf_0, probs_0) = adaptive_seed_draft.expect("seeded above");
+            draft_tokens.push(d0);
+            draft_probs.push(probs_0);
+            draft_confs.push(conf_0);
+            if !draft_history.is_empty() {
+                draft_history.push(d0);
+            }
+            while draft_tokens.len() < max_block
+                && adaptive_policy.should_continue_drafting(&draft_confs, max_block)
+            {
+                let prev_tok = *draft_tokens.last().expect("seeded");
+                cur_draft_logits = draft.decode_step(draft_slot, prev_tok)?.logits;
+                let d_tok = sample_logits_with_bias(
                     &cur_draft_logits,
+                    None,
                     None,
                     &draft_history,
                     sampling,
-                ));
+                    None,
+                    &mut draft_rng,
+                )
+                .unwrap_or(eos);
+                let probs_step = if greedy {
+                    Vec::new()
+                } else {
+                    target_probs_from_logits(&cur_draft_logits, None, &draft_history, sampling)
+                };
+                let conf = if greedy {
+                    token_softmax_prob(&cur_draft_logits, d_tok)
+                } else {
+                    probs_step.get(d_tok as usize).copied().unwrap_or(0.5)
+                };
+                draft_tokens.push(d_tok);
+                draft_probs.push(probs_step);
+                draft_confs.push(conf);
+                if !draft_history.is_empty() {
+                    draft_history.push(d_tok);
+                }
             }
-            draft_tokens.push(d_tok);
-            if !draft_history.is_empty() {
-                draft_history.push(d_tok);
-            }
-            if step + 1 < block_k {
-                cur_draft_logits = draft.decode_step(draft_slot, d_tok)?.logits;
+        } else {
+            let target_block_k = match policy {
+                DraftPolicyKind::Static => max_block.max(1),
+                DraftPolicyKind::Voi => {
+                    if voi_rounds == 0 {
+                        max_block.min(4).max(1)
+                    } else {
+                        voi_arbiter.recommended_draft_k(1, max_block)
+                    }
+                }
+                DraftPolicyKind::Adaptive => unreachable!(),
+            };
+            for step in 0..target_block_k {
+                let d_tok = sample_logits_with_bias(
+                    &cur_draft_logits,
+                    None,
+                    None,
+                    &draft_history,
+                    sampling,
+                    None,
+                    &mut draft_rng,
+                )
+                .unwrap_or(eos);
+                if greedy {
+                    draft_probs.push(Vec::new());
+                } else {
+                    draft_probs.push(target_probs_from_logits(
+                        &cur_draft_logits,
+                        None,
+                        &draft_history,
+                        sampling,
+                    ));
+                }
+                draft_tokens.push(d_tok);
+                if !draft_history.is_empty() {
+                    draft_history.push(d_tok);
+                }
+                if step + 1 < target_block_k {
+                    cur_draft_logits = draft.decode_step(draft_slot, d_tok)?.logits;
+                }
             }
         }
+        let block_k = draft_tokens.len();
         let mut draft_time_ms = t_draft.elapsed().as_secs_f64() * 1000.0;
         let mut draft_calls = block_k.saturating_sub(1);
         drafted_tokens_total += draft_tokens.len();
@@ -824,11 +1024,15 @@ where
             draft_calls += 2;
         }
         draft_time_ms += t_draft_resync.elapsed().as_secs_f64() * 1000.0;
-        let per_draft_ms = (draft_calls > 0 && draft_time_ms > 0.0)
-            .then(|| draft_time_ms / (draft_calls as f64));
-        voi_arbiter.observe_dflash_round(block_k, matching_draft);
-        voi_arbiter.update_step_cost(block_k + 1, verify_ms, per_draft_ms);
-        voi_rounds += 1;
+        if policy == DraftPolicyKind::Adaptive {
+            adaptive_policy.observe_round(&draft_confs, matching_draft, draft_time_ms + verify_ms);
+        } else {
+            let per_draft_ms = (draft_calls > 0 && draft_time_ms > 0.0)
+                .then(|| draft_time_ms / (draft_calls as f64));
+            voi_arbiter.observe_dflash_round(block_k, matching_draft);
+            voi_arbiter.update_step_cost(block_k + 1, verify_ms, per_draft_ms);
+            voi_rounds += 1;
+        }
     }
 
     target.reset_sequence(slot)?;
@@ -1068,6 +1272,7 @@ fn generate_speculative_greedy_fast<F>(
     prompt_ids: &[u32],
     max_new_tokens: usize,
     draft_k: usize,
+    policy: DraftPolicyKind,
     sampling: &SamplingParams,
     mut guard: Option<&mut LoopGuard>,
     cancel: Option<&AtomicBool>,
@@ -1335,7 +1540,11 @@ where
         }
 
         let max_block = k_step.min(remaining_gen - 1).min(remaining_ctx - 1);
-        let block_k = arbiter.choose_k(max_block);
+        let block_k = if policy == DraftPolicyKind::Static {
+            max_block
+        } else {
+            arbiter.choose_k(max_block)
+        };
         if block_k == 0 {
             let t_plain = Instant::now();
             let (tok, _) = target.decode_step_greedy(slot, pending_tok)?;
@@ -1914,5 +2123,68 @@ mod tests {
             "expected arbiter cooldown to keep drafted_tokens bounded, got {}",
             stats_diff.drafted_tokens
         );
+    }
+
+    #[test]
+    fn oracle_speculative_adaptive_and_static_policies_match_target_only() {
+        let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+            .probe()
+            .unwrap();
+        let cfg = ModelConfig::tiny_dense();
+        let target_bytes = build_synthetic_gguf_bytes(&cfg, 0x2026).unwrap();
+        let draft_bytes = build_synthetic_gguf_bytes(&cfg, 0x2026).unwrap();
+        let diff_bytes = build_synthetic_gguf_bytes(&cfg, 0x5555).unwrap();
+
+        let target_gguf = GgufArchive::from_bytes(target_bytes).unwrap();
+        let draft_gguf = GgufArchive::from_bytes(draft_bytes).unwrap();
+        let diff_gguf = GgufArchive::from_bytes(diff_bytes).unwrap();
+
+        let mut target =
+            LoadedModel::load_from_source(&target_gguf, Some(cfg.clone()), None, &hw).unwrap();
+        let mut same_draft =
+            LoadedModel::load_from_source(&draft_gguf, Some(cfg.clone()), None, &hw).unwrap();
+        let mut diff_draft =
+            LoadedModel::load_from_source(&diff_gguf, Some(cfg), None, &hw).unwrap();
+
+        let prompt = [1u32, 17, 42, 65, 99];
+        let expected = run_target_only_greedy(&mut target, &prompt, 32);
+        assert_eq!(expected.len(), 32);
+
+        for policy in [DraftPolicyKind::Static, DraftPolicyKind::Adaptive] {
+            let (out_same, stats_same) = generate_speculative_stream_with_policy(
+                &mut target,
+                &mut same_draft,
+                0,
+                &prompt,
+                32,
+                6,
+                policy,
+                &SamplingParams::default(),
+                None,
+                None,
+                None,
+                |_| true,
+            )
+            .unwrap();
+            assert_eq!(out_same, expected, "same-draft mismatch for {policy:?}");
+            assert!(stats_same.drafted_tokens > 0);
+
+            let (out_diff, _) = generate_speculative_stream_with_policy(
+                &mut target,
+                &mut diff_draft,
+                0,
+                &prompt,
+                32,
+                6,
+                policy,
+                &SamplingParams::default(),
+                None,
+                None,
+                None,
+                |_| true,
+            )
+            .unwrap();
+            assert_eq!(out_diff, expected, "diff-draft mismatch for {policy:?}");
+        }
     }
 }

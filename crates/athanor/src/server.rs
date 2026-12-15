@@ -17,7 +17,7 @@ use athanor_runtime::sampling::{
     SamplingParams, TopKAdjustedOutcome, sample_logits_with_bias, sample_topk_candidates,
     sample_topk_candidates_with_adjustments,
 };
-use athanor_runtime::speculative::generate_speculative_stream_deferred;
+use athanor_runtime::speculative::generate_speculative_stream_deferred_with_policy;
 use athanor_sched::spec::SplitMix64;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
 use axum::Router;
@@ -1485,13 +1485,14 @@ fn run_generation_sync(
             let mut target_model = active.model.lock().unwrap_or_else(|p| p.into_inner());
             let mut draft_model = draft_mutex.lock().unwrap_or_else(|p| p.into_inner());
             let mut local_stop = StopReason::Length;
-            let (_toks, stats) = generate_speculative_stream_deferred(
+            let (_toks, stats) = generate_speculative_stream_deferred_with_policy(
                 &mut target_model,
                 &mut draft_model,
                 slot,
                 &effective_prompt,
                 req_cfg.max_new_tokens as usize,
                 4,
+                active.draft_policy,
                 &sampling_params,
                 automaton.as_mut(),
                 req_cfg.defer_schema_until_answer,
