@@ -54,7 +54,9 @@ pub struct MetalPagedKvLayer {
 pub struct MetalPagedKvPool {
     pub layers: Vec<MetalPagedKvLayer>,
     pub kv_mode: UnifiedKvCacheMode,
-    pub slot_page_tables: Vec<MetalBuffer>,
+    pub page_table_all: MetalBuffer,
+    pub max_slots: usize,
+    pub slot_pt_stride_u32: usize,
     pub max_pages_per_slot: usize,
     pub total_bytes: usize,
 }
@@ -127,21 +129,24 @@ impl MetalPagedKvPool {
             }
         }
 
-        let pt_bytes = (max_pages_per_slot * 4).max(16);
-        let mut slot_page_tables = Vec::with_capacity(max_slots);
-        for _ in 0..max_slots {
-            let buf = ctx.alloc_zeroed(pt_bytes)?;
-            total_bytes += buf.bytes;
-            slot_page_tables.push(buf);
-        }
+        let slot_pt_stride_u32 = max_pages_per_slot.next_multiple_of(64);
+        let pt_total_bytes = max_slots * slot_pt_stride_u32 * 4;
+        let page_table_all = ctx.alloc_zeroed(pt_total_bytes)?;
+        total_bytes += page_table_all.bytes;
 
         Ok(Self {
             layers,
             kv_mode: effective_mode,
-            slot_page_tables,
+            page_table_all,
+            max_slots,
+            slot_pt_stride_u32,
             max_pages_per_slot,
             total_bytes,
         })
+    }
+
+    pub fn slot_pt_offset_bytes(&self, slot: usize) -> usize {
+        slot * self.slot_pt_stride_u32 * 4
     }
 
     pub fn invalidate_slot_overlay(&self, slot: usize) -> Result<(), QuantError> {
@@ -155,13 +160,24 @@ impl MetalPagedKvPool {
     }
 
     pub fn sync_slot_page_table(&self, slot: usize, pages: &[u32]) -> Result<(), QuantError> {
+        if slot >= self.max_slots {
+            return Err(QuantError::OutOfBounds(format!(
+                "slot {slot} out of page table range {}",
+                self.max_slots
+            )));
+        }
+        if pages.len() > self.slot_pt_stride_u32 {
+            return Err(QuantError::OutOfBounds(format!(
+                "pages len {} exceeds slot stride {}",
+                pages.len(),
+                self.slot_pt_stride_u32
+            )));
+        }
         if pages.is_empty() {
             return Ok(());
         }
-        let buf = self.slot_page_tables.get(slot).ok_or_else(|| {
-            QuantError::OutOfBounds(format!("slot {slot} out of page table range"))
-        })?;
-        buf.write_pod(0, pages)
+        self.page_table_all
+            .write_pod(self.slot_pt_offset_bytes(slot), pages)
     }
 }
 
@@ -285,6 +301,8 @@ impl MetalGdnStatePool {
 pub struct MetalScratch {
     pub dummy: MetalBuffer,
     pub tok_dev: MetalBuffer,
+    pub batch_slots_dev: MetalBuffer,
+    pub batch_pos_dev: MetalBuffer,
     pub x_res: MetalBuffer,
     pub x_norm: MetalBuffer,
     pub x_had: MetalBuffer,
@@ -385,6 +403,8 @@ impl MetalScratch {
 
         let dummy = ctx.alloc_zeroed(16)?;
         let tok_dev = ctx.alloc_zeroed(t * 4)?;
+        let batch_slots_dev = ctx.alloc_zeroed(t * 4)?;
+        let batch_pos_dev = ctx.alloc_zeroed(t * 4)?;
         let x_res = ctx.alloc_zeroed(t * hidden * 2)?;
         let x_norm = ctx.alloc_zeroed(t * hidden * 2)?;
         let x_had = ctx.alloc_zeroed(max_had_cols * 2)?;
@@ -472,6 +492,8 @@ impl MetalScratch {
 
         let total_bytes = dummy.bytes
             + tok_dev.bytes
+            + batch_slots_dev.bytes
+            + batch_pos_dev.bytes
             + x_res.bytes
             + x_norm.bytes
             + x_had.bytes
@@ -512,6 +534,8 @@ impl MetalScratch {
         Ok(Self {
             dummy,
             tok_dev,
+            batch_slots_dev,
+            batch_pos_dev,
             x_res,
             x_norm,
             x_had,
@@ -2539,25 +2563,311 @@ impl UnifiedMetalEngine {
         Ok((generated, stats, repetition_stopped))
     }
 
-    fn run_prefill_sequence(&mut self, slot: usize, tokens: &[u32]) -> Result<usize, RuntimeError> {
+    pub fn prefill_prepare_range(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+    ) -> Result<usize, RuntimeError> {
         let matched = self.kv_mgr.prepare_prefill(slot, tokens)?;
         self.kv_pool.invalidate_slot_overlay(slot)?;
         let pages = self.kv_mgr.slot_pages(slot)?;
         self.kv_pool.sync_slot_page_table(slot, pages)?;
-
-        let mut last_row = 0usize;
-        let mut cursor = if self.config.gdn_layer_count() > 0 {
+        if self.config.gdn_layer_count() > 0 {
             self.gdn_pool.reset_slot(slot)?;
-            0
-        } else {
-            matched
-        };
-        while cursor < tokens.len() {
-            let chunk_end = (cursor + METAL_T_CHUNK).min(tokens.len());
-            last_row = self.run_hidden_forward_chunk(slot, &tokens[cursor..chunk_end], cursor)?;
+            return Ok(0);
+        }
+        Ok(matched)
+    }
+
+    pub fn prefill_slice_hidden(
+        &mut self,
+        slot: usize,
+        full_prompt: &[u32],
+        start_pos: usize,
+        end_pos: usize,
+    ) -> Result<usize, RuntimeError> {
+        let mut last_row = 0usize;
+        let mut cursor = start_pos;
+        while cursor < end_pos {
+            let chunk_end = (cursor + METAL_T_CHUNK).min(end_pos);
+            last_row = self.run_hidden_forward_chunk(slot, &full_prompt[cursor..chunk_end], cursor)?;
             cursor = chunk_end;
         }
         Ok(last_row)
+    }
+
+    pub fn finish_prefill_greedy(&mut self, last_row: usize) -> Result<u32, RuntimeError> {
+        if self.lm_head_supports_fused_topk() {
+            let (_scores, ids) = self.compute_topk_rows(1, last_row, 1)?;
+            Ok(ids[0])
+        } else {
+            let (tok, _logits) = self.finish_prefill_logits(last_row)?;
+            Ok(tok)
+        }
+    }
+
+    pub fn finish_prefill_topk(
+        &mut self,
+        last_row: usize,
+        k_top: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        let vocab = self.config.vocab_size as usize;
+        let k = k_top.clamp(1, METAL_TOPK_CANDIDATES).min(vocab);
+        if self.lm_head_supports_fused_topk() {
+            self.compute_topk_rows(1, last_row, k)
+        } else {
+            let logits = self.compute_logits_rows(1, last_row)?;
+            Ok(Self::extract_top_k_host(&logits, k))
+        }
+    }
+
+    pub fn finish_prefill_logits(
+        &mut self,
+        last_row: usize,
+    ) -> Result<(u32, Vec<f32>), RuntimeError> {
+        let logits = self.compute_logits_rows(1, last_row)?;
+        let next_tok = sample_logits(
+            &logits,
+            None,
+            None,
+            &[],
+            &SamplingParams::default(),
+            &mut SplitMix64(1),
+        )
+        .unwrap_or(0);
+        Ok((next_tok, logits))
+    }
+
+    pub fn prefill_topk(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        k_top: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        let last_row = self.run_prefill_sequence(slot, tokens)?;
+        self.finish_prefill_topk(last_row, k_top)
+    }
+
+    pub fn decode_batch_greedy(&mut self, batch: &[(usize, u32)]) -> Result<Vec<u32>, RuntimeError> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        if batch.len() == 1 {
+            let (slot, tok) = batch[0];
+            return Ok(vec![self.decode_step_greedy(slot, tok)?]);
+        }
+
+        let max_chunk = METAL_LOGITS_CHUNK;
+        let vocab = self.config.vocab_size as usize;
+        let hidden = self.config.hidden_size as usize;
+        let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
+        let use_fused_topk = self.lm_head_supports_fused_topk();
+        let n_parts = vocab.div_ceil(8).clamp(1, METAL_TOPK_PARTS_CAP);
+
+        let mut results = Vec::with_capacity(batch.len());
+        let mut toks_host = Vec::with_capacity(max_chunk);
+        let mut slots_host = Vec::with_capacity(max_chunk);
+        let mut pos_host = Vec::with_capacity(max_chunk);
+
+        for chunk in batch.chunks(max_chunk) {
+            let b = chunk.len();
+            toks_host.clear();
+            slots_host.clear();
+            pos_host.clear();
+
+            for &(slot, tok) in chunk {
+                let pos = self.kv_mgr.slot_seq_len(slot)?;
+                let grew = self.kv_mgr.advance_seq_len(slot, pos + 1)?;
+                if grew || pos == 0 {
+                    let pages = self.kv_mgr.slot_pages(slot)?;
+                    self.kv_pool.sync_slot_page_table(slot, pages)?;
+                }
+                toks_host.push(tok);
+                slots_host.push(slot as u32);
+                pos_host.push(pos as u32);
+            }
+
+            self.scratch.tok_dev.write_pod(0, &toks_host)?;
+            self.scratch.batch_slots_dev.write_pod(0, &slots_host)?;
+            self.scratch.batch_pos_dev.write_pod(0, &pos_host)?;
+
+            let _qos = MetalEncodeQosGuard::enter_user_interactive();
+            let mut cmd = self.ctx.command_buffer()?;
+            {
+                let mut enc = cmd.compute_encoder()?;
+                self.encode_hidden_forward_chunk(&mut enc, 0, b, 0, Some(&slots_host));
+                if use_fused_topk {
+                    encode_lm_head_topk(
+                        &mut enc,
+                        &self.kernels,
+                        &self.weights.lm_head,
+                        &self.scratch.x_norm,
+                        0,
+                        &self.scratch.lm_topk_part_scores,
+                        &self.scratch.lm_topk_part_ids,
+                        &self.scratch.lm_topk_out_scores,
+                        &self.scratch.lm_topk_out_ids,
+                        b,
+                        vocab,
+                        hidden,
+                        n_parts,
+                        1,
+                        softcap,
+                    )?;
+                } else {
+                    encode_lm_head_logits(
+                        &mut enc,
+                        &self.kernels,
+                        &self.scratch.dummy,
+                        &self.scratch.exl3_x_rot,
+                        &self.weights.lm_head,
+                        &self.scratch.x_norm,
+                        0,
+                        &self.scratch.lm_logits_dev,
+                        b,
+                        vocab,
+                        hidden,
+                        softcap,
+                    );
+                }
+                enc.end();
+            }
+            cmd.commit_and_wait()?;
+
+            if use_fused_topk {
+                let mut ids = vec![0u32; b];
+                self.scratch.lm_topk_out_ids.read_pod(0, &mut ids)?;
+                results.extend_from_slice(&ids);
+            } else {
+                let mut logits = vec![0.0f32; b * vocab];
+                self.scratch.lm_logits_dev.read_pod(0, &mut logits)?;
+                for row in 0..b {
+                    let row_slice = &logits[row * vocab..(row + 1) * vocab];
+                    let (_scores, ids) = Self::extract_top_k_host(row_slice, 1);
+                    results.push(ids[0]);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    pub fn decode_batch_topk(
+        &mut self,
+        batch: &[(usize, u32)],
+        k_top: usize,
+    ) -> Result<Vec<(Vec<f32>, Vec<u32>)>, RuntimeError> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        let vocab = self.config.vocab_size as usize;
+        let k = k_top.clamp(1, METAL_TOPK_CANDIDATES).min(vocab);
+        if batch.len() == 1 {
+            let (slot, tok) = batch[0];
+            return Ok(vec![self.run_decode_step_with_topk(slot, tok, k)?]);
+        }
+
+        let max_chunk = METAL_LOGITS_CHUNK;
+        let hidden = self.config.hidden_size as usize;
+        let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
+        let use_fused_topk = self.lm_head_supports_fused_topk();
+        let n_parts = vocab.div_ceil(8).clamp(1, METAL_TOPK_PARTS_CAP);
+
+        let mut results = Vec::with_capacity(batch.len());
+        let mut toks_host = Vec::with_capacity(max_chunk);
+        let mut slots_host = Vec::with_capacity(max_chunk);
+        let mut pos_host = Vec::with_capacity(max_chunk);
+
+        for chunk in batch.chunks(max_chunk) {
+            let b = chunk.len();
+            toks_host.clear();
+            slots_host.clear();
+            pos_host.clear();
+
+            for &(slot, tok) in chunk {
+                let pos = self.kv_mgr.slot_seq_len(slot)?;
+                let grew = self.kv_mgr.advance_seq_len(slot, pos + 1)?;
+                if grew || pos == 0 {
+                    let pages = self.kv_mgr.slot_pages(slot)?;
+                    self.kv_pool.sync_slot_page_table(slot, pages)?;
+                }
+                toks_host.push(tok);
+                slots_host.push(slot as u32);
+                pos_host.push(pos as u32);
+            }
+
+            self.scratch.tok_dev.write_pod(0, &toks_host)?;
+            self.scratch.batch_slots_dev.write_pod(0, &slots_host)?;
+            self.scratch.batch_pos_dev.write_pod(0, &pos_host)?;
+
+            let _qos = MetalEncodeQosGuard::enter_user_interactive();
+            let mut cmd = self.ctx.command_buffer()?;
+            {
+                let mut enc = cmd.compute_encoder()?;
+                self.encode_hidden_forward_chunk(&mut enc, 0, b, 0, Some(&slots_host));
+                if use_fused_topk {
+                    encode_lm_head_topk(
+                        &mut enc,
+                        &self.kernels,
+                        &self.weights.lm_head,
+                        &self.scratch.x_norm,
+                        0,
+                        &self.scratch.lm_topk_part_scores,
+                        &self.scratch.lm_topk_part_ids,
+                        &self.scratch.lm_topk_out_scores,
+                        &self.scratch.lm_topk_out_ids,
+                        b,
+                        vocab,
+                        hidden,
+                        n_parts,
+                        k,
+                        softcap,
+                    )?;
+                } else {
+                    encode_lm_head_logits(
+                        &mut enc,
+                        &self.kernels,
+                        &self.scratch.dummy,
+                        &self.scratch.exl3_x_rot,
+                        &self.weights.lm_head,
+                        &self.scratch.x_norm,
+                        0,
+                        &self.scratch.lm_logits_dev,
+                        b,
+                        vocab,
+                        hidden,
+                        softcap,
+                    );
+                }
+                enc.end();
+            }
+            cmd.commit_and_wait()?;
+
+            if use_fused_topk {
+                let mut scores = vec![0.0f32; b * k];
+                let mut ids = vec![0u32; b * k];
+                self.scratch.lm_topk_out_scores.read_pod(0, &mut scores)?;
+                self.scratch.lm_topk_out_ids.read_pod(0, &mut ids)?;
+                for row in 0..b {
+                    results.push((
+                        scores[row * k..(row + 1) * k].to_vec(),
+                        ids[row * k..(row + 1) * k].to_vec(),
+                    ));
+                }
+            } else {
+                let mut logits = vec![0.0f32; b * vocab];
+                self.scratch.lm_logits_dev.read_pod(0, &mut logits)?;
+                for row in 0..b {
+                    let row_slice = &logits[row * vocab..(row + 1) * vocab];
+                    results.push(Self::extract_top_k_host(row_slice, k));
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    fn run_prefill_sequence(&mut self, slot: usize, tokens: &[u32]) -> Result<usize, RuntimeError> {
+        let matched = self.prefill_prepare_range(slot, tokens)?;
+        self.prefill_slice_hidden(slot, tokens, matched, tokens.len())
     }
 
     fn prepare_chunk_inputs(
@@ -2594,7 +2904,7 @@ impl UnifiedMetalEngine {
         let mut cmd = self.ctx.command_buffer()?;
         {
             let mut enc = cmd.compute_encoder()?;
-            self.encode_hidden_forward_chunk(&mut enc, slot, t_count, start_pos);
+            self.encode_hidden_forward_chunk(&mut enc, slot, t_count, start_pos, None);
             enc.end();
         }
         cmd.commit_and_wait()?;
@@ -2617,37 +2927,69 @@ impl UnifiedMetalEngine {
         let k_top = k_top.clamp(1, METAL_TOPK_CANDIDATES).min(vocab);
         let n_parts = vocab.div_ceil(8).clamp(1, METAL_TOPK_PARTS_CAP);
         let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
+        let use_fused_topk = self.lm_head_supports_fused_topk();
 
         let mut cmd = self.ctx.command_buffer()?;
         {
             let mut enc = cmd.compute_encoder()?;
-            self.encode_hidden_forward_chunk(&mut enc, slot, t_count, start_pos);
-            encode_lm_head_topk(
-                &mut enc,
-                &self.kernels,
-                &self.weights.lm_head,
-                &self.scratch.x_norm,
-                0,
-                &self.scratch.lm_topk_part_scores,
-                &self.scratch.lm_topk_part_ids,
-                &self.scratch.lm_topk_out_scores,
-                &self.scratch.lm_topk_out_ids,
-                t_count,
-                vocab,
-                hidden,
-                n_parts,
-                k_top,
-                softcap,
-            )?;
+            self.encode_hidden_forward_chunk(&mut enc, slot, t_count, start_pos, None);
+            if use_fused_topk {
+                encode_lm_head_topk(
+                    &mut enc,
+                    &self.kernels,
+                    &self.weights.lm_head,
+                    &self.scratch.x_norm,
+                    0,
+                    &self.scratch.lm_topk_part_scores,
+                    &self.scratch.lm_topk_part_ids,
+                    &self.scratch.lm_topk_out_scores,
+                    &self.scratch.lm_topk_out_ids,
+                    t_count,
+                    vocab,
+                    hidden,
+                    n_parts,
+                    k_top,
+                    softcap,
+                )?;
+            } else {
+                encode_lm_head_logits(
+                    &mut enc,
+                    &self.kernels,
+                    &self.scratch.dummy,
+                    &self.scratch.exl3_x_rot,
+                    &self.weights.lm_head,
+                    &self.scratch.x_norm,
+                    0,
+                    &self.scratch.lm_logits_dev,
+                    t_count,
+                    vocab,
+                    hidden,
+                    softcap,
+                );
+            }
             enc.end();
         }
         cmd.commit_and_wait()?;
 
-        let mut scores = vec![0.0f32; t_count * k_top];
-        let mut ids = vec![0u32; t_count * k_top];
-        self.scratch.lm_topk_out_scores.read_pod(0, &mut scores)?;
-        self.scratch.lm_topk_out_ids.read_pod(0, &mut ids)?;
-        Ok((scores, ids))
+        if use_fused_topk {
+            let mut scores = vec![0.0f32; t_count * k_top];
+            let mut ids = vec![0u32; t_count * k_top];
+            self.scratch.lm_topk_out_scores.read_pod(0, &mut scores)?;
+            self.scratch.lm_topk_out_ids.read_pod(0, &mut ids)?;
+            Ok((scores, ids))
+        } else {
+            let mut logits = vec![0.0f32; t_count * vocab];
+            self.scratch.lm_logits_dev.read_pod(0, &mut logits)?;
+            let mut scores = Vec::with_capacity(t_count * k_top);
+            let mut ids = Vec::with_capacity(t_count * k_top);
+            for row in 0..t_count {
+                let (rs, ri) =
+                    Self::extract_top_k_host(&logits[row * vocab..(row + 1) * vocab], k_top);
+                scores.extend_from_slice(&rs);
+                ids.extend_from_slice(&ri);
+            }
+            Ok((scores, ids))
+        }
     }
 
     fn run_decode_step_with_topk(
@@ -2676,7 +3018,7 @@ impl UnifiedMetalEngine {
         let mut cmd = self.ctx.command_buffer()?;
         {
             let mut enc = cmd.compute_encoder()?;
-            self.encode_hidden_forward_chunk(&mut enc, slot, 1, pos);
+            self.encode_hidden_forward_chunk(&mut enc, slot, 1, pos, None);
             encode_lm_head_logits(
                 &mut enc,
                 &self.kernels,
@@ -2706,6 +3048,7 @@ impl UnifiedMetalEngine {
         slot: usize,
         t_count: usize,
         start_pos: usize,
+        batch_slots: Option<&[u32]>,
     ) {
         let hidden = self.config.hidden_size as usize;
         let vocab = self.config.vocab_size as u32;
@@ -2719,7 +3062,9 @@ impl UnifiedMetalEngine {
         let gated_epilogue = if act_kind == 0 { 2u32 } else { 3u32 };
         let embed_scale = self.config.embed_scale.unwrap_or(1.0);
         let num_layers = self.weights.layers.len();
-        let pt_buf = &self.kv_pool.slot_page_tables[slot];
+        let pt_all = &self.kv_pool.page_table_all;
+        let pt_single_off = self.kv_pool.slot_pt_offset_bytes(slot);
+        let pt_stride_u32 = self.kv_pool.slot_pt_stride_u32 as u32;
 
         let embed_params = MslEmbedParams {
             t_count: t_count as u32,
@@ -2975,7 +3320,11 @@ impl UnifiedMetalEngine {
                             num_kv_heads: spec.num_kv_heads,
                             head_dim: spec.head_dim,
                             rotary_dim,
-                            pos_start: start_pos as u32,
+                            pos_start: if batch_slots.is_some() {
+                                pt_stride_u32
+                            } else {
+                                start_pos as u32
+                            },
                             flags,
                             has_q_bias: u32::from(q_bias.is_some()),
                             has_k_bias: u32::from(k_bias.is_some()),
@@ -2987,7 +3336,13 @@ impl UnifiedMetalEngine {
                             eps,
                             add_one,
                         };
-                        enc.set_pipeline(&self.kernels.qk_norm_rope_tq_kv_append);
+                        let qk_pso = if batch_slots.is_some() {
+                            &self.kernels.qk_norm_rope_tq_kv_append_batch
+                        } else {
+                            &self.kernels.qk_norm_rope_tq_kv_append
+                        };
+                        let pt_off = if batch_slots.is_some() { 0 } else { pt_single_off };
+                        enc.set_pipeline(qk_pso);
                         enc.set_buffer(0, &self.scratch.q_buf, 0);
                         enc.set_buffer(1, &self.scratch.k_buf, 0);
                         enc.set_buffer(2, &self.scratch.v_buf, 0);
@@ -2997,7 +3352,7 @@ impl UnifiedMetalEngine {
                         enc.set_buffer(6, q_norm.as_ref().unwrap_or(&self.scratch.dummy), 0);
                         enc.set_buffer(7, k_norm.as_ref().unwrap_or(&self.scratch.dummy), 0);
                         enc.set_buffer(8, inv_freq_dev, 0);
-                        enc.set_buffer(9, pt_buf, 0);
+                        enc.set_buffer(9, pt_all, pt_off);
                         enc.set_buffer(10, &kv_layer.k_pool, 0);
                         enc.set_buffer(11, &kv_layer.v_pool, 0);
                         enc.set_buffer(12, k_scales, 0);
@@ -3005,7 +3360,13 @@ impl UnifiedMetalEngine {
                         enc.set_buffer(14, ov_k, 0);
                         enc.set_buffer(15, ov_v, 0);
                         enc.set_buffer(16, ov_tags, 0);
-                        enc.set_bytes(17, &qk_params);
+                        if batch_slots.is_some() {
+                            enc.set_buffer(17, &self.scratch.batch_slots_dev, 0);
+                            enc.set_buffer(18, &self.scratch.batch_pos_dev, 0);
+                            enc.set_bytes(19, &qk_params);
+                        } else {
+                            enc.set_bytes(17, &qk_params);
+                        }
                         enc.dispatch_threadgroups(
                             MtlSize::grid_2d(total_qk_heads, t_count),
                             tg_1d(256),
@@ -3016,14 +3377,20 @@ impl UnifiedMetalEngine {
                             num_heads: spec.num_heads,
                             num_kv_heads: spec.num_kv_heads,
                             head_dim: spec.head_dim,
-                            pos_start: start_pos as u32,
+                            pos_start: if batch_slots.is_some() {
+                                pt_stride_u32
+                            } else {
+                                start_pos as u32
+                            },
                             sliding_window: spec.sliding_window.unwrap_or(0),
                             slot_id: slot as u32,
                             tq_bits,
                             scale: self.config.attn_scale(l),
                             softcap: self.config.attn_logit_softcapping.unwrap_or(0.0),
                         };
-                        let attn_pso = if t_count == 1 {
+                        let attn_pso = if batch_slots.is_some() {
+                            &self.kernels.paged_gqa_tq_decode_batch
+                        } else if t_count == 1 {
                             &self.kernels.paged_gqa_tq_decode
                         } else {
                             &self.kernels.paged_gqa_tq_prefill
@@ -3034,12 +3401,18 @@ impl UnifiedMetalEngine {
                         enc.set_buffer(2, &kv_layer.v_pool, 0);
                         enc.set_buffer(3, k_scales, 0);
                         enc.set_buffer(4, v_scales, 0);
-                        enc.set_buffer(5, pt_buf, 0);
+                        enc.set_buffer(5, pt_all, pt_off);
                         enc.set_buffer(6, ov_k, 0);
                         enc.set_buffer(7, ov_v, 0);
                         enc.set_buffer(8, ov_tags, 0);
                         enc.set_buffer(9, &self.scratch.attn_out, 0);
-                        enc.set_bytes(10, &attn_params);
+                        if batch_slots.is_some() {
+                            enc.set_buffer(10, &self.scratch.batch_slots_dev, 0);
+                            enc.set_buffer(11, &self.scratch.batch_pos_dev, 0);
+                            enc.set_bytes(12, &attn_params);
+                        } else {
+                            enc.set_bytes(10, &attn_params);
+                        }
                         enc.dispatch_threadgroups(
                             MtlSize::grid_2d(spec.num_heads as usize, t_count),
                             tg_1d(256),
@@ -3051,7 +3424,11 @@ impl UnifiedMetalEngine {
                             num_kv_heads: spec.num_kv_heads,
                             head_dim: spec.head_dim,
                             rotary_dim,
-                            pos_start: start_pos as u32,
+                            pos_start: if batch_slots.is_some() {
+                                pt_stride_u32
+                            } else {
+                                start_pos as u32
+                            },
                             flags,
                             has_q_bias: u32::from(q_bias.is_some()),
                             has_k_bias: u32::from(k_bias.is_some()),
@@ -3061,7 +3438,13 @@ impl UnifiedMetalEngine {
                             eps,
                             add_one,
                         };
-                        enc.set_pipeline(&self.kernels.qk_norm_rope_paged_kv_append);
+                        let qk_pso = if batch_slots.is_some() {
+                            &self.kernels.qk_norm_rope_paged_kv_append_batch
+                        } else {
+                            &self.kernels.qk_norm_rope_paged_kv_append
+                        };
+                        let pt_off = if batch_slots.is_some() { 0 } else { pt_single_off };
+                        enc.set_pipeline(qk_pso);
                         enc.set_buffer(0, &self.scratch.q_buf, 0);
                         enc.set_buffer(1, &self.scratch.k_buf, 0);
                         enc.set_buffer(2, &self.scratch.v_buf, 0);
@@ -3071,10 +3454,16 @@ impl UnifiedMetalEngine {
                         enc.set_buffer(6, q_norm.as_ref().unwrap_or(&self.scratch.dummy), 0);
                         enc.set_buffer(7, k_norm.as_ref().unwrap_or(&self.scratch.dummy), 0);
                         enc.set_buffer(8, inv_freq_dev, 0);
-                        enc.set_buffer(9, pt_buf, 0);
+                        enc.set_buffer(9, pt_all, pt_off);
                         enc.set_buffer(10, &kv_layer.k_pool, 0);
                         enc.set_buffer(11, &kv_layer.v_pool, 0);
-                        enc.set_bytes(12, &qk_params);
+                        if batch_slots.is_some() {
+                            enc.set_buffer(12, &self.scratch.batch_slots_dev, 0);
+                            enc.set_buffer(13, &self.scratch.batch_pos_dev, 0);
+                            enc.set_bytes(14, &qk_params);
+                        } else {
+                            enc.set_bytes(12, &qk_params);
+                        }
                         enc.dispatch_threadgroups(
                             MtlSize::grid_2d(total_qk_heads, t_count),
                             tg_1d(256),
@@ -3085,12 +3474,18 @@ impl UnifiedMetalEngine {
                             num_heads: spec.num_heads,
                             num_kv_heads: spec.num_kv_heads,
                             head_dim: spec.head_dim,
-                            pos_start: start_pos as u32,
+                            pos_start: if batch_slots.is_some() {
+                                pt_stride_u32
+                            } else {
+                                start_pos as u32
+                            },
                             sliding_window: spec.sliding_window.unwrap_or(0),
                             scale: self.config.attn_scale(l),
                             softcap: self.config.attn_logit_softcapping.unwrap_or(0.0),
                         };
-                        let attn_pso = if t_count == 1 {
+                        let attn_pso = if batch_slots.is_some() {
+                            &self.kernels.paged_gqa_flash_decode_batch
+                        } else if t_count == 1 {
                             &self.kernels.paged_gqa_flash_decode
                         } else {
                             &self.kernels.paged_gqa_prefill_causal
@@ -3099,9 +3494,15 @@ impl UnifiedMetalEngine {
                         enc.set_buffer(0, &self.scratch.q_buf, 0);
                         enc.set_buffer(1, &kv_layer.k_pool, 0);
                         enc.set_buffer(2, &kv_layer.v_pool, 0);
-                        enc.set_buffer(3, pt_buf, 0);
+                        enc.set_buffer(3, pt_all, pt_off);
                         enc.set_buffer(4, &self.scratch.attn_out, 0);
-                        enc.set_bytes(5, &attn_params);
+                        if batch_slots.is_some() {
+                            enc.set_buffer(5, &self.scratch.batch_slots_dev, 0);
+                            enc.set_buffer(6, &self.scratch.batch_pos_dev, 0);
+                            enc.set_bytes(7, &attn_params);
+                        } else {
+                            enc.set_bytes(5, &attn_params);
+                        }
                         enc.dispatch_threadgroups(
                             MtlSize::grid_2d(spec.num_heads as usize, t_count),
                             tg_1d(256),
@@ -3154,8 +3555,6 @@ impl UnifiedMetalEngine {
                     let Some(gdn_k) = self.gdn_kernels.as_ref() else {
                         unreachable!("GDN kernels must be compiled when GDN layers are present");
                     };
-                    let gdn_st = &self.gdn_pool.slots[slot].layers[gdn.gdn_layer_idx];
-
                     let need_gdn_had = t_count == 1
                         && (linear_uses_hadamard(&gdn.in_proj_qkv)
                             || linear_uses_hadamard(&gdn.in_proj_z)
@@ -3228,88 +3627,105 @@ impl UnifiedMetalEngine {
                         0,
                     );
 
-                    if gdn.head_dim <= 256 {
-                        let fe_p = MslQwen4GdnFrontendParams {
-                            t_count: t_count as u32,
-                            qk_heads: gdn.qk_heads,
-                            v_heads: gdn.v_heads,
-                            head_dim: gdn.head_dim,
-                            write_in_place: 1,
-                            _pad0: 0,
-                        };
-                        enc.set_pipeline(&gdn_k.fused_frontend_bf16);
-                        enc.set_buffer(0, &self.scratch.gdn_qkv, 0);
-                        enc.set_buffer(1, &gdn.conv1d_w, 0);
-                        enc.set_buffer(2, &gdn_st.conv_state, 0);
-                        enc.set_buffer(3, &self.scratch.gdn_a, 0);
-                        enc.set_buffer(4, &self.scratch.gdn_b, 0);
-                        enc.set_buffer(5, &gdn.dt_bias, 0);
-                        enc.set_buffer(6, &gdn.a_log, 0);
-                        enc.set_buffer(7, &self.scratch.gdn_decay, 0);
-                        enc.set_buffer(8, &self.scratch.gdn_beta, 0);
-                        enc.set_bytes(9, &fe_p);
-                        enc.dispatch_threadgroups(
-                            MtlSize::grid_1d((2 * gdn.qk_heads + gdn.v_heads) as usize),
-                            tg_1d(256),
-                        );
+                    let run_gdn_state = |enc: &mut MetalComputeEncoder<'_>,
+                                         gdn_slot: usize,
+                                         step_t: usize,
+                                         row_idx: usize| {
+                        let gdn_st = &self.gdn_pool.slots[gdn_slot].layers[gdn.gdn_layer_idx];
+                        let qkv_off = row_idx * (gdn.conv_channels as usize) * 2;
+                        let ab_off = row_idx * (gdn.v_heads as usize) * 2;
+                        let db_off = row_idx * (gdn.v_heads as usize) * 4;
+                        let y_off = row_idx * (gdn.v_heads as usize) * (gdn.head_dim as usize) * 2;
+                        if gdn.head_dim <= 256 {
+                            let fe_p = MslQwen4GdnFrontendParams {
+                                t_count: step_t as u32,
+                                qk_heads: gdn.qk_heads,
+                                v_heads: gdn.v_heads,
+                                head_dim: gdn.head_dim,
+                                write_in_place: 1,
+                                _pad0: 0,
+                            };
+                            enc.set_pipeline(&gdn_k.fused_frontend_bf16);
+                            enc.set_buffer(0, &self.scratch.gdn_qkv, qkv_off);
+                            enc.set_buffer(1, &gdn.conv1d_w, 0);
+                            enc.set_buffer(2, &gdn_st.conv_state, 0);
+                            enc.set_buffer(3, &self.scratch.gdn_a, ab_off);
+                            enc.set_buffer(4, &self.scratch.gdn_b, ab_off);
+                            enc.set_buffer(5, &gdn.dt_bias, 0);
+                            enc.set_buffer(6, &gdn.a_log, 0);
+                            enc.set_buffer(7, &self.scratch.gdn_decay, db_off);
+                            enc.set_buffer(8, &self.scratch.gdn_beta, db_off);
+                            enc.set_bytes(9, &fe_p);
+                            enc.dispatch_threadgroups(
+                                MtlSize::grid_1d((2 * gdn.qk_heads + gdn.v_heads) as usize),
+                                tg_1d(256),
+                            );
 
-                        let rec_p = MslQwen4GdnRecParams {
-                            t_count: t_count as u32,
-                            qk_heads: gdn.qk_heads,
-                            v_heads: gdn.v_heads,
-                            head_dim: gdn.head_dim,
-                            write_in_place: 1,
-                            tiled_heads: u32::from(self.config.gdn_tiled_heads),
-                        };
-                        enc.set_pipeline(&gdn_k.recurrent_fp32_prenorm);
-                        enc.set_buffer(0, &self.scratch.gdn_qkv, 0);
-                        enc.set_buffer(1, &self.scratch.gdn_decay, 0);
-                        enc.set_buffer(2, &self.scratch.gdn_beta, 0);
-                        enc.set_buffer(3, &gdn_st.s_state, 0);
-                        enc.set_buffer(4, &self.scratch.gdn_y, 0);
-                        enc.set_bytes(5, &rec_p);
-                        enc.dispatch_threadgroups(
-                            MtlSize::grid_2d(gdn.v_heads as usize, gdn.head_dim as usize),
-                            tg_1d(32),
-                        );
+                            let rec_p = MslQwen4GdnRecParams {
+                                t_count: step_t as u32,
+                                qk_heads: gdn.qk_heads,
+                                v_heads: gdn.v_heads,
+                                head_dim: gdn.head_dim,
+                                write_in_place: 1,
+                                tiled_heads: u32::from(self.config.gdn_tiled_heads),
+                            };
+                            enc.set_pipeline(&gdn_k.recurrent_fp32_prenorm);
+                            enc.set_buffer(0, &self.scratch.gdn_qkv, qkv_off);
+                            enc.set_buffer(1, &self.scratch.gdn_decay, db_off);
+                            enc.set_buffer(2, &self.scratch.gdn_beta, db_off);
+                            enc.set_buffer(3, &gdn_st.s_state, 0);
+                            enc.set_buffer(4, &self.scratch.gdn_y, y_off);
+                            enc.set_bytes(5, &rec_p);
+                            enc.dispatch_threadgroups(
+                                MtlSize::grid_2d(gdn.v_heads as usize, gdn.head_dim as usize),
+                                tg_1d(32),
+                            );
+                        } else {
+                            let conv_p = MslQwen4GdnConvParams {
+                                t_count: step_t as u32,
+                                d_tot: gdn.conv_channels,
+                                write_in_place: 1,
+                                _pad0: 0,
+                            };
+                            enc.set_pipeline(&gdn_k.conv4_silu);
+                            enc.set_buffer(0, &self.scratch.gdn_qkv, qkv_off);
+                            enc.set_buffer(1, &gdn.conv1d_w, 0);
+                            enc.set_buffer(2, &gdn_st.conv_state, 0);
+                            enc.set_bytes(3, &conv_p);
+                            enc.dispatch_threadgroups(
+                                MtlSize::grid_1d((gdn.conv_channels as usize).div_ceil(256)),
+                                tg_1d(256),
+                            );
+
+                            let rec_p = MslQwen4GdnRecParams {
+                                t_count: step_t as u32,
+                                qk_heads: gdn.qk_heads,
+                                v_heads: gdn.v_heads,
+                                head_dim: gdn.head_dim,
+                                write_in_place: 1,
+                                tiled_heads: u32::from(self.config.gdn_tiled_heads),
+                            };
+                            enc.set_pipeline(&gdn_k.recurrent_fp32);
+                            enc.set_buffer(0, &self.scratch.gdn_qkv, qkv_off);
+                            enc.set_buffer(1, &self.scratch.gdn_a, ab_off);
+                            enc.set_buffer(2, &self.scratch.gdn_b, ab_off);
+                            enc.set_buffer(3, &gdn.dt_bias, 0);
+                            enc.set_buffer(4, &gdn.a_log, 0);
+                            enc.set_buffer(5, &gdn_st.s_state, 0);
+                            enc.set_buffer(6, &self.scratch.gdn_y, y_off);
+                            enc.set_bytes(7, &rec_p);
+                            enc.dispatch_threadgroups(
+                                MtlSize::grid_2d(gdn.v_heads as usize, gdn.head_dim as usize),
+                                tg_1d(32),
+                            );
+                        }
+                    };
+                    if let Some(slots) = batch_slots {
+                        for (bi, &s_u32) in slots.iter().enumerate() {
+                            run_gdn_state(enc, s_u32 as usize, 1, bi);
+                        }
                     } else {
-                        let conv_p = MslQwen4GdnConvParams {
-                            t_count: t_count as u32,
-                            d_tot: gdn.conv_channels,
-                            write_in_place: 1,
-                            _pad0: 0,
-                        };
-                        enc.set_pipeline(&gdn_k.conv4_silu);
-                        enc.set_buffer(0, &self.scratch.gdn_qkv, 0);
-                        enc.set_buffer(1, &gdn.conv1d_w, 0);
-                        enc.set_buffer(2, &gdn_st.conv_state, 0);
-                        enc.set_bytes(3, &conv_p);
-                        enc.dispatch_threadgroups(
-                            MtlSize::grid_1d((gdn.conv_channels as usize).div_ceil(256)),
-                            tg_1d(256),
-                        );
-
-                        let rec_p = MslQwen4GdnRecParams {
-                            t_count: t_count as u32,
-                            qk_heads: gdn.qk_heads,
-                            v_heads: gdn.v_heads,
-                            head_dim: gdn.head_dim,
-                            write_in_place: 1,
-                            tiled_heads: u32::from(self.config.gdn_tiled_heads),
-                        };
-                        enc.set_pipeline(&gdn_k.recurrent_fp32);
-                        enc.set_buffer(0, &self.scratch.gdn_qkv, 0);
-                        enc.set_buffer(1, &self.scratch.gdn_a, 0);
-                        enc.set_buffer(2, &self.scratch.gdn_b, 0);
-                        enc.set_buffer(3, &gdn.dt_bias, 0);
-                        enc.set_buffer(4, &gdn.a_log, 0);
-                        enc.set_buffer(5, &gdn_st.s_state, 0);
-                        enc.set_buffer(6, &self.scratch.gdn_y, 0);
-                        enc.set_bytes(7, &rec_p);
-                        enc.dispatch_threadgroups(
-                            MtlSize::grid_2d(gdn.v_heads as usize, gdn.head_dim as usize),
-                            tg_1d(32),
-                        );
+                        run_gdn_state(enc, slot, t_count, 0);
                     }
 
                     let norm_p = MslQwen4GdnOutNormParams {
@@ -3859,6 +4275,33 @@ pub(crate) fn encode_lm_head_topk(
 }
 
 impl UnifiedMetalEngine {
+    fn lm_head_supports_fused_topk(&self) -> bool {
+        !matches!(
+            self.weights.lm_head,
+            MetalLinear::Exl3 { .. } | MetalLinear::Q4K { .. } | MetalLinear::Iq4Xs { .. }
+        )
+    }
+
+    fn extract_top_k_host(logits: &[f32], k: usize) -> (Vec<f32>, Vec<u32>) {
+        let mut pairs: Vec<(f32, u32)> = logits
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, s)| (s, i as u32))
+            .collect();
+        let take = k.min(pairs.len());
+        if take < pairs.len() {
+            pairs.select_nth_unstable_by(take, |a, b| {
+                b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+            });
+            pairs.truncate(take);
+        }
+        pairs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let scores = pairs.iter().map(|p| p.0).collect();
+        let ids = pairs.iter().map(|p| p.1).collect();
+        (scores, ids)
+    }
+
     fn compute_logits_rows(&mut self, t_count: usize, start_row: usize) -> Result<Vec<f32>, RuntimeError> {
         let hidden = self.config.hidden_size as usize;
         let vocab = self.config.vocab_size as usize;
@@ -4498,5 +4941,252 @@ mod tests {
             .unwrap();
         assert_eq!(plain_toks.len(), 20);
         assert_eq!(plain_toks, mtp_toks);
+    }
+
+    #[test]
+    fn metal_continuous_batch_decode_and_chunked_prefill_parity() {
+        if probe_metal_device(0).is_none() {
+            return;
+        }
+
+        // Dense 4-slot parity across BF16 KV and TurboQuant TQ5 KV (including radix prefix match + interleaved slices).
+        let mut dense_cfg = ModelConfig::tiny_dense();
+        dense_cfg.head_dim = 64;
+        let dense_dir = std::env::temp_dir().join(format!(
+            "athanor_metal_batch_dense_{}",
+            std::process::id()
+        ));
+        if dense_dir.exists() {
+            std::fs::remove_dir_all(&dense_dir).unwrap();
+        }
+        crate::engine::write_synthetic_safetensors_dir(&dense_dir, &dense_cfg, 515).unwrap();
+        let dense_st = athanor_quant::SafetensorsArchive::open(&dense_dir.join("model.safetensors")).unwrap();
+        std::fs::remove_dir_all(&dense_dir).unwrap();
+
+        let shared_prefix: Vec<u32> = (0..72).map(|i| 3 + ((i * 7) % 120) as u32).collect();
+        let mut p_slot0 = shared_prefix.clone();
+        p_slot0.extend([11, 22, 33, 44, 55]);
+        let mut p_slot1 = shared_prefix.clone();
+        p_slot1.extend([99, 88, 77]);
+        let p_slot2: Vec<u32> = (0..35).map(|i| 4 + ((i * 11) % 200) as u32).collect();
+        let prompts = [&p_slot0[..], &p_slot1[..], &p_slot2[..]];
+
+        for kv_mode in [UnifiedKvCacheMode::Bf16, UnifiedKvCacheMode::Tq5] {
+            let opts = UnifiedOptions {
+                quant: UnifiedQuantPref::Bf16,
+                kv_cache: kv_mode,
+                max_slots: 4,
+                max_seq_len: 256,
+                ..UnifiedOptions::default()
+            };
+            let mut eng_batch =
+                UnifiedMetalEngine::open_from_source(&dense_st, dense_cfg.clone(), opts.clone()).unwrap();
+            let mut eng_ref =
+                UnifiedMetalEngine::open_from_source(&dense_st, dense_cfg.clone(), opts).unwrap();
+
+            // Sequential reference on slot 0 for each prompt.
+            let mut ref_seqs = Vec::with_capacity(prompts.len());
+            for prompt in prompts {
+                eng_ref.reset_slot(0).unwrap();
+                let mut cur = eng_ref.prefill_greedy(0, prompt).unwrap();
+                let mut seq = vec![cur];
+                for _ in 0..6 {
+                    cur = eng_ref.decode_step_greedy(0, cur).unwrap();
+                    seq.push(cur);
+                }
+                ref_seqs.push(seq);
+            }
+
+            // Chunked prefill across slots 0, 1, 2 (interleaving slices between slots).
+            let c0 = eng_batch.prefill_prepare_range(0, prompts[0]).unwrap();
+            let c1 = eng_batch.prefill_prepare_range(1, prompts[1]).unwrap();
+            let c2 = eng_batch.prefill_prepare_range(2, prompts[2]).unwrap();
+            assert_eq!(c0, 0);
+            assert!(c1 >= 64, "slot 1 should reuse 64-token radix page from slot 0 (matched {c1})");
+            assert_eq!(c2, 0);
+
+            let mid0 = (c0 + prompts[0].len()) / 2;
+            let mid1 = (c1 + prompts[1].len()) / 2;
+            let mid2 = (c2 + prompts[2].len()) / 2;
+            let _r0 = eng_batch.prefill_slice_hidden(0, prompts[0], c0, mid0).unwrap();
+            let _r2 = eng_batch.prefill_slice_hidden(2, prompts[2], c2, mid2).unwrap();
+            let _r1 = eng_batch.prefill_slice_hidden(1, prompts[1], c1, mid1).unwrap();
+
+            let row0 = eng_batch.prefill_slice_hidden(0, prompts[0], mid0, prompts[0].len()).unwrap();
+            let t0_first = eng_batch.finish_prefill_greedy(row0).unwrap();
+            let row1 = eng_batch.prefill_slice_hidden(1, prompts[1], mid1, prompts[1].len()).unwrap();
+            let t1_first = eng_batch.finish_prefill_greedy(row1).unwrap();
+            let row2 = eng_batch.prefill_slice_hidden(2, prompts[2], mid2, prompts[2].len()).unwrap();
+            let (t2_first, logits2) = eng_batch.finish_prefill_logits(row2).unwrap();
+            assert_eq!(logits2.len(), dense_cfg.vocab_size as usize);
+
+            assert_eq!(t0_first, ref_seqs[0][0]);
+            assert_eq!(t1_first, ref_seqs[1][0]);
+            assert_eq!(t2_first, ref_seqs[2][0]);
+
+            // Concurrent decode batch steps + top-K verification.
+            let mut cursors = vec![(0usize, t0_first), (1usize, t1_first), (2usize, t2_first)];
+            for step in 0..6 {
+                let topk = eng_batch.decode_batch_topk(&cursors, 4).unwrap();
+                assert_eq!(topk.len(), 3);
+                for (si, (_scores, ids)) in topk.iter().enumerate() {
+                    assert_eq!(ids[0], ref_seqs[si][step + 1], "kv={kv_mode:?} topk mismatch step={step} slot={si}");
+                }
+                for (si, item) in cursors.iter_mut().enumerate() {
+                    item.1 = topk[si].1[0];
+                }
+            }
+
+            // Re-test decode_batch_greedy separately from clean slot state.
+            let g0 = eng_batch.prefill_greedy(0, prompts[0]).unwrap();
+            let g2 = eng_batch.prefill_greedy(2, prompts[2]).unwrap();
+            let g1 = eng_batch.prefill_greedy(1, prompts[1]).unwrap();
+            assert_eq!([g0, g1, g2], [ref_seqs[0][0], ref_seqs[1][0], ref_seqs[2][0]]);
+            let mut g_cur = vec![(2usize, g2), (0usize, g0), (1usize, g1)];
+            let slot_order = [2usize, 0usize, 1usize];
+            for step in 0..6 {
+                let nexts = eng_batch.decode_batch_greedy(&g_cur).unwrap();
+                for (bi, &nt) in nexts.iter().enumerate() {
+                    let si = slot_order[bi];
+                    assert_eq!(nt, ref_seqs[si][step + 1], "kv={kv_mode:?} greedy batch mismatch step={step} slot={si}");
+                    g_cur[bi].1 = nt;
+                }
+            }
+        }
+
+        // Hybrid GDN 3-slot continuous batch parity against single-slot sequential execution.
+        let hidden = 64u64;
+        let inter = 128u64;
+        let vocab = 256u64;
+        let num_heads = 4u64;
+        let num_kv_heads = 2u64;
+        let head_dim = 32u64;
+        let qk_heads = 2u64;
+        let v_heads = 4u64;
+        let state_dim = 16u64;
+        let conv_ch = (2 * qk_heads + v_heads) * state_dim;
+        let v_dim = v_heads * state_dim;
+        let q_dim = num_heads * head_dim;
+        let kv_dim = num_kv_heads * head_dim;
+
+        let kv = vec![
+            ("general.architecture", GgufMetaValue::String("qwen35".into())),
+            ("qwen35.block_count", GgufMetaValue::U32(4)),
+            ("qwen35.embedding_length", GgufMetaValue::U32(hidden as u32)),
+            ("qwen35.feed_forward_length", GgufMetaValue::U32(inter as u32)),
+            ("qwen35.attention.head_count", GgufMetaValue::U32(num_heads as u32)),
+            ("qwen35.attention.head_count_kv", GgufMetaValue::U32(num_kv_heads as u32)),
+            ("qwen35.attention.key_length", GgufMetaValue::U32(head_dim as u32)),
+            ("qwen35.rope.dimension_count", GgufMetaValue::U32(8)),
+            ("qwen35.rope.freq_base", GgufMetaValue::F32(10_000.0)),
+            ("qwen35.attention.layer_norm_rms_epsilon", GgufMetaValue::F32(1e-6)),
+            ("qwen35.full_attention_interval", GgufMetaValue::U32(4)),
+            ("qwen35.ssm.conv_kernel", GgufMetaValue::U32(4)),
+            ("qwen35.ssm.state_size", GgufMetaValue::U32(state_dim as u32)),
+            ("qwen35.ssm.group_count", GgufMetaValue::U32(qk_heads as u32)),
+            ("qwen35.ssm.time_step_rank", GgufMetaValue::U32(v_heads as u32)),
+            ("qwen35.vocab_size", GgufMetaValue::U32(vocab as u32)),
+        ];
+        let mut seed = 0x5151_1234_ABCD_0001u64;
+        let mut f32_tensors: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
+        let mut push_t = |name: &str, ne0: u64, ne1: u64, scale: f32, bias: f32| {
+            let shape = if ne1 == 1 { vec![ne0] } else { vec![ne0, ne1] };
+            let vals = det_f32_vec((ne0 * ne1) as usize, &mut seed, scale, bias);
+            f32_tensors.push((name.to_string(), shape, vals));
+        };
+        push_t("token_embd.weight", hidden, vocab, 0.25, 0.0);
+        push_t("output_norm.weight", hidden, 1, 0.05, 1.0);
+        push_t("output.weight", hidden, vocab, 0.2, 0.0);
+        for l in 0..4 {
+            push_t(&format!("blk.{l}.attn_norm.weight"), hidden, 1, 0.05, 1.0);
+            push_t(&format!("blk.{l}.ffn_norm.weight"), hidden, 1, 0.05, 1.0);
+            push_t(&format!("blk.{l}.ffn_gate.weight"), hidden, inter, 0.12, 0.0);
+            push_t(&format!("blk.{l}.ffn_up.weight"), hidden, inter, 0.12, 0.0);
+            push_t(&format!("blk.{l}.ffn_down.weight"), inter, hidden, 0.12, 0.0);
+            if l == 3 {
+                push_t(&format!("blk.{l}.attn_q.weight"), hidden, q_dim * 2, 0.12, 0.0);
+                push_t(&format!("blk.{l}.attn_k.weight"), hidden, kv_dim, 0.12, 0.0);
+                push_t(&format!("blk.{l}.attn_v.weight"), hidden, kv_dim, 0.12, 0.0);
+                push_t(&format!("blk.{l}.attn_output.weight"), q_dim, hidden, 0.12, 0.0);
+                push_t(&format!("blk.{l}.attn_q_norm.weight"), head_dim, 1, 0.05, 1.0);
+                push_t(&format!("blk.{l}.attn_k_norm.weight"), head_dim, 1, 0.05, 1.0);
+            } else {
+                push_t(&format!("blk.{l}.attn_qkv.weight"), hidden, conv_ch, 0.12, 0.0);
+                push_t(&format!("blk.{l}.attn_gate.weight"), hidden, v_dim, 0.12, 0.0);
+                push_t(&format!("blk.{l}.ssm_alpha.weight"), hidden, v_heads, 0.12, 0.0);
+                push_t(&format!("blk.{l}.ssm_beta.weight"), hidden, v_heads, 0.12, 0.0);
+                push_t(&format!("blk.{l}.ssm_out.weight"), v_dim, hidden, 0.12, 0.0);
+                push_t(&format!("blk.{l}.ssm_conv1d.weight"), 4, conv_ch, 0.15, 0.0);
+                push_t(&format!("blk.{l}.ssm_dt.bias"), v_heads, 1, 0.1, 0.05);
+                push_t(&format!("blk.{l}.ssm_a"), v_heads, 1, 0.05, -0.15);
+                push_t(&format!("blk.{l}.ssm_norm.weight"), state_dim, 1, 0.05, 1.0);
+            }
+        }
+        let gdn_dir = std::env::temp_dir().join(format!(
+            "athanor_metal_batch_gdn_{}",
+            std::process::id()
+        ));
+        if gdn_dir.exists() {
+            std::fs::remove_dir_all(&gdn_dir).unwrap();
+        }
+        std::fs::create_dir_all(&gdn_dir).unwrap();
+        let gdn_gguf = gdn_dir.join("model.gguf");
+        let gg_refs: Vec<(&str, athanor_quant::GgmlType, &[u64], &[u8])> = f32_tensors
+            .iter()
+            .map(|(n, s, vals)| {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), vals.len() * 4)
+                };
+                (n.as_str(), athanor_quant::GgmlType::F32, s.as_slice(), bytes)
+            })
+            .collect();
+        write_gguf_file(&gdn_gguf, &kv, &gg_refs).unwrap();
+        let gg_arch = GgufArchive::open(&gdn_gguf).unwrap();
+        let gdn_cfg = gg_arch.model_config().expect("qwen35 config").clone();
+        let gdn_opts = UnifiedOptions {
+            quant: UnifiedQuantPref::Bf16,
+            kv_cache: UnifiedKvCacheMode::Bf16,
+            max_slots: 4,
+            max_seq_len: 128,
+            ..UnifiedOptions::default()
+        };
+        let mut gdn_batch =
+            UnifiedMetalEngine::open_from_source(&gg_arch, gdn_cfg.clone(), gdn_opts.clone()).unwrap();
+        let mut gdn_ref = UnifiedMetalEngine::open_from_source(&gg_arch, gdn_cfg, gdn_opts).unwrap();
+        std::fs::remove_dir_all(&gdn_dir).unwrap();
+
+        let g_prompts: [&[u32]; 3] = [&[5, 9, 13, 21, 34], &[7, 14, 28], &[42, 17, 8, 91, 2, 11]];
+        let mut g_ref_seqs = Vec::with_capacity(3);
+        for p in g_prompts {
+            gdn_ref.reset_slot(0).unwrap();
+            let mut cur = gdn_ref.prefill_greedy(0, p).unwrap();
+            let mut seq = vec![cur];
+            for _ in 0..5 {
+                cur = gdn_ref.decode_step_greedy(0, cur).unwrap();
+                seq.push(cur);
+            }
+            g_ref_seqs.push(seq);
+        }
+
+        let r0 = gdn_batch.prefill_prepare_range(0, g_prompts[0]).unwrap();
+        let r1 = gdn_batch.prefill_prepare_range(1, g_prompts[1]).unwrap();
+        let r2 = gdn_batch.prefill_prepare_range(2, g_prompts[2]).unwrap();
+        assert_eq!((r0, r1, r2), (0, 0, 0));
+        let h0 = gdn_batch.prefill_slice_hidden(0, g_prompts[0], 0, g_prompts[0].len()).unwrap();
+        let t0 = gdn_batch.finish_prefill_greedy(h0).unwrap();
+        let h1 = gdn_batch.prefill_slice_hidden(1, g_prompts[1], 0, g_prompts[1].len()).unwrap();
+        let t1 = gdn_batch.finish_prefill_greedy(h1).unwrap();
+        let h2 = gdn_batch.prefill_slice_hidden(2, g_prompts[2], 0, g_prompts[2].len()).unwrap();
+        let t2 = gdn_batch.finish_prefill_greedy(h2).unwrap();
+        assert_eq!([t0, t1, t2], [g_ref_seqs[0][0], g_ref_seqs[1][0], g_ref_seqs[2][0]]);
+
+        let mut cur_g = vec![(0usize, t0), (1usize, t1), (2usize, t2)];
+        for step in 0..5 {
+            let nexts = gdn_batch.decode_batch_greedy(&cur_g).unwrap();
+            for (si, &nt) in nexts.iter().enumerate() {
+                assert_eq!(nt, g_ref_seqs[si][step + 1], "gdn batch mismatch step={step} slot={si}");
+                cur_g[si].1 = nt;
+            }
+        }
     }
 }

@@ -111,10 +111,14 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
                 "residual_add_rmsnorm_bf16",
                 "post_norm_residual_pre_norm_bf16",
                 "qk_norm_rope_paged_kv_append",
+                "qk_norm_rope_paged_kv_append_batch",
                 "paged_gqa_flash_decode",
+                "paged_gqa_flash_decode_batch",
                 "paged_gqa_prefill_causal",
                 "qk_norm_rope_tq_kv_append",
+                "qk_norm_rope_tq_kv_append_batch",
                 "paged_gqa_tq_decode",
+                "paged_gqa_tq_decode_batch",
                 "paged_gqa_tq_prefill",
                 "logit_softcap_f32",
                 "mul_sigmoid_inplace_bf16",
@@ -277,7 +281,7 @@ fn qwen4_msl_module_matches_static_oracle_and_exports_all_kernels() {
         assert_eq!(src.matches('(').count(), src.matches(')').count(), "{mod_name} unbalanced parens");
         total_kernels += src.matches("kernel void ").count();
     }
-    assert_eq!(total_kernels, 94);
+    assert_eq!(total_kernels, 98);
 }
 
 #[test]
