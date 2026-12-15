@@ -1,12 +1,12 @@
 use athanor_quant::msl::{
-    MslAttnParams, MslEmbedParams, MslLinearParams, MslLmHeadParams, MslMoeFfnParams,
-    MslMoeReduceParams, MslMoeRouteParams, MslNormParams, MslQkNormRopeParams,
-    MslQwen4EmbedParams, MslQwen4GdnConvParams, MslQwen4GdnOutNormParams, MslQwen4GdnRecParams,
-    MslQwen4GrDownParams, MslQwen4GrInjectParams, MslQwen4GrNormParams, MslQwen4GrUpParams,
-    MslQwen4PleConvParams, MslQwen4PleDequantParams, MslQwen4PleGateParams, MslQwen4QsaAttnParams,
-    MslQwen4QsaIdxParams, MslQwen4QsaMergeParams, MslQwen4QsaPrepParams, MslQwen4QsaTopkParams,
-    MslSoftcapParams, build_all_qwen4_msl_modules, build_all_unified_msl_modules,
-    build_msl_qwen4_module,
+    MslAttnParams, MslEmbedParams, MslExl3GatedParams, MslExl3LinearParams, MslExl3MoeParams,
+    MslLinearParams, MslLmHeadParams, MslMoeFfnParams, MslMoeReduceParams, MslMoeRouteParams,
+    MslNormParams, MslQkNormRopeParams, MslQwen4EmbedParams, MslQwen4GdnConvParams,
+    MslQwen4GdnOutNormParams, MslQwen4GdnRecParams, MslQwen4GrDownParams, MslQwen4GrInjectParams,
+    MslQwen4GrNormParams, MslQwen4GrUpParams, MslQwen4PleConvParams, MslQwen4PleDequantParams,
+    MslQwen4PleGateParams, MslQwen4QsaAttnParams, MslQwen4QsaIdxParams, MslQwen4QsaMergeParams,
+    MslQwen4QsaPrepParams, MslQwen4QsaTopkParams, MslSoftcapParams, build_all_qwen4_msl_modules,
+    build_all_unified_msl_modules, build_msl_qwen4_module,
 };
 use athanor_quant::{MetalContext, metal_device_count, probe_metal_device};
 use std::mem::{align_of, size_of};
@@ -36,7 +36,7 @@ fn check_balanced_delimiters(src: &str, name: &str) {
 #[test]
 fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
     let modules = build_all_unified_msl_modules();
-    assert_eq!(modules.len(), 3);
+    assert_eq!(modules.len(), 4);
 
     let expected = [
         (
@@ -49,6 +49,36 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
                 "gemv_nvfp4",
                 "gemv_nvfp4_had",
                 "linear_nvfp4",
+            ],
+        ),
+        (
+            "msl_exl3",
+            vec![
+                "dequant_exl3_tiles_bf16",
+                "exl3_wht128_rows_suh_bf16",
+                "exl3_wht128_cols_svh_bf16",
+                "exl3_prep_wht128_bf16",
+                "exl3_finish_wht128_svh",
+                "exl3_finish_gated_wht128_svh",
+                "exl3_v12_gemv_k2_m0",
+                "exl3_v12_gemv_k2_m1",
+                "exl3_v12_gemv_k3_m0",
+                "exl3_v12_gemv_k3_m1",
+                "exl3_v12_gemv_k4_m0",
+                "exl3_v12_gemv_k4_m1",
+                "exl3_v12_gemv_k5_m0",
+                "exl3_v12_gemv_k5_m1",
+                "exl3_v12_gemv_k6_m0",
+                "exl3_v12_gemv_k6_m1",
+                "exl3_v12_gemv_k8_m0",
+                "exl3_v12_gemv_k8_m1",
+                "exl3_v12_gemv_generic",
+                "exl3_gemm_mt8",
+                "exl3_moe_prep_wht128",
+                "moe_up_exl3_a2",
+                "moe_down_combine_exl3_b2",
+                "exl3_moe_glu_prep_down",
+                "moe_down_combine_exl3_wide",
             ],
         ),
         (
@@ -130,6 +160,12 @@ fn msl_param_structs_match_four_byte_aligned_abi() {
     assert_eq!(size_of::<MslMoeReduceParams>(), 24);
     assert_eq!(align_of::<MslLmHeadParams>(), 4);
     assert_eq!(size_of::<MslLmHeadParams>(), 32);
+    assert_eq!(align_of::<MslExl3LinearParams>(), 4);
+    assert_eq!(size_of::<MslExl3LinearParams>(), 32);
+    assert_eq!(align_of::<MslExl3GatedParams>(), 4);
+    assert_eq!(size_of::<MslExl3GatedParams>(), 40);
+    assert_eq!(align_of::<MslExl3MoeParams>(), 4);
+    assert_eq!(size_of::<MslExl3MoeParams>(), 40);
 
     assert_eq!(align_of::<MslQwen4EmbedParams>(), 4);
     assert_eq!(size_of::<MslQwen4EmbedParams>(), 16);
@@ -197,7 +233,7 @@ fn qwen4_msl_module_matches_static_oracle_and_exports_all_kernels() {
     }
 
     let modules = build_all_qwen4_msl_modules();
-    assert_eq!(modules.len(), 4);
+    assert_eq!(modules.len(), 5);
     let mut total_kernels = 0usize;
     for (mod_name, src) in modules {
         assert!(src.contains("#include <metal_stdlib>"), "{mod_name} missing header");
@@ -208,7 +244,7 @@ fn qwen4_msl_module_matches_static_oracle_and_exports_all_kernels() {
         assert_eq!(src.matches('(').count(), src.matches(')').count(), "{mod_name} unbalanced parens");
         total_kernels += src.matches("kernel void ").count();
     }
-    assert_eq!(total_kernels, 51);
+    assert_eq!(total_kernels, 76);
 }
 
 #[test]

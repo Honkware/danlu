@@ -15,10 +15,10 @@ use crate::unified::kv_cache::{SlotPageTable, UNIFIED_KV_PAGE_TOKENS};
 use crate::unified::{UnifiedOptions, estimate_kv_cache_bytes};
 use athanor_ir::model::{ActivationKind, LayerKind, ModelConfig};
 use athanor_quant::msl::{
-    MslAttnParams, MslEmbedParams, MslLinearParams, MslLmHeadParams, MslMoeFfnParams,
-    MslMoeReduceParams, MslMoeRouteParams, MslNormParams, MslQkNormRopeParams,
-    MslQwen4GdnConvParams, MslQwen4GdnOutNormParams, MslQwen4GdnRecParams, MslSoftcapParams,
-    build_msl_qwen4_module,
+    MslAttnParams, MslEmbedParams, MslExl3GatedParams, MslExl3LinearParams, MslExl3MoeParams,
+    MslLinearParams, MslLmHeadParams, MslMoeFfnParams, MslMoeReduceParams, MslMoeRouteParams,
+    MslNormParams, MslQkNormRopeParams, MslQwen4GdnConvParams, MslQwen4GdnOutNormParams,
+    MslQwen4GdnRecParams, MslSoftcapParams, build_msl_qwen4_module,
 };
 use athanor_quant::{
     MetalBuffer, MetalComputeEncoder, MetalContext, MetalLibrary, MetalPipeline, MtlSize,
@@ -240,6 +240,11 @@ pub struct MetalScratch {
     pub moe_h: MetalBuffer,
     pub shared_y: MetalBuffer,
     pub y_accum: MetalBuffer,
+    pub exl3_x_rot: MetalBuffer,
+    pub exl3_part_a: MetalBuffer,
+    pub exl3_part_b: MetalBuffer,
+    pub exl3_moe_x_rot: MetalBuffer,
+    pub exl3_moe_raw: MetalBuffer,
     pub lm_topk_part_scores: MetalBuffer,
     pub lm_topk_part_ids: MetalBuffer,
     pub lm_topk_out_scores: MetalBuffer,
@@ -351,6 +356,31 @@ impl MetalScratch {
         let moe_h = ctx.alloc_zeroed(t * max_topk * moe_inter * 2)?;
         let shared_y = ctx.alloc_zeroed(t * hidden * 2)?;
         let y_accum = ctx.alloc_zeroed(t * max_topk * hidden * 4)?;
+        let max_exl3_cols = hidden
+            .max(max_inter)
+            .max(max_q_dim)
+            .max(max_gdn_v_dim)
+            .max(128);
+        let max_exl3_rows = hidden
+            .max(max_q_dim)
+            .max(max_kv_dim)
+            .max(max_inter)
+            .max(max_gdn_conv_ch)
+            .max(128);
+        let exl3_x_rot = ctx.alloc_zeroed(t * max_exl3_cols * 4)?;
+        let exl3_part_a = ctx.alloc_zeroed(8.max(t) * max_exl3_rows * 4)?;
+        let exl3_part_b = ctx.alloc_zeroed(8.max(t) * max_inter.max(128) * 4)?;
+        let has_moe = cfg.moe.is_some();
+        let exl3_moe_x_rot = ctx.alloc_zeroed(if has_moe {
+            t * max_topk * 2 * hidden.max(moe_inter) * 4
+        } else {
+            16
+        })?;
+        let exl3_moe_raw = ctx.alloc_zeroed(if has_moe {
+            t * max_topk * 2 * moe_inter * 4
+        } else {
+            16
+        })?;
         let lm_topk_part_scores = ctx.alloc_zeroed(METAL_LOGITS_CHUNK * METAL_TOPK_PARTS_CAP * 16 * 4)?;
         let lm_topk_part_ids = ctx.alloc_zeroed(METAL_LOGITS_CHUNK * METAL_TOPK_PARTS_CAP * 16 * 4)?;
         let lm_topk_out_scores = ctx.alloc_zeroed(METAL_LOGITS_CHUNK * METAL_TOPK_CANDIDATES * 4)?;
@@ -381,6 +411,11 @@ impl MetalScratch {
             + moe_h.bytes
             + shared_y.bytes
             + y_accum.bytes
+            + exl3_x_rot.bytes
+            + exl3_part_a.bytes
+            + exl3_part_b.bytes
+            + exl3_moe_x_rot.bytes
+            + exl3_moe_raw.bytes
             + lm_topk_part_scores.bytes
             + lm_topk_part_ids.bytes
             + lm_topk_out_scores.bytes
@@ -412,6 +447,11 @@ impl MetalScratch {
             moe_h,
             shared_y,
             y_accum,
+            exl3_x_rot,
+            exl3_part_a,
+            exl3_part_b,
+            exl3_moe_x_rot,
+            exl3_moe_raw,
             lm_topk_part_scores,
             lm_topk_part_ids,
             lm_topk_out_scores,
@@ -419,6 +459,225 @@ impl MetalScratch {
             lm_logits_dev,
             total_bytes,
         })
+    }
+}
+
+impl MetalScratch {
+    pub(crate) fn exl3_refs(&self) -> Exl3ScratchRefs<'_> {
+        Exl3ScratchRefs {
+            x_rot: &self.exl3_x_rot,
+            part_a: &self.exl3_part_a,
+            part_b: &self.exl3_part_b,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Exl3ScratchRefs<'a> {
+    pub x_rot: &'a MetalBuffer,
+    pub part_a: &'a MetalBuffer,
+    pub part_b: &'a MetalBuffer,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_exl3_raw_gemm_or_v12(
+    enc: &mut MetalComputeEncoder<'_>,
+    kernels: &MetalKernels,
+    x_bf16: &MetalBuffer,
+    x_offset: usize,
+    suh: &MetalBuffer,
+    trellis: &MetalBuffer,
+    x_rot: &MetalBuffer,
+    part_out: &MetalBuffer,
+    t_count: usize,
+    rows: u32,
+    cols: u32,
+    k_bits: u32,
+    cb_id: u32,
+) -> u32 {
+    let t_u = t_count as u32;
+    let c_blks = (cols / 128) as usize;
+    let prep_params = MslExl3LinearParams {
+        t_count: t_u,
+        rows,
+        cols,
+        k_bits,
+        cb_id,
+        epilogue: 0,
+        k_splits: 1,
+        _pad0: 0,
+    };
+    enc.set_pipeline(&kernels.exl3_prep_wht128_bf16);
+    enc.set_buffer(0, x_bf16, x_offset);
+    enc.set_buffer(1, suh, 0);
+    enc.set_buffer(2, x_rot, 0);
+    enc.set_bytes(3, &prep_params);
+    enc.dispatch_threadgroups(MtlSize::grid_2d(c_blks.div_ceil(4), t_count), tg_1d(128));
+
+    let n_tiles = rows / 16;
+    let k_tiles = cols / 16;
+    if t_count == 1 {
+        let max_by_buf = (part_out.bytes / ((rows as usize) * 4).max(1)).max(1) as u32;
+        let k_splits = if n_tiles < 76 && k_tiles >= 8 {
+            (76u32 / n_tiles.max(1))
+                .clamp(2, 8)
+                .min(k_tiles / 4)
+                .min(max_by_buf)
+                .max(1)
+        } else {
+            1
+        };
+        let gemv_params = MslExl3LinearParams {
+            k_splits,
+            ..prep_params
+        };
+        enc.set_pipeline(kernels.exl3_v12_pipeline(k_bits, cb_id));
+        enc.set_buffer(0, x_rot, 0);
+        enc.set_buffer(1, trellis, 0);
+        enc.set_buffer(2, part_out, 0);
+        enc.set_bytes(3, &gemv_params);
+        enc.dispatch_threadgroups(
+            MtlSize::grid_2d(n_tiles as usize, k_splits as usize),
+            tg_1d(128),
+        );
+        k_splits
+    } else {
+        enc.set_pipeline(&kernels.exl3_gemm_mt8);
+        enc.set_buffer(0, x_rot, 0);
+        enc.set_buffer(1, trellis, 0);
+        enc.set_buffer(2, part_out, 0);
+        enc.set_bytes(3, &prep_params);
+        enc.dispatch_threadgroups(
+            MtlSize::grid_2d(n_tiles as usize, t_count.div_ceil(8)),
+            tg_1d(128),
+        );
+        1
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_exl3_moe_experts(
+    enc: &mut MetalComputeEncoder<'_>,
+    kernels: &MetalKernels,
+    x_bf16: &MetalBuffer,
+    topk_ids: &MetalBuffer,
+    topk_weights: &MetalBuffer,
+    moe_x_rot: &MetalBuffer,
+    moe_raw: &MetalBuffer,
+    y_accum_f32: &MetalBuffer,
+    gate_trellis: &MetalBuffer,
+    gate_suh: &MetalBuffer,
+    gate_svh: &MetalBuffer,
+    up_trellis: &MetalBuffer,
+    up_suh: &MetalBuffer,
+    up_svh: &MetalBuffer,
+    down_trellis: &MetalBuffer,
+    down_suh: &MetalBuffer,
+    down_svh: &MetalBuffer,
+    gate_k_bits: u32,
+    gate_cb_id: u32,
+    up_k_bits: u32,
+    up_cb_id: u32,
+    down_k_bits: u32,
+    down_cb_id: u32,
+    t_count: usize,
+    top_k: u32,
+    hidden: u32,
+    inter: u32,
+    act_kind: u32,
+) {
+    let t_u = t_count as u32;
+    let tk_total = t_count * (top_k as usize);
+    let up_p = MslExl3MoeParams {
+        t_count: t_u,
+        top_k,
+        h_dim: hidden,
+        inter_dim: inter,
+        act_kind,
+        gate_k_bits,
+        gate_cb_id,
+        up_k_bits,
+        up_cb_id,
+        _pad0: 0,
+    };
+    enc.set_pipeline(&kernels.exl3_moe_prep_wht128);
+    enc.set_buffer(0, x_bf16, 0);
+    enc.set_buffer(1, topk_ids, 0);
+    enc.set_buffer(2, gate_suh, 0);
+    enc.set_buffer(3, up_suh, 0);
+    enc.set_buffer(4, moe_x_rot, 0);
+    enc.set_bytes(5, &up_p);
+    enc.dispatch_threadgroups(
+        MtlSize::grid_2d(((hidden / 128) as usize).div_ceil(4), tk_total * 2),
+        tg_1d(128),
+    );
+
+    enc.set_pipeline(&kernels.moe_up_exl3_a2);
+    enc.set_buffer(0, moe_x_rot, 0);
+    enc.set_buffer(1, topk_ids, 0);
+    enc.set_buffer(2, gate_trellis, 0);
+    enc.set_buffer(3, up_trellis, 0);
+    enc.set_buffer(4, moe_raw, 0);
+    enc.set_bytes(5, &up_p);
+    enc.dispatch_threadgroups(
+        MtlSize::grid_2d(2 * ((inter / 16) as usize), tk_total),
+        tg_1d(128),
+    );
+
+    let dn_p = MslExl3MoeParams {
+        t_count: t_u,
+        top_k,
+        h_dim: hidden,
+        inter_dim: inter,
+        act_kind,
+        gate_k_bits: down_k_bits,
+        gate_cb_id: down_cb_id,
+        up_k_bits: 0,
+        up_cb_id: 0,
+        _pad0: 0,
+    };
+    if inter <= 2048 {
+        enc.set_pipeline(&kernels.moe_down_combine_exl3_b2);
+        enc.set_buffer(0, moe_raw, 0);
+        enc.set_buffer(1, topk_ids, 0);
+        enc.set_buffer(2, topk_weights, 0);
+        enc.set_buffer(3, gate_svh, 0);
+        enc.set_buffer(4, up_svh, 0);
+        enc.set_buffer(5, down_trellis, 0);
+        enc.set_buffer(6, down_suh, 0);
+        enc.set_buffer(7, down_svh, 0);
+        enc.set_buffer(8, y_accum_f32, 0);
+        enc.set_bytes(9, &dn_p);
+        enc.dispatch_threadgroups(
+            MtlSize::grid_2d((hidden / 128) as usize, tk_total),
+            tg_1d(128),
+        );
+    } else {
+        enc.set_pipeline(&kernels.exl3_moe_glu_prep_down);
+        enc.set_buffer(0, moe_raw, 0);
+        enc.set_buffer(1, topk_ids, 0);
+        enc.set_buffer(2, gate_svh, 0);
+        enc.set_buffer(3, up_svh, 0);
+        enc.set_buffer(4, down_suh, 0);
+        enc.set_buffer(5, moe_x_rot, 0);
+        enc.set_bytes(6, &dn_p);
+        enc.dispatch_threadgroups(
+            MtlSize::grid_2d(((inter / 128) as usize).div_ceil(4), tk_total),
+            tg_1d(128),
+        );
+
+        enc.set_pipeline(&kernels.moe_down_combine_exl3_wide);
+        enc.set_buffer(0, moe_x_rot, 0);
+        enc.set_buffer(1, topk_ids, 0);
+        enc.set_buffer(2, topk_weights, 0);
+        enc.set_buffer(3, down_trellis, 0);
+        enc.set_buffer(4, down_svh, 0);
+        enc.set_buffer(5, y_accum_f32, 0);
+        enc.set_bytes(6, &dn_p);
+        enc.dispatch_threadgroups(
+            MtlSize::grid_2d((hidden / 128) as usize, tk_total),
+            tg_1d(128),
+        );
     }
 }
 
@@ -461,6 +720,7 @@ fn encode_linear_prehad(
     enc: &mut MetalComputeEncoder<'_>,
     kernels: &MetalKernels,
     dummy: &MetalBuffer,
+    exl3_scratch: Exl3ScratchRefs<'_>,
     mat: &MetalLinear,
     x: &MetalBuffer,
     x_had: Option<&MetalBuffer>,
@@ -567,6 +827,50 @@ fn encode_linear_prehad(
             enc.set_bytes(6, &params);
             enc.dispatch_threadgroups(grid, tg);
         }
+        MetalLinear::Exl3 {
+            trellis,
+            suh,
+            svh,
+            k_bits,
+            cb_id,
+            ..
+        } => {
+            let k_splits = encode_exl3_raw_gemm_or_v12(
+                enc,
+                kernels,
+                x,
+                x_offset,
+                suh,
+                trellis,
+                exl3_scratch.x_rot,
+                exl3_scratch.part_a,
+                t_count,
+                rows,
+                cols,
+                *k_bits,
+                *cb_id,
+            );
+            let finish_params = MslExl3LinearParams {
+                t_count: t_u,
+                rows,
+                cols,
+                k_bits: *k_bits,
+                cb_id: *cb_id,
+                epilogue,
+                k_splits,
+                _pad0: 0,
+            };
+            enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
+            enc.set_buffer(0, exl3_scratch.part_a, 0);
+            enc.set_buffer(1, svh, 0);
+            enc.set_buffer(2, out_bf16, 0);
+            enc.set_buffer(3, out_f32, 0);
+            enc.set_bytes(4, &finish_params);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_2d((rows / 128) as usize, t_count),
+                tg_1d(32),
+            );
+        }
     }
     let _ = dummy;
 }
@@ -576,6 +880,7 @@ pub(crate) fn encode_linear(
     enc: &mut MetalComputeEncoder<'_>,
     kernels: &MetalKernels,
     dummy: &MetalBuffer,
+    exl3_scratch: Exl3ScratchRefs<'_>,
     mat: &MetalLinear,
     x: &MetalBuffer,
     x_offset: usize,
@@ -585,7 +890,18 @@ pub(crate) fn encode_linear(
     epilogue: u32,
 ) {
     encode_linear_prehad(
-        enc, kernels, dummy, mat, x, None, x_offset, out_bf16, out_f32, t_count, epilogue,
+        enc,
+        kernels,
+        dummy,
+        exl3_scratch,
+        mat,
+        x,
+        None,
+        x_offset,
+        out_bf16,
+        out_f32,
+        t_count,
+        epilogue,
     );
 }
 
@@ -594,6 +910,7 @@ fn encode_gated_pair_prehad(
     enc: &mut MetalComputeEncoder<'_>,
     kernels: &MetalKernels,
     dummy: &MetalBuffer,
+    exl3_scratch: Exl3ScratchRefs<'_>,
     pair: &MetalGatedPair,
     x: &MetalBuffer,
     x_had: Option<&MetalBuffer>,
@@ -605,7 +922,8 @@ fn encode_gated_pair_prehad(
     let (inter, cols) = match pair {
         MetalGatedPair::Bf16 { inter, cols, .. }
         | MetalGatedPair::Fp8 { inter, cols, .. }
-        | MetalGatedPair::Nvfp4 { inter, cols, .. } => (*inter, *cols),
+        | MetalGatedPair::Nvfp4 { inter, cols, .. }
+        | MetalGatedPair::Exl3 { inter, cols, .. } => (*inter, *cols),
     };
     let grid = if t_count == 1 {
         MtlSize::grid_1d((inter as usize).div_ceil(8))
@@ -700,6 +1018,73 @@ fn encode_gated_pair_prehad(
             enc.set_bytes(6, &params);
             enc.dispatch_threadgroups(grid, tg);
         }
+        MetalGatedPair::Exl3 {
+            gate_trellis,
+            gate_suh,
+            gate_svh,
+            up_trellis,
+            up_suh,
+            up_svh,
+            gate_k_bits,
+            gate_cb_id,
+            up_k_bits,
+            up_cb_id,
+            ..
+        } => {
+            let ks_g = encode_exl3_raw_gemm_or_v12(
+                enc,
+                kernels,
+                x,
+                0,
+                gate_suh,
+                gate_trellis,
+                exl3_scratch.x_rot,
+                exl3_scratch.part_a,
+                t_count,
+                inter,
+                cols,
+                *gate_k_bits,
+                *gate_cb_id,
+            );
+            let ks_u = encode_exl3_raw_gemm_or_v12(
+                enc,
+                kernels,
+                x,
+                0,
+                up_suh,
+                up_trellis,
+                exl3_scratch.x_rot,
+                exl3_scratch.part_b,
+                t_count,
+                inter,
+                cols,
+                *up_k_bits,
+                *up_cb_id,
+            );
+            let params = MslExl3GatedParams {
+                t_count: t_u,
+                inter,
+                cols,
+                gate_k_bits: *gate_k_bits,
+                gate_cb_id: *gate_cb_id,
+                up_k_bits: *up_k_bits,
+                up_cb_id: *up_cb_id,
+                epilogue,
+                _pad0: ks_g.min(ks_u),
+                _pad1: 0,
+            };
+            enc.set_pipeline(&kernels.exl3_finish_gated_wht128_svh);
+            enc.set_buffer(0, exl3_scratch.part_a, 0);
+            enc.set_buffer(1, exl3_scratch.part_b, 0);
+            enc.set_buffer(2, gate_svh, 0);
+            enc.set_buffer(3, up_svh, 0);
+            enc.set_buffer(4, out_bf16, 0);
+            enc.set_bytes(5, &params);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_2d((inter / 128) as usize, t_count),
+                tg_1d(32),
+            );
+        }
     }
 }
 
@@ -708,6 +1093,7 @@ pub(crate) fn encode_gated_pair(
     enc: &mut MetalComputeEncoder<'_>,
     kernels: &MetalKernels,
     dummy: &MetalBuffer,
+    exl3_scratch: Exl3ScratchRefs<'_>,
     pair: &MetalGatedPair,
     x: &MetalBuffer,
     out_bf16: &MetalBuffer,
@@ -715,7 +1101,16 @@ pub(crate) fn encode_gated_pair(
     epilogue: u32,
 ) {
     encode_gated_pair_prehad(
-        enc, kernels, dummy, pair, x, None, out_bf16, t_count, epilogue,
+        enc,
+        kernels,
+        dummy,
+        exl3_scratch,
+        pair,
+        x,
+        None,
+        out_bf16,
+        t_count,
+        epilogue,
     );
 }
 
@@ -738,6 +1133,7 @@ fn encode_moe_ffn(
         enc,
         kernels,
         &scratch.dummy,
+        scratch.exl3_refs(),
         &moe.router_w,
         &scratch.x_norm,
         0,
@@ -856,6 +1252,54 @@ fn encode_moe_ffn(
             enc.set_bytes(7, &ffn_params);
             enc.dispatch_threadgroups(dn_grid, tg_1d(256));
         }
+        MetalExperts::Exl3 {
+            gate_trellis,
+            gate_suh,
+            gate_svh,
+            up_trellis,
+            up_suh,
+            up_svh,
+            down_trellis,
+            down_suh,
+            down_svh,
+            gate_k_bits,
+            gate_cb_id,
+            up_k_bits,
+            up_cb_id,
+            down_k_bits,
+            down_cb_id,
+        } => {
+            encode_exl3_moe_experts(
+                enc,
+                kernels,
+                &scratch.x_norm,
+                &scratch.topk_ids,
+                &scratch.topk_weights,
+                &scratch.exl3_moe_x_rot,
+                &scratch.exl3_moe_raw,
+                &scratch.y_accum,
+                gate_trellis,
+                gate_suh,
+                gate_svh,
+                up_trellis,
+                up_suh,
+                up_svh,
+                down_trellis,
+                down_suh,
+                down_svh,
+                *gate_k_bits,
+                *gate_cb_id,
+                *up_k_bits,
+                *up_cb_id,
+                *down_k_bits,
+                *down_cb_id,
+                t_count,
+                tk_u,
+                h_u,
+                inter_u,
+                act_kind,
+            );
+        }
     }
 
     let has_shared = moe.shared_gate_up.is_some() && moe.shared_down.is_some();
@@ -869,6 +1313,7 @@ fn encode_moe_ffn(
             enc,
             kernels,
             &scratch.dummy,
+            scratch.exl3_refs(),
             sh_gu,
             &scratch.x_norm,
             sh_gu_had,
@@ -885,6 +1330,7 @@ fn encode_moe_ffn(
             enc,
             kernels,
             &scratch.dummy,
+            scratch.exl3_refs(),
             sh_dn,
             &scratch.ffn_h,
             sh_dn_had,
@@ -956,7 +1402,7 @@ impl UnifiedMetalEngine {
         let working_set = ctx.info.recommended_max_working_set_bytes;
         let quant_mode = resolve_auto_quant_metal(&cfg, &opts, working_set);
 
-        let weights = load_metal_unified_weights(source, &cfg, &ctx, quant_mode)?;
+        let weights = load_metal_unified_weights(source, &cfg, &ctx, &kernels, quant_mode)?;
         let scratch = MetalScratch::allocate(&ctx, &cfg, weights.max_ffn_cols)?;
 
         let max_slots = opts.max_slots.max(1);
@@ -1669,7 +2115,7 @@ impl UnifiedMetalEngine {
                 n_parts,
                 k_top,
                 softcap,
-            );
+            )?;
             enc.end();
         }
         cmd.commit_and_wait()?;
@@ -1700,6 +2146,8 @@ impl UnifiedMetalEngine {
             encode_lm_head_logits(
                 &mut enc,
                 &self.kernels,
+                &self.scratch.dummy,
+                &self.scratch.exl3_x_rot,
                 &self.weights.lm_head,
                 &self.scratch.x_norm,
                 0,
@@ -1811,6 +2259,7 @@ impl UnifiedMetalEngine {
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
+                        self.scratch.exl3_refs(),
                         q_proj,
                         &self.scratch.x_norm,
                         x_norm_had,
@@ -1825,6 +2274,7 @@ impl UnifiedMetalEngine {
                             enc,
                             &self.kernels,
                             &self.scratch.dummy,
+                            self.scratch.exl3_refs(),
                             qg_proj,
                             &self.scratch.x_norm,
                             x_norm_had,
@@ -1839,6 +2289,7 @@ impl UnifiedMetalEngine {
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
+                        self.scratch.exl3_refs(),
                         k_proj,
                         &self.scratch.x_norm,
                         x_norm_had,
@@ -1853,6 +2304,7 @@ impl UnifiedMetalEngine {
                             enc,
                             &self.kernels,
                             &self.scratch.dummy,
+                            self.scratch.exl3_refs(),
                             vp,
                             &self.scratch.x_norm,
                             x_norm_had,
@@ -1968,6 +2420,7 @@ impl UnifiedMetalEngine {
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
+                        self.scratch.exl3_refs(),
                         o_proj,
                         &self.scratch.attn_out,
                         o_had,
@@ -2003,6 +2456,7 @@ impl UnifiedMetalEngine {
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
+                        self.scratch.exl3_refs(),
                         &gdn.in_proj_qkv,
                         &self.scratch.x_norm,
                         x_norm_had,
@@ -2016,6 +2470,7 @@ impl UnifiedMetalEngine {
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
+                        self.scratch.exl3_refs(),
                         &gdn.in_proj_z,
                         &self.scratch.x_norm,
                         x_norm_had,
@@ -2029,6 +2484,7 @@ impl UnifiedMetalEngine {
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
+                        self.scratch.exl3_refs(),
                         &gdn.in_proj_a,
                         &self.scratch.x_norm,
                         x_norm_had,
@@ -2042,6 +2498,7 @@ impl UnifiedMetalEngine {
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
+                        self.scratch.exl3_refs(),
                         &gdn.in_proj_b,
                         &self.scratch.x_norm,
                         x_norm_had,
@@ -2122,6 +2579,7 @@ impl UnifiedMetalEngine {
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
+                        self.scratch.exl3_refs(),
                         &gdn.out_proj,
                         &self.scratch.gdn_y,
                         out_had,
@@ -2189,6 +2647,7 @@ impl UnifiedMetalEngine {
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
+                        self.scratch.exl3_refs(),
                         gate_up,
                         &self.scratch.x_norm,
                         gu_had,
@@ -2211,6 +2670,7 @@ impl UnifiedMetalEngine {
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
+                        self.scratch.exl3_refs(),
                         down,
                         &self.scratch.ffn_h,
                         dn_had,
@@ -2285,6 +2745,8 @@ impl UnifiedMetalEngine {
 pub(crate) fn encode_lm_head_logits(
     enc: &mut MetalComputeEncoder<'_>,
     kernels: &MetalKernels,
+    dummy: &MetalBuffer,
+    exl3_x_rot: &MetalBuffer,
     lm_head: &MetalLinear,
     h_buf: &MetalBuffer,
     h_off: usize,
@@ -2358,6 +2820,79 @@ pub(crate) fn encode_lm_head_logits(
             enc.set_bytes(4, &params);
             enc.dispatch_threadgroups(grid, tg_1d(256));
         }
+        MetalLinear::Exl3 {
+            trellis,
+            suh,
+            svh,
+            rows,
+            cols,
+            k_bits,
+            cb_id,
+        } => {
+            let prep_params = MslExl3LinearParams {
+                t_count: t_count as u32,
+                rows: *rows,
+                cols: *cols,
+                k_bits: *k_bits,
+                cb_id: *cb_id,
+                epilogue: 1,
+                k_splits: 1,
+                _pad0: 0,
+            };
+            enc.set_pipeline(&kernels.exl3_prep_wht128_bf16);
+            enc.set_buffer(0, h_buf, h_off);
+            enc.set_buffer(1, suh, 0);
+            enc.set_buffer(2, exl3_x_rot, 0);
+            enc.set_bytes(3, &prep_params);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_2d(((*cols / 128) as usize).div_ceil(4), t_count),
+                tg_1d(128),
+            );
+
+            if t_count == 1 {
+                enc.set_pipeline(kernels.exl3_v12_pipeline(*k_bits, *cb_id));
+                enc.set_buffer(0, exl3_x_rot, 0);
+                enc.set_buffer(1, trellis, 0);
+                enc.set_buffer(2, out_logits, 0);
+                enc.set_bytes(3, &prep_params);
+                enc.dispatch_threadgroups(
+                    MtlSize::grid_2d((*rows / 16) as usize, 1),
+                    tg_1d(128),
+                );
+            } else {
+                enc.set_pipeline(&kernels.exl3_gemm_mt8);
+                enc.set_buffer(0, exl3_x_rot, 0);
+                enc.set_buffer(1, trellis, 0);
+                enc.set_buffer(2, out_logits, 0);
+                enc.set_bytes(3, &prep_params);
+                enc.dispatch_threadgroups(
+                    MtlSize::grid_2d((*rows / 16) as usize, t_count.div_ceil(8)),
+                    tg_1d(128),
+                );
+            }
+
+            enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
+            enc.set_buffer(0, out_logits, 0);
+            enc.set_buffer(1, svh, 0);
+            enc.set_buffer(2, dummy, 0);
+            enc.set_buffer(3, out_logits, 0);
+            enc.set_bytes(4, &prep_params);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_2d((*rows / 128) as usize, t_count),
+                tg_1d(32),
+            );
+            if softcap > 0.0 {
+                let total = t_count * (*rows as usize);
+                let sc_p = MslSoftcapParams {
+                    n: total as u32,
+                    softcap,
+                };
+                enc.set_pipeline(&kernels.logit_softcap_f32);
+                enc.set_buffer(0, out_logits, 0);
+                enc.set_bytes(1, &sc_p);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(total.div_ceil(256)), tg_1d(256));
+            }
+        }
     }
 }
 
@@ -2378,7 +2913,7 @@ pub(crate) fn encode_lm_head_topk(
     n_parts: usize,
     k_top: usize,
     softcap: f32,
-) {
+) -> Result<(), RuntimeError> {
     let stage1_grid = MtlSize::grid_2d(n_parts, t_count);
     match lm_head {
         MetalLinear::Bf16 { w, .. } => {
@@ -2446,6 +2981,12 @@ pub(crate) fn encode_lm_head_topk(
             enc.set_bytes(5, &params);
             enc.dispatch_threadgroups(stage1_grid, tg_1d(256));
         }
+        MetalLinear::Exl3 { .. } => {
+            return Err(RuntimeError::InvalidArgument(
+                "fused topk stage1 expects materialized lm_head (BF16/FP8/NVFP4), not raw Exl3"
+                    .into(),
+            ));
+        }
     }
 
     let red_params = MslLmHeadParams {
@@ -2465,6 +3006,7 @@ pub(crate) fn encode_lm_head_topk(
     enc.set_buffer(3, out_ids, 0);
     enc.set_bytes(4, &red_params);
     enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+    Ok(())
 }
 
 impl UnifiedMetalEngine {
@@ -2480,6 +3022,8 @@ impl UnifiedMetalEngine {
             encode_lm_head_logits(
                 &mut enc,
                 &self.kernels,
+                &self.scratch.dummy,
+                &self.scratch.exl3_x_rot,
                 &self.weights.lm_head,
                 &self.scratch.x_norm,
                 x_off,
@@ -2530,7 +3074,7 @@ impl UnifiedMetalEngine {
                 n_parts,
                 k_top,
                 softcap,
-            );
+            )?;
             enc.end();
         }
         cmd.commit_and_wait()?;

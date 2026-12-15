@@ -1,9 +1,12 @@
 use crate::loop_guard::{GuardAction, LoopGuard};
 use crate::metal::forward::{
-    METAL_TOPK_CANDIDATES, METAL_TOPK_PARTS_CAP, encode_gated_pair, encode_linear,
-    encode_lm_head_logits, encode_lm_head_topk, tg_1d,
+    Exl3ScratchRefs, METAL_TOPK_CANDIDATES, METAL_TOPK_PARTS_CAP, encode_exl3_moe_experts,
+    encode_gated_pair, encode_linear, encode_lm_head_logits, encode_lm_head_topk, tg_1d,
 };
-use crate::metal::weights::{upload_bf16_gated_pair, upload_bf16_linear, upload_metal_experts};
+use crate::metal::weights::{
+    try_upload_metal_experts_raw_exl3, upload_bf16_gated_pair, upload_bf16_linear,
+    upload_metal_experts, upload_metal_linear,
+};
 use crate::metal::{MetalExperts, MetalGatedPair, MetalKernels, MetalLinear, quantize_bf16_to_fp8_host};
 use crate::qwen4::weights::{read_f32_scalar, tensor_f32, tensor_u16_bf16};
 use crate::qwen4::{
@@ -14,7 +17,7 @@ use crate::sampling::{
     sample_topk_candidates_with_adjustments,
 };
 use crate::unified::forward::decode_guard_piece;
-use crate::unified::weights::load_expert_triples;
+use crate::unified::weights::{DecodedMatrix, load_expert_triples, try_decode_exl3_matrix};
 use crate::engine::RuntimeError;
 use athanor_ir::model::ModelConfig;
 use athanor_quant::msl::{
@@ -287,12 +290,26 @@ impl Qwen4MetalWeights {
                 MetalExperts::Nvfp4 { .. } => {
                     dims.top_k * 2 * dims.moe_inter * (dims.hidden_size / 2 + dims.hidden_size / 16)
                 }
+                MetalExperts::Exl3 {
+                    gate_k_bits,
+                    up_k_bits,
+                    ..
+                } => {
+                    dims.top_k
+                        * dims.moe_inter
+                        * dims.hidden_size
+                        * ((*gate_k_bits + *up_k_bits) as usize)
+                        / 8
+                }
             };
             let expert_dn_bytes = match &l.moe.experts {
                 MetalExperts::Bf16 { .. } => dims.top_k * dims.hidden_size * dims.moe_inter * 2,
                 MetalExperts::Fp8 { .. } => dims.top_k * dims.hidden_size * (dims.moe_inter + 4),
                 MetalExperts::Nvfp4 { .. } => {
                     dims.top_k * dims.hidden_size * (dims.moe_inter / 2 + dims.moe_inter / 16)
+                }
+                MetalExperts::Exl3 { down_k_bits, .. } => {
+                    dims.top_k * dims.hidden_size * dims.moe_inter * (*down_k_bits as usize) / 8
                 }
             };
             bytes += (expert_gu_bytes + expert_dn_bytes) as u64;
@@ -371,14 +388,30 @@ fn load_metal_gr_mixer(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_metal_qwen4_linear(
     source: &dyn TensorSource,
     name: &str,
     rows: usize,
     cols: usize,
     ctx: &MetalContext,
+    kernels: &MetalKernels,
     mode: DenseQuantMode,
+    allow_native_exl3: bool,
 ) -> Result<MetalLinear, RuntimeError> {
+    if let Some((_, mat)) = try_decode_exl3_matrix(source, name)? {
+        if mat.rows() != rows || mat.cols() != cols {
+            return Err(QuantError::InvalidShape(format!(
+                "{name}: expected {}x{}, got {}x{}",
+                rows,
+                cols,
+                mat.rows(),
+                mat.cols()
+            ))
+            .into());
+        }
+        return upload_metal_linear(ctx, kernels, mat, mode, allow_native_exl3);
+    }
     let raw = tensor_u16_bf16(source, name)?;
     if raw.len() != rows * cols {
         return Err(QuantError::InvalidShape(format!(
@@ -401,6 +434,16 @@ fn load_qwen4_routed_experts(
     ctx: &MetalContext,
     mode: DenseQuantMode,
 ) -> Result<MetalExperts, RuntimeError> {
+    if let Some(exl3_exp) = try_upload_metal_experts_raw_exl3(
+        ctx,
+        archive,
+        l,
+        dims.num_experts,
+        dims.hidden_size,
+        dims.moe_inter,
+    )? {
+        return Ok(exl3_exp);
+    }
     let probe_scale = format!("{lp}.mlp.experts.0.gate_proj.weight_scale");
     if archive.tensor_meta(&probe_scale).is_none() {
         let triples = load_expert_triples(archive, l, dims.num_experts, dims.hidden_size, dims.moe_inter)?;
@@ -468,6 +511,7 @@ fn load_qwen4_routed_experts(
 pub fn load_qwen4_metal_weights(
     dir: &Path,
     ctx: &MetalContext,
+    kernels: &MetalKernels,
     dims: &Qwen4Dims,
     opts: &Qwen4Options,
 ) -> Result<(Qwen4MetalWeights, Option<HostPleStore>), RuntimeError> {
@@ -477,13 +521,20 @@ pub fn load_qwen4_metal_weights(
     let embed_tokens = ctx.upload_pod(&embed_bf16)?;
     drop(embed_bf16);
 
-    let lm_bf16 = tensor_u16_bf16(&archive, "lm_head.weight")?;
     let lm_mode = match opts.lm_head_quant {
         DenseQuantMode::Nvfp4 | DenseQuantMode::Nvfp4NoHad => DenseQuantMode::Nvfp4NoHad,
         other => other,
     };
-    let lm_head = upload_bf16_linear(ctx, &lm_bf16, dims.vocab_size, dims.hidden_size, lm_mode)?;
-    drop(lm_bf16);
+    let lm_head = load_metal_qwen4_linear(
+        &archive,
+        "lm_head.weight",
+        dims.vocab_size,
+        dims.hidden_size,
+        ctx,
+        kernels,
+        lm_mode,
+        false,
+    )?;
 
     let final_mixer = load_metal_gr_mixer(
         &archive,
@@ -524,7 +575,9 @@ pub fn load_qwen4_metal_weights(
                     dims.num_heads * dims.head_dim * 2,
                     dims.hidden_size,
                     ctx,
+                    kernels,
                     opts.dense_quant,
+                    true,
                 )?,
                 k_proj: load_metal_qwen4_linear(
                     &archive,
@@ -532,7 +585,9 @@ pub fn load_qwen4_metal_weights(
                     dims.num_kv_heads * dims.head_dim,
                     dims.hidden_size,
                     ctx,
+                    kernels,
                     opts.dense_quant,
+                    true,
                 )?,
                 v_proj: load_metal_qwen4_linear(
                     &archive,
@@ -540,7 +595,9 @@ pub fn load_qwen4_metal_weights(
                     dims.num_kv_heads * dims.head_dim,
                     dims.hidden_size,
                     ctx,
+                    kernels,
                     opts.dense_quant,
+                    true,
                 )?,
                 o_proj: load_metal_qwen4_linear(
                     &archive,
@@ -548,7 +605,9 @@ pub fn load_qwen4_metal_weights(
                     dims.hidden_size,
                     dims.num_heads * dims.head_dim,
                     ctx,
+                    kernels,
                     opts.dense_quant,
+                    true,
                 )?,
                 q_norm_p1: ctx.upload_pod(&tensor_f32(&archive, &format!("{sa}.q_norm.weight"), 1.0)?)?,
                 k_norm_p1: ctx.upload_pod(&tensor_f32(&archive, &format!("{sa}.k_norm.weight"), 1.0)?)?,
@@ -558,7 +617,9 @@ pub fn load_qwen4_metal_weights(
                     (dims.idx_q_heads + dims.idx_kv_heads) * dims.idx_head_dim,
                     dims.hidden_size,
                     ctx,
+                    kernels,
                     opts.dense_quant,
+                    true,
                 )?,
                 idx_q_norm_p1: ctx.upload_pod(&tensor_f32(
                     &archive,
@@ -581,7 +642,9 @@ pub fn load_qwen4_metal_weights(
                     dims.gdn_d_tot,
                     dims.hidden_size,
                     ctx,
+                    kernels,
                     opts.dense_quant,
+                    true,
                 )?,
                 in_proj_z: load_metal_qwen4_linear(
                     &archive,
@@ -589,7 +652,9 @@ pub fn load_qwen4_metal_weights(
                     dims.gdn_v_heads * dims.gdn_head_dim,
                     dims.hidden_size,
                     ctx,
+                    kernels,
                     opts.dense_quant,
+                    true,
                 )?,
                 in_proj_a: load_metal_qwen4_linear(
                     &archive,
@@ -597,7 +662,9 @@ pub fn load_qwen4_metal_weights(
                     dims.gdn_v_heads,
                     dims.hidden_size,
                     ctx,
+                    kernels,
                     gate_quant,
+                    false,
                 )?,
                 in_proj_b: load_metal_qwen4_linear(
                     &archive,
@@ -605,7 +672,9 @@ pub fn load_qwen4_metal_weights(
                     dims.gdn_v_heads,
                     dims.hidden_size,
                     ctx,
+                    kernels,
                     gate_quant,
+                    false,
                 )?,
                 conv_w: ctx.upload_pod(&tensor_f32(&archive, &format!("{la}.conv1d.weight"), 0.0)?)?,
                 dt_bias: ctx.upload_pod(&tensor_f32(&archive, &format!("{la}.dt_bias"), 0.0)?)?,
@@ -617,7 +686,9 @@ pub fn load_qwen4_metal_weights(
                     dims.hidden_size,
                     dims.gdn_v_heads * dims.gdn_head_dim,
                     ctx,
+                    kernels,
                     opts.dense_quant,
+                    true,
                 )?,
             })
         };
@@ -628,29 +699,72 @@ pub fn load_qwen4_metal_weights(
             dims.num_experts,
             dims.hidden_size,
             ctx,
+            kernels,
             DenseQuantMode::Fp8,
+            false,
         )?;
         let shared_gate_w = ctx.upload_pod(&tensor_u16_bf16(
             &archive,
             &format!("{lp}.mlp.shared_expert_gate.weight"),
         )?)?;
-        let se_gate = tensor_u16_bf16(&archive, &format!("{lp}.mlp.shared_expert.gate_proj.weight"))?;
-        let se_up = tensor_u16_bf16(&archive, &format!("{lp}.mlp.shared_expert.up_proj.weight"))?;
-        let shared_gate_up = upload_bf16_gated_pair(
-            ctx,
-            &se_gate,
-            &se_up,
-            dims.shared_inter,
-            dims.hidden_size,
-            opts.dense_quant,
-        )?;
+        let se_gate_name = format!("{lp}.mlp.shared_expert.gate_proj.weight");
+        let se_up_name = format!("{lp}.mlp.shared_expert.up_proj.weight");
+        let shared_gate_up = if let (
+            Some((_, DecodedMatrix::RawExl3 {
+                k_bits: g_kb,
+                cb_id: g_cb,
+                trellis: g_tr,
+                suh: g_su,
+                svh: g_sv,
+                ..
+            })),
+            Some((_, DecodedMatrix::RawExl3 {
+                k_bits: u_kb,
+                cb_id: u_cb,
+                trellis: u_tr,
+                suh: u_su,
+                svh: u_sv,
+                ..
+            })),
+        ) = (
+            try_decode_exl3_matrix(&archive, &se_gate_name)?,
+            try_decode_exl3_matrix(&archive, &se_up_name)?,
+        ) {
+            MetalGatedPair::Exl3 {
+                gate_trellis: ctx.upload_bytes(&g_tr)?,
+                gate_suh: ctx.upload_bytes(&g_su)?,
+                gate_svh: ctx.upload_bytes(&g_sv)?,
+                up_trellis: ctx.upload_bytes(&u_tr)?,
+                up_suh: ctx.upload_bytes(&u_su)?,
+                up_svh: ctx.upload_bytes(&u_sv)?,
+                inter: dims.shared_inter as u32,
+                cols: dims.hidden_size as u32,
+                gate_k_bits: g_kb,
+                gate_cb_id: g_cb,
+                up_k_bits: u_kb,
+                up_cb_id: u_cb,
+            }
+        } else {
+            let se_gate = tensor_u16_bf16(&archive, &se_gate_name)?;
+            let se_up = tensor_u16_bf16(&archive, &se_up_name)?;
+            upload_bf16_gated_pair(
+                ctx,
+                &se_gate,
+                &se_up,
+                dims.shared_inter,
+                dims.hidden_size,
+                opts.dense_quant,
+            )?
+        };
         let shared_down = load_metal_qwen4_linear(
             &archive,
             &format!("{lp}.mlp.shared_expert.down_proj.weight"),
             dims.hidden_size,
             dims.shared_inter,
             ctx,
+            kernels,
             opts.dense_quant,
+            true,
         )?;
         let experts = load_qwen4_routed_experts(&archive, &lp, l, dims, ctx, opts.dense_quant)?;
 
@@ -664,7 +778,9 @@ pub fn load_qwen4_metal_weights(
                     dims.hc_count * dims.hidden_size,
                     dims.hidden_size,
                     ctx,
+                    kernels,
                     opts.dense_quant,
+                    true,
                 )?,
                 value_proj: load_metal_qwen4_linear(
                     &archive,
@@ -672,7 +788,9 @@ pub fn load_qwen4_metal_weights(
                     dims.hidden_size,
                     dims.hidden_size,
                     ctx,
+                    kernels,
                     opts.dense_quant,
+                    true,
                 )?,
                 conv_w: ctx.upload_pod(&tensor_f32(
                     &archive,
@@ -782,6 +900,11 @@ pub struct Qwen4MetalState {
     pub shared_y: MetalBuffer,
     pub moe_h: MetalBuffer,
     pub y_accum: MetalBuffer,
+    pub exl3_x_rot: MetalBuffer,
+    pub exl3_part_a: MetalBuffer,
+    pub exl3_part_b: MetalBuffer,
+    pub exl3_moe_x_rot: MetalBuffer,
+    pub exl3_moe_raw: MetalBuffer,
     pub ple_conv_state: MetalBuffer,
     pub ple_fp8_dev: MetalBuffer,
     pub ple_bf16_dev: MetalBuffer,
@@ -864,6 +987,23 @@ impl Qwen4MetalState {
         let shared_y = ctx.alloc_zeroed(t * h * 2)?;
         let moe_h = ctx.alloc_zeroed(t * dims.top_k * dims.moe_inter * 2)?;
         let y_accum = ctx.alloc_zeroed(t * dims.top_k * h * 4)?;
+        let max_exl3_cols = (dims.gdn_v_heads * dims.gdn_head_dim)
+            .max(dims.num_heads * dims.head_dim)
+            .max(dims.shared_inter)
+            .max(h)
+            .max(128);
+        let max_exl3_rows = (dims.num_heads * dims.head_dim * 2)
+            .max(dims.gdn_d_tot)
+            .max(dims.moe_inter)
+            .max(dims.shared_inter)
+            .max(dims.hc_count * h)
+            .max(h)
+            .max(128);
+        let exl3_x_rot = ctx.alloc_zeroed(t * max_exl3_cols * 4)?;
+        let exl3_part_a = ctx.alloc_zeroed(8.max(t) * max_exl3_rows * 4)?;
+        let exl3_part_b = ctx.alloc_zeroed(8.max(t) * dims.shared_inter.max(128) * 4)?;
+        let exl3_moe_x_rot = ctx.alloc_zeroed(t * dims.top_k * 2 * h.max(dims.moe_inter) * 4)?;
+        let exl3_moe_raw = ctx.alloc_zeroed(t * dims.top_k * 2 * dims.moe_inter * 4)?;
 
         let ple_conv_state = ctx.alloc_zeroed(9 * sh * 2)?;
         let ple_fp8_dev = ctx.alloc_zeroed(t * h)?;
@@ -945,6 +1085,11 @@ impl Qwen4MetalState {
             shared_y,
             moe_h,
             y_accum,
+            exl3_x_rot,
+            exl3_part_a,
+            exl3_part_b,
+            exl3_moe_x_rot,
+            exl3_moe_raw,
             ple_conv_state,
             ple_fp8_dev,
             ple_bf16_dev,
@@ -1013,6 +1158,11 @@ impl Qwen4MetalState {
             + self.shared_y.bytes
             + self.moe_h.bytes
             + self.y_accum.bytes
+            + self.exl3_x_rot.bytes
+            + self.exl3_part_a.bytes
+            + self.exl3_part_b.bytes
+            + self.exl3_moe_x_rot.bytes
+            + self.exl3_moe_raw.bytes
             + self.ple_conv_state.bytes
             + self.ple_fp8_dev.bytes
             + self.ple_bf16_dev.bytes
@@ -1039,6 +1189,14 @@ impl Qwen4MetalState {
             sum += b.bytes;
         }
         sum
+    }
+
+    fn exl3_refs(&self) -> Exl3ScratchRefs<'_> {
+        Exl3ScratchRefs {
+            x_rot: &self.exl3_x_rot,
+            part_a: &self.exl3_part_a,
+            part_b: &self.exl3_part_b,
+        }
     }
 
     pub fn reset(&mut self, dims: &Qwen4Dims) -> Result<(), RuntimeError> {
@@ -1098,7 +1256,8 @@ impl Qwen4MetalEngine {
         let ordinal = opts.device_ordinal.max(0) as usize;
         let ctx = MetalContext::open(ordinal)?;
         let kernels = Qwen4MetalKernels::compile_and_load(&ctx)?;
-        let (weights, ple_store) = load_qwen4_metal_weights(dir, &ctx, &dims, &opts)?;
+        let (weights, ple_store) =
+            load_qwen4_metal_weights(dir, &ctx, &kernels.unified, &dims, &opts)?;
         let state = Qwen4MetalState::allocate(&ctx, &dims, &opts)?;
 
         Ok(Self {
@@ -1310,6 +1469,7 @@ impl Qwen4MetalEngine {
             enc,
             &kernels.unified,
             &state.dummy,
+            state.exl3_refs(),
             &ple.key_proj,
             &state.ple_bf16_dev,
             0,
@@ -1322,6 +1482,7 @@ impl Qwen4MetalEngine {
             enc,
             &kernels.unified,
             &state.dummy,
+            state.exl3_refs(),
             &ple.value_proj,
             &state.ple_bf16_dev,
             0,
@@ -1381,6 +1542,7 @@ impl Qwen4MetalEngine {
             enc,
             &kernels.unified,
             &state.dummy,
+            state.exl3_refs(),
             &gdn.in_proj_qkv,
             &state.x,
             0,
@@ -1393,6 +1555,7 @@ impl Qwen4MetalEngine {
             enc,
             &kernels.unified,
             &state.dummy,
+            state.exl3_refs(),
             &gdn.in_proj_z,
             &state.x,
             0,
@@ -1405,6 +1568,7 @@ impl Qwen4MetalEngine {
             enc,
             &kernels.unified,
             &state.dummy,
+            state.exl3_refs(),
             &gdn.in_proj_a,
             &state.x,
             0,
@@ -1417,6 +1581,7 @@ impl Qwen4MetalEngine {
             enc,
             &kernels.unified,
             &state.dummy,
+            state.exl3_refs(),
             &gdn.in_proj_b,
             &state.x,
             0,
@@ -1482,6 +1647,7 @@ impl Qwen4MetalEngine {
             enc,
             &kernels.unified,
             &state.dummy,
+            state.exl3_refs(),
             &gdn.out_proj,
             &state.gdn_y,
             0,
@@ -1525,6 +1691,7 @@ impl Qwen4MetalEngine {
             enc,
             &kernels.unified,
             &state.dummy,
+            state.exl3_refs(),
             &qsa.q_proj,
             &state.x,
             0,
@@ -1537,6 +1704,7 @@ impl Qwen4MetalEngine {
             enc,
             &kernels.unified,
             &state.dummy,
+            state.exl3_refs(),
             &qsa.k_proj,
             &state.x,
             0,
@@ -1549,6 +1717,7 @@ impl Qwen4MetalEngine {
             enc,
             &kernels.unified,
             &state.dummy,
+            state.exl3_refs(),
             &qsa.v_proj,
             &state.x,
             0,
@@ -1561,6 +1730,7 @@ impl Qwen4MetalEngine {
             enc,
             &kernels.unified,
             &state.dummy,
+            state.exl3_refs(),
             &qsa.index_qk_proj,
             &state.x,
             0,
@@ -1687,6 +1857,7 @@ impl Qwen4MetalEngine {
             enc,
             &kernels.unified,
             &state.dummy,
+            state.exl3_refs(),
             &qsa.o_proj,
             &state.qsa_y,
             0,
@@ -1733,6 +1904,7 @@ impl Qwen4MetalEngine {
             enc,
             &kernels.unified,
             &state.dummy,
+            state.exl3_refs(),
             &moe.router_gate,
             &state.x,
             0,
@@ -1764,6 +1936,7 @@ impl Qwen4MetalEngine {
             enc,
             &kernels.unified,
             &state.dummy,
+            state.exl3_refs(),
             &moe.shared_gate_up,
             &state.x,
             &state.shared_h,
@@ -1774,6 +1947,7 @@ impl Qwen4MetalEngine {
             enc,
             &kernels.unified,
             &state.dummy,
+            state.exl3_refs(),
             &moe.shared_down,
             &state.shared_h,
             0,
@@ -1869,6 +2043,54 @@ impl Qwen4MetalEngine {
                 enc.set_buffer(6, &state.y_accum, 0);
                 enc.set_bytes(7, &ffn_p);
                 enc.dispatch_threadgroups(dn_grid, tg_1d(256));
+            }
+            MetalExperts::Exl3 {
+                gate_trellis,
+                gate_suh,
+                gate_svh,
+                up_trellis,
+                up_suh,
+                up_svh,
+                down_trellis,
+                down_suh,
+                down_svh,
+                gate_k_bits,
+                gate_cb_id,
+                up_k_bits,
+                up_cb_id,
+                down_k_bits,
+                down_cb_id,
+            } => {
+                encode_exl3_moe_experts(
+                    enc,
+                    &kernels.unified,
+                    &state.x,
+                    &state.topk_ids,
+                    &state.topk_weights,
+                    &state.exl3_moe_x_rot,
+                    &state.exl3_moe_raw,
+                    &state.y_accum,
+                    gate_trellis,
+                    gate_suh,
+                    gate_svh,
+                    up_trellis,
+                    up_suh,
+                    up_svh,
+                    down_trellis,
+                    down_suh,
+                    down_svh,
+                    *gate_k_bits,
+                    *gate_cb_id,
+                    *up_k_bits,
+                    *up_cb_id,
+                    *down_k_bits,
+                    *down_cb_id,
+                    t_count,
+                    tk_u,
+                    h_u,
+                    inter_u,
+                    0,
+                );
             }
         }
 
@@ -2271,6 +2493,8 @@ impl Qwen4MetalEngine {
             encode_lm_head_logits(
                 &mut enc,
                 &self.kernels.unified,
+                &self.state.dummy,
+                &self.state.exl3_x_rot,
                 &self.weights.lm_head,
                 &self.state.final_h,
                 h_off,
@@ -2326,7 +2550,7 @@ impl Qwen4MetalEngine {
                 n_parts,
                 k_top,
                 softcap,
-            );
+            )?;
             enc.end();
         }
         cmd.commit_and_wait()?;

@@ -81,12 +81,39 @@ pub struct MetalKernels {
     pub lm_head_topk_stage1_fp8: MetalPipeline,
     pub lm_head_topk_stage1_nvfp4: MetalPipeline,
     pub lm_head_topk_reduce: MetalPipeline,
+    pub dequant_exl3_tiles_bf16: MetalPipeline,
+    pub exl3_wht128_rows_suh_bf16: MetalPipeline,
+    pub exl3_wht128_cols_svh_bf16: MetalPipeline,
+    pub exl3_prep_wht128_bf16: MetalPipeline,
+    pub exl3_finish_wht128_svh: MetalPipeline,
+    pub exl3_finish_gated_wht128_svh: MetalPipeline,
+    pub exl3_v12_gemv: [[MetalPipeline; 2]; 6],
+    pub exl3_v12_gemv_generic: MetalPipeline,
+    pub exl3_gemm_mt8: MetalPipeline,
+    pub exl3_moe_prep_wht128: MetalPipeline,
+    pub moe_up_exl3_a2: MetalPipeline,
+    pub moe_down_combine_exl3_b2: MetalPipeline,
+    pub exl3_moe_glu_prep_down: MetalPipeline,
+    pub moe_down_combine_exl3_wide: MetalPipeline,
 }
 
 impl MetalKernels {
+    pub fn exl3_v12_pipeline(&self, k_bits: u32, cb_id: u32) -> &MetalPipeline {
+        let is_mul1 = usize::from(cb_id == 2);
+        match k_bits {
+            2 => &self.exl3_v12_gemv[0][is_mul1],
+            3 => &self.exl3_v12_gemv[1][is_mul1],
+            4 => &self.exl3_v12_gemv[2][is_mul1],
+            5 => &self.exl3_v12_gemv[3][is_mul1],
+            6 => &self.exl3_v12_gemv[4][is_mul1],
+            8 => &self.exl3_v12_gemv[5][is_mul1],
+            _ => &self.exl3_v12_gemv_generic,
+        }
+    }
+
     pub fn compile_and_load(ctx: &Arc<MetalContext>) -> Result<Self, QuantError> {
         let mut by_name: HashMap<&'static str, Arc<MetalLibrary>> = HashMap::new();
-        let mut libs = Vec::with_capacity(3);
+        let mut libs = Vec::with_capacity(4);
         for (name, src) in build_all_unified_msl_modules() {
             let lib = ctx.compile_library(&src)?;
             by_name.insert(name, Arc::clone(&lib));
@@ -96,12 +123,42 @@ impl MetalKernels {
         let m_lin = by_name
             .get("msl_linear")
             .ok_or_else(|| QuantError::CodecError("missing compiled library msl_linear".into()))?;
+        let m_exl3 = by_name
+            .get("msl_exl3")
+            .ok_or_else(|| QuantError::CodecError("missing compiled library msl_exl3".into()))?;
         let m_tr = by_name
             .get("msl_transformer")
             .ok_or_else(|| QuantError::CodecError("missing compiled library msl_transformer".into()))?;
         let m_moe = by_name
             .get("msl_moe_lmhead")
             .ok_or_else(|| QuantError::CodecError("missing compiled library msl_moe_lmhead".into()))?;
+
+        let exl3_v12_gemv = [
+            [
+                m_exl3.pipeline("exl3_v12_gemv_k2_m0")?,
+                m_exl3.pipeline("exl3_v12_gemv_k2_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_v12_gemv_k3_m0")?,
+                m_exl3.pipeline("exl3_v12_gemv_k3_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_v12_gemv_k4_m0")?,
+                m_exl3.pipeline("exl3_v12_gemv_k4_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_v12_gemv_k5_m0")?,
+                m_exl3.pipeline("exl3_v12_gemv_k5_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_v12_gemv_k6_m0")?,
+                m_exl3.pipeline("exl3_v12_gemv_k6_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_v12_gemv_k8_m0")?,
+                m_exl3.pipeline("exl3_v12_gemv_k8_m1")?,
+            ],
+        ];
 
         Ok(Self {
             _libs: libs,
@@ -137,6 +194,20 @@ impl MetalKernels {
             lm_head_topk_stage1_fp8: m_moe.pipeline("lm_head_topk_stage1_fp8")?,
             lm_head_topk_stage1_nvfp4: m_moe.pipeline("lm_head_topk_stage1_nvfp4")?,
             lm_head_topk_reduce: m_moe.pipeline("lm_head_topk_reduce")?,
+            dequant_exl3_tiles_bf16: m_exl3.pipeline("dequant_exl3_tiles_bf16")?,
+            exl3_wht128_rows_suh_bf16: m_exl3.pipeline("exl3_wht128_rows_suh_bf16")?,
+            exl3_wht128_cols_svh_bf16: m_exl3.pipeline("exl3_wht128_cols_svh_bf16")?,
+            exl3_prep_wht128_bf16: m_exl3.pipeline("exl3_prep_wht128_bf16")?,
+            exl3_finish_wht128_svh: m_exl3.pipeline("exl3_finish_wht128_svh")?,
+            exl3_finish_gated_wht128_svh: m_exl3.pipeline("exl3_finish_gated_wht128_svh")?,
+            exl3_v12_gemv,
+            exl3_v12_gemv_generic: m_exl3.pipeline("exl3_v12_gemv_generic")?,
+            exl3_gemm_mt8: m_exl3.pipeline("exl3_gemm_mt8")?,
+            exl3_moe_prep_wht128: m_exl3.pipeline("exl3_moe_prep_wht128")?,
+            moe_up_exl3_a2: m_exl3.pipeline("moe_up_exl3_a2")?,
+            moe_down_combine_exl3_b2: m_exl3.pipeline("moe_down_combine_exl3_b2")?,
+            exl3_moe_glu_prep_down: m_exl3.pipeline("exl3_moe_glu_prep_down")?,
+            moe_down_combine_exl3_wide: m_exl3.pipeline("moe_down_combine_exl3_wide")?,
         })
     }
 }

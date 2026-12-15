@@ -644,7 +644,85 @@ pub(crate) fn decode_tensor_matrix(
     ))
 }
 
-fn try_decode_exl3_matrix(
+fn unpack_exl3_sign_to_f16_bytes(
+    tensor_name: &str,
+    raw: &[u8],
+    expected_elems: usize,
+    dtype: Option<DType>,
+) -> Result<Vec<u8>, RuntimeError> {
+    let f16_bytes = expected_elems * 2;
+    let packed_i16_bytes = (expected_elems / 16) * 2;
+    let is_packed_i16 = dtype == Some(DType::I16)
+        || (dtype.is_none()
+            && expected_elems.is_multiple_of(16)
+            && raw.len() == packed_i16_bytes
+            && raw.len() != f16_bytes);
+
+    if is_packed_i16 {
+        if !expected_elems.is_multiple_of(16) || raw.len() != packed_i16_bytes {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "{tensor_name}: expected {} bytes for packed i16 sign bitfield (elems={expected_elems}), got {}",
+                packed_i16_bytes,
+                raw.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(f16_bytes);
+        for chunk in raw.chunks_exact(2) {
+            let word = u16::from_le_bytes([chunk[0], chunk[1]]);
+            for bit in 0..16u32 {
+                let bits = if (word >> bit) & 1 != 0 { 0xBC00u16 } else { 0x3C00u16 };
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+        return Ok(out);
+    }
+
+    match dtype {
+        Some(DType::F16) | None => {
+            if raw.len() != f16_bytes {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "{tensor_name}: expected {f16_bytes} bytes for F16 signs (elems={expected_elems}), got {}",
+                    raw.len()
+                )));
+            }
+            Ok(raw.to_vec())
+        }
+        Some(DType::Bf16) => {
+            if raw.len() != f16_bytes {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "{tensor_name}: expected {f16_bytes} bytes for BF16 signs, got {}",
+                    raw.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(f16_bytes);
+            for chunk in raw.chunks_exact(2) {
+                let v = bf16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f32();
+                out.extend_from_slice(&f16::from_f32(v).to_bits().to_le_bytes());
+            }
+            Ok(out)
+        }
+        Some(DType::F32) => {
+            let expect = expected_elems * 4;
+            if raw.len() != expect {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "{tensor_name}: expected {expect} bytes for F32 signs, got {}",
+                    raw.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(f16_bytes);
+            for chunk in raw.chunks_exact(4) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                out.extend_from_slice(&f16::from_f32(v).to_bits().to_le_bytes());
+            }
+            Ok(out)
+        }
+        Some(other) => Err(RuntimeError::InvalidArgument(format!(
+            "{tensor_name}: unsupported EXL3 sign dtype {other:?}"
+        ))),
+    }
+}
+
+pub(crate) fn try_decode_exl3_matrix(
     source: &dyn TensorSource,
     weight_name: &str,
 ) -> Result<Option<(TensorMeta, DecodedMatrix)>, RuntimeError> {
@@ -654,7 +732,7 @@ fn try_decode_exl3_matrix(
     let tr_name = format!("{stem}.trellis");
     let suh_name = format!("{stem}.suh");
     let svh_name = format!("{stem}.svh");
-    let (Some(tm), Some(_), Some(_)) = (
+    let (Some(tm), Some(suh_meta), Some(svh_meta)) = (
         source.tensor_meta(&tr_name),
         source.tensor_meta(&suh_name),
         source.tensor_meta(&svh_name),
@@ -686,8 +764,10 @@ fn try_decode_exl3_matrix(
         0u32
     };
     let trellis = source.read_tensor_cow(&tr_name)?.into_owned();
-    let suh = source.read_tensor_cow(&suh_name)?.into_owned();
-    let svh = source.read_tensor_cow(&svh_name)?.into_owned();
+    let suh_raw = source.read_tensor_cow(&suh_name)?;
+    let svh_raw = source.read_tensor_cow(&svh_name)?;
+    let suh = unpack_exl3_sign_to_f16_bytes(&suh_name, &suh_raw, cols, suh_meta.dtype)?;
+    let svh = unpack_exl3_sign_to_f16_bytes(&svh_name, &svh_raw, rows, svh_meta.dtype)?;
     let mut synth_meta = tm.clone();
     synth_meta.name = weight_name.to_string();
     synth_meta.shape = vec![rows as u64, cols as u64];
@@ -2466,7 +2546,11 @@ pub fn load_unified_weights(
 
 #[cfg(test)]
 mod tests {
-    use super::{DenseQuantMode, nvfp4_layer_modes, nvfp4_lm_head_mode};
+    use super::{
+        DenseQuantMode, nvfp4_layer_modes, nvfp4_lm_head_mode, unpack_exl3_sign_to_f16_bytes,
+    };
+    use crate::engine::RuntimeError;
+    use athanor_ir::model::DType;
 
     #[test]
     fn nvfp4_mixed_precision_policy_protects_real_models_only() {
@@ -2497,5 +2581,27 @@ mod tests {
                 assert_eq!(nvfp4_layer_modes(mode, 28, l), (mode, mode));
             }
         }
+    }
+
+    #[test]
+    fn unpack_exl3_sign_bitfield_supports_packed_i16_and_fails_closed() {
+        // 0xA55A = 1010_0101_0101_1010 in binary -> bit 0=0 (+1), bit 1=1 (-1), etc.
+        let raw = 0xA55Au16.to_le_bytes();
+        let unpacked = unpack_exl3_sign_to_f16_bytes("test.suh", &raw, 16, Some(DType::I16)).unwrap();
+        assert_eq!(unpacked.len(), 32);
+        for bit in 0..16 {
+            let bits = u16::from_le_bytes([unpacked[bit * 2], unpacked[bit * 2 + 1]]);
+            let expect = if (0xA55Au16 >> bit) & 1 != 0 { 0xBC00 } else { 0x3C00 };
+            assert_eq!(bits, expect, "bit {bit} mismatch");
+        }
+        // Fail closed on wrong byte length or unsupported dtype.
+        assert!(matches!(
+            unpack_exl3_sign_to_f16_bytes("bad.suh", &raw, 32, Some(DType::I16)).unwrap_err(),
+            RuntimeError::InvalidArgument(_)
+        ));
+        assert!(matches!(
+            unpack_exl3_sign_to_f16_bytes("bad.suh", &raw, 16, Some(DType::U8)).unwrap_err(),
+            RuntimeError::InvalidArgument(_)
+        ));
     }
 }

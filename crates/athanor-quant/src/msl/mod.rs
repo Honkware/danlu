@@ -1,3 +1,4 @@
+pub mod exl3;
 pub mod linear;
 pub mod qwen4;
 pub mod transformer;
@@ -75,6 +76,49 @@ pub struct MslAttnParams {
 pub struct MslSoftcapParams {
     pub n: u32,
     pub softcap: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslExl3LinearParams {
+    pub t_count: u32,
+    pub rows: u32,
+    pub cols: u32,
+    pub k_bits: u32,
+    pub cb_id: u32,
+    pub epilogue: u32,
+    pub k_splits: u32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslExl3GatedParams {
+    pub t_count: u32,
+    pub inter: u32,
+    pub cols: u32,
+    pub gate_k_bits: u32,
+    pub gate_cb_id: u32,
+    pub up_k_bits: u32,
+    pub up_cb_id: u32,
+    pub epilogue: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslExl3MoeParams {
+    pub t_count: u32,
+    pub top_k: u32,
+    pub h_dim: u32,
+    pub inter_dim: u32,
+    pub act_kind: u32,
+    pub gate_k_bits: u32,
+    pub gate_cb_id: u32,
+    pub up_k_bits: u32,
+    pub up_cb_id: u32,
+    pub _pad0: u32,
 }
 
 #[repr(C)]
@@ -692,8 +736,46 @@ struct MslLmHeadParams {
     float softcap;
     float tensor_scale;
 };
+
+struct MslExl3LinearParams {
+    uint t_count;
+    uint rows;
+    uint cols;
+    uint k_bits;
+    uint cb_id;
+    uint epilogue;
+    uint k_splits;
+    uint _pad0;
+};
+
+struct MslExl3GatedParams {
+    uint t_count;
+    uint inter;
+    uint cols;
+    uint gate_k_bits;
+    uint gate_cb_id;
+    uint up_k_bits;
+    uint up_cb_id;
+    uint epilogue;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct MslExl3MoeParams {
+    uint t_count;
+    uint top_k;
+    uint h_dim;
+    uint inter_dim;
+    uint act_kind;
+    uint gate_k_bits;
+    uint gate_cb_id;
+    uint up_k_bits;
+    uint up_cb_id;
+    uint _pad0;
+};
 "#;
 
+pub use exl3::build_msl_exl3_module;
 pub use linear::build_msl_linear_module;
 pub use qwen4::build_msl_qwen4_module;
 pub use transformer::{build_msl_moe_lmhead_module, build_msl_transformer_module};
@@ -701,6 +783,7 @@ pub use transformer::{build_msl_moe_lmhead_module, build_msl_transformer_module}
 pub fn build_all_unified_msl_modules() -> Vec<(&'static str, String)> {
     vec![
         ("msl_linear", build_msl_linear_module()),
+        ("msl_exl3", build_msl_exl3_module()),
         ("msl_transformer", build_msl_transformer_module()),
         ("msl_moe_lmhead", build_msl_moe_lmhead_module()),
     ]
@@ -709,6 +792,7 @@ pub fn build_all_unified_msl_modules() -> Vec<(&'static str, String)> {
 pub fn build_all_qwen4_msl_modules() -> Vec<(&'static str, String)> {
     vec![
         ("msl_linear", build_msl_linear_module()),
+        ("msl_exl3", build_msl_exl3_module()),
         ("msl_transformer", build_msl_transformer_module()),
         ("msl_moe_lmhead", build_msl_moe_lmhead_module()),
         ("msl_qwen4", build_msl_qwen4_module()),
