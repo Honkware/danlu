@@ -182,7 +182,8 @@ inline void qk_norm_rope_paged_kv_append_impl(
     device ushort* k_pool,
     device ushort* v_pool,
     constant MslQkNormRopeParams& p,
-    uint pos,
+    uint rope_pos,
+    uint kv_pos,
     threadgroup float* sm_vec,
     threadgroup float* sm_red,
     uint tid,
@@ -250,7 +251,7 @@ inline void qk_norm_rope_paged_kv_append_impl(
         uint stride_neox = ((p.flags & 8u) != 0u) ? half_d : pairs;
         bool neox = (p.flags & 1u) != 0u;
         for (uint i = tid; i < pairs; i += 256u) {
-            float angle = float(pos) * inv_freq[i];
+            float angle = float(rope_pos) * inv_freq[i];
             float sn = sin(angle);
             float cs = cos(angle);
             uint idx0 = neox ? i : (2u * i);
@@ -269,8 +270,8 @@ inline void qk_norm_rope_paged_kv_append_impl(
             q_buf[dst_base + ulong(d)] = f32_to_bf16(sm_vec[d]);
         }
     } else {
-        uint page_idx = pos >> 6;
-        uint slot_in_page = pos & 63u;
+        uint page_idx = kv_pos >> 6;
+        uint slot_in_page = kv_pos & 63u;
         uint phys_page = slot_pt[page_idx];
         ulong pool_base = ((ulong(phys_page) * ulong(p.num_kv_heads) + ulong(local_h)) * ulong(64)
             + ulong(slot_in_page)) * ulong(p.head_dim);
@@ -317,7 +318,46 @@ kernel void qk_norm_rope_paged_kv_append(
     uint pos = p.pos_start + tg_id.y;
     qk_norm_rope_paged_kv_append_impl(
         q_buf, k_in, v_in, q_bias, k_bias, v_bias, q_norm_w, k_norm_w, inv_freq,
-        page_table, k_pool, v_pool, p, pos,
+        page_table, k_pool, v_pool, p, pos, pos,
+        sm_vec, sm_red, tid, tg_id, simd_id, lane
+    );
+}
+
+// Tree-verify QKV bias + Q/K/V RMSNorm + depth-indexed RoPE + paged KV append.
+// Writes KV slot `pos_start + node_idx` while rotating with `pos_start + tree_depth[node_idx]`.
+// Grid: (num_heads + 2 * num_kv_heads, n_nodes, 1), Threadgroup: (256, 1, 1).
+kernel void qk_norm_rope_tree_kv_append(
+    device ushort* q_buf [[buffer(0)]],
+    device const ushort* k_in [[buffer(1)]],
+    device const ushort* v_in [[buffer(2)]],
+    device const float* q_bias [[buffer(3)]],
+    device const float* k_bias [[buffer(4)]],
+    device const float* v_bias [[buffer(5)]],
+    device const float* q_norm_w [[buffer(6)]],
+    device const float* k_norm_w [[buffer(7)]],
+    device const float* inv_freq [[buffer(8)]],
+    device const uint* page_table [[buffer(9)]],
+    device ushort* k_pool [[buffer(10)]],
+    device ushort* v_pool [[buffer(11)]],
+    constant MslQkNormRopeParams& p [[buffer(12)]],
+    constant MslTreeAttnParams& tree_p [[buffer(13)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_vec[512];
+    threadgroup float sm_red[8];
+    if (tg_id.y >= p.t_count || tg_id.x >= (p.num_heads + 2u * p.num_kv_heads)) {
+        return;
+    }
+    uint node_idx = tg_id.y;
+    uint depth = (tree_p.tree_depth_packed[node_idx >> 2u] >> ((node_idx & 3u) * 8u)) & 0xFFu;
+    uint rope_pos = p.pos_start + depth;
+    uint kv_pos = p.pos_start + node_idx;
+    qk_norm_rope_paged_kv_append_impl(
+        q_buf, k_in, v_in, q_bias, k_bias, v_bias, q_norm_w, k_norm_w, inv_freq,
+        page_table, k_pool, v_pool, p, rope_pos, kv_pos,
         sm_vec, sm_red, tid, tg_id, simd_id, lane
     );
 }
@@ -355,7 +395,7 @@ kernel void qk_norm_rope_paged_kv_append_batch(
     device const uint* slot_pt = page_table + ulong(slot_id) * ulong(p.pos_start);
     qk_norm_rope_paged_kv_append_impl(
         q_buf, k_in, v_in, q_bias, k_bias, v_bias, q_norm_w, k_norm_w, inv_freq,
-        slot_pt, k_pool, v_pool, p, pos,
+        slot_pt, k_pool, v_pool, p, pos, pos,
         sm_vec, sm_red, tid, tg_id, simd_id, lane
     );
 }
@@ -366,8 +406,18 @@ inline void paged_gqa_attn_impl(
     device const ushort* v_pool,
     device const uint* slot_pt,
     device ushort* out_buf,
-    constant MslAttnParams& p,
+    uint t_count,
+    uint num_heads,
+    uint num_kv_heads,
+    uint head_dim,
+    uint pos_start,
+    uint sliding_window,
+    float scale,
+    float softcap,
     uint q_pos,
+    bool is_tree,
+    uint tree_mask_q,
+    uint tree_depth_q,
     threadgroup float* sm_q,
     threadgroup float* sm_m,
     threadgroup float* sm_l,
@@ -380,20 +430,21 @@ inline void paged_gqa_attn_impl(
     uint qh = tg_id.x;
     uint t_idx = tg_id.y;
 
-    uint gqa_group = p.num_heads / max(p.num_kv_heads, 1u);
+    uint gqa_group = num_heads / max(num_kv_heads, 1u);
     uint kvh = qh / max(gqa_group, 1u);
-    ulong q_base = (ulong(t_idx) * ulong(p.num_heads) + ulong(qh)) * ulong(p.head_dim);
+    ulong q_base = (ulong(t_idx) * ulong(num_heads) + ulong(qh)) * ulong(head_dim);
 
-    for (uint d = tid; d < p.head_dim; d += 256u) {
+    for (uint d = tid; d < head_dim; d += 256u) {
         sm_q[d] = bf16_to_f32(q_buf[q_base + ulong(d)]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint k_end = q_pos + 1u;
-    uint k_start = (p.sliding_window > 0u && k_end > p.sliding_window)
-        ? (k_end - p.sliding_window)
+    uint k_end = is_tree ? (pos_start + t_count) : (q_pos + 1u);
+    uint win_end = is_tree ? (pos_start + tree_depth_q + 1u) : k_end;
+    uint k_start = (sliding_window > 0u && win_end > sliding_window)
+        ? (win_end - sliding_window)
         : 0u;
-    uint n_chunks = (p.head_dim + 31u) >> 5;
+    uint n_chunks = (head_dim + 31u) >> 5;
 
     float m_loc = NEG_INF_SENTINEL;
     float l_loc = 0.0f;
@@ -403,22 +454,28 @@ inline void paged_gqa_attn_impl(
     }
 
     for (uint k_pos = k_start + simd_id; k_pos < k_end; k_pos += 8u) {
+        if (is_tree && k_pos >= pos_start) {
+            uint tree_j = k_pos - pos_start;
+            if (tree_j >= 16u || ((tree_mask_q >> tree_j) & 1u) == 0u) {
+                continue;
+            }
+        }
         uint page_idx = k_pos >> 6;
         uint slot = k_pos & 63u;
         uint phys = slot_pt[page_idx];
-        ulong kv_base = ((ulong(phys) * ulong(p.num_kv_heads) + ulong(kvh)) * ulong(64)
-            + ulong(slot)) * ulong(p.head_dim);
+        ulong kv_base = ((ulong(phys) * ulong(num_kv_heads) + ulong(kvh)) * ulong(64)
+            + ulong(slot)) * ulong(head_dim);
 
         float dot = 0.0f;
         for (uint c = 0u; c < n_chunks; ++c) {
             uint d = c * 32u + lane;
-            if (d < p.head_dim) {
+            if (d < head_dim) {
                 dot += sm_q[d] * bf16_to_f32(k_pool[kv_base + ulong(d)]);
             }
         }
-        float score = simd_sum(dot) * p.scale;
-        if (p.softcap > 0.0f) {
-            score = p.softcap * tanh_clamped_f32(score / p.softcap);
+        float score = simd_sum(dot) * scale;
+        if (softcap > 0.0f) {
+            score = softcap * tanh_clamped_f32(score / softcap);
         }
 
         float new_m = max(m_loc, score);
@@ -428,7 +485,7 @@ inline void paged_gqa_attn_impl(
         l_loc = l_loc * alpha + w;
         for (uint c = 0u; c < n_chunks; ++c) {
             uint d = c * 32u + lane;
-            float vv = (d < p.head_dim) ? bf16_to_f32(v_pool[kv_base + ulong(d)]) : 0.0f;
+            float vv = (d < head_dim) ? bf16_to_f32(v_pool[kv_base + ulong(d)]) : 0.0f;
             o_loc[c] = o_loc[c] * alpha + w * vv;
         }
     }
@@ -464,7 +521,7 @@ inline void paged_gqa_attn_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd_id == 0u) {
             uint d = c * 32u + lane;
-            if (d < p.head_dim) {
+            if (d < head_dim) {
                 float tot_o = 0.0f;
                 for (uint st = 0u; st < 8u; ++st) {
                     tot_o += sm_o[st * 32u + lane];
@@ -499,7 +556,9 @@ kernel void paged_gqa_flash_decode(
     }
     uint q_pos = p.pos_start + tg_id.y;
     paged_gqa_attn_impl(
-        q_buf, k_pool, v_pool, page_table, out_buf, p, q_pos,
+        q_buf, k_pool, v_pool, page_table, out_buf,
+        p.t_count, p.num_heads, p.num_kv_heads, p.head_dim, p.pos_start, p.sliding_window, p.scale, p.softcap,
+        q_pos, false, 0u, 0u,
         sm_q, sm_m, sm_l, sm_o,
         tid, tg_id, simd_id, lane
     );
@@ -528,7 +587,9 @@ kernel void paged_gqa_prefill_causal(
     }
     uint q_pos = p.pos_start + tg_id.y;
     paged_gqa_attn_impl(
-        q_buf, k_pool, v_pool, page_table, out_buf, p, q_pos,
+        q_buf, k_pool, v_pool, page_table, out_buf,
+        p.t_count, p.num_heads, p.num_kv_heads, p.head_dim, p.pos_start, p.sliding_window, p.scale, p.softcap,
+        q_pos, false, 0u, 0u,
         sm_q, sm_m, sm_l, sm_o,
         tid, tg_id, simd_id, lane
     );
@@ -561,7 +622,42 @@ kernel void paged_gqa_flash_decode_batch(
     uint q_pos = batch_pos[tg_id.y];
     device const uint* slot_pt = page_table + ulong(slot_id) * ulong(p.pos_start);
     paged_gqa_attn_impl(
-        q_buf, k_pool, v_pool, slot_pt, out_buf, p, q_pos,
+        q_buf, k_pool, v_pool, slot_pt, out_buf,
+        p.t_count, p.num_heads, p.num_kv_heads, p.head_dim, p.pos_start, p.sliding_window, p.scale, p.softcap,
+        q_pos, false, 0u, 0u,
+        sm_q, sm_m, sm_l, sm_o,
+        tid, tg_id, simd_id, lane
+    );
+}
+
+// Tree-masked paged GQA verification for <= 16 speculative tree nodes in one pass.
+// Grid: (num_heads, n_nodes, 1), Threadgroup: (256, 1, 1).
+kernel void paged_gqa_tree_verify(
+    device const ushort* q_buf [[buffer(0)]],
+    device const ushort* k_pool [[buffer(1)]],
+    device const ushort* v_pool [[buffer(2)]],
+    device const uint* page_table [[buffer(3)]],
+    device ushort* out_buf [[buffer(4)]],
+    constant MslTreeAttnParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_q[512];
+    threadgroup float sm_m[8];
+    threadgroup float sm_l[8];
+    threadgroup float sm_o[256];
+    if (tg_id.x >= p.num_heads || tg_id.y >= p.t_count) {
+        return;
+    }
+    uint n = tg_id.y;
+    uint tree_mask_q = (p.tree_mask_packed[n >> 1u] >> ((n & 1u) * 16u)) & 0xFFFFu;
+    uint tree_depth_q = (p.tree_depth_packed[n >> 2u] >> ((n & 3u) * 8u)) & 0xFFu;
+    paged_gqa_attn_impl(
+        q_buf, k_pool, v_pool, page_table, out_buf,
+        p.t_count, p.num_heads, p.num_kv_heads, p.head_dim, p.pos_start, p.sliding_window, p.scale, p.softcap,
+        p.pos_start + tree_depth_q, true, tree_mask_q, tree_depth_q,
         sm_q, sm_m, sm_l, sm_o,
         tid, tg_id, simd_id, lane
     );
@@ -1729,6 +1825,31 @@ inline float block256_max_f32(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float out = sm[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return out;
+}
+
+inline uint block256_max_u32(
+    uint val,
+    uint tid,
+    uint simd_id,
+    uint lane,
+    threadgroup uint sm[8]
+) {
+    uint wmax = simd_max(val);
+    if (lane == 0u) {
+        sm[simd_id] = wmax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint total = (tid < 8u) ? sm[tid] : 0u;
+    if (simd_id == 0u) {
+        total = simd_max(total);
+        if (tid == 0u) {
+            sm[0] = total;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint out = sm[0];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     return out;
 }
@@ -3498,6 +3619,183 @@ kernel void lm_head_topk_reduce(
             out_scores[out_base + ulong(m)] = (win_id != 0xFFFFFFFFu) ? fin_s : NEG_INF_SENTINEL;
             out_ids[out_base + ulong(m)] = win_id;
         }
+    }
+}
+
+// GPU lossless speculative rejection verification across <= 16 tree nodes (zero full-vocab CPU copy).
+// Supports exact temp=0 greedy argmax (inv_temp <= 0) and exact temp>0 Leviathan rejection +
+// normalized residual `max(0, p - q)` inverse-CDF sampling (sparse single-draft or full draft_logits).
+// Grid: (n_nodes, 1, 1), Threadgroup: (256, 1, 1).
+kernel void spec_verify_reject_sample(
+    device const float* target_logits [[buffer(0)]],
+    device const float* draft_logits [[buffer(1)]],
+    device const uint* draft_toks [[buffer(2)]],
+    device const float* draft_probs [[buffer(3)]],
+    device const float* u_accept [[buffer(4)]],
+    device const float* u_sample [[buffer(5)]],
+    device uint* out_accepted [[buffer(6)]],
+    device uint* out_tokens [[buffer(7)]],
+    constant MslSpecVerifyParams& p [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint t_idx [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_f[8];
+    threadgroup uint sm_u[8];
+    threadgroup float sm_scan[8];
+    threadgroup float sm_tile_sum;
+    threadgroup uint sm_acc;
+
+    if (t_idx >= p.n_nodes || p.vocab == 0u) {
+        return;
+    }
+
+    ulong base = ulong(t_idx) * ulong(p.vocab);
+    uint d_tok = draft_toks[t_idx];
+
+    if (p.inv_temp <= 0.0f) {
+        float loc_s = NEG_INF_SENTINEL;
+        uint loc_id = 0xFFFFFFFFu;
+        for (uint v = tid; v < p.vocab; v += 256u) {
+            float lv = target_logits[base + ulong(v)];
+            if (loc_id == 0xFFFFFFFFu || lv > loc_s) {
+                loc_s = lv;
+                loc_id = v;
+            }
+        }
+        float gmax = block256_max_f32(loc_s, tid, simd_id, lane, sm_f);
+        uint cand = (loc_id != 0xFFFFFFFFu && loc_s == gmax) ? loc_id : 0xFFFFFFFFu;
+        uint win_id = block256_min_u32(cand, tid, simd_id, lane, sm_u);
+        if (tid == 0u) {
+            uint tok = (win_id != 0xFFFFFFFFu) ? win_id : 0u;
+            out_accepted[t_idx] = (tok == d_tok) ? 1u : 0u;
+            out_tokens[t_idx] = tok;
+        }
+        return;
+    }
+
+    float loc_mp = NEG_INF_SENTINEL;
+    float loc_mq = NEG_INF_SENTINEL;
+    for (uint v = tid; v < p.vocab; v += 256u) {
+        loc_mp = max(loc_mp, target_logits[base + ulong(v)] * p.inv_temp);
+        if (p.has_full_draft != 0u) {
+            loc_mq = max(loc_mq, draft_logits[base + ulong(v)] * p.inv_temp);
+        }
+    }
+    float m_p = block256_max_f32(loc_mp, tid, simd_id, lane, sm_f);
+    float m_q = (p.has_full_draft != 0u) ? block256_max_f32(loc_mq, tid, simd_id, lane, sm_f) : 0.0f;
+
+    float loc_zp = 0.0f;
+    float loc_zq = 0.0f;
+    for (uint v = tid; v < p.vocab; v += 256u) {
+        loc_zp += exp(target_logits[base + ulong(v)] * p.inv_temp - m_p);
+        if (p.has_full_draft != 0u) {
+            loc_zq += exp(draft_logits[base + ulong(v)] * p.inv_temp - m_q);
+        }
+    }
+    float z_p = block256_sum(loc_zp, tid, simd_id, lane, sm_f);
+    float inv_zp = (z_p > 0.0f && isfinite(z_p)) ? (1.0f / z_p) : 0.0f;
+    float inv_zq = 0.0f;
+    if (p.has_full_draft != 0u) {
+        float z_q = block256_sum(loc_zq, tid, simd_id, lane, sm_f);
+        inv_zq = (z_q > 0.0f && isfinite(z_q)) ? (1.0f / z_q) : 0.0f;
+    }
+
+    if (tid == 0u) {
+        float p_d = (d_tok < p.vocab)
+            ? exp(target_logits[base + ulong(d_tok)] * p.inv_temp - m_p) * inv_zp
+            : 0.0f;
+        float q_d = (p.has_full_draft != 0u)
+            ? ((d_tok < p.vocab) ? exp(draft_logits[base + ulong(d_tok)] * p.inv_temp - m_q) * inv_zq : 0.0f)
+            : draft_probs[t_idx];
+        sm_acc = (d_tok < p.vocab && u_accept[t_idx] * q_d <= p_d) ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sm_acc != 0u) {
+        if (tid == 0u) {
+            out_accepted[t_idx] = 1u;
+            out_tokens[t_idx] = d_tok;
+        }
+        return;
+    }
+
+    float q_single = draft_probs[t_idx];
+    float loc_res = 0.0f;
+    for (uint v = tid; v < p.vocab; v += 256u) {
+        float pv = exp(target_logits[base + ulong(v)] * p.inv_temp - m_p) * inv_zp;
+        float qv = (p.has_full_draft != 0u)
+            ? (exp(draft_logits[base + ulong(v)] * p.inv_temp - m_q) * inv_zq)
+            : ((v == d_tok) ? q_single : 0.0f);
+        loc_res += max(0.0f, pv - qv);
+    }
+    float z_res = block256_sum(loc_res, tid, simd_id, lane, sm_f);
+    bool use_p_fallback = !(z_res > 1e-20f && isfinite(z_res));
+    float inv_res = use_p_fallback ? 1.0f : (1.0f / z_res);
+
+    float target_u = clamp(u_sample[t_idx], 0.0f, 0.99999994f);
+    float running_cdf = 0.0f;
+    uint last_nz = 0u;
+
+    for (uint v0 = 0u; v0 < p.vocab; v0 += 256u) {
+        uint v = v0 + tid;
+        float rv = 0.0f;
+        if (v < p.vocab) {
+            float pv = exp(target_logits[base + ulong(v)] * p.inv_temp - m_p) * inv_zp;
+            if (use_p_fallback) {
+                rv = pv;
+            } else {
+                float qv = (p.has_full_draft != 0u)
+                    ? (exp(draft_logits[base + ulong(v)] * p.inv_temp - m_q) * inv_zq)
+                    : ((v == d_tok) ? q_single : 0.0f);
+                rv = max(0.0f, pv - qv) * inv_res;
+            }
+        }
+        uint nz_cand = (v < p.vocab && rv > 0.0f) ? (v + 1u) : 0u;
+        uint nz_max = block256_max_u32(nz_cand, tid, simd_id, lane, sm_u);
+        if (nz_max > 0u) {
+            last_nz = nz_max - 1u;
+        }
+
+        float p_simd = simd_prefix_inclusive_sum(rv);
+        if (lane == 31u) {
+            sm_f[simd_id] = p_simd;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            float sg_tot = (lane < 8u) ? sm_f[lane] : 0.0f;
+            float sg_inc = simd_prefix_inclusive_sum(sg_tot);
+            if (lane < 8u) {
+                sm_scan[lane] = sg_inc - sg_tot;
+                if (lane == 7u) {
+                    sm_tile_sum = sg_inc;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float tile_sum = sm_tile_sum;
+        float prefix_val = p_simd + sm_scan[simd_id];
+        if (running_cdf + tile_sum >= target_u) {
+            uint hit_cand = (v < p.vocab && rv > 0.0f && (running_cdf + prefix_val) >= target_u)
+                ? v
+                : 0xFFFFFFFFu;
+            uint win = block256_min_u32(hit_cand, tid, simd_id, lane, sm_u);
+            if (win != 0xFFFFFFFFu) {
+                if (tid == 0u) {
+                    out_accepted[t_idx] = 0u;
+                    out_tokens[t_idx] = win;
+                }
+                return;
+            }
+        }
+        running_cdf += tile_sum;
+    }
+
+    if (tid == 0u) {
+        out_accepted[t_idx] = 0u;
+        out_tokens[t_idx] = last_nz;
     }
 }
 "#,

@@ -8,7 +8,7 @@ use athanor::config::{ServeOverrides, load_and_resolve_config};
 use athanor::eval_cli::{EvalSuite, eval_cmd};
 use athanor::lifecycle::{LiveModelLoader, ModelPool, ModelSupervisor, ModelTarget};
 use athanor::pull::ResolveHfOptions;
-use athanor::qwen4_cli::Qwen4CliArgs;
+use athanor::qwen4_cli::{CliSpecMode, Qwen4CliArgs};
 use athanor::server::{AppState, ServerConfig, serve_listener};
 use athanor::top_ui::top_cmd;
 use athanor_ir::model::ArchitectureKind;
@@ -60,6 +60,8 @@ enum Command {
         #[arg(long)]
         no_loop_guard: bool,
         #[arg(long)]
+        no_spec: bool,
+        #[arg(long)]
         thinking_budget: Option<usize>,
         #[arg(long)]
         synthetic: bool,
@@ -99,6 +101,8 @@ enum Command {
         #[arg(long)]
         no_loop_guard: bool,
         #[arg(long)]
+        no_spec: bool,
+        #[arg(long)]
         thinking_budget: Option<usize>,
         #[arg(long)]
         synthetic: bool,
@@ -137,6 +141,8 @@ enum Command {
         strict_vram: bool,
         #[arg(long)]
         no_loop_guard: bool,
+        #[arg(long)]
+        no_spec: bool,
         #[arg(long)]
         thinking_budget: Option<usize>,
         #[arg(long, env = "ATHANOR_API_KEY")]
@@ -182,6 +188,8 @@ enum Command {
         refresh: bool,
         #[arg(long)]
         list: bool,
+        #[arg(long)]
+        with_mtp: bool,
     },
     Cache {
         #[command(subcommand)]
@@ -218,6 +226,10 @@ enum Command {
         backend: CliBackend,
         #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
         quant: CliUnifiedQuant,
+        #[arg(long)]
+        no_spec: bool,
+        #[arg(long)]
+        ceiling: bool,
         #[arg(long, default_value_t = 1)]
         max_slots: usize,
         #[command(flatten)]
@@ -328,6 +340,7 @@ async fn main() -> Result<()> {
             refresh,
             strict_vram,
             no_loop_guard,
+            no_spec,
             thinking_budget,
             synthetic,
             suffix_corpus,
@@ -336,31 +349,38 @@ async fn main() -> Result<()> {
             backend,
             quant,
             max_slots,
-            qwen4,
-        } => run_once(
-            &model,
-            &prompt,
-            max_tokens,
-            temperature,
-            schema.as_deref(),
-            synthetic,
-            backend,
-            quant,
-            max_slots,
-            &qwen4,
-            &CliModelOptions {
-                draft,
-                draft_policy: qwen4.draft_policy.into(),
-                offline,
-                refresh,
-                strict_vram,
-                no_loop_guard,
-                thinking_budget,
-                suffix_corpus,
-                ctx_checkpoints,
-                ser,
-            },
-        ),
+            mut qwen4,
+        } => {
+            if no_spec {
+                qwen4.spec = CliSpecMode::Off;
+            }
+            run_once(
+                &model,
+                &prompt,
+                max_tokens,
+                temperature,
+                schema.as_deref(),
+                synthetic,
+                backend,
+                quant,
+                max_slots,
+                &qwen4,
+                &CliModelOptions {
+                    draft,
+                    draft_policy: qwen4.draft_policy.into(),
+                    offline,
+                    refresh,
+                    strict_vram,
+                    no_loop_guard,
+                    no_spec,
+                    bench_ceiling: false,
+                    thinking_budget,
+                    suffix_corpus,
+                    ctx_checkpoints,
+                    ser,
+                },
+            )
+        }
         Command::Chat {
             model,
             system,
@@ -372,6 +392,7 @@ async fn main() -> Result<()> {
             refresh,
             strict_vram,
             no_loop_guard,
+            no_spec,
             thinking_budget,
             synthetic,
             suffix_corpus,
@@ -380,31 +401,38 @@ async fn main() -> Result<()> {
             backend,
             quant,
             max_slots,
-            qwen4,
-        } => chat_cmd(
-            &model,
-            system,
-            max_tokens,
-            temperature,
-            !no_thinking,
-            synthetic,
-            backend,
-            quant,
-            max_slots,
-            &qwen4,
-            &CliModelOptions {
-                draft,
-                draft_policy: qwen4.draft_policy.into(),
-                offline,
-                refresh,
-                strict_vram,
-                no_loop_guard,
-                thinking_budget,
-                suffix_corpus,
-                ctx_checkpoints,
-                ser,
-            },
-        ),
+            mut qwen4,
+        } => {
+            if no_spec {
+                qwen4.spec = CliSpecMode::Off;
+            }
+            chat_cmd(
+                &model,
+                system,
+                max_tokens,
+                temperature,
+                !no_thinking,
+                synthetic,
+                backend,
+                quant,
+                max_slots,
+                &qwen4,
+                &CliModelOptions {
+                    draft,
+                    draft_policy: qwen4.draft_policy.into(),
+                    offline,
+                    refresh,
+                    strict_vram,
+                    no_loop_guard,
+                    no_spec,
+                    bench_ceiling: false,
+                    thinking_budget,
+                    suffix_corpus,
+                    ctx_checkpoints,
+                    ser,
+                },
+            )
+        }
         Command::Serve {
             model,
             host,
@@ -416,6 +444,7 @@ async fn main() -> Result<()> {
             refresh,
             strict_vram,
             no_loop_guard,
+            no_spec,
             thinking_budget,
             api_key,
             cors,
@@ -430,8 +459,11 @@ async fn main() -> Result<()> {
             backend,
             quant,
             max_slots,
-            qwen4,
+            mut qwen4,
         } => {
+            if no_spec {
+                qwen4.spec = CliSpecMode::Off;
+            }
             let hw = probe_hardware(synthetic);
             let cli_layer = ServeOverrides {
                 model,
@@ -459,6 +491,8 @@ async fn main() -> Result<()> {
                 use_graphs: !qwen4.no_graphs,
                 use_pdl: !qwen4.no_pdl,
                 memory_budget_bytes: qwen4.memory_budget_bytes(),
+                spec_enabled: !no_spec && qwen4.spec != CliSpecMode::Off,
+                companion_mtp_path: None,
             };
             let resolve_opts = ResolveHfOptions {
                 offline: resolved.offline,
@@ -533,6 +567,7 @@ async fn main() -> Result<()> {
             offline,
             refresh,
             list,
+            with_mtp,
         } => {
             pull_cmd(
                 &spec,
@@ -542,6 +577,7 @@ async fn main() -> Result<()> {
                 offline,
                 refresh,
                 list,
+                with_mtp,
             )
             .await
         }
@@ -565,9 +601,14 @@ async fn main() -> Result<()> {
             ser,
             backend,
             quant,
+            no_spec,
+            ceiling,
             max_slots,
-            qwen4,
+            mut qwen4,
         } => {
+            if no_spec {
+                qwen4.spec = CliSpecMode::Off;
+            }
             let model = model.or(model_pos);
             bench_cmd(
                 model.as_deref(),
@@ -585,6 +626,8 @@ async fn main() -> Result<()> {
                     draft_policy: qwen4.draft_policy.into(),
                     offline,
                     refresh,
+                    no_spec,
+                    bench_ceiling: ceiling,
                     suffix_corpus,
                     ctx_checkpoints,
                     ser,

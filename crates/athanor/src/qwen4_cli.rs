@@ -257,6 +257,8 @@ impl Qwen4CliArgs {
             hypercone_count: self.hypercone_count,
             norm_topk_prob: true,
             profile: self.profile,
+            spec_enabled: self.spec != CliSpecMode::Off,
+            companion_mtp_path: None,
         }
     }
 

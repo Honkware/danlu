@@ -1,4 +1,5 @@
 use crate::SchedError;
+use crate::voi::SpecTreePlan;
 use athanor_ir::quant::{DraftPlan, HarvestMode};
 use serde::{Deserialize, Serialize};
 
@@ -2070,6 +2071,300 @@ impl SpeculativeVerifier {
             correction_token: bonus,
         })
     }
+
+    pub fn softmax_rows(
+        logits: &[f32],
+        vocab_size: usize,
+        temperature: f32,
+        out_probs: &mut Vec<f32>,
+    ) -> Result<(), SchedError> {
+        if vocab_size == 0 {
+            return Err(SchedError::InvalidConfig("vocab_size must be > 0".into()));
+        }
+        if !logits.len().is_multiple_of(vocab_size) {
+            return Err(SchedError::LengthMismatch {
+                expected: logits.len().div_ceil(vocab_size) * vocab_size,
+                got: logits.len(),
+            });
+        }
+        if !temperature.is_finite() || temperature <= 0.0 {
+            return Err(SchedError::InvalidConfig(format!(
+                "softmax_rows requires finite temperature > 0, got {temperature}"
+            )));
+        }
+        out_probs.clear();
+        out_probs.resize(logits.len(), 0.0);
+        let inv_temp = 1.0_f64 / (temperature as f64);
+        for (row, dst) in logits.chunks_exact(vocab_size).zip(out_probs.chunks_exact_mut(vocab_size)) {
+            let mut max_s = f64::NEG_INFINITY;
+            for &raw in row {
+                if raw.is_finite() {
+                    let s = (raw as f64) * inv_temp;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+            }
+            if !max_s.is_finite() {
+                return Err(SchedError::InvalidDistribution(
+                    "logits row has no finite entry",
+                ));
+            }
+            let mut sum_exp = 0.0_f64;
+            for (&raw, d) in row.iter().zip(dst.iter_mut()) {
+                if raw.is_finite() {
+                    let e = ((raw as f64) * inv_temp - max_s).exp();
+                    *d = e as f32;
+                    sum_exp += e;
+                } else {
+                    *d = 0.0;
+                }
+            }
+            if sum_exp <= 0.0 || !sum_exp.is_finite() {
+                return Err(SchedError::InvalidDistribution(
+                    "softmax denominator non-positive",
+                ));
+            }
+            let inv_sum = 1.0_f64 / sum_exp;
+            for (&raw, d) in row.iter().zip(dst.iter_mut()) {
+                if raw.is_finite() {
+                    *d = ((((raw as f64) * inv_temp - max_s).exp()) * inv_sum) as f32;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn verify_tree_greedy(
+        plan: &SpecTreePlan,
+        target_logits_or_probs: &[f32],
+        vocab_size: usize,
+    ) -> Result<SpecTreeVerifyOutcome, SchedError> {
+        if vocab_size == 0 || plan.node_count == 0 {
+            return Err(SchedError::InvalidConfig(
+                "verify_tree_greedy requires vocab_size > 0 and node_count >= 1".into(),
+            ));
+        }
+        let expected = plan.node_count * vocab_size;
+        if target_logits_or_probs.len() != expected {
+            return Err(SchedError::LengthMismatch {
+                expected,
+                got: target_logits_or_probs.len(),
+            });
+        }
+
+        let mut committed_tokens = Vec::with_capacity(plan.node_count);
+        let mut accepted_node_path = Vec::with_capacity(plan.node_count);
+        accepted_node_path.push(0);
+        let mut cur_node = 0usize;
+
+        loop {
+            let row = &target_logits_or_probs[cur_node * vocab_size..(cur_node + 1) * vocab_size];
+            let target_tok = Self::argmax_row(row)?;
+            let parent_i8 = cur_node as i8;
+            let matched_child = (cur_node + 1..plan.node_count)
+                .find(|&c| plan.parent_idx[c] == parent_i8 && plan.nodes[c].token_id == target_tok);
+            committed_tokens.push(target_tok);
+            if let Some(child_idx) = matched_child {
+                accepted_node_path.push(child_idx);
+                cur_node = child_idx;
+            } else {
+                break;
+            }
+        }
+
+        let accepted_draft_count = committed_tokens.len().saturating_sub(1);
+        Ok(SpecTreeVerifyOutcome {
+            committed_tokens,
+            accepted_node_path,
+            accepted_draft_count,
+        })
+    }
+
+    pub fn verify_tree_leviathan_deterministic(
+        plan: &SpecTreePlan,
+        target_probs: &[f32],
+        vocab_size: usize,
+        seed: u64,
+        scratch: &mut DraftScratch,
+    ) -> Result<SpecTreeVerifyOutcome, SchedError> {
+        Self::verify_tree_leviathan_stochastic(
+            plan,
+            target_probs,
+            vocab_size,
+            None,
+            seed,
+            scratch,
+        )
+    }
+
+    /// Lossless Leviathan / SpecInfer tree verification at `T > 0`.
+    /// When `node_draft_distributions` is `Some`, it provides `[plan.node_count, vocab_size]`
+    /// proposal distributions (row `c` for child `c`); when `None`, proposals are treated as
+    /// deterministic point masses preserving zero-KL marginal equivalence with `target_probs`.
+    pub fn verify_tree_leviathan_stochastic(
+        plan: &SpecTreePlan,
+        target_probs: &[f32],
+        vocab_size: usize,
+        node_draft_distributions: Option<&[f32]>,
+        seed: u64,
+        scratch: &mut DraftScratch,
+    ) -> Result<SpecTreeVerifyOutcome, SchedError> {
+        if vocab_size == 0 || plan.node_count == 0 {
+            return Err(SchedError::InvalidConfig(
+                "verify_tree_leviathan requires vocab_size > 0 and node_count >= 1".into(),
+            ));
+        }
+        let expected = plan.node_count * vocab_size;
+        if target_probs.len() != expected {
+            return Err(SchedError::LengthMismatch {
+                expected,
+                got: target_probs.len(),
+            });
+        }
+        if let Some(q_all) = node_draft_distributions
+            && q_all.len() != expected
+        {
+            return Err(SchedError::LengthMismatch {
+                expected,
+                got: q_all.len(),
+            });
+        }
+
+        scratch.residual_f64.resize(vocab_size, 0.0);
+        let mut rng = SplitMix64(seed);
+        let mut committed_tokens = Vec::with_capacity(plan.node_count);
+        let mut accepted_node_path = Vec::with_capacity(plan.node_count);
+        accepted_node_path.push(0);
+        let mut cur_node = 0usize;
+
+        loop {
+            let row = &target_probs[cur_node * vocab_size..(cur_node + 1) * vocab_size];
+            let mut sum_res = 0.0_f64;
+            for (dst, &raw) in scratch.residual_f64.iter_mut().zip(row.iter()) {
+                let pv = if raw.is_finite() && raw > 0.0 {
+                    raw as f64
+                } else {
+                    0.0
+                };
+                *dst = pv;
+                sum_res += pv;
+            }
+            if sum_res <= 0.0 {
+                return Err(SchedError::InvalidDistribution(
+                    "target probs row sums to zero",
+                ));
+            }
+            let inv_sum = 1.0_f64 / sum_res;
+            for dst in &mut scratch.residual_f64 {
+                *dst *= inv_sum;
+            }
+            sum_res = 1.0;
+
+            let parent_i8 = cur_node as i8;
+            let mut next_child: Option<usize> = None;
+
+            for child_idx in (cur_node + 1)..plan.node_count {
+                if plan.parent_idx[child_idx] != parent_i8 {
+                    continue;
+                }
+                let draft_tok = plan.nodes[child_idx].token_id;
+                if (draft_tok as usize) >= vocab_size {
+                    return Err(SchedError::InvalidConfig(format!(
+                        "draft token {draft_tok} >= vocab_size {vocab_size}"
+                    )));
+                }
+                if sum_res <= 0.0 {
+                    break;
+                }
+
+                if let Some(q_all) = node_draft_distributions {
+                    let q_row = &q_all[child_idx * vocab_size..(child_idx + 1) * vocab_size];
+                    let mut sum_q = 0.0_f64;
+                    for &val in q_row {
+                        if val.is_finite() && val > 0.0 {
+                            sum_q += val as f64;
+                        }
+                    }
+                    let inv_q = if sum_q > 0.0 { 1.0 / sum_q } else { 0.0 };
+                    let q_tok = if q_row[draft_tok as usize].is_finite()
+                        && q_row[draft_tok as usize] > 0.0
+                    {
+                        (q_row[draft_tok as usize] as f64) * inv_q
+                    } else {
+                        0.0
+                    };
+                    let p_cur_tok = scratch.residual_f64[draft_tok as usize] / sum_res;
+                    let u = rng.next_f64_unit();
+                    if q_tok > 0.0 && u * q_tok < p_cur_tok {
+                        next_child = Some(child_idx);
+                        break;
+                    }
+                    // Reject: form norm(max(0, p_cur - q_row)) in place.
+                    let inv_res = 1.0_f64 / sum_res;
+                    let mut new_sum = 0.0_f64;
+                    for (dst, &qv_raw) in scratch.residual_f64.iter_mut().zip(q_row.iter()) {
+                        let p_v = *dst * inv_res;
+                        let q_v = if qv_raw.is_finite() && qv_raw > 0.0 {
+                            (qv_raw as f64) * inv_q
+                        } else {
+                            0.0
+                        };
+                        let rem = (p_v - q_v).max(0.0);
+                        *dst = rem;
+                        new_sum += rem;
+                    }
+                    sum_res = new_sum;
+                } else {
+                    let p_cur_tok = scratch.residual_f64[draft_tok as usize] / sum_res;
+                    let u = rng.next_f64_unit();
+                    if u < p_cur_tok {
+                        next_child = Some(child_idx);
+                        break;
+                    }
+                    let removed = scratch.residual_f64[draft_tok as usize];
+                    scratch.residual_f64[draft_tok as usize] = 0.0;
+                    sum_res = (sum_res - removed).max(0.0);
+                }
+            }
+
+            if let Some(child_idx) = next_child {
+                let tok = plan.nodes[child_idx].token_id;
+                committed_tokens.push(tok);
+                accepted_node_path.push(child_idx);
+                cur_node = child_idx;
+            } else {
+                let sampled = if sum_res > 0.0 {
+                    Self::sample_from_f64_slice(&scratch.residual_f64, &mut rng)?
+                } else {
+                    for (dst, &raw) in scratch.residual_f64.iter_mut().zip(row.iter()) {
+                        *dst = if raw.is_finite() && raw > 0.0 {
+                            raw as f64
+                        } else {
+                            0.0
+                        };
+                    }
+                    Self::sample_from_f64_slice(&scratch.residual_f64, &mut rng)?
+                };
+                committed_tokens.push(sampled);
+                break;
+            }
+        }
+
+        let accepted_draft_count = committed_tokens.len().saturating_sub(1);
+        Ok(SpecTreeVerifyOutcome {
+            committed_tokens,
+            accepted_node_path,
+            accepted_draft_count,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecTreeVerifyOutcome {
+    pub committed_tokens: Vec<u32>,
+    pub accepted_node_path: Vec<usize>,
+    pub accepted_draft_count: usize,
 }
 
 /// Strategy for choosing speculative draft block length per round.

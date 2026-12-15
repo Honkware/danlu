@@ -1492,7 +1492,993 @@ kernel void moe_down_combine_exl3_wide(
         y_accum_f32 + ulong(slot) * ulong(p.h_dim) + ulong(r_glob)
     )) = yv;
 }
+
+// Coalesced [tn, tk] transposed-tile v12 EXL3 GEMV implementation.
+// When k_splits <= 1: grid=(rows / 128, 1, 1), TG=(128, 1, 1); each simdgroup processes 2
+// contiguous N-tiles, runs in-TG WHT-128 + svh + optional residual add (epilogue == 4) directly
+// into out_bf16 (or out_f32 when epilogue == 1) with zero part_f32 DRAM roundtrip.
+// When k_splits > 1: grid=(rows / 16, k_splits, 1), TG=(128, 1, 1); writes out_f32[ks, rows]
+// for exl3_finish_wht128_svh using sequential [tn, tk] reads.
+template <uint K_BITS, bool IS_MUL1>
+inline void exl3_v12_gemv_coal_impl(
+    device const float* x_rot_f32,
+    device const uint* trellis_tn_u32,
+    device const ushort* svh_f16,
+    device ushort* out_bf16,
+    device float* out_f32,
+    device const ushort* res_bf16,
+    constant MslExl3LinearParams& p,
+    threadgroup float* sm,
+    uint tid,
+    uint2 tg_pos,
+    uint sg_id,
+    uint lane
+) {
+    uint n_tiles = p.rows >> 4u;
+    uint k_tiles = p.cols >> 4u;
+    uint g = lane >> 2u;
+    uint t4 = lane & 3u;
+    uint t4_x2 = t4 << 1u;
+    constexpr uint tile_words = K_BITS << 3u;
+
+    if (p.k_splits <= 1u) {
+        uint row_blk = tg_pos.x;
+        uint r_base = row_blk << 7u;
+        if (r_base >= p.rows) {
+            return;
+        }
+        uint tn0 = (row_blk << 3u) + (sg_id << 1u);
+        uint tn1 = tn0 + 1u;
+        bool has0 = tn0 < n_tiles;
+        bool has1 = tn1 < n_tiles;
+        device const uint* base0 = trellis_tn_u32 + ulong(tn0) * ulong(k_tiles) * ulong(tile_words);
+        device const uint* base1 = trellis_tn_u32 + ulong(tn1) * ulong(k_tiles) * ulong(tile_words);
+
+        float acc0_a = 0.0f, acc1_a = 0.0f;
+        float acc0_b = 0.0f, acc1_b = 0.0f;
+        float x_sum = 0.0f;
+
+        for (uint tk = 0u; tk < k_tiles; ++tk) {
+            device const float* xp = x_rot_f32 + ulong(tk << 4u) + ulong(t4_x2);
+            float2 xl = *(reinterpret_cast<device const float2*>(xp));
+            float2 xh = *(reinterpret_cast<device const float2*>(xp + 8u));
+            if (IS_MUL1) {
+                x_sum += (xl.x + xl.y) + (xh.x + xh.y);
+            }
+            ulong t_off = ulong(tk) * ulong(tile_words);
+            if (has0) {
+                half2 wa[4];
+                exl3_dq8_dq4_tpl<K_BITS, IS_MUL1, IS_MUL1>(base0 + t_off, lane, p.cb_id, wa);
+                float2 w00 = float2(wa[0]), w01 = float2(wa[1]), w10 = float2(wa[2]), w11 = float2(wa[3]);
+                acc0_a = fma(w00.x, xl.x, acc0_a);
+                acc0_a = fma(w00.y, xl.y, acc0_a);
+                acc0_a = fma(w01.x, xh.x, acc0_a);
+                acc0_a = fma(w01.y, xh.y, acc0_a);
+                acc1_a = fma(w10.x, xl.x, acc1_a);
+                acc1_a = fma(w10.y, xl.y, acc1_a);
+                acc1_a = fma(w11.x, xh.x, acc1_a);
+                acc1_a = fma(w11.y, xh.y, acc1_a);
+            }
+            if (has1) {
+                half2 wb[4];
+                exl3_dq8_dq4_tpl<K_BITS, IS_MUL1, IS_MUL1>(base1 + t_off, lane, p.cb_id, wb);
+                float2 w00 = float2(wb[0]), w01 = float2(wb[1]), w10 = float2(wb[2]), w11 = float2(wb[3]);
+                acc0_b = fma(w00.x, xl.x, acc0_b);
+                acc0_b = fma(w00.y, xl.y, acc0_b);
+                acc0_b = fma(w01.x, xh.x, acc0_b);
+                acc0_b = fma(w01.y, xh.y, acc0_b);
+                acc1_b = fma(w10.x, xl.x, acc1_b);
+                acc1_b = fma(w10.y, xl.y, acc1_b);
+                acc1_b = fma(w11.x, xh.x, acc1_b);
+                acc1_b = fma(w11.y, xh.y, acc1_b);
+            }
+        }
+
+        if (IS_MUL1) {
+            const float mul1_a = float(as_type<half>(ushort(0x1eeeu)));
+            const float mul1_b = float(as_type<half>(ushort(0xc931u)));
+            float bx = mul1_b * x_sum;
+            acc0_a = fma(acc0_a, mul1_a, bx);
+            acc1_a = fma(acc1_a, mul1_a, bx);
+            acc0_b = fma(acc0_b, mul1_a, bx);
+            acc1_b = fma(acc1_b, mul1_a, bx);
+        }
+
+        for (uint mask = 1u; mask <= 2u; mask <<= 1u) {
+            acc0_a += simd_shuffle_xor(acc0_a, ushort(mask));
+            acc1_a += simd_shuffle_xor(acc1_a, ushort(mask));
+            acc0_b += simd_shuffle_xor(acc0_b, ushort(mask));
+            acc1_b += simd_shuffle_xor(acc1_b, ushort(mask));
+        }
+
+        if (t4 == 0u) {
+            uint base = sg_id << 5u;
+            sm[base + g] = acc0_a;
+            sm[base + g + 8u] = acc1_a;
+            sm[base + g + 16u] = acc0_b;
+            sm[base + g + 24u] = acc1_b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg_id == 0u) {
+            uint r_glob = r_base + (lane << 2u);
+            float4 yv = *(reinterpret_cast<threadgroup const float4*>(sm + (lane << 2u)));
+            warp_fwht128_4x(lane, yv);
+            float4 sv = float4(as_type<half4>(
+                *(reinterpret_cast<device const ushort4*>(svh_f16 + r_glob))
+            ));
+            yv *= sv;
+            if (p.epilogue == 1u) {
+                *(reinterpret_cast<device float4*>(out_f32 + r_glob)) = yv;
+            } else if (p.epilogue == 4u) {
+                float4 rv = bf16x4_to_f32x4(
+                    *(reinterpret_cast<device const ushort4*>(res_bf16 + r_glob))
+                );
+                store_bf16x4(out_bf16, r_glob, yv + rv);
+            } else {
+                store_bf16x4(out_bf16, r_glob, yv);
+            }
+        }
+        return;
+    }
+
+    uint tn = tg_pos.x;
+    uint ks = tg_pos.y;
+    if (tn >= n_tiles || ks >= p.k_splits) {
+        return;
+    }
+    uint tiles_per_split = (k_tiles + p.k_splits - 1u) / p.k_splits;
+    uint tk_begin = ks * tiles_per_split;
+    uint tk_end = min(tk_begin + tiles_per_split, k_tiles);
+    device const uint* tn_base = trellis_tn_u32 + ulong(tn) * ulong(k_tiles) * ulong(tile_words);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float x_sum = 0.0f;
+    for (uint tk = tk_begin + sg_id; tk < tk_end; tk += 4u) {
+        device const float* xp = x_rot_f32 + ulong(tk << 4u) + ulong(t4_x2);
+        float2 xl = *(reinterpret_cast<device const float2*>(xp));
+        float2 xh = *(reinterpret_cast<device const float2*>(xp + 8u));
+
+        device const uint* tptr = tn_base + ulong(tk) * ulong(tile_words);
+        half2 w[4];
+        exl3_dq8_dq4_tpl<K_BITS, IS_MUL1, IS_MUL1>(tptr, lane, p.cb_id, w);
+
+        float2 w00 = float2(w[0]), w01 = float2(w[1]), w10 = float2(w[2]), w11 = float2(w[3]);
+        acc0 = fma(w00.x, xl.x, acc0);
+        acc0 = fma(w00.y, xl.y, acc0);
+        acc0 = fma(w01.x, xh.x, acc0);
+        acc0 = fma(w01.y, xh.y, acc0);
+        acc1 = fma(w10.x, xl.x, acc1);
+        acc1 = fma(w10.y, xl.y, acc1);
+        acc1 = fma(w11.x, xh.x, acc1);
+        acc1 = fma(w11.y, xh.y, acc1);
+        if (IS_MUL1) {
+            x_sum += (xl.x + xl.y) + (xh.x + xh.y);
+        }
+    }
+
+    if (IS_MUL1) {
+        const float mul1_a = float(as_type<half>(ushort(0x1eeeu)));
+        const float mul1_b = float(as_type<half>(ushort(0xc931u)));
+        acc0 = fma(acc0, mul1_a, mul1_b * x_sum);
+        acc1 = fma(acc1, mul1_a, mul1_b * x_sum);
+    }
+
+    acc0 += simd_shuffle_xor(acc0, ushort(1u));
+    acc0 += simd_shuffle_xor(acc0, ushort(2u));
+    acc1 += simd_shuffle_xor(acc1, ushort(1u));
+    acc1 += simd_shuffle_xor(acc1, ushort(2u));
+
+    if (t4 == 0u) {
+        uint row_off = sg_id << 4u;
+        sm[row_off + g] = acc0;
+        sm[row_off + g + 8u] = acc1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 16u) {
+        float sum = sm[tid] + sm[16u + tid] + sm[32u + tid] + sm[48u + tid];
+        out_f32[ulong(ks) * ulong(p.rows) + ulong(tn * 16u + tid)] = sum;
+    }
+}
+"#,
+    );
+    for k in [2u32, 3, 4, 5, 6, 8] {
+        for (m, is_mul1) in [(0u32, "false"), (1u32, "true")] {
+            let _ = write!(
+                s,
+                r#"
+kernel void exl3_v12_gemv_coal_k{k}_m{m}(
+    device const float* x_rot_f32 [[buffer(0)]],
+    device const uint* trellis_tn_u32 [[buffer(1)]],
+    device const ushort* svh_f16 [[buffer(2)]],
+    device ushort* out_bf16 [[buffer(3)]],
+    device float* out_f32 [[buffer(4)]],
+    device const ushort* res_bf16 [[buffer(5)]],
+    constant MslExl3LinearParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {{
+    threadgroup float sm[128];
+    exl3_v12_gemv_coal_impl<{k}u, {is_mul1}>(
+        x_rot_f32, trellis_tn_u32, svh_f16, out_bf16, out_f32, res_bf16,
+        p, sm, tid, tg_pos, sg_id, lane
+    );
+}}
+"#
+            );
+        }
+    }
+    s.push_str(
+        r#"
+// Coalesced [tn, tk] generic EXL3 GEMV fallback (covers k_bits == 7u and dynamic calls).
+kernel void exl3_v12_gemv_coal_generic(
+    device const float* x_rot_f32 [[buffer(0)]],
+    device const uint* trellis_tn_u32 [[buffer(1)]],
+    device const ushort* svh_f16 [[buffer(2)]],
+    device ushort* out_bf16 [[buffer(3)]],
+    device float* out_f32 [[buffer(4)]],
+    device const ushort* res_bf16 [[buffer(5)]],
+    constant MslExl3LinearParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint n_tiles = p.rows >> 4u;
+    uint k_tiles = p.cols >> 4u;
+    uint g = lane >> 2u;
+    uint t4 = lane & 3u;
+    uint t4_x2 = t4 << 1u;
+    uint tile_words = p.k_bits << 3u;
+    threadgroup float sm[128];
+
+    if (p.k_splits <= 1u) {
+        uint row_blk = tg_pos.x;
+        uint r_base = row_blk << 7u;
+        if (r_base >= p.rows) {
+            return;
+        }
+        uint tn0 = (row_blk << 3u) + (sg_id << 1u);
+        uint tn1 = tn0 + 1u;
+        device const uint* base0 = trellis_tn_u32 + ulong(tn0) * ulong(k_tiles) * ulong(tile_words);
+        device const uint* base1 = trellis_tn_u32 + ulong(tn1) * ulong(k_tiles) * ulong(tile_words);
+        float acc0_a = 0.0f, acc1_a = 0.0f;
+        float acc0_b = 0.0f, acc1_b = 0.0f;
+
+        for (uint tk = 0u; tk < k_tiles; ++tk) {
+            device const float* xp = x_rot_f32 + ulong(tk << 4u) + ulong(t4_x2);
+            float2 xl = *(reinterpret_cast<device const float2*>(xp));
+            float2 xh = *(reinterpret_cast<device const float2*>(xp + 8u));
+            ulong t_off = ulong(tk) * ulong(tile_words);
+            if (tn0 < n_tiles) {
+                half2 wa[4];
+                exl3_dq8_kbit(base0 + t_off, lane, p.k_bits, p.cb_id, wa);
+                float2 w00 = float2(wa[0]), w01 = float2(wa[1]), w10 = float2(wa[2]), w11 = float2(wa[3]);
+                acc0_a = fma(w00.x, xl.x, acc0_a);
+                acc0_a = fma(w00.y, xl.y, acc0_a);
+                acc0_a = fma(w01.x, xh.x, acc0_a);
+                acc0_a = fma(w01.y, xh.y, acc0_a);
+                acc1_a = fma(w10.x, xl.x, acc1_a);
+                acc1_a = fma(w10.y, xl.y, acc1_a);
+                acc1_a = fma(w11.x, xh.x, acc1_a);
+                acc1_a = fma(w11.y, xh.y, acc1_a);
+            }
+            if (tn1 < n_tiles) {
+                half2 wb[4];
+                exl3_dq8_kbit(base1 + t_off, lane, p.k_bits, p.cb_id, wb);
+                float2 w00 = float2(wb[0]), w01 = float2(wb[1]), w10 = float2(wb[2]), w11 = float2(wb[3]);
+                acc0_b = fma(w00.x, xl.x, acc0_b);
+                acc0_b = fma(w00.y, xl.y, acc0_b);
+                acc0_b = fma(w01.x, xh.x, acc0_b);
+                acc0_b = fma(w01.y, xh.y, acc0_b);
+                acc1_b = fma(w10.x, xl.x, acc1_b);
+                acc1_b = fma(w10.y, xl.y, acc1_b);
+                acc1_b = fma(w11.x, xh.x, acc1_b);
+                acc1_b = fma(w11.y, xh.y, acc1_b);
+            }
+        }
+        for (uint mask = 1u; mask <= 2u; mask <<= 1u) {
+            acc0_a += simd_shuffle_xor(acc0_a, ushort(mask));
+            acc1_a += simd_shuffle_xor(acc1_a, ushort(mask));
+            acc0_b += simd_shuffle_xor(acc0_b, ushort(mask));
+            acc1_b += simd_shuffle_xor(acc1_b, ushort(mask));
+        }
+        if (t4 == 0u) {
+            uint base = sg_id << 5u;
+            sm[base + g] = acc0_a;
+            sm[base + g + 8u] = acc1_a;
+            sm[base + g + 16u] = acc0_b;
+            sm[base + g + 24u] = acc1_b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0u) {
+            uint r_glob = r_base + (lane << 2u);
+            float4 yv = *(reinterpret_cast<threadgroup const float4*>(sm + (lane << 2u)));
+            warp_fwht128_4x(lane, yv);
+            float4 sv = float4(as_type<half4>(
+                *(reinterpret_cast<device const ushort4*>(svh_f16 + r_glob))
+            ));
+            yv *= sv;
+            if (p.epilogue == 1u) {
+                *(reinterpret_cast<device float4*>(out_f32 + r_glob)) = yv;
+            } else if (p.epilogue == 4u) {
+                float4 rv = bf16x4_to_f32x4(
+                    *(reinterpret_cast<device const ushort4*>(res_bf16 + r_glob))
+                );
+                store_bf16x4(out_bf16, r_glob, yv + rv);
+            } else {
+                store_bf16x4(out_bf16, r_glob, yv);
+            }
+        }
+        return;
+    }
+
+    uint tn = tg_pos.x;
+    uint ks = tg_pos.y;
+    if (tn >= n_tiles || ks >= p.k_splits) {
+        return;
+    }
+    uint tiles_per_split = (k_tiles + p.k_splits - 1u) / p.k_splits;
+    uint tk_begin = ks * tiles_per_split;
+    uint tk_end = min(tk_begin + tiles_per_split, k_tiles);
+    device const uint* tn_base = trellis_tn_u32 + ulong(tn) * ulong(k_tiles) * ulong(tile_words);
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint tk = tk_begin + sg_id; tk < tk_end; tk += 4u) {
+        device const float* xp = x_rot_f32 + ulong(tk << 4u) + ulong(t4_x2);
+        float2 xl = *(reinterpret_cast<device const float2*>(xp));
+        float2 xh = *(reinterpret_cast<device const float2*>(xp + 8u));
+        half2 w[4];
+        exl3_dq8_kbit(tn_base + ulong(tk) * ulong(tile_words), lane, p.k_bits, p.cb_id, w);
+        float2 w00 = float2(w[0]), w01 = float2(w[1]), w10 = float2(w[2]), w11 = float2(w[3]);
+        acc0 = fma(w00.x, xl.x, acc0);
+        acc0 = fma(w00.y, xl.y, acc0);
+        acc0 = fma(w01.x, xh.x, acc0);
+        acc0 = fma(w01.y, xh.y, acc0);
+        acc1 = fma(w10.x, xl.x, acc1);
+        acc1 = fma(w10.y, xl.y, acc1);
+        acc1 = fma(w11.x, xh.x, acc1);
+        acc1 = fma(w11.y, xh.y, acc1);
+    }
+    acc0 += simd_shuffle_xor(acc0, ushort(1u));
+    acc0 += simd_shuffle_xor(acc0, ushort(2u));
+    acc1 += simd_shuffle_xor(acc1, ushort(1u));
+    acc1 += simd_shuffle_xor(acc1, ushort(2u));
+    if (t4 == 0u) {
+        uint row_off = sg_id << 4u;
+        sm[row_off + g] = acc0;
+        sm[row_off + g + 8u] = acc1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 16u) {
+        float sum = sm[tid] + sm[16u + tid] + sm[32u + tid] + sm[48u + tid];
+        out_f32[ulong(ks) * ulong(p.rows) + ulong(tn * 16u + tid)] = sum;
+    }
+}
+
+// Coalesced [tn, tk] fused EXL3 gated FFN (gate + up + WHT-128 + svh + GLU activation).
+// Handles T=1 and T=2..16 cleanly in one kernel with zero part_f32 DRAM roundtrips.
+// Grid: (inter / 128, ceil(t_count / 4), 1), Threadgroup: (256, 1, 1).
+kernel void exl3_gated_coal(
+    device const float* x_gate_rot [[buffer(0)]],
+    device const float* x_up_rot [[buffer(1)]],
+    device const uint* gate_trellis_tn [[buffer(2)]],
+    device const uint* up_trellis_tn [[buffer(3)]],
+    device const ushort* gate_svh [[buffer(4)]],
+    device const ushort* up_svh [[buffer(5)]],
+    device ushort* out_bf16 [[buffer(6)]],
+    constant MslExl3GatedParams& p [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint row_blk = tg_pos.x;
+    uint r_base = row_blk << 7u;
+    uint t_base = tg_pos.y << 2u;
+    if (r_base >= p.inter || t_base >= p.t_count) {
+        return;
+    }
+
+    uint n_tiles = p.inter >> 4u;
+    uint k_tiles = p.cols >> 4u;
+    uint tn = (row_blk << 3u) + sg_id;
+    bool has_tn = tn < n_tiles;
+    uint g_words = p.gate_k_bits << 3u;
+    uint u_words = p.up_k_bits << 3u;
+    device const uint* g_base = gate_trellis_tn + ulong(tn) * ulong(k_tiles) * ulong(g_words);
+    device const uint* u_base = up_trellis_tn + ulong(tn) * ulong(k_tiles) * ulong(u_words);
+
+    uint g = lane >> 2u;
+    uint t4 = lane & 3u;
+    uint t4_x2 = t4 << 1u;
+    uint act_kind = (p.epilogue == 2u) ? 0u : ((p.epilogue == 3u) ? 1u : 2u);
+
+    threadgroup float tg_g[4][128];
+    threadgroup float tg_u[4][128];
+
+    if (p.t_count == 1u) {
+        float ag0 = 0.0f, ag1 = 0.0f;
+        float au0 = 0.0f, au1 = 0.0f;
+        if (has_tn) {
+            for (uint tk = 0u; tk < k_tiles; ++tk) {
+                ulong x_off = ulong(tk << 4u) + ulong(t4_x2);
+                device const float* xgp = x_gate_rot + x_off;
+                device const float* xup = x_up_rot + x_off;
+                float2 xgl = *(reinterpret_cast<device const float2*>(xgp));
+                float2 xgh = *(reinterpret_cast<device const float2*>(xgp + 8u));
+                float2 xul = *(reinterpret_cast<device const float2*>(xup));
+                float2 xuh = *(reinterpret_cast<device const float2*>(xup + 8u));
+
+                half2 wg[4], wu[4];
+                exl3_dq8_fast(g_base + ulong(tk) * ulong(g_words), lane, p.gate_k_bits, p.gate_cb_id, wg);
+                exl3_dq8_fast(u_base + ulong(tk) * ulong(u_words), lane, p.up_k_bits, p.up_cb_id, wu);
+
+                float2 g00 = float2(wg[0]), g01 = float2(wg[1]), g10 = float2(wg[2]), g11 = float2(wg[3]);
+                ag0 = fma(g00.x, xgl.x, ag0);
+                ag0 = fma(g00.y, xgl.y, ag0);
+                ag0 = fma(g01.x, xgh.x, ag0);
+                ag0 = fma(g01.y, xgh.y, ag0);
+                ag1 = fma(g10.x, xgl.x, ag1);
+                ag1 = fma(g10.y, xgl.y, ag1);
+                ag1 = fma(g11.x, xgh.x, ag1);
+                ag1 = fma(g11.y, xgh.y, ag1);
+
+                float2 u00 = float2(wu[0]), u01 = float2(wu[1]), u10 = float2(wu[2]), u11 = float2(wu[3]);
+                au0 = fma(u00.x, xul.x, au0);
+                au0 = fma(u00.y, xul.y, au0);
+                au0 = fma(u01.x, xuh.x, au0);
+                au0 = fma(u01.y, xuh.y, au0);
+                au1 = fma(u10.x, xul.x, au1);
+                au1 = fma(u10.y, xul.y, au1);
+                au1 = fma(u11.x, xuh.x, au1);
+                au1 = fma(u11.y, xuh.y, au1);
+            }
+        }
+        for (uint mask = 1u; mask <= 2u; mask <<= 1u) {
+            ag0 += simd_shuffle_xor(ag0, ushort(mask));
+            ag1 += simd_shuffle_xor(ag1, ushort(mask));
+            au0 += simd_shuffle_xor(au0, ushort(mask));
+            au1 += simd_shuffle_xor(au1, ushort(mask));
+        }
+        if (t4 == 0u) {
+            uint row_off = sg_id << 4u;
+            tg_g[0][row_off + g] = ag0;
+            tg_g[0][row_off + g + 8u] = ag1;
+            tg_u[0][row_off + g] = au0;
+            tg_u[0][row_off + g + 8u] = au1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg_id == 0u) {
+            uint r_glob = r_base + (lane << 2u);
+            float4 ag = *(reinterpret_cast<threadgroup const float4*>(&tg_g[0][lane << 2u]));
+            float4 au = *(reinterpret_cast<threadgroup const float4*>(&tg_u[0][lane << 2u]));
+            warp_fwht128_4x(lane, ag);
+            warp_fwht128_4x(lane, au);
+            float4 sg = float4(as_type<half4>(*(reinterpret_cast<device const ushort4*>(gate_svh + r_glob))));
+            float4 su = float4(as_type<half4>(*(reinterpret_cast<device const ushort4*>(up_svh + r_glob))));
+            ag *= sg;
+            au *= su;
+            float4 out_v = float4(
+                moe_act_select(ag.x, act_kind) * au.x,
+                moe_act_select(ag.y, act_kind) * au.y,
+                moe_act_select(ag.z, act_kind) * au.z,
+                moe_act_select(ag.w, act_kind) * au.w
+            );
+            store_bf16x4(out_bf16, r_glob, out_v);
+        }
+        return;
+    }
+
+    uint nt = min(4u, p.t_count - t_base);
+    threadgroup float tg_xg[16][4];
+    threadgroup float tg_xu[16][4];
+
+    float4 ag0 = float4(0.0f), ag1 = float4(0.0f);
+    float4 au0 = float4(0.0f), au1 = float4(0.0f);
+
+    for (uint tk = 0u; tk < k_tiles; ++tk) {
+        if (tid < 64u) {
+            uint m = tid >> 4u;
+            uint k_in = tid & 15u;
+            uint t_idx = t_base + m;
+            float v = (t_idx < p.t_count)
+                ? x_gate_rot[ulong(t_idx) * ulong(p.cols) + ulong((tk << 4u) + k_in)]
+                : 0.0f;
+            tg_xg[k_in][m] = v;
+        } else if (tid < 128u) {
+            uint lid = tid - 64u;
+            uint m = lid >> 4u;
+            uint k_in = lid & 15u;
+            uint t_idx = t_base + m;
+            float v = (t_idx < p.t_count)
+                ? x_up_rot[ulong(t_idx) * ulong(p.cols) + ulong((tk << 4u) + k_in)]
+                : 0.0f;
+            tg_xu[k_in][m] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (has_tn) {
+            half2 wg[4], wu[4];
+            exl3_dq8_fast(g_base + ulong(tk) * ulong(g_words), lane, p.gate_k_bits, p.gate_cb_id, wg);
+            exl3_dq8_fast(u_base + ulong(tk) * ulong(u_words), lane, p.up_k_bits, p.up_cb_id, wu);
+
+            float4 xg0 = *(reinterpret_cast<threadgroup const float4*>(&tg_xg[t4_x2][0]));
+            float4 xg1 = *(reinterpret_cast<threadgroup const float4*>(&tg_xg[t4_x2 + 1u][0]));
+            float4 xg2 = *(reinterpret_cast<threadgroup const float4*>(&tg_xg[t4_x2 + 8u][0]));
+            float4 xg3 = *(reinterpret_cast<threadgroup const float4*>(&tg_xg[t4_x2 + 9u][0]));
+            float2 g00 = float2(wg[0]), g01 = float2(wg[1]), g10 = float2(wg[2]), g11 = float2(wg[3]);
+            ag0 = fma(xg0, float4(g00.x), ag0);
+            ag0 = fma(xg1, float4(g00.y), ag0);
+            ag0 = fma(xg2, float4(g01.x), ag0);
+            ag0 = fma(xg3, float4(g01.y), ag0);
+            ag1 = fma(xg0, float4(g10.x), ag1);
+            ag1 = fma(xg1, float4(g10.y), ag1);
+            ag1 = fma(xg2, float4(g11.x), ag1);
+            ag1 = fma(xg3, float4(g11.y), ag1);
+
+            float4 xu0 = *(reinterpret_cast<threadgroup const float4*>(&tg_xu[t4_x2][0]));
+            float4 xu1 = *(reinterpret_cast<threadgroup const float4*>(&tg_xu[t4_x2 + 1u][0]));
+            float4 xu2 = *(reinterpret_cast<threadgroup const float4*>(&tg_xu[t4_x2 + 8u][0]));
+            float4 xu3 = *(reinterpret_cast<threadgroup const float4*>(&tg_xu[t4_x2 + 9u][0]));
+            float2 u00 = float2(wu[0]), u01 = float2(wu[1]), u10 = float2(wu[2]), u11 = float2(wu[3]);
+            au0 = fma(xu0, float4(u00.x), au0);
+            au0 = fma(xu1, float4(u00.y), au0);
+            au0 = fma(xu2, float4(u01.x), au0);
+            au0 = fma(xu3, float4(u01.y), au0);
+            au1 = fma(xu0, float4(u10.x), au1);
+            au1 = fma(xu1, float4(u10.y), au1);
+            au1 = fma(xu2, float4(u11.x), au1);
+            au1 = fma(xu3, float4(u11.y), au1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint mask = 1u; mask <= 2u; mask <<= 1u) {
+        ag0 += simd_shuffle_xor(ag0, ushort(mask));
+        ag1 += simd_shuffle_xor(ag1, ushort(mask));
+        au0 += simd_shuffle_xor(au0, ushort(mask));
+        au1 += simd_shuffle_xor(au1, ushort(mask));
+    }
+
+    if (t4 == 0u) {
+        uint row_off = sg_id << 4u;
+        float g0[4] = { ag0.x, ag0.y, ag0.z, ag0.w };
+        float g1[4] = { ag1.x, ag1.y, ag1.z, ag1.w };
+        float u0[4] = { au0.x, au0.y, au0.z, au0.w };
+        float u1[4] = { au1.x, au1.y, au1.z, au1.w };
+        for (uint m = 0u; m < nt; ++m) {
+            tg_g[m][row_off + g] = g0[m];
+            tg_g[m][row_off + g + 8u] = g1[m];
+            tg_u[m][row_off + g] = u0[m];
+            tg_u[m][row_off + g + 8u] = u1[m];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id < nt) {
+        uint t_idx = t_base + sg_id;
+        uint r_glob = r_base + (lane << 2u);
+        float4 ag = *(reinterpret_cast<threadgroup const float4*>(&tg_g[sg_id][lane << 2u]));
+        float4 au = *(reinterpret_cast<threadgroup const float4*>(&tg_u[sg_id][lane << 2u]));
+        warp_fwht128_4x(lane, ag);
+        warp_fwht128_4x(lane, au);
+        float4 sg = float4(as_type<half4>(*(reinterpret_cast<device const ushort4*>(gate_svh + r_glob))));
+        float4 su = float4(as_type<half4>(*(reinterpret_cast<device const ushort4*>(up_svh + r_glob))));
+        ag *= sg;
+        au *= su;
+        float4 out_v = float4(
+            moe_act_select(ag.x, act_kind) * au.x,
+            moe_act_select(ag.y, act_kind) * au.y,
+            moe_act_select(ag.z, act_kind) * au.z,
+            moe_act_select(ag.w, act_kind) * au.w
+        );
+        store_bf16x4(out_bf16, ulong(t_idx) * ulong(p.inter) + ulong(r_glob), out_v);
+    }
+}
+
+// Coalesced [tn, tk] Apple Silicon simdgroup_matrix 8x8 EXL3 GEMM for T=2..16 with Split-K.
+// Reads transposed-tile [tn, tk] trellis_tn_u32 and writes y_raw_f32[t_count, k_splits, rows]
+// (pre-WHT-128), matching exl3_finish_wht128_svh (`part_f32[t_count, rows]` when k_splits == 1).
+// Grid: (rows / 16, 1, max(p.k_splits, 1)), Threadgroup: (128, 1, 1).
+kernel void exl3_mma_few_coal(
+    device const float* x_rot_f32 [[buffer(0)]],
+    device const uint* trellis_tn_u32 [[buffer(1)]],
+    device float* y_raw_f32 [[buffer(2)]],
+    constant MslExl3LinearParams& p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint tn = tg_id.x;
+    uint n_tiles = p.rows >> 4u;
+    uint t_n = min(p.t_count, 16u);
+    if (tn >= n_tiles || t_n == 0u) {
+        return;
+    }
+
+    uint k_splits = max(p.k_splits, 1u);
+    uint ks = tg_id.z;
+    if (ks >= k_splits) {
+        return;
+    }
+
+    uint k_tiles = p.cols >> 4u;
+    uint tiles_per_split = (k_tiles + k_splits - 1u) / k_splits;
+    uint tk_begin = ks * tiles_per_split;
+    uint tk_end = min(tk_begin + tiles_per_split, k_tiles);
+    uint tile_words = p.k_bits << 3u;
+    device const uint* tn_base = trellis_tn_u32 + ulong(tn) * ulong(k_tiles) * ulong(tile_words);
+
+    uint g = lane >> 2u;
+    uint t4 = lane & 3u;
+    uint t4_x2 = t4 << 1u;
+    bool two_row_tiles = t_n > 8u;
+
+    threadgroup half tg_x[4][16][16];
+    threadgroup half tg_w[4][16][16];
+    threadgroup float tg_out[4][16][16];
+
+    simdgroup_matrix<float, 8, 8> c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> d00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_matrix<float, 8, 8> d01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint x_stride_lim = two_row_tiles ? 1024u : 512u;
+    uint x_stride_mask = two_row_tiles ? 15u : 7u;
+    uint x_stride_shift = two_row_tiles ? 4u : 3u;
+
+    for (uint tk0 = tk_begin; tk0 < tk_end; tk0 += 4u) {
+        for (uint idx = tid; idx < x_stride_lim; idx += 128u) {
+            uint sub_k = idx >> (4u + x_stride_shift);
+            uint rem = idx & ((16u << x_stride_shift) - 1u);
+            uint k_in = rem >> x_stride_shift;
+            uint m = rem & x_stride_mask;
+            uint tk = tk0 + sub_k;
+            float v = 0.0f;
+            if (tk < tk_end && m < t_n) {
+                v = x_rot_f32[ulong(m) * ulong(p.cols) + ulong((tk << 4u) + k_in)];
+            }
+            tg_x[sub_k][k_in][m] = half(v);
+        }
+
+        uint tk = tk0 + sg_id;
+        if (tk < tk_end) {
+            half2 w[4];
+            exl3_dq8_fast(tn_base + ulong(tk) * ulong(tile_words), lane, p.k_bits, p.cb_id, w);
+            *(reinterpret_cast<threadgroup half2*>(&tg_w[sg_id][g][t4_x2])) = w[0];
+            *(reinterpret_cast<threadgroup half2*>(&tg_w[sg_id][g][t4_x2 + 8u])) = w[1];
+            *(reinterpret_cast<threadgroup half2*>(&tg_w[sg_id][g + 8u][t4_x2])) = w[2];
+            *(reinterpret_cast<threadgroup half2*>(&tg_w[sg_id][g + 8u][t4_x2 + 8u])) = w[3];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tk < tk_end) {
+            simdgroup_matrix<half, 8, 8> a00, a01, a10, a11, b0, b1;
+            simdgroup_load(a00, &tg_w[sg_id][0][0], 16);
+            simdgroup_load(a01, &tg_w[sg_id][0][8], 16);
+            simdgroup_load(a10, &tg_w[sg_id][8][0], 16);
+            simdgroup_load(a11, &tg_w[sg_id][8][8], 16);
+            simdgroup_load(b0, &tg_x[sg_id][0][0], 16);
+            simdgroup_load(b1, &tg_x[sg_id][8][0], 16);
+            simdgroup_multiply_accumulate(c00, a00, b0, c00);
+            simdgroup_multiply_accumulate(c00, a01, b1, c00);
+            simdgroup_multiply_accumulate(c01, a10, b0, c01);
+            simdgroup_multiply_accumulate(c01, a11, b1, c01);
+            if (two_row_tiles) {
+                simdgroup_load(b0, &tg_x[sg_id][0][8], 16);
+                simdgroup_load(b1, &tg_x[sg_id][8][8], 16);
+                simdgroup_multiply_accumulate(d00, a00, b0, d00);
+                simdgroup_multiply_accumulate(d00, a01, b1, d00);
+                simdgroup_multiply_accumulate(d01, a10, b0, d01);
+                simdgroup_multiply_accumulate(d01, a11, b1, d01);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(c00, &tg_out[sg_id][0][0], 16);
+    simdgroup_store(c01, &tg_out[sg_id][8][0], 16);
+    if (two_row_tiles) {
+        simdgroup_store(d00, &tg_out[sg_id][0][8], 16);
+        simdgroup_store(d01, &tg_out[sg_id][8][8], 16);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint out_elems = t_n << 4u;
+    for (uint idx = tid; idx < out_elems; idx += 128u) {
+        uint m = idx >> 4u;
+        uint r = idx & 15u;
+        float sum = tg_out[0][r][m] + tg_out[1][r][m] + tg_out[2][r][m] + tg_out[3][r][m];
+        ulong dst_idx = (ulong(m) * ulong(k_splits) + ulong(ks)) * ulong(p.rows)
+            + ulong(tn * 16u + r);
+        y_raw_f32[dst_idx] = sum;
+    }
+}
 "#,
     );
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_msl_exl3_module;
+    use crate::metal_driver::{MetalContext, MtlSize, probe_metal_device};
+    use crate::msl::{MslExl3GatedParams, MslExl3LinearParams};
+
+    #[test]
+    fn coalesced_exl3_kernels_compile_and_match_v12_oracle() {
+        let src = build_msl_exl3_module();
+        for k in [2u32, 3, 4, 5, 6, 8] {
+            for m in [0u32, 1] {
+                assert!(src.contains(&format!("kernel void exl3_v12_gemv_coal_k{k}_m{m}(")));
+            }
+        }
+        assert!(src.contains("kernel void exl3_v12_gemv_coal_generic("));
+        assert!(src.contains("kernel void exl3_gated_coal("));
+        assert!(src.contains("kernel void exl3_mma_few_coal("));
+
+        if probe_metal_device(0).is_none() {
+            return;
+        }
+        let ctx = MetalContext::open(0).expect("open metal");
+        let lib = ctx.compile_library(&src).expect("compile exl3 msl");
+
+        let rows = 256usize;
+        let cols = 256usize;
+        let n_tiles = rows / 16;
+        let k_tiles = cols / 16;
+        let k_bits = 4u32;
+        let tile_words = (k_bits as usize) * 8;
+        let trellis_tk_tn: Vec<u32> = (0..(k_tiles * n_tiles * tile_words))
+            .map(|i| ((i as u32).wrapping_mul(0x9E37_79B9).wrapping_add(0x045D_9F3B)) ^ (i as u32))
+            .collect();
+        let mut trellis_tn_tk = vec![0u32; trellis_tk_tn.len()];
+        for tn in 0..n_tiles {
+            for tk in 0..k_tiles {
+                let src_off = (tk * n_tiles + tn) * tile_words;
+                let dst_off = (tn * k_tiles + tk) * tile_words;
+                trellis_tn_tk[dst_off..dst_off + tile_words]
+                    .copy_from_slice(&trellis_tk_tn[src_off..src_off + tile_words]);
+            }
+        }
+
+        let x_rot: Vec<f32> = (0..4 * cols)
+            .map(|i| (((i * 37 + 11) % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let svh_f16: Vec<u16> = (0..rows)
+            .map(|i| half::f16::from_f32(0.8 + (i % 7) as f32 * 0.05).to_bits())
+            .collect();
+        let res_bf16: Vec<u16> = (0..rows)
+            .map(|i| half::bf16::from_f32(((i % 11) as f32 - 5.0) * 0.1).to_bits())
+            .collect();
+
+        let x_dev = ctx.upload_pod(&x_rot).unwrap();
+        let tr_tk_dev = ctx.upload_pod(&trellis_tk_tn).unwrap();
+        let tr_tn_dev = ctx.upload_pod(&trellis_tn_tk).unwrap();
+        let svh_dev = ctx.upload_pod(&svh_f16).unwrap();
+        let res_dev = ctx.upload_pod(&res_bf16).unwrap();
+        let part_ref_dev = ctx.alloc_zeroed(4 * rows * 4).unwrap();
+        let out_ref_dev = ctx.alloc_zeroed(4 * rows * 2).unwrap();
+        let out_coal_dev = ctx.alloc_zeroed(4 * rows * 2).unwrap();
+        let out_res_dev = ctx.alloc_zeroed(4 * rows * 2).unwrap();
+        let dummy_f32_dev = ctx.alloc_zeroed(rows * 4).unwrap();
+
+        let gemv_ref = lib.pipeline("exl3_v12_gemv_k4_m0").unwrap();
+        let finish_pso = lib.pipeline("exl3_finish_wht128_svh").unwrap();
+        let gemv_coal = lib.pipeline("exl3_v12_gemv_coal_k4_m0").unwrap();
+
+        let p_t1 = MslExl3LinearParams {
+            t_count: 1,
+            rows: rows as u32,
+            cols: cols as u32,
+            k_bits,
+            cb_id: 0,
+            epilogue: 0,
+            k_splits: 1,
+            _pad0: 0,
+        };
+        let p_res = MslExl3LinearParams { epilogue: 4, ..p_t1 };
+
+        let mut cmd = ctx.command_buffer().unwrap();
+        {
+            let mut enc = cmd.compute_encoder().unwrap();
+            enc.set_pipeline(&gemv_ref);
+            enc.set_buffer(0, &x_dev, 0);
+            enc.set_buffer(1, &tr_tk_dev, 0);
+            enc.set_buffer(2, &part_ref_dev, 0);
+            enc.set_bytes(3, &p_t1);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_tiles, 1), MtlSize::grid_1d(128));
+            enc.memory_barrier_buffers();
+
+            enc.set_pipeline(&finish_pso);
+            enc.set_buffer(0, &part_ref_dev, 0);
+            enc.set_buffer(1, &svh_dev, 0);
+            enc.set_buffer(2, &out_ref_dev, 0);
+            enc.set_buffer(3, &dummy_f32_dev, 0);
+            enc.set_bytes(4, &p_t1);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(32));
+
+            enc.set_pipeline(&gemv_coal);
+            enc.set_buffer(0, &x_dev, 0);
+            enc.set_buffer(1, &tr_tn_dev, 0);
+            enc.set_buffer(2, &svh_dev, 0);
+            enc.set_buffer(3, &out_coal_dev, 0);
+            enc.set_buffer(4, &dummy_f32_dev, 0);
+            enc.set_buffer(5, &res_dev, 0);
+            enc.set_bytes(6, &p_t1);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(rows / 128), MtlSize::grid_1d(128));
+
+            enc.set_pipeline(&gemv_coal);
+            enc.set_buffer(0, &x_dev, 0);
+            enc.set_buffer(1, &tr_tn_dev, 0);
+            enc.set_buffer(2, &svh_dev, 0);
+            enc.set_buffer(3, &out_res_dev, 0);
+            enc.set_buffer(4, &dummy_f32_dev, 0);
+            enc.set_buffer(5, &res_dev, 0);
+            enc.set_bytes(6, &p_res);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(rows / 128), MtlSize::grid_1d(128));
+            enc.end();
+        }
+        cmd.commit_and_wait().unwrap();
+
+        let mut got_ref = vec![0u16; rows];
+        let mut got_coal = vec![0u16; rows];
+        let mut got_res = vec![0u16; rows];
+        out_ref_dev.read_pod(0, &mut got_ref).unwrap();
+        out_coal_dev.read_pod(0, &mut got_coal).unwrap();
+        out_res_dev.read_pod(0, &mut got_res).unwrap();
+        assert_eq!(got_coal, got_ref, "exl3_v12_gemv_coal_k4_m0 must match v12+finish");
+        for i in 0..rows {
+            let ref_f = half::bf16::from_bits(got_ref[i]).to_f32();
+            let res_f = half::bf16::from_bits(res_bf16[i]).to_f32();
+            let expected = ref_f + res_f;
+            let got = half::bf16::from_bits(got_res[i]).to_f32();
+            let tol = expected.abs() * 0.02 + 0.05;
+            let diff = (got - expected).abs();
+            assert!(diff <= tol, "residual mismatch at {i}: diff={diff} tol={tol}");
+        }
+
+        // Verify T=4 exl3_mma_few_coal + exl3_finish_wht128_svh against exl3_mma_gemm_8x8.
+        let mma_ref = lib.pipeline("exl3_mma_gemm_8x8").unwrap();
+        let mma_coal = lib.pipeline("exl3_mma_few_coal").unwrap();
+        let p_t4 = MslExl3LinearParams { t_count: 4, ..p_t1 };
+        let mut cmd = ctx.command_buffer().unwrap();
+        {
+            let mut enc = cmd.compute_encoder().unwrap();
+            enc.set_pipeline(&mma_ref);
+            enc.set_buffer(0, &x_dev, 0);
+            enc.set_buffer(1, &tr_tk_dev, 0);
+            enc.set_buffer(2, &part_ref_dev, 0);
+            enc.set_bytes(3, &p_t4);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_tiles, 1), MtlSize::grid_1d(128));
+            enc.memory_barrier_buffers();
+
+            enc.set_pipeline(&finish_pso);
+            enc.set_buffer(0, &part_ref_dev, 0);
+            enc.set_buffer(1, &svh_dev, 0);
+            enc.set_buffer(2, &out_ref_dev, 0);
+            enc.set_buffer(3, &dummy_f32_dev, 0);
+            enc.set_bytes(4, &p_t4);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 4), MtlSize::grid_1d(32));
+
+            enc.set_pipeline(&mma_coal);
+            enc.set_buffer(0, &x_dev, 0);
+            enc.set_buffer(1, &tr_tn_dev, 0);
+            enc.set_buffer(2, &part_ref_dev, 0);
+            enc.set_bytes(3, &p_t4);
+            enc.dispatch_threadgroups(MtlSize::grid_3d(n_tiles, 1, 1), MtlSize::grid_1d(128));
+            enc.memory_barrier_buffers();
+
+            enc.set_pipeline(&finish_pso);
+            enc.set_buffer(0, &part_ref_dev, 0);
+            enc.set_buffer(1, &svh_dev, 0);
+            enc.set_buffer(2, &out_coal_dev, 0);
+            enc.set_buffer(3, &dummy_f32_dev, 0);
+            enc.set_bytes(4, &p_t4);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 4), MtlSize::grid_1d(32));
+            enc.end();
+        }
+        cmd.commit_and_wait().unwrap();
+        let mut got_ref4 = vec![0u16; 4 * rows];
+        let mut got_coal4 = vec![0u16; 4 * rows];
+        out_ref_dev.read_pod(0, &mut got_ref4).unwrap();
+        out_coal_dev.read_pod(0, &mut got_coal4).unwrap();
+        assert_eq!(got_coal4, got_ref4, "exl3_mma_few_coal must match exl3_mma_gemm_8x8");
+
+        // Verify exl3_gated_coal at T=1 and T=4 against dual v12 + exl3_finish_gated_wht128_svh.
+        let gated_coal = lib.pipeline("exl3_gated_coal").unwrap();
+        let finish_gated = lib.pipeline("exl3_finish_gated_wht128_svh").unwrap();
+        let part_u_dev = ctx.alloc_zeroed(4 * rows * 4).unwrap();
+        let gp_t1 = MslExl3GatedParams {
+            t_count: 1,
+            inter: rows as u32,
+            cols: cols as u32,
+            gate_k_bits: k_bits,
+            gate_cb_id: 0,
+            up_k_bits: k_bits,
+            up_cb_id: 0,
+            epilogue: 2,
+            _pad0: 1,
+            _pad1: 0,
+        };
+        let gp_t4 = MslExl3GatedParams { t_count: 4, ..gp_t1 };
+        for (t_val, gp) in [(1usize, gp_t1), (4usize, gp_t4)] {
+            let p_l = MslExl3LinearParams { t_count: t_val as u32, ..p_t1 };
+            let mut cmd = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd.compute_encoder().unwrap();
+                if t_val == 1 {
+                    enc.set_pipeline(&gemv_ref);
+                    enc.set_buffer(0, &x_dev, 0);
+                    enc.set_buffer(1, &tr_tk_dev, 0);
+                    enc.set_buffer(2, &part_ref_dev, 0);
+                    enc.set_bytes(3, &p_l);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(n_tiles, 1), MtlSize::grid_1d(128));
+                    enc.set_pipeline(&gemv_ref);
+                    enc.set_buffer(0, &x_dev, 0);
+                    enc.set_buffer(1, &tr_tk_dev, 0);
+                    enc.set_buffer(2, &part_u_dev, 0);
+                    enc.set_bytes(3, &p_l);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(n_tiles, 1), MtlSize::grid_1d(128));
+                } else {
+                    enc.set_pipeline(&mma_ref);
+                    enc.set_buffer(0, &x_dev, 0);
+                    enc.set_buffer(1, &tr_tk_dev, 0);
+                    enc.set_buffer(2, &part_ref_dev, 0);
+                    enc.set_bytes(3, &p_l);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(n_tiles, 1), MtlSize::grid_1d(128));
+                    enc.set_pipeline(&mma_ref);
+                    enc.set_buffer(0, &x_dev, 0);
+                    enc.set_buffer(1, &tr_tk_dev, 0);
+                    enc.set_buffer(2, &part_u_dev, 0);
+                    enc.set_bytes(3, &p_l);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(n_tiles, 1), MtlSize::grid_1d(128));
+                }
+                enc.memory_barrier_buffers();
+
+                enc.set_pipeline(&finish_gated);
+                enc.set_buffer(0, &part_ref_dev, 0);
+                enc.set_buffer(1, &part_u_dev, 0);
+                enc.set_buffer(2, &svh_dev, 0);
+                enc.set_buffer(3, &svh_dev, 0);
+                enc.set_buffer(4, &out_ref_dev, 0);
+                enc.set_bytes(5, &gp);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, t_val), MtlSize::grid_1d(32));
+
+                enc.set_pipeline(&gated_coal);
+                enc.set_buffer(0, &x_dev, 0);
+                enc.set_buffer(1, &x_dev, 0);
+                enc.set_buffer(2, &tr_tn_dev, 0);
+                enc.set_buffer(3, &tr_tn_dev, 0);
+                enc.set_buffer(4, &svh_dev, 0);
+                enc.set_buffer(5, &svh_dev, 0);
+                enc.set_buffer(6, &out_coal_dev, 0);
+                enc.set_bytes(7, &gp);
+                enc.dispatch_threadgroups(
+                    MtlSize::grid_2d(rows / 128, t_val.div_ceil(4)),
+                    MtlSize::grid_1d(256),
+                );
+                enc.end();
+            }
+            cmd.commit_and_wait().unwrap();
+            let mut g_ref = vec![0u16; t_val * rows];
+            let mut g_coal = vec![0u16; t_val * rows];
+            out_ref_dev.read_pod(0, &mut g_ref).unwrap();
+            out_coal_dev.read_pod(0, &mut g_coal).unwrap();
+            for i in 0..g_ref.len() {
+                let r_f = half::bf16::from_bits(g_ref[i]).to_f32();
+                let c_f = half::bf16::from_bits(g_coal[i]).to_f32();
+                let tol = r_f.abs() * 0.015 + 0.05;
+                let d = (r_f - c_f).abs();
+                assert!(d <= tol, "exl3_gated_coal T={t_val} idx={i}: ref={r_f} coal={c_f} d={d} tol={tol}");
+            }
+        }
+    }
 }

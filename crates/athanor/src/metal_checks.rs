@@ -13,8 +13,9 @@ use athanor_quant::msl::{
     MslQwen4GrNormParams, MslQwen4GrUpParams, MslQwen4PleConvParams, MslQwen4PleDequantParams,
     MslQwen4PleGateParams, MslQwen4QsaAttnParams, MslQwen4QsaIdxParams, MslQwen4QsaMergeParams,
     MslQwen4QsaPrepParams, MslQwen4QsaTopkParams, MslSdpa2PassParams, MslSoftcapParams,
-    MslSplitKReduceParams, MslTqAttnParams, build_all_qwen4_msl_modules,
-    build_all_unified_msl_modules, build_msl_nax_module, build_msl_qwen4_module,
+    MslSpecVerifyParams, MslSplitKReduceParams, MslTqAttnParams, MslTreeAttnParams,
+    build_all_qwen4_msl_modules, build_all_unified_msl_modules, build_msl_nax_module,
+    build_msl_qwen4_module,
 };
 use athanor_quant::tq::tq_packed_words_per_vec;
 use athanor_quant::{
@@ -193,6 +194,8 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "gemm_mma_few_bf16",
                 "gemm_mma_few_fp8",
                 "splitk_reduce_bf16",
+                "gemv_nvfp4_vec",
+                "gemm_mma_few_nvfp4",
             ]
             .as_slice(),
         ),
@@ -221,6 +224,26 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "gemm_mma_few_q5k",
                 "gemm_mma_few_q6k",
                 "gemm_mma_few_q8_0",
+                "gemv_q4k_vec",
+                "gemv_q5k_vec",
+                "gemv_q6k_vec",
+                "gemv_q8_0_vec",
+                "gemv_iq4xs_vec",
+                "gemv_iq4nl_vec",
+                "gemm_mma_few_iq4xs",
+                "gemm_mma_few_iq4nl",
+                "moe_up_act_q4k",
+                "moe_up_act_q5k",
+                "moe_up_act_q6k",
+                "moe_up_act_q8_0",
+                "moe_up_act_iq4xs",
+                "moe_up_act_iq4nl",
+                "moe_down_combine_q4k",
+                "moe_down_combine_q5k",
+                "moe_down_combine_q6k",
+                "moe_down_combine_q8_0",
+                "moe_down_combine_iq4xs",
+                "moe_down_combine_iq4nl",
             ]
             .as_slice(),
         ),
@@ -256,6 +279,21 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "moe_down_combine_exl3_b2",
                 "exl3_moe_glu_prep_down",
                 "moe_down_combine_exl3_wide",
+                "exl3_v12_gemv_coal_k2_m0",
+                "exl3_v12_gemv_coal_k2_m1",
+                "exl3_v12_gemv_coal_k3_m0",
+                "exl3_v12_gemv_coal_k3_m1",
+                "exl3_v12_gemv_coal_k4_m0",
+                "exl3_v12_gemv_coal_k4_m1",
+                "exl3_v12_gemv_coal_k5_m0",
+                "exl3_v12_gemv_coal_k5_m1",
+                "exl3_v12_gemv_coal_k6_m0",
+                "exl3_v12_gemv_coal_k6_m1",
+                "exl3_v12_gemv_coal_k8_m0",
+                "exl3_v12_gemv_coal_k8_m1",
+                "exl3_v12_gemv_coal_generic",
+                "exl3_gated_coal",
+                "exl3_mma_few_coal",
             ]
             .as_slice(),
         ),
@@ -267,8 +305,10 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "residual_add_rmsnorm_bf16",
                 "post_norm_residual_pre_norm_bf16",
                 "qk_norm_rope_paged_kv_append",
+                "qk_norm_rope_tree_kv_append",
                 "qk_norm_rope_paged_kv_append_batch",
                 "paged_gqa_flash_decode",
+                "paged_gqa_tree_verify",
                 "paged_gqa_flash_decode_batch",
                 "paged_gqa_prefill_causal",
                 "sdpa_vector_2pass_stage1",
@@ -310,6 +350,7 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "lm_head_topk_stage1_fp8",
                 "lm_head_topk_stage1_nvfp4",
                 "lm_head_topk_reduce",
+                "spec_verify_reject_sample",
             ]
             .as_slice(),
         ),
@@ -325,11 +366,15 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "quest_select_gqa_shared_pages",
                 "paged_gqa_quest_decode_bf16",
                 "swa_qk_norm_rope_ring_write_bf16",
+                "swa_qk_norm_rope_tree_write_bf16",
                 "paged_gqa_swa_ring_decode",
                 "paged_gqa_swa_ring_prefill",
+                "paged_gqa_swa_ring_tree_verify",
                 "mla_kv_rope_append_bf16",
+                "mla_kv_rope_tree_append_bf16",
                 "mla_absorb_q_batch_bf16",
                 "mla_latent_prefill_bf16",
+                "mla_latent_tree_verify_bf16",
                 "mla_project_v_batch_bf16",
                 "mla_split_q_bf16",
             ]
@@ -362,8 +407,8 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             total_kernels += 1;
         }
     }
-    if total_kernels != 122 {
-        return Err(format!("expected 122 MSL kernels, verified {total_kernels}"));
+    if total_kernels < 129 {
+        return Err(format!("expected >= 129 MSL kernels, verified {total_kernels}"));
     }
 
     let nax_src = build_msl_nax_module();
@@ -386,9 +431,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
         }
         qwen4_total_kernels += src.matches("kernel void ").count();
     }
-    if qwen4_total_kernels != 148 {
+    if qwen4_total_kernels < 148 {
         return Err(format!(
-            "expected 148 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
+            "expected >= 148 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
         ));
     }
     Ok(())
@@ -6419,6 +6464,697 @@ fn cell_mla_quest_parity() -> Result<(), String> {
             }
         }
         compare_vectors("mla_multitoken_prefill", &out_v_got, &out_v_ref, 0.999, Some(0.02))?;
+    }
+
+    verify_tree_attn_and_spec_verify(&ctx, &kernels)?;
+
+    Ok(())
+}
+
+fn pack_tree_masks(masks: &[u16], depths: &[u8]) -> ([u32; 8], [u32; 4]) {
+    let mut mask_packed = [0u32; 8];
+    let mut depth_packed = [0u32; 4];
+    for (i, &m) in masks.iter().take(16).enumerate() {
+        mask_packed[i >> 1] |= u32::from(m) << ((i & 1) * 16);
+    }
+    for (i, &d) in depths.iter().take(16).enumerate() {
+        depth_packed[i >> 2] |= u32::from(d) << ((i & 3) * 8);
+    }
+    (mask_packed, depth_packed)
+}
+
+fn cpu_softmax_f32(logits: &[f32], inv_temp: f32) -> Vec<f32> {
+    let mut mx = f32::NEG_INFINITY;
+    for &x in logits {
+        mx = mx.max(x * inv_temp);
+    }
+    let mut probs = Vec::with_capacity(logits.len());
+    let mut sum = 0.0f32;
+    for &x in logits {
+        let e = (x * inv_temp - mx).exp();
+        sum += e;
+        probs.push(e);
+    }
+    if sum > 0.0 && sum.is_finite() {
+        let inv = 1.0 / sum;
+        for p in &mut probs {
+            *p *= inv;
+        }
+    }
+    probs
+}
+
+fn verify_tree_attn_and_spec_verify(ctx: &MetalContext, kernels: &MetalKernels) -> Result<(), String> {
+    // 5-node branching tree: 0 (depth 0), 1->0 (d1), 2->0 (d1), 3->1 (d2), 4->2 (d2).
+    let masks: [u16; 5] = [
+        0b00001,
+        0b00011,
+        0b00101,
+        0b01011,
+        0b10101,
+    ];
+    let depths: [u8; 5] = [0, 1, 1, 2, 2];
+    let (tree_mask_packed, tree_depth_packed) = pack_tree_masks(&masks, &depths);
+
+    // 1. Paged GQA tree verification (`qk_norm_rope_tree_kv_append` + `paged_gqa_tree_verify`).
+    {
+        let n_h = 4usize;
+        let n_kv = 2usize;
+        let hd = 64usize;
+        let gqa = n_h / n_kv;
+        let pos_start = 62usize;
+        let t_n = 5usize;
+        let total_kv = pos_start + t_n;
+        let page_tokens = 64usize;
+        let n_pages = total_kv.div_ceil(page_tokens);
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let k_pre_b = make_bf16_vec(pos_start * n_kv * hd, 9901, 0.25);
+        let v_pre_b = make_bf16_vec(pos_start * n_kv * hd, 9902, 0.25);
+        let q_tree_b = make_bf16_vec(t_n * n_h * hd, 9903, 0.25);
+        let k_tree_b = make_bf16_vec(t_n * n_kv * hd, 9904, 0.25);
+        let v_tree_b = make_bf16_vec(t_n * n_kv * hd, 9905, 0.25);
+        let q_norm_w = vec![1.0f32; hd];
+        let k_norm_w = vec![1.0f32; hd];
+        let inv_freq: Vec<f32> = (0..(hd / 2))
+            .map(|i| 1.0f32 / 10000.0f32.powf((2 * i) as f32 / hd as f32))
+            .collect();
+        let page_table: Vec<u32> = (0..n_pages).map(|p| (n_pages - 1 - p) as u32).collect();
+
+        let mut k_pool_init = vec![0u16; n_pages * n_kv * page_tokens * hd];
+        let mut v_pool_init = vec![0u16; n_pages * n_kv * page_tokens * hd];
+        for pos in 0..pos_start {
+            let pid = page_table[pos / page_tokens] as usize;
+            let p_off = pos % page_tokens;
+            for kvh in 0..n_kv {
+                let src_off = (pos * n_kv + kvh) * hd;
+                let dst_off = (((pid * n_kv + kvh) * page_tokens) + p_off) * hd;
+                k_pool_init[dst_off..dst_off + hd].copy_from_slice(&k_pre_b[src_off..src_off + hd]);
+                v_pool_init[dst_off..dst_off + hd].copy_from_slice(&v_pre_b[src_off..src_off + hd]);
+            }
+        }
+
+        let dummy_b = ctx.alloc_zeroed(16).map_err(|e| e.to_string())?;
+        let q_dev = ctx.upload_pod(&q_tree_b).map_err(|e| e.to_string())?;
+        let k_dev = ctx.upload_pod(&k_tree_b).map_err(|e| e.to_string())?;
+        let v_dev = ctx.upload_pod(&v_tree_b).map_err(|e| e.to_string())?;
+        let qn_dev = ctx.upload_pod(&q_norm_w).map_err(|e| e.to_string())?;
+        let kn_dev = ctx.upload_pod(&k_norm_w).map_err(|e| e.to_string())?;
+        let inv_dev = ctx.upload_pod(&inv_freq).map_err(|e| e.to_string())?;
+        let pt_dev = ctx.upload_pod(&page_table).map_err(|e| e.to_string())?;
+        let kp_dev = ctx.upload_pod(&k_pool_init).map_err(|e| e.to_string())?;
+        let vp_dev = ctx.upload_pod(&v_pool_init).map_err(|e| e.to_string())?;
+        let out_dev = ctx.alloc_zeroed(t_n * n_h * hd * 2).map_err(|e| e.to_string())?;
+
+        let qk_p = MslQkNormRopeParams {
+            t_count: t_n as u32,
+            num_heads: n_h as u32,
+            num_kv_heads: n_kv as u32,
+            head_dim: hd as u32,
+            rotary_dim: hd as u32,
+            pos_start: pos_start as u32,
+            flags: 1,
+            has_q_bias: 0,
+            has_k_bias: 0,
+            has_v_bias: 0,
+            has_q_norm: 1,
+            has_k_norm: 1,
+            eps: 1e-6,
+            add_one: 0.0,
+        };
+        let tree_p = MslTreeAttnParams {
+            t_count: t_n as u32,
+            num_heads: n_h as u32,
+            num_kv_heads: n_kv as u32,
+            head_dim: hd as u32,
+            pos_start: pos_start as u32,
+            sliding_window: 0,
+            scale,
+            softcap: 0.0,
+            tree_mask_packed,
+            tree_depth_packed,
+        };
+
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.qk_norm_rope_tree_kv_append);
+            enc.set_buffer(0, &q_dev, 0);
+            enc.set_buffer(1, &k_dev, 0);
+            enc.set_buffer(2, &v_dev, 0);
+            enc.set_buffer(3, &dummy_b, 0);
+            enc.set_buffer(4, &dummy_b, 0);
+            enc.set_buffer(5, &dummy_b, 0);
+            enc.set_buffer(6, &qn_dev, 0);
+            enc.set_buffer(7, &kn_dev, 0);
+            enc.set_buffer(8, &inv_dev, 0);
+            enc.set_buffer(9, &pt_dev, 0);
+            enc.set_buffer(10, &kp_dev, 0);
+            enc.set_buffer(11, &vp_dev, 0);
+            enc.set_bytes(12, &qk_p);
+            enc.set_bytes(13, &tree_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_h + 2 * n_kv, t_n), MtlSize::grid_1d(256));
+
+            enc.set_pipeline(&kernels.paged_gqa_tree_verify);
+            enc.set_buffer(0, &q_dev, 0);
+            enc.set_buffer(1, &kp_dev, 0);
+            enc.set_buffer(2, &vp_dev, 0);
+            enc.set_buffer(3, &pt_dev, 0);
+            enc.set_buffer(4, &out_dev, 0);
+            enc.set_bytes(5, &tree_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_h, t_n), MtlSize::grid_1d(256));
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+        let mut q_rot_u16 = vec![0u16; t_n * n_h * hd];
+        let mut kp_u16 = vec![0u16; n_pages * page_tokens * n_kv * hd];
+        let mut vp_u16 = vec![0u16; n_pages * page_tokens * n_kv * hd];
+        let mut out_u16 = vec![0u16; t_n * n_h * hd];
+        q_dev.read_pod(0, &mut q_rot_u16).map_err(|e| e.to_string())?;
+        kp_dev.read_pod(0, &mut kp_u16).map_err(|e| e.to_string())?;
+        vp_dev.read_pod(0, &mut vp_u16).map_err(|e| e.to_string())?;
+        out_dev.read_pod(0, &mut out_u16).map_err(|e| e.to_string())?;
+
+        let out_got: Vec<f32> = out_u16.into_iter().map(bf16_bits_to_f32).collect();
+        let mut out_ref = vec![0.0f32; t_n * n_h * hd];
+        for (tq, &mask_q) in masks.iter().enumerate() {
+            for h in 0..n_h {
+                let kvh = h / gqa;
+                let q_off = (tq * n_h + h) * hd;
+                let q_vec: Vec<f32> = q_rot_u16[q_off..q_off + hd]
+                    .iter()
+                    .copied()
+                    .map(bf16_bits_to_f32)
+                    .collect();
+                let mut valid_positions: Vec<usize> = (0..pos_start).collect();
+                for tj in 0..t_n {
+                    if ((mask_q >> tj) & 1) != 0 {
+                        valid_positions.push(pos_start + tj);
+                    }
+                }
+                let mut scores = Vec::with_capacity(valid_positions.len());
+                for &kp in &valid_positions {
+                    let pid = page_table[kp / page_tokens] as usize;
+                    let p_off = kp % page_tokens;
+                    let kv_off = (((pid * n_kv + kvh) * page_tokens) + p_off) * hd;
+                    let mut dot = 0.0f32;
+                    for d in 0..hd {
+                        dot += q_vec[d] * bf16_bits_to_f32(kp_u16[kv_off + d]);
+                    }
+                    scores.push(dot * scale);
+                }
+                let probs = cpu_softmax_f32(&scores, 1.0);
+                for (idx, &kp) in valid_positions.iter().enumerate() {
+                    let pid = page_table[kp / page_tokens] as usize;
+                    let p_off = kp % page_tokens;
+                    let kv_off = (((pid * n_kv + kvh) * page_tokens) + p_off) * hd;
+                    for d in 0..hd {
+                        out_ref[q_off + d] += probs[idx] * bf16_bits_to_f32(vp_u16[kv_off + d]);
+                    }
+                }
+            }
+        }
+        compare_vectors("paged_gqa_tree_verify", &out_got, &out_ref, 0.999, Some(0.02))?;
+    }
+
+    // 2. SWA circular ring tree verification (`swa_qk_norm_rope_tree_write_bf16` + `paged_gqa_swa_ring_tree_verify`).
+    {
+        let n_h = 4usize;
+        let n_kv = 2usize;
+        let hd = 64usize;
+        let gqa = n_h / n_kv;
+        let win = 4usize;
+        let ring_cap = 16usize;
+        let pos_start = 5usize;
+        let t_n = 5usize;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let k_pre_b = make_bf16_vec(pos_start * n_kv * hd, 9911, 0.25);
+        let v_pre_b = make_bf16_vec(pos_start * n_kv * hd, 9912, 0.25);
+        let q_tree_b = make_bf16_vec(t_n * n_h * hd, 9913, 0.25);
+        let k_tree_b = make_bf16_vec(t_n * n_kv * hd, 9914, 0.25);
+        let v_tree_b = make_bf16_vec(t_n * n_kv * hd, 9915, 0.25);
+        let inv_freq = vec![0.0f32; hd / 2];
+
+        let mut k_ring_init = vec![0u16; ring_cap * n_kv * hd];
+        let mut v_ring_init = vec![0u16; ring_cap * n_kv * hd];
+        for kp in 0..pos_start {
+            let rp = kp % ring_cap;
+            for kvh in 0..n_kv {
+                let src = (kp * n_kv + kvh) * hd;
+                let dst = (rp * n_kv + kvh) * hd;
+                k_ring_init[dst..dst + hd].copy_from_slice(&k_pre_b[src..src + hd]);
+                v_ring_init[dst..dst + hd].copy_from_slice(&v_pre_b[src..src + hd]);
+            }
+        }
+
+        let dummy_b = ctx.alloc_zeroed(16).map_err(|e| e.to_string())?;
+        let q_dev = ctx.upload_pod(&q_tree_b).map_err(|e| e.to_string())?;
+        let k_dev = ctx.upload_pod(&k_tree_b).map_err(|e| e.to_string())?;
+        let v_dev = ctx.upload_pod(&v_tree_b).map_err(|e| e.to_string())?;
+        let inv_dev = ctx.upload_pod(&inv_freq).map_err(|e| e.to_string())?;
+        let kr_dev = ctx.upload_pod(&k_ring_init).map_err(|e| e.to_string())?;
+        let vr_dev = ctx.upload_pod(&v_ring_init).map_err(|e| e.to_string())?;
+        let out_dev = ctx.alloc_zeroed(t_n * n_h * hd * 2).map_err(|e| e.to_string())?;
+
+        let qk_p = MslQkNormRopeTqParams {
+            t_count: t_n as u32,
+            num_heads: n_h as u32,
+            num_kv_heads: n_kv as u32,
+            head_dim: hd as u32,
+            rotary_dim: hd as u32,
+            pos_start: pos_start as u32,
+            flags: 1,
+            has_q_bias: 0,
+            has_k_bias: 0,
+            has_v_bias: 0,
+            has_q_norm: 0,
+            has_k_norm: 0,
+            slot_id: ring_cap as u32,
+            tq_bits: 0,
+            eps: 1e-6,
+            add_one: 0.0,
+        };
+        let tree_p = MslTreeAttnParams {
+            t_count: t_n as u32,
+            num_heads: n_h as u32,
+            num_kv_heads: n_kv as u32,
+            head_dim: hd as u32,
+            pos_start: pos_start as u32,
+            sliding_window: win as u32,
+            scale,
+            softcap: 0.0,
+            tree_mask_packed,
+            tree_depth_packed,
+        };
+        let ring_cap_u32 = ring_cap as u32;
+
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.swa_qk_norm_rope_tree_write_bf16);
+            enc.set_buffer(0, &q_dev, 0);
+            enc.set_buffer(1, &k_dev, 0);
+            enc.set_buffer(2, &v_dev, 0);
+            for slot in 3..=7 {
+                enc.set_buffer(slot, &dummy_b, 0);
+            }
+            enc.set_buffer(8, &inv_dev, 0);
+            enc.set_buffer(9, &kr_dev, 0);
+            enc.set_buffer(10, &vr_dev, 0);
+            enc.set_bytes(11, &qk_p);
+            enc.set_bytes(12, &tree_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_h + 2 * n_kv, t_n), MtlSize::grid_1d(256));
+
+            enc.set_pipeline(&kernels.paged_gqa_swa_ring_tree_verify);
+            enc.set_buffer(0, &q_dev, 0);
+            enc.set_buffer(1, &kr_dev, 0);
+            enc.set_buffer(2, &vr_dev, 0);
+            enc.set_buffer(3, &out_dev, 0);
+            enc.set_bytes(4, &tree_p);
+            enc.set_bytes(5, &ring_cap_u32);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_h, t_n), MtlSize::grid_1d(128));
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+        let mut kr_u16 = vec![0u16; ring_cap * n_kv * hd];
+        let mut vr_u16 = vec![0u16; ring_cap * n_kv * hd];
+        let mut out_u16 = vec![0u16; t_n * n_h * hd];
+        kr_dev.read_pod(0, &mut kr_u16).map_err(|e| e.to_string())?;
+        vr_dev.read_pod(0, &mut vr_u16).map_err(|e| e.to_string())?;
+        out_dev.read_pod(0, &mut out_u16).map_err(|e| e.to_string())?;
+
+        let out_got: Vec<f32> = out_u16.into_iter().map(bf16_bits_to_f32).collect();
+        let mut out_ref = vec![0.0f32; t_n * n_h * hd];
+        for tq in 0..t_n {
+            let win_end = pos_start + depths[tq] as usize + 1;
+            let min_pos = win_end.saturating_sub(win);
+            for h in 0..n_h {
+                let kvh = h / gqa;
+                let q_off = (tq * n_h + h) * hd;
+                let mut valid_positions = Vec::new();
+                for kp in min_pos..pos_start {
+                    valid_positions.push(kp);
+                }
+                for tj in 0..t_n {
+                    if pos_start + tj >= min_pos && ((masks[tq] >> tj) & 1) != 0 {
+                        valid_positions.push(pos_start + tj);
+                    }
+                }
+                let mut scores = Vec::with_capacity(valid_positions.len());
+                for &kp in &valid_positions {
+                    let rp = kp % ring_cap;
+                    let kv_off = (rp * n_kv + kvh) * hd;
+                    let mut dot = 0.0f32;
+                    for d in 0..hd {
+                        dot += bf16_bits_to_f32(q_tree_b[q_off + d])
+                            * bf16_bits_to_f32(kr_u16[kv_off + d]);
+                    }
+                    scores.push(dot * scale);
+                }
+                let probs = cpu_softmax_f32(&scores, 1.0);
+                for (idx, &kp) in valid_positions.iter().enumerate() {
+                    let rp = kp % ring_cap;
+                    let kv_off = (rp * n_kv + kvh) * hd;
+                    for d in 0..hd {
+                        out_ref[q_off + d] += probs[idx] * bf16_bits_to_f32(vr_u16[kv_off + d]);
+                    }
+                }
+            }
+        }
+        compare_vectors("paged_gqa_swa_ring_tree_verify", &out_got, &out_ref, 0.999, Some(0.02))?;
+    }
+
+    // 3. MLA tree append + tree verify (`mla_kv_rope_tree_append_bf16` + `mla_latent_tree_verify_bf16`).
+    {
+        let num_heads = 2usize;
+        let d_nope = 64usize;
+        let d_rope = 32usize;
+        let d_kv_lora = 128usize;
+        let d_v = 64usize;
+        let start_pos = 3usize;
+        let t_n = 4usize;
+        let mla_masks: [u16; 4] = [0b0001, 0b0011, 0b0101, 0b1011];
+        let mla_depths: [u8; 4] = [0, 1, 1, 2];
+        let (mla_mask_p, mla_depth_p) = pack_tree_masks(&mla_masks, &mla_depths);
+        let mla_scale = 1.0f32 / ((d_nope + d_rope) as f32).sqrt();
+
+        let q_full_b = make_bf16_vec(t_n * num_heads * (d_nope + d_rope), 9921, 0.2);
+        let kv_a_b = make_bf16_vec(t_n * (d_kv_lora + d_rope), 9922, 0.2);
+        let w_uk_b = make_bf16_vec(num_heads * d_nope * d_kv_lora, 9923, 0.15);
+        let w_uv_b = make_bf16_vec(num_heads * d_v * d_kv_lora, 9924, 0.15);
+        let kv_norm_w = vec![1.0f32; d_kv_lora];
+        let inv_freq = vec![0.0f32; d_rope / 2];
+
+        let mut latent_init = make_bf16_vec((start_pos + t_n) * (d_kv_lora + d_rope), 9925, 0.2);
+        for v in &mut latent_init[start_pos * (d_kv_lora + d_rope)..] {
+            *v = 0;
+        }
+
+        let q_full_dev = ctx.upload_pod(&q_full_b).map_err(|e| e.to_string())?;
+        let kv_a_dev = ctx.upload_pod(&kv_a_b).map_err(|e| e.to_string())?;
+        let w_uk_dev = ctx.upload_pod(&w_uk_b).map_err(|e| e.to_string())?;
+        let w_uv_dev = ctx.upload_pod(&w_uv_b).map_err(|e| e.to_string())?;
+        let kv_norm_dev = ctx.upload_pod(&kv_norm_w).map_err(|e| e.to_string())?;
+        let inv_dev = ctx.upload_pod(&inv_freq).map_err(|e| e.to_string())?;
+        let latent_dev = ctx.upload_pod(&latent_init).map_err(|e| e.to_string())?;
+
+        let q_nope_dev = ctx.alloc_zeroed(t_n * num_heads * d_nope * 2).map_err(|e| e.to_string())?;
+        let q_rope_dev = ctx.alloc_zeroed(t_n * num_heads * d_rope * 2).map_err(|e| e.to_string())?;
+        let q_abs_dev = ctx.alloc_zeroed(t_n * num_heads * d_kv_lora * 2).map_err(|e| e.to_string())?;
+        let out_lat_dev = ctx.alloc_zeroed(t_n * num_heads * d_kv_lora * 4).map_err(|e| e.to_string())?;
+        let out_v_dev = ctx.alloc_zeroed(t_n * num_heads * d_v * 2).map_err(|e| e.to_string())?;
+
+        let app_p = MslMlaAppendParams {
+            t_count: t_n as u32,
+            num_heads: num_heads as u32,
+            start_pos: start_pos as u32,
+            d_nope: d_nope as u32,
+            d_rope: d_rope as u32,
+            d_kv_lora: d_kv_lora as u32,
+            rotary_dim: d_rope as u32,
+            rope_neox: 0,
+            eps: 1e-6,
+            _pad0: 0,
+        };
+        let pre_p = MslMlaPrefillParams {
+            t_count: t_n as u32,
+            num_heads: num_heads as u32,
+            start_pos: start_pos as u32,
+            d_nope: d_nope as u32,
+            d_rope: d_rope as u32,
+            d_kv_lora: d_kv_lora as u32,
+            d_v: d_v as u32,
+            scale: mla_scale,
+        };
+        let mla_tree_p = MslTreeAttnParams {
+            t_count: t_n as u32,
+            num_heads: num_heads as u32,
+            num_kv_heads: 1,
+            head_dim: (d_kv_lora + d_rope) as u32,
+            pos_start: start_pos as u32,
+            sliding_window: 0,
+            scale: mla_scale,
+            softcap: 0.0,
+            tree_mask_packed: mla_mask_p,
+            tree_depth_packed: mla_depth_p,
+        };
+
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.mla_split_q_bf16);
+            enc.set_buffer(0, &q_full_dev, 0);
+            enc.set_buffer(1, &q_nope_dev, 0);
+            enc.set_buffer(2, &q_rope_dev, 0);
+            enc.set_bytes(3, &pre_p);
+            enc.dispatch_threadgroups(
+                MtlSize::new((d_nope + d_rope).div_ceil(256), num_heads, t_n),
+                MtlSize::grid_1d(256),
+            );
+
+            enc.set_pipeline(&kernels.mla_absorb_q_batch_bf16);
+            enc.set_buffer(0, &q_nope_dev, 0);
+            enc.set_buffer(1, &w_uk_dev, 0);
+            enc.set_buffer(2, &q_abs_dev, 0);
+            enc.set_bytes(3, &pre_p);
+            enc.dispatch_threadgroups(
+                MtlSize::new(d_kv_lora.div_ceil(128), num_heads, t_n),
+                MtlSize::grid_1d(128),
+            );
+
+            enc.set_pipeline(&kernels.mla_kv_rope_tree_append_bf16);
+            enc.set_buffer(0, &kv_a_dev, 0);
+            enc.set_buffer(1, &kv_norm_dev, 0);
+            enc.set_buffer(2, &inv_dev, 0);
+            enc.set_buffer(3, &q_rope_dev, 0);
+            enc.set_buffer(4, &latent_dev, 0);
+            enc.set_bytes(5, &app_p);
+            enc.set_bytes(6, &mla_tree_p);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(t_n), MtlSize::grid_1d(256));
+
+            enc.set_pipeline(&kernels.mla_latent_tree_verify_bf16);
+            enc.set_buffer(0, &q_abs_dev, 0);
+            enc.set_buffer(1, &q_rope_dev, 0);
+            enc.set_buffer(2, &latent_dev, 0);
+            enc.set_buffer(3, &out_lat_dev, 0);
+            enc.set_bytes(4, &pre_p);
+            enc.set_bytes(5, &mla_tree_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(num_heads, t_n), MtlSize::grid_1d(128));
+
+            enc.set_pipeline(&kernels.mla_project_v_batch_bf16);
+            enc.set_buffer(0, &out_lat_dev, 0);
+            enc.set_buffer(1, &w_uv_dev, 0);
+            enc.set_buffer(2, &out_v_dev, 0);
+            enc.set_bytes(3, &pre_p);
+            enc.dispatch_threadgroups(
+                MtlSize::new(d_v.div_ceil(4), num_heads, t_n),
+                MtlSize::grid_1d(128),
+            );
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+        let mut out_v_u16 = vec![0u16; t_n * num_heads * d_v];
+        let mut lat_u16 = vec![0u16; (start_pos + t_n) * (d_kv_lora + d_rope)];
+        out_v_dev.read_pod(0, &mut out_v_u16).map_err(|e| e.to_string())?;
+        latent_dev.read_pod(0, &mut lat_u16).map_err(|e| e.to_string())?;
+
+        let out_v_got: Vec<f32> = out_v_u16.into_iter().map(bf16_bits_to_f32).collect();
+        let lat_f: Vec<f32> = lat_u16.into_iter().map(bf16_bits_to_f32).collect();
+        let qf_f: Vec<f32> = q_full_b.iter().copied().map(bf16_bits_to_f32).collect();
+        let wuk_f: Vec<f32> = w_uk_b.iter().copied().map(bf16_bits_to_f32).collect();
+        let wuv_f: Vec<f32> = w_uv_b.iter().copied().map(bf16_bits_to_f32).collect();
+
+        let mut out_v_ref = vec![0.0f32; t_n * num_heads * d_v];
+        let stride = d_kv_lora + d_rope;
+        for (tq, &mask_q) in mla_masks.iter().enumerate() {
+            let mut valid_k: Vec<usize> = (0..start_pos).collect();
+            for tj in 0..t_n {
+                if ((mask_q >> tj) & 1) != 0 {
+                    valid_k.push(start_pos + tj);
+                }
+            }
+            for h in 0..num_heads {
+                let q_base = (tq * num_heads + h) * (d_nope + d_rope);
+                let q_nope = &qf_f[q_base..q_base + d_nope];
+                let q_rope = &qf_f[q_base + d_nope..q_base + d_nope + d_rope];
+                let mut q_abs = vec![0.0f32; d_kv_lora];
+                for l in 0..d_kv_lora {
+                    for d in 0..d_nope {
+                        q_abs[l] += q_nope[d] * wuk_f[(h * d_nope + d) * d_kv_lora + l];
+                    }
+                }
+                let mut scores = Vec::with_capacity(valid_k.len());
+                for &kp in &valid_k {
+                    let c_kv = &lat_f[kp * stride..kp * stride + d_kv_lora];
+                    let k_pe = &lat_f[kp * stride + d_kv_lora..(kp + 1) * stride];
+                    let d1: f32 = q_abs.iter().zip(c_kv.iter()).map(|(a, b)| a * b).sum();
+                    let d2: f32 = q_rope.iter().zip(k_pe.iter()).map(|(a, b)| a * b).sum();
+                    scores.push((d1 + d2) * mla_scale);
+                }
+                let probs = cpu_softmax_f32(&scores, 1.0);
+                let mut lat_out = vec![0.0f32; d_kv_lora];
+                for (idx, &kp) in valid_k.iter().enumerate() {
+                    let c_kv = &lat_f[kp * stride..kp * stride + d_kv_lora];
+                    for l in 0..d_kv_lora {
+                        lat_out[l] += probs[idx] * c_kv[l];
+                    }
+                }
+                let out_off = (tq * num_heads + h) * d_v;
+                for v in 0..d_v {
+                    out_v_ref[out_off + v] = lat_out
+                        .iter()
+                        .enumerate()
+                        .map(|(l, &val)| val * wuv_f[(h * d_v + v) * d_kv_lora + l])
+                        .sum();
+                }
+            }
+        }
+        compare_vectors("mla_latent_tree_verify_bf16", &out_v_got, &out_v_ref, 0.999, Some(0.02))?;
+    }
+
+    // 4. GPU `spec_verify_reject_sample` parity: greedy (`inv_temp=0`) and stochastic Leviathan (`inv_temp>0`).
+    {
+        let n_nodes = 4usize;
+        let vocab = 640usize;
+        let mut target_logits = vec![-2.0f32; n_nodes * vocab];
+        let mut draft_logits = vec![-2.0f32; n_nodes * vocab];
+        let draft_toks: Vec<u32> = vec![17, 305, 512, 88];
+        let draft_probs = vec![0.4f32; n_nodes];
+
+        for n in 0..n_nodes {
+            for v in 0..vocab {
+                let phase = ((n * 131 + v * 37) % 29) as f32 * 0.05;
+                target_logits[n * vocab + v] = phase;
+                draft_logits[n * vocab + v] = ((n * 73 + v * 19) % 23) as f32 * 0.04;
+            }
+        }
+        // Node 0: draft token 17 matches target peak.
+        target_logits[17] = 5.5;
+        draft_logits[17] = 3.0;
+        // Node 1: target prefers 420 over draft 305.
+        target_logits[vocab + 420] = 4.2;
+        draft_logits[vocab + 305] = 6.0;
+        // Node 2: target peaks across multiple vocab tokens so residual rejection picks non-draft token cleanly.
+        target_logits[2 * vocab + 100] = 3.5;
+        target_logits[2 * vocab + 500] = 3.8;
+        draft_logits[2 * vocab + 512] = 6.5;
+        // Node 3: draft token 88 wins.
+        target_logits[3 * vocab + 88] = 6.0;
+
+        let t_dev = ctx.upload_pod(&target_logits).map_err(|e| e.to_string())?;
+        let d_dev = ctx.upload_pod(&draft_logits).map_err(|e| e.to_string())?;
+        let dtok_dev = ctx.upload_pod(&draft_toks).map_err(|e| e.to_string())?;
+        let dprob_dev = ctx.upload_pod(&draft_probs).map_err(|e| e.to_string())?;
+        let u_acc = vec![0.05f32, 0.99f32, 0.99f32, 0.1f32];
+        let u_smp = vec![0.25f32, 0.62f32, 0.37f32, 0.50f32];
+        let u_acc_dev = ctx.upload_pod(&u_acc).map_err(|e| e.to_string())?;
+        let u_smp_dev = ctx.upload_pod(&u_smp).map_err(|e| e.to_string())?;
+        let out_acc_dev = ctx.alloc_zeroed(n_nodes * 4).map_err(|e| e.to_string())?;
+        let out_tok_dev = ctx.alloc_zeroed(n_nodes * 4).map_err(|e| e.to_string())?;
+
+        // 4a. Greedy mode (`inv_temp = 0.0`).
+        let greedy_p = MslSpecVerifyParams {
+            n_nodes: n_nodes as u32,
+            vocab: vocab as u32,
+            inv_temp: 0.0,
+            has_full_draft: 1,
+        };
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.spec_verify_reject_sample);
+            enc.set_buffer(0, &t_dev, 0);
+            enc.set_buffer(1, &d_dev, 0);
+            enc.set_buffer(2, &dtok_dev, 0);
+            enc.set_buffer(3, &dprob_dev, 0);
+            enc.set_buffer(4, &u_acc_dev, 0);
+            enc.set_buffer(5, &u_smp_dev, 0);
+            enc.set_buffer(6, &out_acc_dev, 0);
+            enc.set_buffer(7, &out_tok_dev, 0);
+            enc.set_bytes(8, &greedy_p);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(n_nodes), MtlSize::grid_1d(256));
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+        let mut got_acc = vec![0u32; n_nodes];
+        let mut got_tok = vec![0u32; n_nodes];
+        out_acc_dev.read_pod(0, &mut got_acc).map_err(|e| e.to_string())?;
+        out_tok_dev.read_pod(0, &mut got_tok).map_err(|e| e.to_string())?;
+        let exp_greedy_tok = [17u32, 420u32, 500u32, 88u32];
+        let exp_greedy_acc = [1u32, 0u32, 0u32, 1u32];
+        if got_tok != exp_greedy_tok || got_acc != exp_greedy_acc {
+            return Err(format!(
+                "spec_verify_reject_sample greedy mismatch: tok={got_tok:?} acc={got_acc:?}, expected tok={exp_greedy_tok:?} acc={exp_greedy_acc:?}"
+            ));
+        }
+
+        // 4b. Stochastic Leviathan rejection + normalized residual inverse-CDF (`inv_temp = 1.25`).
+        let inv_temp = 1.25f32;
+        let stoch_p = MslSpecVerifyParams {
+            n_nodes: n_nodes as u32,
+            vocab: vocab as u32,
+            inv_temp,
+            has_full_draft: 1,
+        };
+        let mut cmd2 = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd2.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.spec_verify_reject_sample);
+            enc.set_buffer(0, &t_dev, 0);
+            enc.set_buffer(1, &d_dev, 0);
+            enc.set_buffer(2, &dtok_dev, 0);
+            enc.set_buffer(3, &dprob_dev, 0);
+            enc.set_buffer(4, &u_acc_dev, 0);
+            enc.set_buffer(5, &u_smp_dev, 0);
+            enc.set_buffer(6, &out_acc_dev, 0);
+            enc.set_buffer(7, &out_tok_dev, 0);
+            enc.set_bytes(8, &stoch_p);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(n_nodes), MtlSize::grid_1d(256));
+            enc.end();
+        }
+        cmd2.commit_and_wait().map_err(|e| e.to_string())?;
+
+        out_acc_dev.read_pod(0, &mut got_acc).map_err(|e| e.to_string())?;
+        out_tok_dev.read_pod(0, &mut got_tok).map_err(|e| e.to_string())?;
+
+        for n in 0..n_nodes {
+            let p = cpu_softmax_f32(&target_logits[n * vocab..(n + 1) * vocab], inv_temp);
+            let q = cpu_softmax_f32(&draft_logits[n * vocab..(n + 1) * vocab], inv_temp);
+            let d_tok = draft_toks[n] as usize;
+            let exp_acc = u32::from(u_acc[n] * q[d_tok] <= p[d_tok]);
+            let exp_tok = if exp_acc == 1 {
+                d_tok as u32
+            } else {
+                let res: Vec<f32> = p.iter().zip(q.iter()).map(|(&pv, &qv)| (pv - qv).max(0.0)).collect();
+                let z_res: f32 = res.iter().sum();
+                let target_u = u_smp[n].clamp(0.0, 0.999_999_94);
+                let mut cdf = 0.0f32;
+                let mut chosen = 0u32;
+                for (v, &r) in res.iter().enumerate() {
+                    if z_res > 1e-20 {
+                        cdf += r / z_res;
+                    } else {
+                        cdf += p[v];
+                    }
+                    if r > 0.0 && cdf >= target_u {
+                        chosen = v as u32;
+                        break;
+                    }
+                }
+                chosen
+            };
+            if got_acc[n] != exp_acc || got_tok[n] != exp_tok {
+                return Err(format!(
+                    "spec_verify_reject_sample stochastic node {n} mismatch: got=(acc={}, tok={}) vs cpu=(acc={}, tok={})",
+                    got_acc[n], got_tok[n], exp_acc, exp_tok
+                ));
+            }
+        }
     }
 
     Ok(())

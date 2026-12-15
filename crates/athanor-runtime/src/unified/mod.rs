@@ -11,6 +11,7 @@ use athanor_ir::model::ModelConfig;
 use athanor_quant::ptx::build_all_unified_modules;
 use athanor_quant::{CudaDriverContext, CudaFunction, CudaModule, PtxTarget, QuantError};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 pub use forward::UnifiedEngine;
 
@@ -187,6 +188,8 @@ pub struct UnifiedOptions {
     pub use_graphs: bool,
     pub use_pdl: bool,
     pub memory_budget_bytes: Option<u64>,
+    pub spec_enabled: bool,
+    pub companion_mtp_path: Option<PathBuf>,
 }
 
 impl Default for UnifiedOptions {
@@ -200,6 +203,8 @@ impl Default for UnifiedOptions {
             use_graphs: true,
             use_pdl: true,
             memory_budget_bytes: None,
+            spec_enabled: true,
+            companion_mtp_path: None,
         }
     }
 }

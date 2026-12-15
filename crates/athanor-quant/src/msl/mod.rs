@@ -497,6 +497,30 @@ pub struct MslMlaAppendParams {
     pub _pad0: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslTreeAttnParams {
+    pub t_count: u32,
+    pub num_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub pos_start: u32,
+    pub sliding_window: u32,
+    pub scale: f32,
+    pub softcap: f32,
+    pub tree_mask_packed: [u32; 8],
+    pub tree_depth_packed: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslSpecVerifyParams {
+    pub n_nodes: u32,
+    pub vocab: u32,
+    pub inv_temp: f32,
+    pub has_full_draft: u32,
+}
+
 pub const MSL_COMMON_HEADER: &str = r#"#include <metal_stdlib>
 using namespace metal;
 
@@ -1069,6 +1093,26 @@ struct MslMlaAppendParams {
     uint rope_neox;
     float eps;
     uint _pad0;
+};
+
+struct MslTreeAttnParams {
+    uint t_count;
+    uint num_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint pos_start;
+    uint sliding_window;
+    float scale;
+    float softcap;
+    uint tree_mask_packed[8];
+    uint tree_depth_packed[4];
+};
+
+struct MslSpecVerifyParams {
+    uint n_nodes;
+    uint vocab;
+    float inv_temp;
+    uint has_full_draft;
 };
 "#;
 
