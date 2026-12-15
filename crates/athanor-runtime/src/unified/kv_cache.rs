@@ -5,6 +5,7 @@ use athanor_quant::{CudaBuffer, CudaDriverContext, CudaStream, QuantError};
 use athanor_sched::radix::{
     KV_PAGE_TOKENS, NodeId, PhysicalPagePool, PrefixToken, RadixState, RetainedPayload,
 };
+use std::collections::{HashMap, VecDeque};
 
 pub const UNIFIED_KV_PAGE_TOKENS: usize = KV_PAGE_TOKENS as usize;
 
@@ -299,11 +300,99 @@ impl SlotPageTable {
     }
 }
 
+pub struct HostKvPage {
+    pub tokens: Vec<u32>,
+    pub k_layers: Vec<Vec<u8>>,
+    pub v_layers: Vec<Vec<u8>>,
+    pub k_scale_layers: Vec<Vec<u8>>,
+    pub v_scale_layers: Vec<Vec<u8>>,
+    pub total_bytes: usize,
+}
+
+/// LRU-bounded Host RAM tier for 64-token radix KV pages evicted from or published out of VRAM.
+/// Keyed by 64-bit FNV-1a hash of the exact prefix tokens with full token-slice verification.
+pub struct HostKvPageTier {
+    entries: HashMap<u64, HostKvPage>,
+    order: VecDeque<u64>,
+    bytes_used: usize,
+    max_bytes: usize,
+}
+
+fn hash_prefix_tokens(tokens: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &t in tokens {
+        h ^= t as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^ ((tokens.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+impl HostKvPageTier {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes_used: 0,
+            max_bytes,
+        }
+    }
+
+    pub fn bytes_used(&self) -> usize {
+        self.bytes_used
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains_prefix(&self, prefix_tokens: &[u32]) -> bool {
+        let key = hash_prefix_tokens(prefix_tokens);
+        self.entries
+            .get(&key)
+            .is_some_and(|e| e.tokens.as_slice() == prefix_tokens)
+    }
+
+    pub fn get(&self, prefix_tokens: &[u32]) -> Option<&HostKvPage> {
+        let key = hash_prefix_tokens(prefix_tokens);
+        self.entries
+            .get(&key)
+            .filter(|e| e.tokens.as_slice() == prefix_tokens)
+    }
+
+    pub fn insert(&mut self, page: HostKvPage) {
+        if self.max_bytes == 0 || page.total_bytes > self.max_bytes {
+            return;
+        }
+        let key = hash_prefix_tokens(&page.tokens);
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes_used = self.bytes_used.saturating_sub(old.total_bytes);
+        }
+        while self.bytes_used.saturating_add(page.total_bytes) > self.max_bytes {
+            let Some(evict_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(ev) = self.entries.remove(&evict_key) {
+                self.bytes_used = self.bytes_used.saturating_sub(ev.total_bytes);
+            }
+        }
+        self.bytes_used = self.bytes_used.saturating_add(page.total_bytes);
+        self.entries.insert(key, page);
+        self.order.push_back(key);
+    }
+}
+
 pub struct GpuPagedKvLayer {
     pub k_pool: CudaBuffer,
     pub v_pool: CudaBuffer,
     pub k_scales: Option<CudaBuffer>,
     pub v_scales: Option<CudaBuffer>,
+    pub k_page_bytes: usize,
+    pub v_page_bytes: usize,
+    pub scale_page_bytes: usize,
 }
 
 /// Heterogeneous per-KV-layer GPU paged KV cache pool + device page tables.
@@ -336,8 +425,12 @@ impl GpuPagedKvPool {
                 continue;
             }
             let spec = cfg.layer_attn_spec(l);
-            let rows = total_pages * (spec.num_kv_heads as usize) * UNIFIED_KV_PAGE_TOKENS;
+            let per_page_rows = (spec.num_kv_heads as usize) * UNIFIED_KV_PAGE_TOKENS;
+            let rows = total_pages * per_page_rows;
             if effective_mode == UnifiedKvCacheMode::K8V4Hadamard {
+                let k_page_bytes = per_page_rows * 128;
+                let v_page_bytes = per_page_rows * 64;
+                let scale_page_bytes = per_page_rows * 4;
                 let k_bytes = rows * 128;
                 let v_bytes = rows * 64;
                 let scale_bytes = rows * 4;
@@ -355,8 +448,12 @@ impl GpuPagedKvPool {
                     v_pool,
                     k_scales: Some(k_scales),
                     v_scales: Some(v_scales),
+                    k_page_bytes,
+                    v_page_bytes,
+                    scale_page_bytes,
                 });
             } else {
+                let page_bytes = per_page_rows * (spec.head_dim as usize) * 2;
                 let pool_bytes = rows * (spec.head_dim as usize) * 2;
                 let k_pool = ctx.alloc(pool_bytes)?;
                 let v_pool = ctx.alloc(pool_bytes)?;
@@ -368,6 +465,9 @@ impl GpuPagedKvPool {
                     v_pool,
                     k_scales: None,
                     v_scales: None,
+                    k_page_bytes: page_bytes,
+                    v_page_bytes: page_bytes,
+                    scale_page_bytes: 0,
                 });
             }
         }
@@ -427,6 +527,68 @@ impl GpuPagedKvPool {
             (Some(ks), Some(vs)) => Some((ks.dev_ptr(), vs.dev_ptr())),
             _ => None,
         }
+    }
+
+    pub fn dump_page_to_host(
+        &self,
+        pg: u32,
+        prefix_tokens: Vec<u32>,
+        stream: &CudaStream,
+    ) -> Result<HostKvPage, QuantError> {
+        let p = pg as usize;
+        let mut k_layers = Vec::with_capacity(self.layers.len());
+        let mut v_layers = Vec::with_capacity(self.layers.len());
+        let mut k_scale_layers = Vec::with_capacity(self.layers.len());
+        let mut v_scale_layers = Vec::with_capacity(self.layers.len());
+        let mut total_bytes = prefix_tokens.len() * 4;
+
+        for lay in &self.layers {
+            let mut kb = vec![0u8; lay.k_page_bytes];
+            let mut vb = vec![0u8; lay.v_page_bytes];
+            lay.k_pool.slice_dtoh_async(p * lay.k_page_bytes, &mut kb, stream)?;
+            lay.v_pool.slice_dtoh_async(p * lay.v_page_bytes, &mut vb, stream)?;
+            total_bytes += kb.len() + vb.len();
+            k_layers.push(kb);
+            v_layers.push(vb);
+            if let (Some(ks), Some(vs)) = (&lay.k_scales, &lay.v_scales) {
+                let mut ksb = vec![0u8; lay.scale_page_bytes];
+                let mut vsb = vec![0u8; lay.scale_page_bytes];
+                ks.slice_dtoh_async(p * lay.scale_page_bytes, &mut ksb, stream)?;
+                vs.slice_dtoh_async(p * lay.scale_page_bytes, &mut vsb, stream)?;
+                total_bytes += ksb.len() + vsb.len();
+                k_scale_layers.push(ksb);
+                v_scale_layers.push(vsb);
+            }
+        }
+        stream.sync()?;
+        Ok(HostKvPage {
+            tokens: prefix_tokens,
+            k_layers,
+            v_layers,
+            k_scale_layers,
+            v_scale_layers,
+            total_bytes,
+        })
+    }
+
+    pub fn restore_page_from_host(
+        &self,
+        pg: u32,
+        page: &HostKvPage,
+        stream: &CudaStream,
+    ) -> Result<(), QuantError> {
+        let p = pg as usize;
+        for (l, lay) in self.layers.iter().enumerate() {
+            lay.k_pool
+                .slice_htod_async(p * lay.k_page_bytes, &page.k_layers[l], stream)?;
+            lay.v_pool
+                .slice_htod_async(p * lay.v_page_bytes, &page.v_layers[l], stream)?;
+            if let (Some(ks), Some(vs)) = (&lay.k_scales, &lay.v_scales) {
+                ks.slice_htod_async(p * lay.scale_page_bytes, &page.k_scale_layers[l], stream)?;
+                vs.slice_htod_async(p * lay.scale_page_bytes, &page.v_scale_layers[l], stream)?;
+            }
+        }
+        Ok(())
     }
 }
 

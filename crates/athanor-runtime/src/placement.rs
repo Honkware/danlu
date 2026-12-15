@@ -137,6 +137,25 @@ pub fn estimate_qwen4_body_bytes(
     expert_bytes.saturating_add(dense_bytes).max(GIB / 4)
 }
 
+/// Decides whether `UnifiedEngine` should automatically enable `K8V4Hadamard` KV compression
+/// (~2.67x VRAM reduction) given post-weight `free_vram_bytes` and full BF16 KV pool size.
+pub fn choose_unified_kv_k8v4(
+    post_weights_free_vram_bytes: u64,
+    bf16_kv_bytes: u64,
+    is_wddm_or_wsl2: bool,
+) -> bool {
+    if post_weights_free_vram_bytes == 0 || bf16_kv_bytes == 0 {
+        return false;
+    }
+    let reserve = if is_wddm_or_wsl2 {
+        1536 * MIB
+    } else {
+        512 * MIB
+    };
+    let usable = post_weights_free_vram_bytes.saturating_sub(reserve);
+    bf16_kv_bytes > (usable / 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +215,12 @@ mod tests {
         let plan = VramPlacementPlan::solve(&req);
         assert_eq!(plan.lm_head_quant, DenseQuantMode::Nvfp4);
         assert!(plan.estimated_vram_bytes <= plan.usable_vram_bytes);
+    }
+
+    #[test]
+    fn choose_unified_kv_k8v4_activates_when_vram_is_tight() {
+        assert!(!choose_unified_kv_k8v4(16 * GIB, 1 * GIB, false));
+        assert!(choose_unified_kv_k8v4(3 * GIB, 2 * GIB, false));
+        assert!(choose_unified_kv_k8v4(4 * GIB, 2 * GIB, true));
     }
 }

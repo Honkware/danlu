@@ -1163,6 +1163,89 @@ impl LoadedModel {
         Ok(res)
     }
 
+    pub fn prefill_prepare_range(
+        &mut self,
+        slot: u32,
+        tokens: &[u32],
+    ) -> Result<Option<usize>, RuntimeError> {
+        match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => Ok(Some(eng.prefill_prepare_range(slot as usize, tokens)?)),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn prefill_slice_hidden(
+        &mut self,
+        slot: u32,
+        full_prompt: &[u32],
+        start_pos: usize,
+        end_pos: usize,
+    ) -> Result<usize, RuntimeError> {
+        match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => {
+                eng.prefill_slice_hidden(slot as usize, full_prompt, start_pos, end_pos)
+            }
+            _ => Err(RuntimeError::InvalidArgument(
+                "prefill_slice_hidden is only supported on PTX backend".into(),
+            )),
+        }
+    }
+
+    pub fn finish_prefill_greedy(
+        &mut self,
+        slot: u32,
+        full_prompt: &[u32],
+        last_row: usize,
+    ) -> Result<u32, RuntimeError> {
+        let tok = match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => eng.finish_prefill_greedy(last_row)?,
+            _ => {
+                return Err(RuntimeError::InvalidArgument(
+                    "finish_prefill_greedy is only supported on PTX backend".into(),
+                ));
+            }
+        };
+        self.register_prefill_prefix(slot, full_prompt);
+        Ok(tok)
+    }
+
+    pub fn finish_prefill_topk(
+        &mut self,
+        slot: u32,
+        full_prompt: &[u32],
+        last_row: usize,
+        k_top: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        let res = match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => eng.finish_prefill_topk(last_row, k_top)?,
+            _ => {
+                return Err(RuntimeError::InvalidArgument(
+                    "finish_prefill_topk is only supported on PTX backend".into(),
+                ));
+            }
+        };
+        self.register_prefill_prefix(slot, full_prompt);
+        Ok(res)
+    }
+
+    pub fn finish_prefill_logits(
+        &mut self,
+        slot: u32,
+        full_prompt: &[u32],
+        last_row: usize,
+    ) -> Result<(u32, Vec<f32>), RuntimeError> {
+        let res = match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => eng.finish_prefill_logits(last_row)?,
+            _ => {
+                return Err(RuntimeError::InvalidArgument(
+                    "finish_prefill_logits is only supported on PTX backend".into(),
+                ));
+            }
+        };
+        self.register_prefill_prefix(slot, full_prompt);
+        Ok(res)
+    }
+
     pub fn decode_greedy_loop(
         &mut self,
         slot: u32,

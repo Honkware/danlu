@@ -1622,57 +1622,132 @@ fn run_generation_sync(
             }
 
             let chosen = if step == 0 {
+                const PREFILL_INTERLEAVE_SLICE: usize = 512;
                 let needs_logits = needs_unbounded_logits
                     || (is_greedy_mode && sampling_params.needs_full_logits(&history, active_bias))
                     || active_bias.is_some();
-                let tok = active.run_prefill_turn(|model| {
-                    if let Some(ft) = forced_guard {
-                        let _ = model
-                            .prefill_greedy(slot, &effective_prompt)
-                            .map_err(|e| e.to_string())?;
-                        Ok(ft)
-                    } else if needs_logits {
-                        let pre = model
-                            .prefill(slot, &effective_prompt)
-                            .map_err(|e| e.to_string())?;
-                        Ok(sample_logits_with_bias(
-                            &pre.logits,
-                            None,
-                            None,
-                            &history,
-                            &sampling_params,
-                            active_bias,
-                            &mut rng,
-                        )
-                        .unwrap_or(pre.next_token))
-                    } else if is_greedy_mode {
-                        let (next_tok, _) = model
-                            .prefill_greedy(slot, &effective_prompt)
-                            .map_err(|e| e.to_string())?;
-                        Ok(next_tok)
-                    } else {
-                        let (scores, ids) = model
-                            .prefill_topk(slot, &effective_prompt, k_req)
-                            .map_err(|e| e.to_string())?;
-                        match sample_topk_candidates_with_adjustments(
-                            &scores,
-                            &ids,
-                            vocab_size,
-                            &history,
-                            &sampling_params,
-                            active_bias,
-                            &mut rng,
-                        ) {
-                            TopKAdjustedOutcome::Picked(t) => Ok(t),
-                            TopKAdjustedOutcome::NeedFullLogits => Ok(sample_topk_candidates(
+                let tok = if effective_prompt.len() > PREFILL_INTERLEAVE_SLICE {
+                    let matched = active.run_prefill_turn(|model| {
+                        model
+                            .prefill_prepare_range(slot, &effective_prompt)
+                            .map_err(|e| e.to_string())
+                    })?;
+                    let mut cursor = matched.unwrap_or(0);
+                    let total_len = effective_prompt.len();
+                    let mut final_tok = 0u32;
+                    while cursor < total_len {
+                        let slice_end = (cursor + PREFILL_INTERLEAVE_SLICE).min(total_len);
+                        let is_last = slice_end == total_len;
+                        let slice_res = active.run_prefill_turn(|model| {
+                            let last_row = model
+                                .prefill_slice_hidden(slot, &effective_prompt, cursor, slice_end)
+                                .map_err(|e| e.to_string())?;
+                            if !is_last {
+                                return Ok(None);
+                            }
+                            let picked = if let Some(ft) = forced_guard {
+                                let _ignored = model
+                                    .finish_prefill_greedy(slot, &effective_prompt, last_row)
+                                    .map_err(|e| e.to_string())?;
+                                ft
+                            } else if needs_logits {
+                                let (nt, logits) = model
+                                    .finish_prefill_logits(slot, &effective_prompt, last_row)
+                                    .map_err(|e| e.to_string())?;
+                                sample_logits_with_bias(
+                                    &logits,
+                                    None,
+                                    None,
+                                    &history,
+                                    &sampling_params,
+                                    active_bias,
+                                    &mut rng,
+                                )
+                                .unwrap_or(nt)
+                            } else if is_greedy_mode {
+                                model
+                                    .finish_prefill_greedy(slot, &effective_prompt, last_row)
+                                    .map_err(|e| e.to_string())?
+                            } else {
+                                let (scores, ids) = model
+                                    .finish_prefill_topk(slot, &effective_prompt, last_row, k_req)
+                                    .map_err(|e| e.to_string())?;
+                                match sample_topk_candidates_with_adjustments(
+                                    &scores,
+                                    &ids,
+                                    vocab_size,
+                                    &history,
+                                    &sampling_params,
+                                    active_bias,
+                                    &mut rng,
+                                ) {
+                                    TopKAdjustedOutcome::Picked(t) => t,
+                                    TopKAdjustedOutcome::NeedFullLogits => sample_topk_candidates(
+                                        &scores,
+                                        &ids,
+                                        &sampling_params,
+                                        &mut rng,
+                                    ),
+                                }
+                            };
+                            Ok(Some(picked))
+                        })?;
+                        if let Some(t) = slice_res {
+                            final_tok = t;
+                        }
+                        cursor = slice_end;
+                    }
+                    final_tok
+                } else {
+                    active.run_prefill_turn(|model| {
+                        if let Some(ft) = forced_guard {
+                            let _ignored = model
+                                .prefill_greedy(slot, &effective_prompt)
+                                .map_err(|e| e.to_string())?;
+                            Ok(ft)
+                        } else if needs_logits {
+                            let pre = model
+                                .prefill(slot, &effective_prompt)
+                                .map_err(|e| e.to_string())?;
+                            Ok(sample_logits_with_bias(
+                                &pre.logits,
+                                None,
+                                None,
+                                &history,
+                                &sampling_params,
+                                active_bias,
+                                &mut rng,
+                            )
+                            .unwrap_or(pre.next_token))
+                        } else if is_greedy_mode {
+                            let (next_tok, _) = model
+                                .prefill_greedy(slot, &effective_prompt)
+                                .map_err(|e| e.to_string())?;
+                            Ok(next_tok)
+                        } else {
+                            let (scores, ids) = model
+                                .prefill_topk(slot, &effective_prompt, k_req)
+                                .map_err(|e| e.to_string())?;
+                            match sample_topk_candidates_with_adjustments(
                                 &scores,
                                 &ids,
+                                vocab_size,
+                                &history,
                                 &sampling_params,
+                                active_bias,
                                 &mut rng,
-                            )),
+                            ) {
+                                TopKAdjustedOutcome::Picked(t) => Ok(t),
+                                TopKAdjustedOutcome::NeedFullLogits => Ok(sample_topk_candidates(
+                                    &scores,
+                                    &ids,
+                                    &sampling_params,
+                                    &mut rng,
+                                )),
+                            }
                         }
-                    }
-                })?;
+                    })?
+                };
                 ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
                 tok
             } else {

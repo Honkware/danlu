@@ -6,7 +6,9 @@ use crate::sampling::{
     sample_topk_candidates, sample_topk_candidates_with_adjustments,
 };
 use crate::suffix_spec::SuffixDrafter;
-use crate::unified::kv_cache::{GpuPagedKvPool, SlotPageTable, UNIFIED_KV_PAGE_TOKENS};
+use crate::unified::kv_cache::{
+    GpuPagedKvPool, HostKvPageTier, SlotPageTable, UNIFIED_KV_PAGE_TOKENS,
+};
 use crate::unified::weights::{
     UnifiedExperts, UnifiedFfnWeights, UnifiedGatedPair, UnifiedMoeWeights, UnifiedWeights,
     load_unified_weights,
@@ -2026,6 +2028,7 @@ pub struct UnifiedEngine {
     pub weights: UnifiedWeights,
     pub kv_mgr: SlotPageTable,
     pub kv_pool: GpuPagedKvPool,
+    pub host_kv_tier: HostKvPageTier,
     pub scratch: UnifiedScratch,
     decode_graphs: HashMap<(usize, bool), CudaGraphExec>,
     greedy_decode_graphs: HashMap<(usize, bool), CudaGraphExec>,
@@ -2059,6 +2062,10 @@ impl UnifiedEngine {
         let total_pages = (max_slots * max_pages_per_slot).max(16);
 
         let kv_mgr = SlotPageTable::new(max_slots, total_pages, max_pages_per_slot)?;
+        let (post_free_vram, _) = ctx.mem_free_total().unwrap_or((0, 0));
+        let resolved_kv_mode =
+            opts.kv_cache
+                .resolve_with_vram(&cfg, total_pages, post_free_vram as u64);
         let kv_pool = GpuPagedKvPool::allocate(
             &ctx,
             &stream,
@@ -2066,7 +2073,7 @@ impl UnifiedEngine {
             total_pages,
             max_slots,
             max_pages_per_slot,
-            opts.kv_cache,
+            resolved_kv_mode,
         )?;
         let has_exl3_moe = weights.layers.iter().any(|lw| {
             matches!(
@@ -2102,6 +2109,7 @@ impl UnifiedEngine {
             weights,
             kv_mgr,
             kv_pool,
+            host_kv_tier: HostKvPageTier::new(1024 * 1024 * 1024),
             scratch,
             decode_graphs: HashMap::new(),
             greedy_decode_graphs: HashMap::new(),
@@ -3814,21 +3822,119 @@ impl UnifiedEngine {
         Ok(tok[0])
     }
 
-    fn run_prefill_sequence(&mut self, slot: usize, tokens: &[u32]) -> Result<usize, RuntimeError> {
-        let matched = self.kv_mgr.prepare_prefill(slot, tokens)?;
-        let pages = self.kv_mgr.slot_pages(slot)?;
+    /// Prepares `slot` for prefilling `tokens`, restoring any VRAM-evicted 64-token radix pages
+    /// from `host_kv_tier` via `htod_async`, and returns the starting token cursor for compute.
+    pub fn prefill_prepare_range(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+    ) -> Result<usize, RuntimeError> {
+        self.ctx.make_current()?;
+        let mut matched = self.kv_mgr.prepare_prefill(slot, tokens)?;
+        let pages = self.kv_mgr.slot_pages(slot)?.to_vec();
         self.kv_pool
-            .sync_slot_page_table(slot, pages, &self.stream)?;
+            .sync_slot_page_table(slot, &pages, &self.stream)?;
 
+        // Restore any full 64-token radix pages strictly before the last token from Host RAM tier.
+        let share_pages = (tokens.len().saturating_sub(1)) / UNIFIED_KV_PAGE_TOKENS;
+        let mut pg_idx = matched / UNIFIED_KV_PAGE_TOKENS;
+        while pg_idx < share_pages {
+            let end_tok = (pg_idx + 1) * UNIFIED_KV_PAGE_TOKENS;
+            if let Some(host_page) = self.host_kv_tier.get(&tokens[..end_tok]) {
+                self.kv_pool
+                    .restore_page_from_host(pages[pg_idx], host_page, &self.stream)?;
+                matched = end_tok;
+                pg_idx += 1;
+            } else {
+                break;
+            }
+        }
+        if matched > 0 {
+            self.kv_mgr.advance_seq_len(slot, matched)?;
+        }
+        Ok(matched)
+    }
+
+    /// Runs a slice of prefill tokens `[start_pos..start_pos + tokens.len()]` on `slot`,
+    /// snapshotting any newly completed full 64-token radix pages into `host_kv_tier`.
+    pub fn prefill_slice_hidden(
+        &mut self,
+        slot: usize,
+        full_prompt: &[u32],
+        start_pos: usize,
+        end_pos: usize,
+    ) -> Result<usize, RuntimeError> {
+        self.ctx.make_current()?;
         let mut last_row = 0usize;
-        let mut cursor = matched;
+        let mut cursor = start_pos;
         let chunk_cap = self.scratch.max_t_chunk;
-        while cursor < tokens.len() {
-            let chunk_end = (cursor + chunk_cap).min(tokens.len());
-            last_row = self.run_hidden_forward_chunk(slot, &tokens[cursor..chunk_end], cursor)?;
+        while cursor < end_pos {
+            let chunk_end = (cursor + chunk_cap).min(end_pos);
+            last_row =
+                self.run_hidden_forward_chunk(slot, &full_prompt[cursor..chunk_end], cursor)?;
             cursor = chunk_end;
         }
+
+        // Snapshot any newly computed full 64-token radix pages into the Host RAM tier.
+        let share_end = (full_prompt.len().saturating_sub(1) / UNIFIED_KV_PAGE_TOKENS)
+            * UNIFIED_KV_PAGE_TOKENS;
+        let snap_end = end_pos.min(share_end);
+        let first_pg = start_pos / UNIFIED_KV_PAGE_TOKENS;
+        let last_pg = snap_end / UNIFIED_KV_PAGE_TOKENS;
+        if last_pg > first_pg {
+            let pages = self.kv_mgr.slot_pages(slot)?.to_vec();
+            for pg_idx in first_pg..last_pg {
+                let tok_end = (pg_idx + 1) * UNIFIED_KV_PAGE_TOKENS;
+                if !self.host_kv_tier.contains_prefix(&full_prompt[..tok_end]) {
+                    let host_page = self.kv_pool.dump_page_to_host(
+                        pages[pg_idx],
+                        full_prompt[..tok_end].to_vec(),
+                        &self.stream,
+                    )?;
+                    self.host_kv_tier.insert(host_page);
+                }
+            }
+        }
         Ok(last_row)
+    }
+
+    pub fn finish_prefill_greedy(&mut self, last_row: usize) -> Result<u32, RuntimeError> {
+        self.ctx.make_current()?;
+        self.greedy_argmax_row(last_row)
+    }
+
+    pub fn finish_prefill_topk(
+        &mut self,
+        last_row: usize,
+        k_top: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        self.ctx.make_current()?;
+        self.launch_lm_head_topk_row(last_row, k_top, true)
+    }
+
+    pub fn finish_prefill_logits(
+        &mut self,
+        last_row: usize,
+    ) -> Result<(u32, Vec<f32>), RuntimeError> {
+        self.ctx.make_current()?;
+        let vocab = self.config.vocab_size as usize;
+        let mut logits = vec![0.0f32; vocab];
+        self.read_logits_row(last_row, &mut logits)?;
+        let next_tok = sample_logits(
+            &logits,
+            None,
+            None,
+            &[],
+            &SamplingParams::default(),
+            &mut SplitMix64(1),
+        )
+        .unwrap_or(0);
+        Ok((next_tok, logits))
+    }
+
+    fn run_prefill_sequence(&mut self, slot: usize, tokens: &[u32]) -> Result<usize, RuntimeError> {
+        let matched = self.prefill_prepare_range(slot, tokens)?;
+        self.prefill_slice_hidden(slot, tokens, matched, tokens.len())
     }
 
     pub fn prefill_with_logits(

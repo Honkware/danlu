@@ -628,6 +628,44 @@ impl CudaDriverContext {
         })
     }
 
+    /// Allocates zero-initialized page-locked host memory mapped into the GPU address space.
+    /// Ideal for sparse long-context KV caches (`262K-1M` tokens) without consuming VRAM.
+    pub fn alloc_mapped_host_zeroed(&self, bytes: usize) -> Result<CudaBuffer, QuantError> {
+        self.make_current()?;
+        let host_alloc = self.inner.api.cu_mem_host_alloc.ok_or_else(|| {
+            QuantError::CodecError("cuMemHostAlloc unavailable in libcuda".into())
+        })?;
+        let get_dev_ptr = self.inner.api.cu_mem_host_get_device_pointer.ok_or_else(|| {
+            QuantError::CodecError("cuMemHostGetDevicePointer unavailable in libcuda".into())
+        })?;
+        let sz = bytes.max(16);
+        let mut host_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: host_ptr is a valid out pointer for pinned device-mapped host allocation.
+        check(
+            unsafe { host_alloc(&mut host_ptr, sz, CU_MEMHOSTALLOC_DEVICEMAP) },
+            "cuMemHostAlloc(DEVICEMAP)",
+        )?;
+        let mut dev_ptr: CuDevicePtr = 0;
+        // SAFETY: host_ptr was allocated with CU_MEMHOSTALLOC_DEVICEMAP on the current context.
+        let rc = unsafe { get_dev_ptr(&mut dev_ptr, host_ptr, 0) };
+        if rc != CUDA_SUCCESS {
+            // SAFETY: host_ptr was allocated by cuMemHostAlloc above.
+            let _ = unsafe { (self.inner.api.cu_mem_free_host)(host_ptr) }; // ignore: cleanup on error path
+            return check(rc, "cuMemHostGetDevicePointer").map(|()| unreachable!());
+        }
+        // SAFETY: host_ptr points to `sz` writable bytes freshly allocated above.
+        unsafe {
+            ptr::write_bytes(host_ptr.cast::<u8>(), 0, sz);
+        }
+        Ok(CudaBuffer {
+            api: self.inner.api,
+            ptr: dev_ptr,
+            bytes: sz,
+            host_ptr: host_ptr as usize,
+            _ctx: Arc::clone(&self.inner),
+        })
+    }
+
     pub fn alloc_pinned(&self, bytes: usize) -> Result<CudaPinnedBuf, QuantError> {
         self.make_current()?;
         let sz = bytes.max(16);
@@ -808,6 +846,39 @@ impl CudaBuffer {
                 )
             },
             "cuMemcpyHtoDAsync",
+        )
+    }
+
+    pub fn slice_dtoh_async<T>(
+        &self,
+        byte_offset: usize,
+        dst: &mut [T],
+        stream: &CudaStream,
+    ) -> Result<(), QuantError> {
+        let n = core::mem::size_of_val(dst);
+        let end = byte_offset
+            .checked_add(n)
+            .ok_or_else(|| QuantError::InvalidShape("D2H offset overflow".into()))?;
+        if end > self.bytes {
+            return Err(QuantError::InvalidShape(format!(
+                "D2H slice [{byte_offset}, {end}) > alloc {}",
+                self.bytes
+            )));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        // SAFETY: slice bounds validated above and `dst` is writable host memory for `n` bytes.
+        check(
+            unsafe {
+                (self.api.cu_memcpy_dtoh_async)(
+                    dst.as_mut_ptr().cast(),
+                    self.ptr + byte_offset as u64,
+                    n,
+                    stream.raw,
+                )
+            },
+            "cuMemcpyDtoHAsync",
         )
     }
 

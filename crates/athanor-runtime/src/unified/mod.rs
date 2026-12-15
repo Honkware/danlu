@@ -46,6 +46,7 @@ impl UnifiedQuantPref {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UnifiedKvCacheMode {
     #[default]
+    Auto,
     Bf16,
     K8V4Hadamard,
 }
@@ -53,16 +54,18 @@ pub enum UnifiedKvCacheMode {
 impl UnifiedKvCacheMode {
     pub fn parse_str(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
             "bf16" => Ok(Self::Bf16),
             "k8v4" | "k8v4_hadamard" | "k8v4-hadamard" => Ok(Self::K8V4Hadamard),
             other => Err(format!(
-                "invalid unified kv cache mode '{other}': expected bf16 or k8v4"
+                "invalid unified kv cache mode '{other}': expected auto, bf16, or k8v4"
             )),
         }
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Bf16 => "bf16",
             Self::K8V4Hadamard => "k8v4",
         }
@@ -72,7 +75,7 @@ impl UnifiedKvCacheMode {
     /// attention layer uses `head_dim != 128`.
     pub fn resolve_for_config(self, cfg: &ModelConfig) -> Self {
         match self {
-            Self::Bf16 => Self::Bf16,
+            Self::Bf16 | Self::Auto => Self::Bf16,
             Self::K8V4Hadamard => {
                 let all_hd128 = (0..cfg.num_layers as usize).all(|l| {
                     matches!(
@@ -82,6 +85,32 @@ impl UnifiedKvCacheMode {
                 });
                 if all_hd128 {
                     Self::K8V4Hadamard
+                } else {
+                    Self::Bf16
+                }
+            }
+        }
+    }
+
+    /// Resolves `Auto` against post-weight free VRAM using `choose_unified_kv_k8v4`.
+    pub fn resolve_with_vram(
+        self,
+        cfg: &ModelConfig,
+        total_pages: usize,
+        post_weights_free_vram_bytes: u64,
+    ) -> Self {
+        match self {
+            Self::Bf16 => Self::Bf16,
+            Self::K8V4Hadamard => Self::K8V4Hadamard.resolve_for_config(cfg),
+            Self::Auto => {
+                let total_tokens = total_pages * crate::unified::kv_cache::UNIFIED_KV_PAGE_TOKENS;
+                let bf16_kv_bytes = estimate_kv_cache_bytes(cfg, total_tokens);
+                if crate::placement::choose_unified_kv_k8v4(
+                    post_weights_free_vram_bytes,
+                    bf16_kv_bytes,
+                    crate::placement::detect_wddm_or_wsl2(),
+                ) {
+                    Self::K8V4Hadamard.resolve_for_config(cfg)
                 } else {
                     Self::Bf16
                 }

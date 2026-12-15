@@ -181,6 +181,7 @@ struct BatchQueueState {
     pending: Vec<PendingBatchDecode>,
     waiting_prefills: usize,
     running: bool,
+    last_was_prefill: bool,
 }
 
 pub struct ActiveModel {
@@ -320,18 +321,20 @@ impl ActiveModel {
     }
 
     /// Runs a prefill turn cooperatively with `submit_batch_decode_greedy` so newly arriving
-    /// requests never starve behind an active decode loop and immediately join the next batch.
+    /// requests never starve behind an active decode loop and long chunked prefills alternate
+    /// fairly with active decode batches.
     pub fn run_prefill_turn<T, F>(&self, f: F) -> Result<T, String>
     where
         F: FnOnce(&mut LoadedModel) -> Result<T, String>,
     {
         let mut q = self.batch_queue.lock().unwrap_or_else(|p| p.into_inner());
         q.waiting_prefills += 1;
-        while q.running {
+        while q.running || (q.last_was_prefill && !q.pending.is_empty()) {
             q = self.batch_cv.wait(q).unwrap_or_else(|p| p.into_inner());
         }
         q.waiting_prefills -= 1;
         q.running = true;
+        q.last_was_prefill = true;
         drop(q);
 
         let res = {
@@ -364,12 +367,15 @@ impl ActiveModel {
             if let Ok(res) = rx.try_recv() {
                 return res;
             }
-            if !q.running && q.waiting_prefills == 0 && !q.pending.is_empty() {
+            if !q.running
+                && (q.waiting_prefills == 0 || q.last_was_prefill)
+                && !q.pending.is_empty()
+            {
                 let target_batch = self.slot_counts().0.clamp(1, 8);
                 if target_batch > 1 && q.pending.len() < target_batch {
                     let deadline = Instant::now() + Duration::from_micros(250);
                     while !q.running
-                        && q.waiting_prefills == 0
+                        && (q.waiting_prefills == 0 || q.last_was_prefill)
                         && q.pending.len() < target_batch
                     {
                         let rem = deadline.saturating_duration_since(Instant::now());
@@ -385,11 +391,15 @@ impl ActiveModel {
                             break;
                         }
                     }
-                    if q.running || q.waiting_prefills > 0 || q.pending.is_empty() {
+                    if q.running
+                        || (q.waiting_prefills > 0 && !q.last_was_prefill)
+                        || q.pending.is_empty()
+                    {
                         continue;
                     }
                 }
                 q.running = true;
+                q.last_was_prefill = false;
                 let take = q.pending.len().min(8);
                 let batch: Vec<PendingBatchDecode> = q.pending.drain(..take).collect();
                 drop(q);

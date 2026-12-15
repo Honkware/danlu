@@ -201,6 +201,23 @@ impl Qwen4State {
         let raw_ik_bytes = opts.max_seq_len * dims.idx_head_dim * 2;
         let pooled_k_bytes = max_blocks * dims.idx_head_dim * 4;
 
+        let total_qsa_kv = q_layers * (2 * kv_bytes + 2 * kv_sc_bytes.max(16));
+        let (free_vram, _) = ctx.mem_free_total().unwrap_or((0, 0));
+        let vram_reserve = if crate::placement::detect_wddm_or_wsl2() {
+            1536usize << 20
+        } else {
+            512usize << 20
+        };
+        let offload_qsa_kv = free_vram > 0 && total_qsa_kv.saturating_add(vram_reserve) > free_vram;
+        let alloc_kv_buf = |bytes: usize| -> Result<CudaBuffer, QuantError> {
+            if offload_qsa_kv {
+                ctx.alloc_mapped_host_zeroed(bytes)
+                    .or_else(|_| ctx.alloc(bytes))
+            } else {
+                ctx.alloc(bytes)
+            }
+        };
+
         let mut qsa_kv_k = Vec::with_capacity(q_layers);
         let mut qsa_kv_v = Vec::with_capacity(q_layers);
         let mut qsa_kv_scale_k = Vec::with_capacity(q_layers);
@@ -208,10 +225,10 @@ impl Qwen4State {
         let mut qsa_raw_ik = Vec::with_capacity(q_layers);
         let mut qsa_pooled_k = Vec::with_capacity(q_layers);
         for _ in 0..q_layers {
-            qsa_kv_k.push(ctx.alloc(kv_bytes)?);
-            qsa_kv_v.push(ctx.alloc(kv_bytes)?);
-            qsa_kv_scale_k.push(ctx.alloc(kv_sc_bytes.max(16))?);
-            qsa_kv_scale_v.push(ctx.alloc(kv_sc_bytes.max(16))?);
+            qsa_kv_k.push(alloc_kv_buf(kv_bytes)?);
+            qsa_kv_v.push(alloc_kv_buf(kv_bytes)?);
+            qsa_kv_scale_k.push(alloc_kv_buf(kv_sc_bytes.max(16))?);
+            qsa_kv_scale_v.push(alloc_kv_buf(kv_sc_bytes.max(16))?);
             qsa_raw_ik.push(ctx.alloc(raw_ik_bytes)?);
             qsa_pooled_k.push(ctx.alloc(pooled_k_bytes)?);
         }
