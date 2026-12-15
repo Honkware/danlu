@@ -132,12 +132,22 @@ pub enum MetalGatedPair {
         up_k_bits: u32,
         up_cb_id: u32,
     },
+    Q4K {
+        w: MetalBuffer,
+        inter: u32,
+        cols: u32,
+    },
+    Iq4Xs {
+        w: MetalBuffer,
+        inter: u32,
+        cols: u32,
+    },
 }
 
 impl MetalGatedPair {
     pub fn byte_len(&self) -> usize {
         match self {
-            Self::Bf16 { w, .. } => w.bytes,
+            Self::Bf16 { w, .. } | Self::Q4K { w, .. } | Self::Iq4Xs { w, .. } => w.bytes,
             Self::Fp8 { w, scales, .. } => w.bytes + scales.bytes,
             Self::Nvfp4 {
                 packed,
@@ -1062,6 +1072,43 @@ pub(crate) fn upload_metal_gated_pair(
             up_cb_id: *u_cb,
         });
     }
+    let (gate, up) = if mode != DenseQuantMode::Bf16
+        && cols >= 256
+        && cols.is_multiple_of(256)
+        && inter < 32768
+    {
+        match (gate, up) {
+            (
+                DecodedMatrix::RawQ4K {
+                    bytes: mut g_bytes, ..
+                },
+                DecodedMatrix::RawQ4K { bytes: u_bytes, .. },
+            ) => {
+                g_bytes.extend_from_slice(&u_bytes);
+                return Ok(MetalGatedPair::Q4K {
+                    w: ctx.upload_bytes(&g_bytes)?,
+                    inter: inter as u32,
+                    cols: cols as u32,
+                });
+            }
+            (
+                DecodedMatrix::RawIq4Xs {
+                    bytes: mut g_bytes, ..
+                },
+                DecodedMatrix::RawIq4Xs { bytes: u_bytes, .. },
+            ) => {
+                g_bytes.extend_from_slice(&u_bytes);
+                return Ok(MetalGatedPair::Iq4Xs {
+                    w: ctx.upload_bytes(&g_bytes)?,
+                    inter: inter as u32,
+                    cols: cols as u32,
+                });
+            }
+            other => other,
+        }
+    } else {
+        (gate, up)
+    };
     let gate = materialize_matrix_bf16_if_exl3(ctx, kernels, gate)?;
     let up = materialize_matrix_bf16_if_exl3(ctx, kernels, up)?;
     let eff = effective_quant_mode(mode, cols);

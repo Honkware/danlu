@@ -63,8 +63,10 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
             vec![
                 "gemv_q4k_t1_bf16",
                 "linear_q4k_bf16",
+                "gemm_mma_q4k",
                 "gemv_iq4xs_t1_bf16",
                 "linear_iq4xs_bf16",
+                "gemm_mma_iq4xs",
             ],
         ),
         (
@@ -275,7 +277,7 @@ fn qwen4_msl_module_matches_static_oracle_and_exports_all_kernels() {
         assert_eq!(src.matches('(').count(), src.matches(')').count(), "{mod_name} unbalanced parens");
         total_kernels += src.matches("kernel void ").count();
     }
-    assert_eq!(total_kernels, 92);
+    assert_eq!(total_kernels, 94);
 }
 
 #[test]
