@@ -856,6 +856,22 @@ impl MetalBuffer {
     pub fn read_pod<T: Pod>(&self, offset_bytes: usize, dst: &mut [T]) -> Result<(), QuantError> {
         self.read_bytes(offset_bytes, bytemuck::cast_slice_mut(dst))
     }
+
+    pub fn copy_from(&self, src: &MetalBuffer) -> Result<(), QuantError> {
+        if self.bytes != src.bytes {
+            return Err(QuantError::OutOfBounds(format!(
+                "MetalBuffer copy_from size mismatch: dst={} != src={}",
+                self.bytes, src.bytes
+            )));
+        }
+        if self.bytes > 0 && self.contents != src.contents {
+            // SAFETY: Both buffers are `StorageModeShared` with synchronized CPU access and
+            // `self.contents != src.contents` ensures distinct non-overlapping allocations of
+            // `self.bytes` bytes.
+            unsafe { ptr::copy_nonoverlapping(src.contents, self.contents, self.bytes) };
+        }
+        Ok(())
+    }
 }
 
 pub struct MetalLibrary {

@@ -214,6 +214,28 @@ pub struct MetalGdnSlotState {
     pub layers: Vec<MetalGdnLayerState>,
 }
 
+pub struct MetalGdnSlotSnapshot {
+    pub layers: Vec<MetalGdnLayerState>,
+}
+
+fn copy_gdn_layer_states(
+    dst: &[MetalGdnLayerState],
+    src: &[MetalGdnLayerState],
+) -> Result<(), RuntimeError> {
+    if dst.len() != src.len() {
+        return Err(RuntimeError::StateError(format!(
+            "GDN snapshot layer count mismatch: dst={} != src={}",
+            dst.len(),
+            src.len()
+        )));
+    }
+    for (dst_l, src_l) in dst.iter().zip(src.iter()) {
+        dst_l.conv_state.copy_from(&src_l.conv_state)?;
+        dst_l.s_state.copy_from(&src_l.s_state)?;
+    }
+    Ok(())
+}
+
 pub struct MetalGdnStatePool {
     pub slots: Vec<MetalGdnSlotState>,
     pub total_bytes: usize,
@@ -295,6 +317,66 @@ impl MetalGdnStatePool {
             layer.s_state.zero_fill();
         }
         Ok(())
+    }
+
+    pub fn alloc_slot_snapshot(
+        &self,
+        ctx: &MetalContext,
+        slot: usize,
+    ) -> Result<MetalGdnSlotSnapshot, RuntimeError> {
+        if self.slots.is_empty() {
+            return Ok(MetalGdnSlotSnapshot { layers: Vec::new() });
+        }
+        let slot_st = self.slots.get(slot).ok_or_else(|| {
+            RuntimeError::InvalidPlan(format!(
+                "GDN state slot {slot} >= {}",
+                self.slots.len()
+            ))
+        })?;
+        let mut layers = Vec::with_capacity(slot_st.layers.len());
+        for layer in &slot_st.layers {
+            let conv_state = ctx.alloc_zeroed(layer.conv_state.bytes)?;
+            let s_state = ctx.alloc_zeroed(layer.s_state.bytes)?;
+            layers.push(MetalGdnLayerState {
+                conv_state,
+                s_state,
+            });
+        }
+        Ok(MetalGdnSlotSnapshot { layers })
+    }
+
+    pub fn snapshot_slot(
+        &self,
+        slot: usize,
+        dst: &MetalGdnSlotSnapshot,
+    ) -> Result<(), RuntimeError> {
+        if self.slots.is_empty() {
+            return Ok(());
+        }
+        let slot_st = self.slots.get(slot).ok_or_else(|| {
+            RuntimeError::InvalidPlan(format!(
+                "GDN state slot {slot} >= {}",
+                self.slots.len()
+            ))
+        })?;
+        copy_gdn_layer_states(&dst.layers, &slot_st.layers)
+    }
+
+    pub fn restore_slot(
+        &self,
+        slot: usize,
+        src: &MetalGdnSlotSnapshot,
+    ) -> Result<(), RuntimeError> {
+        if self.slots.is_empty() {
+            return Ok(());
+        }
+        let slot_st = self.slots.get(slot).ok_or_else(|| {
+            RuntimeError::InvalidPlan(format!(
+                "GDN state slot {slot} >= {}",
+                self.slots.len()
+            ))
+        })?;
+        copy_gdn_layer_states(&slot_st.layers, &src.layers)
     }
 }
 
@@ -1718,6 +1800,7 @@ pub struct UnifiedMetalEngine {
     pub spec_enabled: bool,
     pub kv_pool: MetalPagedKvPool,
     pub gdn_pool: MetalGdnStatePool,
+    pub gdn_spec_snapshot: Option<MetalGdnSlotSnapshot>,
     pub kv_mgr: SlotPageTable,
     pub scratch: MetalScratch,
 }
@@ -1846,6 +1929,7 @@ impl UnifiedMetalEngine {
             spec_enabled,
             kv_pool,
             gdn_pool,
+            gdn_spec_snapshot: None,
             kv_mgr,
             scratch,
         })
@@ -2097,12 +2181,8 @@ impl UnifiedMetalEngine {
         let mut ttft_ms: Option<f64> = None;
         let mut decode_start: Option<Instant> = None;
         let mut suffix_drafter = SuffixDrafter::new(prompt_ids, 6);
+        let has_gdn = self.config.gdn_layer_count() > 0;
         let suffix_spec_eligible = self.spec_enabled
-            && !self
-                .config
-                .layer_kinds
-                .iter()
-                .any(|k| matches!(k, LayerKind::GatedDeltaNet { .. }))
             && !matches!(
                 self.weights.lm_head,
                 MetalLinear::Exl3 { .. } | MetalLinear::Q4K { .. } | MetalLinear::Iq4Xs { .. }
@@ -2151,11 +2231,19 @@ impl UnifiedMetalEngine {
                     let ptok = *generated
                         .last()
                         .ok_or_else(|| RuntimeError::StateError("missing previous token".into()))?;
+                    let pos_before = self.kv_mgr.slot_seq_len(slot)?;
+                    let avail_seq = self.opts.max_seq_len.saturating_sub(pos_before + 1);
                     let remaining = max_new_tokens - generated.len();
-                    let mut draft = suffix_drafter.propose(remaining.saturating_sub(1).min(6));
+                    let draft_cap = if has_gdn {
+                        remaining.saturating_sub(1).min(avail_seq)
+                    } else {
+                        remaining.saturating_sub(1)
+                    };
+                    let mut draft = suffix_drafter.propose(draft_cap.min(6));
                     if draft.len() < 2
                         && let Some(ref mtp) = self.mtp_head
                         && remaining >= 3
+                        && (!has_gdn || avail_seq >= 2)
                     {
                         draft = mtp.draft_tokens(
                             &self.ctx,
@@ -2165,17 +2253,27 @@ impl UnifiedMetalEngine {
                             &self.config,
                             ptok,
                             last_hidden_row,
-                            remaining.saturating_sub(1).min(3),
+                            draft_cap.min(3),
                         )?;
                     }
                     if draft.len() >= 2 {
-                        let pos_before = self.kv_mgr.slot_seq_len(slot)?;
+                        if has_gdn {
+                            if self.gdn_spec_snapshot.is_none() {
+                                self.gdn_spec_snapshot =
+                                    Some(self.gdn_pool.alloc_slot_snapshot(&self.ctx, slot)?);
+                            }
+                            let snap = self.gdn_spec_snapshot.as_ref().ok_or_else(|| {
+                                RuntimeError::StateError("missing GDN snapshot".into())
+                            })?;
+                            self.gdn_pool.snapshot_slot(slot, snap)?;
+                        }
                         let mut verify_batch = Vec::with_capacity(draft.len() + 1);
                         verify_batch.push(ptok);
                         verify_batch.extend_from_slice(&draft);
                         let targets = self.verify_tokens_greedy(slot, &verify_batch)?;
                         let mut accepted = 0usize;
                         let mut stopped = false;
+                        let mut bonus_emitted = false;
                         for (i, &d_tok) in draft.iter().enumerate() {
                             let t_tok = targets[i];
                             let matched = t_tok == d_tok;
@@ -2192,6 +2290,7 @@ impl UnifiedMetalEngine {
                                 accepted += 1;
                             }
                             let mut guard_stop = false;
+                            let mut guard_break = false;
                             if let Some(g) = guard.as_deref_mut() {
                                 let piece = decode_guard_piece(
                                     t_tok,
@@ -2208,7 +2307,7 @@ impl UnifiedMetalEngine {
                                     GuardAction::Continue => {}
                                     GuardAction::ForceToken(_)
                                     | GuardAction::BiasToken { .. } => {
-                                        break;
+                                        guard_break = true;
                                     }
                                 }
                             }
@@ -2220,7 +2319,7 @@ impl UnifiedMetalEngine {
                                 stopped = true;
                                 break;
                             }
-                            if !matched {
+                            if !matched || guard_break {
                                 break;
                             }
                         }
@@ -2232,6 +2331,7 @@ impl UnifiedMetalEngine {
                                 None | Some(GuardAction::Continue)
                             )
                         {
+                            bonus_emitted = true;
                             let bonus = targets[draft.len()];
                             let is_eos_stop = stop_on_eos
                                 && (self.config.eos_token_ids.contains(&bonus)
@@ -2261,8 +2361,35 @@ impl UnifiedMetalEngine {
                                 stopped = true;
                             }
                         }
-                        self.rewind_slot(slot, pos_before + 1 + accepted)?;
-                        last_hidden_row = accepted.min(verify_batch.len().saturating_sub(1));
+                        if has_gdn {
+                            if accepted == draft.len() && !stopped && bonus_emitted {
+                                last_hidden_row = accepted.min(verify_batch.len().saturating_sub(1));
+                            } else {
+                                let snap = self.gdn_spec_snapshot.as_ref().ok_or_else(|| {
+                                    RuntimeError::StateError("missing GDN snapshot".into())
+                                })?;
+                                self.gdn_pool.restore_slot(slot, snap)?;
+                                self.rewind_slot(slot, pos_before)?;
+                                if !stopped {
+                                    let replay_len = if accepted == draft.len() {
+                                        accepted
+                                    } else {
+                                        1 + accepted
+                                    };
+                                    last_hidden_row = self.run_hidden_forward_chunk(
+                                        slot,
+                                        &verify_batch[..replay_len],
+                                        pos_before,
+                                    )?;
+                                } else {
+                                    last_hidden_row =
+                                        accepted.min(verify_batch.len().saturating_sub(1));
+                                }
+                            }
+                        } else {
+                            self.rewind_slot(slot, pos_before + 1 + accepted)?;
+                            last_hidden_row = accepted.min(verify_batch.len().saturating_sub(1));
+                        }
                         suffix_drafter.record_outcome(draft.len(), accepted);
                         if stopped {
                             break;
@@ -5188,5 +5315,142 @@ mod tests {
                 cur_g[si].1 = nt;
             }
         }
+    }
+
+    #[test]
+    fn qwen35_gdn_suffix_spec_matches_plain_greedy_exact_tokens() {
+        if probe_metal_device(0).is_none() {
+            return;
+        }
+        let hidden = 64u64;
+        let inter = 128u64;
+        let vocab = 256u64;
+        let num_heads = 4u64;
+        let num_kv_heads = 2u64;
+        let head_dim = 32u64;
+        let qk_heads = 2u64;
+        let v_heads = 4u64;
+        let state_dim = 16u64;
+        let conv_ch = (2 * qk_heads + v_heads) * state_dim;
+        let v_dim = v_heads * state_dim;
+        let q_dim = num_heads * head_dim;
+        let kv_dim = num_kv_heads * head_dim;
+
+        let kv = vec![
+            ("general.architecture", GgufMetaValue::String("qwen35".into())),
+            ("qwen35.block_count", GgufMetaValue::U32(4)),
+            ("qwen35.embedding_length", GgufMetaValue::U32(hidden as u32)),
+            ("qwen35.feed_forward_length", GgufMetaValue::U32(inter as u32)),
+            ("qwen35.attention.head_count", GgufMetaValue::U32(num_heads as u32)),
+            ("qwen35.attention.head_count_kv", GgufMetaValue::U32(num_kv_heads as u32)),
+            ("qwen35.attention.key_length", GgufMetaValue::U32(head_dim as u32)),
+            ("qwen35.rope.dimension_count", GgufMetaValue::U32(8)),
+            ("qwen35.rope.freq_base", GgufMetaValue::F32(10_000.0)),
+            ("qwen35.attention.layer_norm_rms_epsilon", GgufMetaValue::F32(1e-6)),
+            ("qwen35.full_attention_interval", GgufMetaValue::U32(4)),
+            ("qwen35.ssm.conv_kernel", GgufMetaValue::U32(4)),
+            ("qwen35.ssm.state_size", GgufMetaValue::U32(state_dim as u32)),
+            ("qwen35.ssm.group_count", GgufMetaValue::U32(qk_heads as u32)),
+            ("qwen35.ssm.time_step_rank", GgufMetaValue::U32(v_heads as u32)),
+            ("qwen35.vocab_size", GgufMetaValue::U32(vocab as u32)),
+        ];
+        let mut seed = 0x5135_59EC_ABCD_0001u64;
+        let mut f32_tensors: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
+        let mut push_t = |name: &str, ne0: u64, ne1: u64, scale: f32, bias: f32| {
+            let shape = if ne1 == 1 { vec![ne0] } else { vec![ne0, ne1] };
+            let vals = det_f32_vec((ne0 * ne1) as usize, &mut seed, scale, bias);
+            f32_tensors.push((name.to_string(), shape, vals));
+        };
+        push_t("token_embd.weight", hidden, vocab, 0.25, 0.0);
+        push_t("output_norm.weight", hidden, 1, 0.05, 1.0);
+        push_t("output.weight", hidden, vocab, 0.2, 0.0);
+        for l in 0..4 {
+            push_t(&format!("blk.{l}.attn_norm.weight"), hidden, 1, 0.05, 1.0);
+            push_t(&format!("blk.{l}.ffn_norm.weight"), hidden, 1, 0.05, 1.0);
+            push_t(&format!("blk.{l}.ffn_gate.weight"), hidden, inter, 0.12, 0.0);
+            push_t(&format!("blk.{l}.ffn_up.weight"), hidden, inter, 0.12, 0.0);
+            push_t(&format!("blk.{l}.ffn_down.weight"), inter, hidden, 0.12, 0.0);
+            if l == 3 {
+                push_t(&format!("blk.{l}.attn_q.weight"), hidden, q_dim * 2, 0.12, 0.0);
+                push_t(&format!("blk.{l}.attn_k.weight"), hidden, kv_dim, 0.12, 0.0);
+                push_t(&format!("blk.{l}.attn_v.weight"), hidden, kv_dim, 0.12, 0.0);
+                push_t(&format!("blk.{l}.attn_output.weight"), q_dim, hidden, 0.12, 0.0);
+                push_t(&format!("blk.{l}.attn_q_norm.weight"), head_dim, 1, 0.05, 1.0);
+                push_t(&format!("blk.{l}.attn_k_norm.weight"), head_dim, 1, 0.05, 1.0);
+            } else {
+                push_t(&format!("blk.{l}.attn_qkv.weight"), hidden, conv_ch, 0.12, 0.0);
+                push_t(&format!("blk.{l}.attn_gate.weight"), hidden, v_dim, 0.12, 0.0);
+                push_t(&format!("blk.{l}.ssm_alpha.weight"), hidden, v_heads, 0.12, 0.0);
+                push_t(&format!("blk.{l}.ssm_beta.weight"), hidden, v_heads, 0.12, 0.0);
+                push_t(&format!("blk.{l}.ssm_out.weight"), v_dim, hidden, 0.12, 0.0);
+                push_t(&format!("blk.{l}.ssm_conv1d.weight"), 4, conv_ch, 0.15, 0.0);
+                push_t(&format!("blk.{l}.ssm_dt.bias"), v_heads, 1, 0.1, 0.05);
+                push_t(&format!("blk.{l}.ssm_a"), v_heads, 1, 0.05, -0.15);
+                push_t(&format!("blk.{l}.ssm_norm.weight"), state_dim, 1, 0.05, 1.0);
+            }
+        }
+        let gdn_dir = std::env::temp_dir().join(format!(
+            "athanor_metal_gdn_spec_{}",
+            std::process::id()
+        ));
+        if gdn_dir.exists() {
+            std::fs::remove_dir_all(&gdn_dir).unwrap();
+        }
+        std::fs::create_dir_all(&gdn_dir).unwrap();
+        let gdn_gguf = gdn_dir.join("model.gguf");
+        let gg_refs: Vec<(&str, GgmlType, &[u64], &[u8])> = f32_tensors
+            .iter()
+            .map(|(n, s, vals)| {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), vals.len() * 4)
+                };
+                (n.as_str(), GgmlType::F32, s.as_slice(), bytes)
+            })
+            .collect();
+        write_gguf_file(&gdn_gguf, &kv, &gg_refs).unwrap();
+        let gg_arch = GgufArchive::open(&gdn_gguf).unwrap();
+        let gdn_cfg = gg_arch.model_config().expect("qwen35 config").clone();
+        let gdn_opts = UnifiedOptions {
+            quant: UnifiedQuantPref::Bf16,
+            kv_cache: UnifiedKvCacheMode::Bf16,
+            max_slots: 1,
+            max_seq_len: 128,
+            ..UnifiedOptions::default()
+        };
+        let mut engine = UnifiedMetalEngine::open_from_source(&gg_arch, gdn_cfg, gdn_opts).unwrap();
+        std::fs::remove_dir_all(&gdn_dir).unwrap();
+
+        let prompt = [1u32, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4];
+        let greedy = SamplingParams::default();
+
+        engine.reset_slot(0).unwrap();
+        engine.set_spec_enabled(false);
+        let (plain_toks, _) = engine
+            .generate_stream(0, &prompt, 20, false, &greedy, None, None, |_| true)
+            .unwrap();
+
+        engine.reset_slot(0).unwrap();
+        engine.set_spec_enabled(true);
+        let (spec_toks, _) = engine
+            .generate_stream(0, &prompt, 20, false, &greedy, None, None, |_| true)
+            .unwrap();
+
+        assert_eq!(plain_toks.len(), 20);
+        assert_eq!(spec_toks, plain_toks);
+
+        // Explicitly verify batched GDN verify + snapshot/restore rollback parity.
+        let verify_batch = [1u32, 11, 22, 33, 44, 55];
+        engine.reset_slot(0).unwrap();
+        let snap = engine.gdn_pool.alloc_slot_snapshot(&engine.ctx, 0).unwrap();
+        engine.gdn_pool.snapshot_slot(0, &snap).unwrap();
+        let batched = engine.verify_tokens_greedy(0, &verify_batch).unwrap();
+        engine.gdn_pool.restore_slot(0, &snap).unwrap();
+        engine.rewind_slot(0, 0).unwrap();
+
+        let mut step_by_step = Vec::with_capacity(verify_batch.len());
+        for &tok in &verify_batch {
+            step_by_step.push(engine.decode_step_greedy(0, tok).unwrap());
+        }
+        assert_eq!(batched, step_by_step);
     }
 }
