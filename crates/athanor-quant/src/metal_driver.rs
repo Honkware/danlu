@@ -70,6 +70,7 @@ struct RawMetalApi {
     sel_recommended_max_working_set_size: Sel,
     sel_max_buffer_length: Sel,
     sel_max_threadgroup_memory_length: Sel,
+    sel_supports_family: Sel,
     sel_new_command_queue: Sel,
     sel_new_buffer_with_length_options: Sel,
     sel_contents: Sel,
@@ -190,6 +191,7 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
             sel_recommended_max_working_set_size: sel(b"recommendedMaxWorkingSetSize\0"),
             sel_max_buffer_length: sel(b"maxBufferLength\0"),
             sel_max_threadgroup_memory_length: sel(b"maxThreadgroupMemoryLength\0"),
+            sel_supports_family: sel(b"supportsFamily:\0"),
             sel_new_command_queue: sel(b"newCommandQueue\0"),
             sel_new_buffer_with_length_options: sel(b"newBufferWithLength:options:\0"),
             sel_contents: sel(b"contents\0"),
@@ -388,6 +390,17 @@ pub struct MetalDeviceInfo {
     pub recommended_max_working_set_bytes: u64,
     pub max_buffer_length: u64,
     pub max_threadgroup_memory_bytes: u64,
+    pub apple_gpu_family: u32,
+    pub supports_simdgroup_matrix: bool,
+    pub supports_nax_tensor_ops: bool,
+}
+
+unsafe fn supports_gpu_family(api: &RawMetalApi, dev: Id, family: isize) -> bool {
+    let f: unsafe extern "C" fn(Id, Sel, isize) -> u8 =
+        // SAFETY: `objc_msgSend` cast to `-[MTLDevice supportsFamily:]` (NSInteger -> BOOL).
+        unsafe { std::mem::transmute(api.objc_msg_send) };
+    // SAFETY: Caller holds an active `AutoreleasePool` and retained `dev`.
+    unsafe { f(dev, api.sel_supports_family, family) != 0 }
 }
 
 unsafe fn query_device_info(
@@ -415,6 +428,17 @@ unsafe fn query_device_info(
     // SAFETY: Scalar uint64 getter on `id<MTLDevice>`.
     let max_threadgroup_memory_bytes =
         unsafe { msg_u64(api, dev, api.sel_max_threadgroup_memory_length) };
+    // MTLGPUFamilyApple7..10 = 1007..1010
+    let mut apple_gpu_family = 0u32;
+    for (enum_val, fam) in [(1010isize, 10u32), (1009, 9), (1008, 8), (1007, 7)] {
+        // SAFETY: Valid retained `MTLDevice` and `NSInteger` GPU family enum.
+        if unsafe { supports_gpu_family(api, dev, enum_val) } {
+            apple_gpu_family = fam;
+            break;
+        }
+    }
+    let supports_simdgroup_matrix = apple_gpu_family >= 7;
+    let supports_nax_tensor_ops = apple_gpu_family >= 10;
     MetalDeviceInfo {
         ordinal,
         registry_id,
@@ -423,6 +447,94 @@ unsafe fn query_device_info(
         recommended_max_working_set_bytes,
         max_buffer_length,
         max_threadgroup_memory_bytes,
+        apple_gpu_family,
+        supports_simdgroup_matrix,
+        supports_nax_tensor_ops,
+    }
+}
+
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+
+struct RawQosApi {
+    _lib: *mut c_void,
+    pthread_self_fn: unsafe extern "C" fn() -> *mut c_void,
+    pthread_get_qos: unsafe extern "C" fn(*mut c_void, *mut u32, *mut i32) -> i32,
+    pthread_set_qos: unsafe extern "C" fn(u32, i32) -> i32,
+}
+
+// SAFETY: Resolved immutable dylib function pointers from `libSystem.B.dylib`.
+unsafe impl Send for RawQosApi {}
+// SAFETY: Stateless POSIX thread QoS queries and updates on current thread.
+unsafe impl Sync for RawQosApi {}
+
+static QOS_API: OnceLock<Option<RawQosApi>> = OnceLock::new();
+
+fn qos_api() -> Option<&'static RawQosApi> {
+    QOS_API
+        .get_or_init(|| {
+            let lib = open_dylib(b"/usr/lib/libSystem.B.dylib\0")?;
+            // SAFETY: macOS `libSystem.B.dylib` exports POSIX pthread QoS symbols.
+            unsafe {
+                let pthread_self_fn = load_opt_sym(lib, b"pthread_self\0")?;
+                let pthread_get_qos = load_opt_sym(lib, b"pthread_get_qos_class_np\0")?;
+                let pthread_set_qos = load_opt_sym(lib, b"pthread_set_qos_class_self_np\0")?;
+                Some(RawQosApi {
+                    _lib: lib,
+                    pthread_self_fn,
+                    pthread_get_qos,
+                    pthread_set_qos,
+                })
+            }
+        })
+        .as_ref()
+}
+
+pub fn current_thread_qos_class() -> Option<u32> {
+    let api = qos_api()?;
+    let mut cls = 0u32;
+    let mut rel = 0i32;
+    // SAFETY: `pthread_self()` returns valid handle for current thread; out ptrs are aligned.
+    let rc = unsafe { (api.pthread_get_qos)((api.pthread_self_fn)(), &mut cls, &mut rel) };
+    (rc == 0).then_some(cls)
+}
+
+/// Temporarily raises the calling thread's Darwin QoS class to `QOS_CLASS_USER_INTERACTIVE`
+/// while encoding Metal work so macOS schedules encode loops onto performance cores.
+/// Clean no-op on non-macOS systems.
+pub struct MetalEncodeQosGuard {
+    prev: Option<(u32, i32)>,
+}
+
+impl MetalEncodeQosGuard {
+    pub fn enter_user_interactive() -> Self {
+        let Some(api) = qos_api() else {
+            return Self { prev: None };
+        };
+        let mut cls = 0u32;
+        let mut rel = 0i32;
+        // SAFETY: Query current thread QoS before overriding.
+        let rc = unsafe { (api.pthread_get_qos)((api.pthread_self_fn)(), &mut cls, &mut rel) };
+        if rc != 0 || cls == QOS_CLASS_USER_INTERACTIVE {
+            return Self { prev: None };
+        }
+        // SAFETY: Valid Darwin QoS class constant with relative priority 0.
+        let set_rc = unsafe { (api.pthread_set_qos)(QOS_CLASS_USER_INTERACTIVE, 0) };
+        if set_rc == 0 {
+            Self {
+                prev: Some((cls, rel)),
+            }
+        } else {
+            Self { prev: None }
+        }
+    }
+}
+
+impl Drop for MetalEncodeQosGuard {
+    fn drop(&mut self) {
+        if let (Some((cls, rel)), Some(api)) = (self.prev.take(), qos_api()) {
+            // SAFETY: Restores previous valid `(cls, rel)` captured in `enter_user_interactive`.
+            let _ = unsafe { (api.pthread_set_qos)(cls, rel) };
+        }
     }
 }
 

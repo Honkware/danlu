@@ -21,8 +21,8 @@ use athanor_quant::msl::{
     MslQwen4GdnRecParams, MslSoftcapParams, build_msl_qwen4_module,
 };
 use athanor_quant::{
-    MetalBuffer, MetalComputeEncoder, MetalContext, MetalLibrary, MetalPipeline, MtlSize,
-    QuantError, TensorSource, Tokenizer,
+    MetalBuffer, MetalComputeEncoder, MetalContext, MetalEncodeQosGuard, MetalLibrary,
+    MetalPipeline, MtlSize, QuantError, TensorSource, Tokenizer,
 };
 use athanor_sched::spec::SplitMix64;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
@@ -1471,11 +1471,32 @@ impl UnifiedMetalEngine {
 
         let gdn_state_bytes = MetalGdnStatePool::estimate_total_bytes(&cfg, max_slots);
         let per_page_bytes = estimate_kv_cache_bytes(&cfg, UNIFIED_KV_PAGE_TOKENS).max(1) as usize;
-        let headroom = (working_set as usize / 8).max(256 << 20);
-        let avail_kv = (working_set as usize).saturating_sub(
+        let min_kv_bytes = max_pages_per_slot * per_page_bytes;
+        let min_required_bytes =
+            weights.total_bytes + scratch.total_bytes + gdn_state_bytes + min_kv_bytes;
+        let budget_bytes = opts.effective_memory_budget_bytes(working_set, 88);
+        if let Some(budget) = budget_bytes
+            && (min_required_bytes as u64) > budget
+        {
+            return Err(RuntimeError::InvalidPlan(format!(
+                "Metal memory budget exceeded: minimum footprint {:.2} GiB (weights {:.2} GiB + min KV {:.2} GiB for max_seq={}) > budget {:.2} GiB; lower --max-seq, use compressed --kv-cache, or override --memory-budget-gib 0",
+                (min_required_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                (weights.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                (min_kv_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                opts.max_seq_len,
+                (budget as f64) / (1024.0 * 1024.0 * 1024.0),
+            )));
+        }
+        let headroom = if budget_bytes.is_some() {
+            0usize
+        } else {
+            (working_set as usize / 8).max(256 << 20)
+        };
+        let cap_bytes = budget_bytes.unwrap_or(working_set) as usize;
+        let avail_kv = cap_bytes.saturating_sub(
             weights.total_bytes + scratch.total_bytes + gdn_state_bytes + headroom,
         );
-        let max_by_mem = if working_set > 0 {
+        let max_by_mem = if cap_bytes > 0 {
             avail_kv / per_page_bytes
         } else {
             desired_pages
@@ -2127,6 +2148,7 @@ impl UnifiedMetalEngine {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<usize, RuntimeError> {
+        let _qos = MetalEncodeQosGuard::enter_user_interactive();
         let t_count = tokens.len();
         self.prepare_chunk_inputs(slot, tokens, start_pos)?;
 
@@ -2146,6 +2168,7 @@ impl UnifiedMetalEngine {
         token: u32,
         k_top: usize,
     ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        let _qos = MetalEncodeQosGuard::enter_user_interactive();
         let pos = self.kv_mgr.slot_seq_len(slot)?;
         self.prepare_chunk_inputs(slot, &[token], pos)?;
 
@@ -2192,6 +2215,7 @@ impl UnifiedMetalEngine {
         slot: usize,
         token: u32,
     ) -> Result<Vec<f32>, RuntimeError> {
+        let _qos = MetalEncodeQosGuard::enter_user_interactive();
         let pos = self.kv_mgr.slot_seq_len(slot)?;
         self.prepare_chunk_inputs(slot, &[token], pos)?;
 

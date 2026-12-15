@@ -360,6 +360,7 @@ async fn main() -> Result<()> {
                 kv_cache: qwen4.kv_cache.to_unified(),
                 use_graphs: !qwen4.no_graphs,
                 use_pdl: !qwen4.no_pdl,
+                memory_budget_bytes: qwen4.memory_budget_bytes(),
             };
             let resolve_opts = ResolveHfOptions {
                 offline: resolved.offline,

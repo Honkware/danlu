@@ -744,9 +744,10 @@ pub fn run_once(
         max_seq_len: qwen4.max_seq,
         max_slots: max_slots.clamp(1, 32),
         quant: quant.to_pref(),
+        kv_cache: qwen4.kv_cache.to_unified(),
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
-        ..UnifiedOptions::default()
+        memory_budget_bytes: qwen4.memory_budget_bytes(),
     };
     let active = load_active_for_cli(
         model_spec,
@@ -895,9 +896,10 @@ pub fn chat_cmd(
         max_seq_len: qwen4.max_seq,
         max_slots: max_slots.clamp(1, 32),
         quant: quant.to_pref(),
+        kv_cache: qwen4.kv_cache.to_unified(),
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
-        ..UnifiedOptions::default()
+        memory_budget_bytes: qwen4.memory_budget_bytes(),
     };
     let active = load_active_for_cli(
         model_spec,
@@ -1272,9 +1274,10 @@ pub fn bench_cmd(
         max_seq_len: qwen4.max_seq,
         max_slots: max_slots.clamp(1, 32),
         quant: quant.to_pref(),
+        kv_cache: qwen4.kv_cache.to_unified(),
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
-        ..UnifiedOptions::default()
+        memory_budget_bytes: qwen4.memory_budget_bytes(),
     };
 
     let t_load = Instant::now();
@@ -1513,9 +1516,10 @@ pub fn parity_cmd(
         max_seq_len: qwen4.max_seq,
         max_slots: max_slots.clamp(1, 32),
         quant: quant.to_pref(),
+        kv_cache: qwen4.kv_cache.to_unified(),
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
-        ..UnifiedOptions::default()
+        memory_budget_bytes: qwen4.memory_budget_bytes(),
     };
 
     if compare_cpu_gpu {
@@ -2124,6 +2128,9 @@ pub fn doctor_cmd() -> Result<()> {
                 "recommended_max_working_set_gib": (dev.recommended_max_working_set_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
                 "max_buffer_length_gib": (dev.max_buffer_length as f64) / (1024.0 * 1024.0 * 1024.0),
                 "max_threadgroup_memory_bytes": dev.max_threadgroup_memory_bytes,
+                "apple_gpu_family": dev.apple_gpu_family,
+                "supports_simdgroup_matrix": dev.supports_simdgroup_matrix,
+                "supports_nax_tensor_ops": dev.supports_nax_tensor_ops,
                 "driver_mode": "pure-rust-libobjc",
             }));
         }
@@ -2149,7 +2156,7 @@ pub fn doctor_cmd() -> Result<()> {
         },
         "msl_runtime": {
             "mode": "pure-rust-msl",
-            "modules": ["msl_linear", "msl_transformer", "msl_moe_lmhead", "msl_qwen4"],
+            "modules": ["msl_linear", "msl_exl3", "msl_transformer", "msl_moe_lmhead", "msl_qwen4"],
             "xcode_required": false,
         },
         "vram_ready": !hw.cards.is_empty() || !cuda_devices.is_empty() || !metal_devices.is_empty(),

@@ -35,7 +35,8 @@ pub use matmul::{
 };
 pub use metal_driver::{
     MetalBuffer, MetalCommandBuffer, MetalComputeEncoder, MetalContext, MetalDeviceInfo,
-    MetalLibrary, MetalPipeline, MtlSize, metal_device_count, probe_metal_device,
+    MetalEncodeQosGuard, MetalLibrary, MetalPipeline, MtlSize, current_thread_qos_class,
+    metal_device_count, probe_metal_device,
 };
 pub use ple::{HostPleStore, NgramHistory, PLE_NGRAM_HEADS, PLE_SHARDS, PLE_TOKEN_BYTES, PleParams};
 pub use ptx::{PtxTarget, pack_bf16_mma_16x32};

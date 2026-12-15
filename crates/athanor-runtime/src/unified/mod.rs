@@ -131,6 +131,7 @@ pub struct UnifiedOptions {
     pub kv_cache: UnifiedKvCacheMode,
     pub use_graphs: bool,
     pub use_pdl: bool,
+    pub memory_budget_bytes: Option<u64>,
 }
 
 impl Default for UnifiedOptions {
@@ -143,7 +144,41 @@ impl Default for UnifiedOptions {
             kv_cache: UnifiedKvCacheMode::Bf16,
             use_graphs: true,
             use_pdl: true,
+            memory_budget_bytes: None,
         }
+    }
+}
+
+pub fn resolve_memory_budget_bytes(
+    opt_bytes: Option<u64>,
+    env_gib_raw: Option<&str>,
+    default_device_bytes: u64,
+    default_pct: u64,
+) -> Option<u64> {
+    if let Some(explicit) = opt_bytes {
+        return (explicit > 0).then_some(explicit);
+    }
+    if let Some(raw) = env_gib_raw
+        && let Ok(gib) = raw.trim().parse::<f64>()
+        && gib.is_finite()
+    {
+        if gib <= 0.0 {
+            return None;
+        }
+        return Some((gib * 1024.0 * 1024.0 * 1024.0) as u64);
+    }
+    (default_device_bytes > 0).then(|| default_device_bytes.saturating_mul(default_pct) / 100)
+}
+
+impl UnifiedOptions {
+    pub fn effective_memory_budget_bytes(&self, default_device_bytes: u64, default_pct: u64) -> Option<u64> {
+        let env_raw = std::env::var("ATHANOR_MEM_BUDGET_GIB").ok();
+        resolve_memory_budget_bytes(
+            self.memory_budget_bytes,
+            env_raw.as_deref(),
+            default_device_bytes,
+            default_pct,
+        )
     }
 }
 
@@ -580,5 +615,16 @@ mod tests {
             UnifiedKvCacheMode::Bf16.resolve_for_config(&cfg),
             UnifiedKvCacheMode::Bf16
         );
+    }
+
+    #[test]
+    fn memory_budget_resolution_handles_explicit_env_and_disable() {
+        let gib = 1024u64 * 1024 * 1024;
+        assert_eq!(resolve_memory_budget_bytes(None, None, 100 * gib, 88), Some(88 * gib));
+        assert_eq!(resolve_memory_budget_bytes(Some(0), None, 100 * gib, 88), None);
+        assert_eq!(resolve_memory_budget_bytes(Some(32 * gib), Some("0"), 100 * gib, 88), Some(32 * gib));
+        assert_eq!(resolve_memory_budget_bytes(None, Some("0"), 100 * gib, 88), None);
+        assert_eq!(resolve_memory_budget_bytes(None, Some("24"), 100 * gib, 88), Some(24 * gib));
+        assert_eq!(resolve_memory_budget_bytes(None, Some("bad"), 100 * gib, 90), Some(90 * gib));
     }
 }

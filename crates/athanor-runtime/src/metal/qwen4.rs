@@ -28,9 +28,9 @@ use athanor_quant::msl::{
     MslQwen4QsaPrepParams, MslQwen4QsaTopkParams, build_msl_qwen4_module,
 };
 use athanor_quant::{
-    HostPleStore, MetalBuffer, MetalComputeEncoder, MetalContext, MetalLibrary, MetalPipeline,
-    MtlSize, NgramHistory, PLE_NGRAM_HEADS, PLE_TOKEN_BYTES, QuantError, SafetensorsArchive,
-    TensorSource, Tokenizer,
+    HostPleStore, MetalBuffer, MetalComputeEncoder, MetalContext, MetalEncodeQosGuard,
+    MetalLibrary, MetalPipeline, MtlSize, NgramHistory, PLE_NGRAM_HEADS, PLE_TOKEN_BYTES,
+    QuantError, SafetensorsArchive, TensorSource, Tokenizer,
 };
 use athanor_sched::spec::SplitMix64;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
@@ -2123,6 +2123,7 @@ impl Qwen4MetalEngine {
         tokens: &[u32],
         mut prof: Option<&mut Qwen4Profile>,
     ) -> Result<usize, RuntimeError> {
+        let _qos = MetalEncodeQosGuard::enter_user_interactive();
         let t_count = tokens.len();
         if t_count == 0 || t_count > QWEN4_METAL_T_CHUNK {
             return Err(RuntimeError::InvalidArgument(format!(

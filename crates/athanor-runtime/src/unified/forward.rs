@@ -2092,10 +2092,22 @@ impl UnifiedEngine {
         let total_pages = (max_slots * max_pages_per_slot).max(16);
 
         let kv_mgr = SlotPageTable::new(max_slots, total_pages, max_pages_per_slot)?;
-        let (post_free_vram, _) = ctx.mem_free_total().unwrap_or((0, 0));
+        let (post_free_vram, total_vram) = ctx.mem_free_total().unwrap_or((0, 0));
         let resolved_kv_mode =
             opts.kv_cache
                 .resolve_with_vram(&cfg, total_pages, post_free_vram as u64);
+        if let Some(budget) = opts.effective_memory_budget_bytes(total_vram as u64, 90) {
+            let used_vram = (total_vram.saturating_sub(post_free_vram)) as u64;
+            let min_kv_bytes = crate::unified::estimate_kv_cache_bytes(&cfg, max_seq_len);
+            if used_vram.saturating_add(min_kv_bytes) > budget {
+                return Err(RuntimeError::InvalidPlan(format!(
+                    "CUDA memory budget exceeded: used {:.2} GiB + min KV {:.2} GiB > budget {:.2} GiB; lower --max-seq, use compressed --kv-cache, or override --memory-budget-gib 0",
+                    (used_vram as f64) / (1024.0 * 1024.0 * 1024.0),
+                    (min_kv_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                    (budget as f64) / (1024.0 * 1024.0 * 1024.0),
+                )));
+            }
+        }
         let kv_pool = GpuPagedKvPool::allocate(
             &ctx,
             &stream,

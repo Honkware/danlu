@@ -8,7 +8,10 @@ use athanor_quant::msl::{
     MslQwen4QsaPrepParams, MslQwen4QsaTopkParams, MslSoftcapParams, build_all_qwen4_msl_modules,
     build_all_unified_msl_modules, build_msl_qwen4_module,
 };
-use athanor_quant::{MetalContext, metal_device_count, probe_metal_device};
+use athanor_quant::{
+    MetalContext, MetalEncodeQosGuard, current_thread_qos_class, metal_device_count,
+    probe_metal_device,
+};
 use std::mem::{align_of, size_of};
 
 fn check_balanced_delimiters(src: &str, name: &str) {
@@ -260,5 +263,11 @@ fn metal_probe_and_open_handle_missing_framework_safely() {
     } else if count > 0 {
         let info = probe_metal_device(0).expect("macOS with Metal devices must probe ordinal 0");
         assert!(!info.name.is_empty());
+        assert_eq!(info.supports_simdgroup_matrix, info.apple_gpu_family >= 7);
+        assert_eq!(info.supports_nax_tensor_ops, info.apple_gpu_family >= 10);
+        let ctx = MetalContext::open(0).expect("Metal context opens on active macOS device");
+        assert_eq!(ctx.info.registry_id, info.registry_id);
+        let _guard = MetalEncodeQosGuard::enter_user_interactive();
+        assert!(current_thread_qos_class().is_some());
     }
 }
