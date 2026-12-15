@@ -7,6 +7,7 @@ use athanor_runtime::qwen4::{
     DenseQuantMode, GdnStateMode, KvCacheMode, LmHeadMode, Qwen4Engine, Qwen4Options,
     Qwen4RunStats, Qwen4SamplingParams, SpecMode,
 };
+use athanor_sched::spec::DraftPolicyKind;
 use athanor_verify::automaton::JsonSchemaAutomaton;
 use serde_json::json;
 use std::fmt::Write as _;
@@ -119,6 +120,24 @@ impl From<CliSpecMode> for SpecMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum CliDraftPolicy {
+    Static,
+    #[default]
+    Voi,
+    Adaptive,
+}
+
+impl From<CliDraftPolicy> for DraftPolicyKind {
+    fn from(v: CliDraftPolicy) -> Self {
+        match v {
+            CliDraftPolicy::Static => Self::Static,
+            CliDraftPolicy::Voi => Self::Voi,
+            CliDraftPolicy::Adaptive => Self::Adaptive,
+        }
+    }
+}
+
 #[derive(clap::Args, Clone, Debug)]
 pub struct Qwen4CliArgs {
     #[arg(long, value_enum, default_value_t = CliDenseQuant::Nvfp4)]
@@ -137,6 +156,8 @@ pub struct Qwen4CliArgs {
     pub kv_cache: CliKvCache,
     #[arg(long, value_enum, default_value_t = CliSpecMode::Bayesian)]
     pub spec: CliSpecMode,
+    #[arg(long, value_enum, default_value_t = CliDraftPolicy::Voi)]
+    pub draft_policy: CliDraftPolicy,
     #[arg(long, default_value_t = 4)]
     pub dflash_block_size: usize,
     #[arg(long, default_value_t = 0.25)]

@@ -28,6 +28,10 @@ pub use qwen4::{
     Qwen4RunStats, SpecMode,
 };
 pub use sampling::SamplingParams;
-pub use speculative::{SpeculativeRunStats, generate_speculative_stream};
+pub use athanor_sched::spec::DraftPolicyKind;
+pub use speculative::{
+    SpeculativeRunStats, generate_speculative_stream, generate_speculative_stream_deferred,
+    generate_speculative_stream_deferred_with_policy, generate_speculative_stream_with_policy,
+};
 pub use trace::TraceRecorder;
 pub use unified::{UnifiedEngine, UnifiedKvCacheMode, UnifiedOptions, UnifiedQuantPref};

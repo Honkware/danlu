@@ -270,6 +270,7 @@ async fn main() -> Result<()> {
             &qwen4,
             &CliModelOptions {
                 draft,
+                draft_policy: qwen4.draft_policy.into(),
                 offline,
                 refresh,
                 strict_vram,
@@ -307,6 +308,7 @@ async fn main() -> Result<()> {
             &qwen4,
             &CliModelOptions {
                 draft,
+                draft_policy: qwen4.draft_policy.into(),
                 offline,
                 refresh,
                 strict_vram,
@@ -373,6 +375,7 @@ async fn main() -> Result<()> {
                 backend: BackendPreference::Auto,
                 resolve_opts,
                 strict_vram: resolved.strict_vram,
+                draft_policy: qwen4.draft_policy.into(),
             });
             let supervisor = if let Some(spec) = &resolved.model {
                 let target = ModelTarget::parse_with_draft(
@@ -461,6 +464,7 @@ async fn main() -> Result<()> {
                 &qwen4,
                 &CliModelOptions {
                     draft,
+                    draft_policy: qwen4.draft_policy.into(),
                     offline,
                     refresh,
                     ..CliModelOptions::default()
@@ -497,6 +501,7 @@ async fn main() -> Result<()> {
                 &qwen4,
                 &CliModelOptions {
                     draft,
+                    draft_policy: qwen4.draft_policy.into(),
                     offline,
                     refresh,
                     ..CliModelOptions::default()
