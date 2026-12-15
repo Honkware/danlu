@@ -152,6 +152,8 @@ pub struct Qwen4CliArgs {
     #[arg(long, default_value_t = 16384)]
     pub max_seq: usize,
     #[arg(long)]
+    pub memory_budget_gib: Option<f64>,
+    #[arg(long)]
     pub stop_eos: bool,
     #[arg(long)]
     pub profile: bool,
@@ -192,6 +194,18 @@ pub struct Qwen4CliArgs {
 }
 
 impl Qwen4CliArgs {
+    pub fn memory_budget_bytes(&self) -> Option<u64> {
+        self.memory_budget_gib.and_then(|gib| {
+            if !gib.is_finite() {
+                None
+            } else if gib <= 0.0 {
+                Some(0)
+            } else {
+                Some((gib * 1024.0 * 1024.0 * 1024.0) as u64)
+            }
+        })
+    }
+
     pub fn to_options(&self) -> Qwen4Options {
         Qwen4Options {
             device_ordinal: 0,
