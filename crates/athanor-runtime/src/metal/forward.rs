@@ -1042,10 +1042,18 @@ fn encode_linear_prehad(
                 use_hadamard: 0,
                 _pad0: 0,
             };
-            let (pso, grid) = if t_count == 1 {
+            let (pso, dispatch_grid) = if t_count == 1 {
                 (&kernels.gemv_q4k_t1_bf16, MtlSize::grid_1d((rows as usize).div_ceil(4)))
+            } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
+                (
+                    &kernels.gemm_mma_q4k,
+                    MtlSize::grid_2d((rows as usize).div_ceil(32), t_count.div_ceil(32)),
+                )
             } else {
-                (&kernels.linear_q4k_bf16, MtlSize::grid_2d((rows as usize).div_ceil(4), t_count))
+                (
+                    &kernels.linear_q4k_bf16,
+                    MtlSize::grid_2d((rows as usize).div_ceil(4), t_count.div_ceil(8)),
+                )
             };
             enc.set_pipeline(pso);
             enc.set_buffer(0, x, x_offset);
@@ -1053,7 +1061,7 @@ fn encode_linear_prehad(
             enc.set_buffer(2, out_bf16, 0);
             enc.set_buffer(3, out_f32, 0);
             enc.set_bytes(4, &params);
-            enc.dispatch_threadgroups(grid, tg_1d(128));
+            enc.dispatch_threadgroups(dispatch_grid, tg_1d(128));
         }
         MetalLinear::Iq4Xs { w, .. } => {
             let params = MslLinearParams {
@@ -1064,10 +1072,18 @@ fn encode_linear_prehad(
                 use_hadamard: 0,
                 _pad0: 0,
             };
-            let (pso, grid) = if t_count == 1 {
+            let (pso, dispatch_grid) = if t_count == 1 {
                 (&kernels.gemv_iq4xs_t1_bf16, MtlSize::grid_1d((rows as usize).div_ceil(4)))
+            } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
+                (
+                    &kernels.gemm_mma_iq4xs,
+                    MtlSize::grid_2d((rows as usize).div_ceil(32), t_count.div_ceil(32)),
+                )
             } else {
-                (&kernels.linear_iq4xs_bf16, MtlSize::grid_2d((rows as usize).div_ceil(4), t_count))
+                (
+                    &kernels.linear_iq4xs_bf16,
+                    MtlSize::grid_2d((rows as usize).div_ceil(4), t_count.div_ceil(8)),
+                )
             };
             enc.set_pipeline(pso);
             enc.set_buffer(0, x, x_offset);
@@ -1075,7 +1091,7 @@ fn encode_linear_prehad(
             enc.set_buffer(2, out_bf16, 0);
             enc.set_buffer(3, out_f32, 0);
             enc.set_bytes(4, &params);
-            enc.dispatch_threadgroups(grid, tg_1d(128));
+            enc.dispatch_threadgroups(dispatch_grid, tg_1d(128));
         }
     }
     let _ = dummy;
@@ -1129,7 +1145,9 @@ pub(crate) fn encode_gated_pair_prehad(
         MetalGatedPair::Bf16 { inter, cols, .. }
         | MetalGatedPair::Fp8 { inter, cols, .. }
         | MetalGatedPair::Nvfp4 { inter, cols, .. }
-        | MetalGatedPair::Exl3 { inter, cols, .. } => (*inter, *cols),
+        | MetalGatedPair::Exl3 { inter, cols, .. }
+        | MetalGatedPair::Q4K { inter, cols, .. }
+        | MetalGatedPair::Iq4Xs { inter, cols, .. } => (*inter, *cols),
     };
     let grid = if t_count == 1 {
         MtlSize::grid_1d((inter as usize).div_ceil(8))
@@ -1323,6 +1341,72 @@ pub(crate) fn encode_gated_pair_prehad(
                 MtlSize::grid_2d((inter / 128) as usize, t_count),
                 tg_1d(32),
             );
+        }
+        MetalGatedPair::Q4K { w, .. } => {
+            let params = MslLinearParams {
+                t_count: t_u,
+                rows: inter,
+                cols,
+                epilogue,
+                use_hadamard: 0,
+                _pad0: 0,
+            };
+            let (pso, dispatch_grid) = if t_count == 1 {
+                (
+                    &kernels.gemv_q4k_t1_bf16,
+                    MtlSize::grid_1d((inter as usize).div_ceil(4)),
+                )
+            } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
+                (
+                    &kernels.gemm_mma_q4k,
+                    MtlSize::grid_2d((inter as usize).div_ceil(32), t_count.div_ceil(32)),
+                )
+            } else {
+                (
+                    &kernels.linear_q4k_bf16,
+                    MtlSize::grid_2d((inter as usize).div_ceil(4), t_count.div_ceil(8)),
+                )
+            };
+            enc.set_pipeline(pso);
+            enc.set_buffer(0, x, 0);
+            enc.set_buffer(1, w, 0);
+            enc.set_buffer(2, out_bf16, 0);
+            enc.set_buffer(3, dummy, 0);
+            enc.set_bytes(4, &params);
+            enc.dispatch_threadgroups(dispatch_grid, tg_1d(128));
+        }
+        MetalGatedPair::Iq4Xs { w, .. } => {
+            let params = MslLinearParams {
+                t_count: t_u,
+                rows: inter,
+                cols,
+                epilogue,
+                use_hadamard: 0,
+                _pad0: 0,
+            };
+            let (pso, dispatch_grid) = if t_count == 1 {
+                (
+                    &kernels.gemv_iq4xs_t1_bf16,
+                    MtlSize::grid_1d((inter as usize).div_ceil(4)),
+                )
+            } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
+                (
+                    &kernels.gemm_mma_iq4xs,
+                    MtlSize::grid_2d((inter as usize).div_ceil(32), t_count.div_ceil(32)),
+                )
+            } else {
+                (
+                    &kernels.linear_iq4xs_bf16,
+                    MtlSize::grid_2d((inter as usize).div_ceil(4), t_count.div_ceil(8)),
+                )
+            };
+            enc.set_pipeline(pso);
+            enc.set_buffer(0, x, 0);
+            enc.set_buffer(1, w, 0);
+            enc.set_buffer(2, out_bf16, 0);
+            enc.set_buffer(3, dummy, 0);
+            enc.set_bytes(4, &params);
+            enc.dispatch_threadgroups(dispatch_grid, tg_1d(128));
         }
     }
 }

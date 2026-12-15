@@ -188,8 +188,10 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             [
                 "gemv_q4k_t1_bf16",
                 "linear_q4k_bf16",
+                "gemm_mma_q4k",
                 "gemv_iq4xs_t1_bf16",
                 "linear_iq4xs_bf16",
+                "gemm_mma_iq4xs",
             ]
             .as_slice(),
         ),
@@ -295,8 +297,8 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             total_kernels += 1;
         }
     }
-    if total_kernels != 71 {
-        return Err(format!("expected 71 MSL kernels, verified {total_kernels}"));
+    if total_kernels != 73 {
+        return Err(format!("expected 73 MSL kernels, verified {total_kernels}"));
     }
 
     let qwen4_modules = build_all_qwen4_msl_modules();
@@ -313,9 +315,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
         }
         qwen4_total_kernels += src.matches("kernel void ").count();
     }
-    if qwen4_total_kernels != 92 {
+    if qwen4_total_kernels != 94 {
         return Err(format!(
-            "expected 92 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
+            "expected 94 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
         ));
     }
     Ok(())
@@ -3723,18 +3725,49 @@ fn cell_gdn_fused_parity() -> Result<(), String> {
     Ok(())
 }
 
+fn gated_linear_refs(
+    x: &[f32],
+    w_gated: &[f32],
+    t_count: usize,
+    rows: usize,
+    cols: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut y_silu = vec![0.0f32; t_count * rows];
+    let mut y_gelu = vec![0.0f32; t_count * rows];
+    for t in 0..t_count {
+        let xr = &x[t * cols..(t + 1) * cols];
+        for r in 0..rows {
+            let wg = &w_gated[r * cols..(r + 1) * cols];
+            let wu = &w_gated[(r + rows) * cols..(r + rows + 1) * cols];
+            let mut g = 0.0f32;
+            let mut u = 0.0f32;
+            for c in 0..cols {
+                g += xr[c] * wg[c];
+                u += xr[c] * wu[c];
+            }
+            let silu = g / (1.0 + (-g).exp());
+            let inner = 0.797_884_6f32 * (g + 0.044_715f32 * g * g * g);
+            let gelu = 0.5f32 * g * (1.0 + inner.tanh());
+            y_silu[t * rows + r] = silu * u;
+            y_gelu[t * rows + r] = gelu * u;
+        }
+    }
+    (y_silu, y_gelu)
+}
+
 fn cell_gguf_native_parity() -> Result<(), String> {
     let ctx = MetalContext::open(0).map_err(|e| e.to_string())?;
     let kernels = MetalKernels::compile_and_load(&ctx).map_err(|e| e.to_string())?;
 
     let rows = 65usize;
+    let total_rows = rows * 2;
     let cols = 512usize;
     let n_blk = cols / 256;
 
-    let mut q4k_bytes = vec![0u8; rows * n_blk * 144];
-    let mut w_q4k_f32 = vec![0.0f32; rows * cols];
-    let mut iq4_bytes = vec![0u8; rows * n_blk * 136];
-    let mut w_iq4_f32 = vec![0.0f32; rows * cols];
+    let mut q4k_gated_bytes = vec![0u8; total_rows * n_blk * 144];
+    let mut w_q4k_gated_f32 = vec![0.0f32; total_rows * cols];
+    let mut iq4_gated_bytes = vec![0u8; total_rows * n_blk * 136];
+    let mut w_iq4_gated_f32 = vec![0.0f32; total_rows * cols];
 
     let mut rng = 0x517c_c1b7_2722_0a95u64;
     let mut next_u8 = || -> u8 {
@@ -3744,7 +3777,7 @@ fn cell_gguf_native_parity() -> Result<(), String> {
     let d_h: u16 = 0x2C00; // f16(0.0625) = 2^-4
     let dm_h: u16 = 0x2800; // f16(0.03125) = 2^-5
 
-    for r in 0..rows {
+    for r in 0..total_rows {
         for b in 0..n_blk {
             let mut scales = [0u8; 12];
             for s in &mut scales {
@@ -3761,9 +3794,11 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                 qs,
             };
             let q4_off = (r * n_blk + b) * 144;
-            q4k_bytes[q4_off..q4_off + 144].copy_from_slice(bytemuck::bytes_of(&q4));
-            q4.dequantize_block(&mut w_q4k_f32[r * cols + b * 256..r * cols + (b + 1) * 256])
-                .map_err(|e| e.to_string())?;
+            q4k_gated_bytes[q4_off..q4_off + 144].copy_from_slice(bytemuck::bytes_of(&q4));
+            q4.dequantize_block(
+                &mut w_q4k_gated_f32[r * cols + b * 256..r * cols + (b + 1) * 256],
+            )
+            .map_err(|e| e.to_string())?;
 
             let iq4 = BlockIq4Xs {
                 d: d_h,
@@ -3772,24 +3807,45 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                 qs,
             };
             let iq_off = (r * n_blk + b) * 136;
-            iq4_bytes[iq_off..iq_off + 136].copy_from_slice(bytemuck::bytes_of(&iq4));
-            iq4.dequantize_block(&mut w_iq4_f32[r * cols + b * 256..r * cols + (b + 1) * 256])
-                .map_err(|e| e.to_string())?;
+            iq4_gated_bytes[iq_off..iq_off + 136].copy_from_slice(bytemuck::bytes_of(&iq4));
+            iq4.dequantize_block(
+                &mut w_iq4_gated_f32[r * cols + b * 256..r * cols + (b + 1) * 256],
+            )
+            .map_err(|e| e.to_string())?;
         }
     }
 
-    let w_q4k_dev = ctx.upload_bytes(&q4k_bytes).map_err(|e| e.to_string())?;
-    let w_iq4_dev = ctx.upload_bytes(&iq4_bytes).map_err(|e| e.to_string())?;
+    let w_q4k_dev = ctx
+        .upload_bytes(&q4k_gated_bytes[..rows * n_blk * 144])
+        .map_err(|e| e.to_string())?;
+    let w_q4k_g_dev = ctx.upload_bytes(&q4k_gated_bytes).map_err(|e| e.to_string())?;
+    let w_iq4_dev = ctx
+        .upload_bytes(&iq4_gated_bytes[..rows * n_blk * 136])
+        .map_err(|e| e.to_string())?;
+    let w_iq4_g_dev = ctx.upload_bytes(&iq4_gated_bytes).map_err(|e| e.to_string())?;
 
-    for t_count in [1usize, 4usize] {
-        let x_u16 = make_bf16_vec(t_count * cols, 9800 + t_count as u64, 0.5);
+    let mut t4_q4_ep0: Option<Vec<u16>> = None;
+    let mut t4_q4_ep2: Option<Vec<u16>> = None;
+    let mut t4_iq_ep0: Option<Vec<u16>> = None;
+    let mut t4_iq_ep2: Option<Vec<u16>> = None;
+    let mut x4_dev_saved = None;
+
+    for t_count in [1usize, 4usize, 11usize, 16usize, 32usize, 47usize] {
+        let x_u16 = make_bf16_vec(t_count * cols, 9800 + t_count as u64, 0.25);
         let x_f32: Vec<f32> = x_u16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
         let x_dev = ctx.upload_pod(&x_u16).map_err(|e| e.to_string())?;
 
-        let y_q4k_ref = cpu_linear_ref(&x_f32, &w_q4k_f32, t_count, rows, cols);
-        let y_iq4_ref = cpu_linear_ref(&x_f32, &w_iq4_f32, t_count, rows, cols);
+        let y_q4k_ref =
+            cpu_linear_ref(&x_f32, &w_q4k_gated_f32[..rows * cols], t_count, rows, cols);
+        let y_iq4_ref =
+            cpu_linear_ref(&x_f32, &w_iq4_gated_f32[..rows * cols], t_count, rows, cols);
+        let (y_q4k_silu, y_q4k_gelu) =
+            gated_linear_refs(&x_f32, &w_q4k_gated_f32, t_count, rows, cols);
+        let (y_iq4_silu, y_iq4_gelu) =
+            gated_linear_refs(&x_f32, &w_iq4_gated_f32, t_count, rows, cols);
 
-        for epilogue in [0u32, 1u32] {
+        let min_cos = if t_count >= 16 { 0.999 } else { 0.9995 };
+        for epilogue in [0u32, 1u32, 2u32, 3u32] {
             let out_bf16_dev = ctx.alloc_zeroed(t_count * rows * 2).map_err(|e| e.to_string())?;
             let out_f32_dev = ctx.alloc_zeroed(t_count * rows * 4).map_err(|e| e.to_string())?;
             let iq_bf16_dev = ctx.alloc_zeroed(t_count * rows * 2).map_err(|e| e.to_string())?;
@@ -3810,20 +3866,29 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                     &kernels.gemv_iq4xs_t1_bf16,
                     MtlSize::grid_1d(rows.div_ceil(4)),
                 )
+            } else if t_count >= 16 {
+                (
+                    &kernels.gemm_mma_q4k,
+                    &kernels.gemm_mma_iq4xs,
+                    MtlSize::grid_2d(rows.div_ceil(32), t_count.div_ceil(32)),
+                )
             } else {
                 (
                     &kernels.linear_q4k_bf16,
                     &kernels.linear_iq4xs_bf16,
-                    MtlSize::grid_2d(rows.div_ceil(4), t_count),
+                    MtlSize::grid_2d(rows.div_ceil(4), t_count.div_ceil(8)),
                 )
             };
+
+            let q4_w_buf = if epilogue >= 2 { &w_q4k_g_dev } else { &w_q4k_dev };
+            let iq_w_buf = if epilogue >= 2 { &w_iq4_g_dev } else { &w_iq4_dev };
 
             let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
             {
                 let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
                 enc.set_pipeline(q4k_pso);
                 enc.set_buffer(0, &x_dev, 0);
-                enc.set_buffer(1, &w_q4k_dev, 0);
+                enc.set_buffer(1, q4_w_buf, 0);
                 enc.set_buffer(2, &out_bf16_dev, 0);
                 enc.set_buffer(3, &out_f32_dev, 0);
                 enc.set_bytes(4, &params);
@@ -3831,7 +3896,7 @@ fn cell_gguf_native_parity() -> Result<(), String> {
 
                 enc.set_pipeline(iq4_pso);
                 enc.set_buffer(0, &x_dev, 0);
-                enc.set_buffer(1, &w_iq4_dev, 0);
+                enc.set_buffer(1, iq_w_buf, 0);
                 enc.set_buffer(2, &iq_bf16_dev, 0);
                 enc.set_buffer(3, &iq_f32_dev, 0);
                 enc.set_bytes(4, &params);
@@ -3842,34 +3907,127 @@ fn cell_gguf_native_parity() -> Result<(), String> {
 
             let read_out = |bf_dev: &athanor_quant::MetalBuffer,
                             f_dev: &athanor_quant::MetalBuffer|
-             -> Result<Vec<f32>, String> {
-                if epilogue == 0 {
-                    let mut u = vec![0u16; t_count * rows];
-                    bf_dev.read_pod(0, &mut u).map_err(|e| e.to_string())?;
-                    Ok(u.into_iter().map(bf16_bits_to_f32).collect())
-                } else {
+             -> Result<(Vec<f32>, Vec<u16>), String> {
+                if epilogue == 1 {
                     let mut f = vec![0.0f32; t_count * rows];
                     f_dev.read_pod(0, &mut f).map_err(|e| e.to_string())?;
-                    Ok(f)
+                    Ok((f, Vec::new()))
+                } else {
+                    let mut u = vec![0u16; t_count * rows];
+                    bf_dev.read_pod(0, &mut u).map_err(|e| e.to_string())?;
+                    let f = u.iter().copied().map(bf16_bits_to_f32).collect();
+                    Ok((f, u))
                 }
             };
 
-            let got_q4 = read_out(&out_bf16_dev, &out_f32_dev)?;
-            let got_iq4 = read_out(&iq_bf16_dev, &iq_f32_dev)?;
+            let (got_q4, got_q4_u) = read_out(&out_bf16_dev, &out_f32_dev)?;
+            let (got_iq4, got_iq4_u) = read_out(&iq_bf16_dev, &iq_f32_dev)?;
+
+            if t_count == 4 {
+                if epilogue == 0 {
+                    t4_q4_ep0 = Some(got_q4_u[..rows].to_vec());
+                    t4_iq_ep0 = Some(got_iq4_u[..rows].to_vec());
+                } else if epilogue == 2 {
+                    t4_q4_ep2 = Some(got_q4_u[..rows].to_vec());
+                    t4_iq_ep2 = Some(got_iq4_u[..rows].to_vec());
+                }
+            }
+
+            let exp_q4 = match epilogue {
+                2 => &y_q4k_silu,
+                3 => &y_q4k_gelu,
+                _ => &y_q4k_ref,
+            };
+            let exp_iq4 = match epilogue {
+                2 => &y_iq4_silu,
+                3 => &y_iq4_gelu,
+                _ => &y_iq4_ref,
+            };
             compare_vectors(
                 &format!("gguf_q4k(t={t_count},epi={epilogue})"),
                 &got_q4,
-                &y_q4k_ref,
-                0.9995,
+                exp_q4,
+                min_cos,
                 None,
             )?;
             compare_vectors(
                 &format!("gguf_iq4xs(t={t_count},epi={epilogue})"),
                 &got_iq4,
-                &y_iq4_ref,
-                0.9995,
+                exp_iq4,
+                min_cos,
                 None,
             )?;
+        }
+
+        if t_count == 4 {
+            x4_dev_saved = Some(x_dev);
+        }
+    }
+
+    // Verify token-0 bit-exact parity between t=1 GEMV and t=4 weight-reusing linear.
+    let x4_dev = x4_dev_saved.ok_or_else(|| "missing t=4 input buffer".to_string())?;
+    for epilogue in [0u32, 2u32] {
+        let q4_bf = ctx.alloc_zeroed(rows * 2).map_err(|e| e.to_string())?;
+        let iq_bf = ctx.alloc_zeroed(rows * 2).map_err(|e| e.to_string())?;
+        let dummy_f32 = ctx.alloc_zeroed(rows * 4).map_err(|e| e.to_string())?;
+        let params = MslLinearParams {
+            t_count: 1,
+            rows: rows as u32,
+            cols: cols as u32,
+            epilogue,
+            use_hadamard: 0,
+            _pad0: 0,
+        };
+        let q4_w_buf = if epilogue >= 2 { &w_q4k_g_dev } else { &w_q4k_dev };
+        let iq_w_buf = if epilogue >= 2 { &w_iq4_g_dev } else { &w_iq4_dev };
+
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.gemv_q4k_t1_bf16);
+            enc.set_buffer(0, &x4_dev, 0);
+            enc.set_buffer(1, q4_w_buf, 0);
+            enc.set_buffer(2, &q4_bf, 0);
+            enc.set_buffer(3, &dummy_f32, 0);
+            enc.set_bytes(4, &params);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(rows.div_ceil(4)), MtlSize::grid_1d(128));
+
+            enc.set_pipeline(&kernels.gemv_iq4xs_t1_bf16);
+            enc.set_buffer(0, &x4_dev, 0);
+            enc.set_buffer(1, iq_w_buf, 0);
+            enc.set_buffer(2, &iq_bf, 0);
+            enc.set_buffer(3, &dummy_f32, 0);
+            enc.set_bytes(4, &params);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(rows.div_ceil(4)), MtlSize::grid_1d(128));
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+        let mut q4_t1 = vec![0u16; rows];
+        let mut iq_t1 = vec![0u16; rows];
+        q4_bf.read_pod(0, &mut q4_t1).map_err(|e| e.to_string())?;
+        iq_bf.read_pod(0, &mut iq_t1).map_err(|e| e.to_string())?;
+        let exp_q4 = if epilogue == 0 {
+            t4_q4_ep0.as_ref()
+        } else {
+            t4_q4_ep2.as_ref()
+        }
+        .ok_or_else(|| "missing t=4 q4k reference".to_string())?;
+        let exp_iq = if epilogue == 0 {
+            t4_iq_ep0.as_ref()
+        } else {
+            t4_iq_ep2.as_ref()
+        }
+        .ok_or_else(|| "missing t=4 iq4xs reference".to_string())?;
+        if &q4_t1 != exp_q4 {
+            return Err(format!(
+                "gguf_q4k bit-exact t=1 vs t=4 token-0 mismatch at epi={epilogue}"
+            ));
+        }
+        if &iq_t1 != exp_iq {
+            return Err(format!(
+                "gguf_iq4xs bit-exact t=1 vs t=4 token-0 mismatch at epi={epilogue}"
+            ));
         }
     }
 
