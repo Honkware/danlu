@@ -3,7 +3,8 @@ use crate::chat_template::{
 };
 use crate::draft_compat::{DrafterKind, validate_draft_compatibility};
 use crate::pull::{
-    ResolveHfOptions, fetch_hf_metadata_only, parse_hf_spec, resolve_and_pull_hf,
+    ResolveHfOptions, bitmap_path_for, fetch_hf_metadata_only, is_mtp_gguf_path, parse_hf_spec,
+    part_path_for, resolve_and_pull_hf,
 };
 use athanor_ir::model::{ArchitectureKind, ModelConfig};
 use athanor_ir::vram::{HostHardwareProfile, VramPlan, load_config_from_dir, plan_vram};
@@ -506,6 +507,78 @@ pub fn build_tok_trie(tok: &Tokenizer, eos_ids: &[u32]) -> Result<Arc<TokTrie>, 
     Ok(Arc::new(TokTrie::from_bytes(tokens, &eos)?))
 }
 
+/// Discovers a ready companion `MTP/*.gguf` speculative head file alongside a downloaded
+/// GGUF/Safetensors snapshot or checkpoint file, skipping incomplete `.part`/`.bitmap` transfers.
+pub fn discover_companion_mtp_gguf(target_path: &Path) -> Option<PathBuf> {
+    let base_dir = if target_path.is_file() {
+        target_path.parent()?
+    } else {
+        target_path
+    };
+    if !base_dir.is_dir() {
+        return None;
+    }
+
+    let mut search_dirs = vec![base_dir.to_path_buf()];
+    if let Ok(rd) = std::fs::read_dir(base_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir()
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("mtp"))
+            {
+                search_dirs.push(p);
+            }
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for dir in search_dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Ok(rel) = p.strip_prefix(base_dir) else {
+                continue;
+            };
+            let Some(rel_str) = rel.to_str() else {
+                continue;
+            };
+            if is_mtp_gguf_path(rel_str) && !part_path_for(&p).exists() && !bitmap_path_for(&p).exists()
+            {
+                candidates.push(p);
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| {
+        let rank = |p: &Path| -> (u8, bool, String) {
+            let s = p.to_string_lossy().to_ascii_lowercase();
+            let q_rank = if s.contains("q8_0") {
+                0
+            } else if s.contains("bf16") {
+                1
+            } else if s.contains("f16") {
+                2
+            } else {
+                3
+            };
+            let not_first_shard = s.contains("-of-") && !s.contains("-00001-of-");
+            (q_rank, not_first_shard, s)
+        };
+        rank(a).cmp(&rank(b))
+    });
+    candidates.into_iter().next()
+}
+
 #[derive(Clone, Debug)]
 pub struct PreparedModel {
     pub id: String,
@@ -789,6 +862,15 @@ impl EngineSlot for LiveModelLoader {
             };
             let draft_name = draft_hf.map(|s| s.repo_id).unwrap_or_else(|| draft_raw.to_string());
             Some((draft_name, draft_final_path, report.kind))
+        } else if let Some(ref target_path) = resolved_target
+            && let Some(mtp_path) = discover_companion_mtp_gguf(target_path)
+        {
+            tracing::info!(
+                target = id,
+                mtp_path = %mtp_path.display(),
+                "discovered companion MTP GGUF sidecar"
+            );
+            Some(("companion-mtp".to_string(), mtp_path, DrafterKind::BuiltinMtp))
         } else {
             None
         };
@@ -812,6 +894,7 @@ impl EngineSlot for LiveModelLoader {
         };
 
         let mut qwen4_opts = self.qwen4_opts.clone();
+        let mut unified_opts = self.unified_opts.clone();
         let mut standalone_draft_spec: Option<(String, PathBuf)> = None;
         if let Some((draft_name, draft_path, kind)) = &prepared.resolved_draft {
             match kind {
@@ -821,7 +904,15 @@ impl EngineSlot for LiveModelLoader {
                 DrafterKind::StandaloneLlm => {
                     standalone_draft_spec = Some((draft_name.clone(), draft_path.clone()));
                 }
-                DrafterKind::BuiltinMtp | DrafterKind::Eagle3 => {}
+                DrafterKind::BuiltinMtp => {
+                    if unified_opts.spec_enabled {
+                        unified_opts.companion_mtp_path = Some(draft_path.clone());
+                    }
+                    if qwen4_opts.spec_enabled {
+                        qwen4_opts.companion_mtp_path = Some(draft_path.clone());
+                    }
+                }
+                DrafterKind::Eagle3 => {}
             }
         }
 
@@ -835,8 +926,8 @@ impl EngineSlot for LiveModelLoader {
             {
                 let has_gpu = hw.cards.iter().any(|c| c.total_vram_bytes > 0);
                 let has_cuda =
-                    athanor_quant::probe_cuda_device(self.unified_opts.device_ordinal).is_some();
-                let has_metal = usize::try_from(self.unified_opts.device_ordinal)
+                    athanor_quant::probe_cuda_device(unified_opts.device_ordinal).is_some();
+                let has_metal = usize::try_from(unified_opts.device_ordinal)
                     .ok()
                     .and_then(athanor_quant::probe_metal_device)
                     .is_some();
@@ -859,7 +950,7 @@ impl EngineSlot for LiveModelLoader {
                         path,
                         hw,
                         self.backend,
-                        self.unified_opts.clone(),
+                        unified_opts.clone(),
                     )
                 }
             }
@@ -867,7 +958,7 @@ impl EngineSlot for LiveModelLoader {
                 path,
                 hw,
                 self.backend,
-                self.unified_opts.clone(),
+                unified_opts.clone(),
             ),
             (_, None) => Err(RuntimeError::InvalidArgument(
                 "missing resolved target model path".into(),
@@ -1827,5 +1918,30 @@ mod tests {
 
         let listed = pool.list_models();
         assert_eq!(listed.len(), 3);
+    }
+
+    #[test]
+    fn discover_companion_mtp_gguf_finds_ready_sidecar_and_skips_incomplete() {
+        use super::{discover_companion_mtp_gguf, part_path_for};
+        let dir = std::env::temp_dir().join(format!(
+            "athanor_companion_mtp_{}",
+            std::process::id()
+        ));
+        let mtp_dir = dir.join("MTP");
+        fs::create_dir_all(&mtp_dir).unwrap();
+        let main_gguf = dir.join("model-Q8_0.gguf");
+        fs::write(&main_gguf, b"MAIN").unwrap();
+
+        let partial = mtp_dir.join("model-MTP-Q8_0.gguf");
+        fs::write(&partial, b"PART").unwrap();
+        fs::write(part_path_for(&partial), b"LOCK").unwrap();
+        assert_eq!(discover_companion_mtp_gguf(&main_gguf), None);
+
+        let ready = mtp_dir.join("model-MTP-BF16.gguf");
+        fs::write(&ready, b"READY").unwrap();
+        assert_eq!(discover_companion_mtp_gguf(&main_gguf), Some(ready.clone()));
+        assert_eq!(discover_companion_mtp_gguf(&dir), Some(ready));
+
+        let _ = fs::remove_dir_all(&dir); // ignore: cleanup temp companion MTP test dir.
     }
 }

@@ -589,36 +589,30 @@ kernel void quest_select_gqa_shared_pages(
     }
 }
 
-// Per-sequence SWA circular ring QK-norm + RoPE + KV append (`[ring_cap, num_kv_heads, head_dim]` BF16).
-// Uses MslQkNormRopeTqParams where `slot_id` carries `ring_cap`.
-// Grid: (num_heads + 2 * num_kv_heads, t_count, 1), Threadgroup: (256, 1, 1).
-kernel void swa_qk_norm_rope_ring_write_bf16(
-    device ushort* q_buf [[buffer(0)]],
-    device const ushort* k_in [[buffer(1)]],
-    device const ushort* v_in [[buffer(2)]],
-    device const float* q_bias [[buffer(3)]],
-    device const float* k_bias [[buffer(4)]],
-    device const float* v_bias [[buffer(5)]],
-    device const float* q_norm_w [[buffer(6)]],
-    device const float* k_norm_w [[buffer(7)]],
-    device const float* inv_freq [[buffer(8)]],
-    device ushort* k_ring [[buffer(9)]],
-    device ushort* v_ring [[buffer(10)]],
-    constant MslQkNormRopeTqParams& p [[buffer(11)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint2 tg_id [[threadgroup_position_in_grid]],
-    uint simd_id [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+inline void swa_qk_norm_rope_ring_write_impl(
+    device ushort* q_buf,
+    device const ushort* k_in,
+    device const ushort* v_in,
+    device const float* q_bias,
+    device const float* k_bias,
+    device const float* v_bias,
+    device const float* q_norm_w,
+    device const float* k_norm_w,
+    device const float* inv_freq,
+    device ushort* k_ring,
+    device ushort* v_ring,
+    constant MslQkNormRopeTqParams& p,
+    uint rope_pos,
+    uint kv_pos,
+    threadgroup float* sm_vec,
+    threadgroup float* sm_red,
+    uint tid,
+    uint2 tg_id,
+    uint simd_id,
+    uint lane
 ) {
-    threadgroup float sm_vec[512];
-    threadgroup float sm_red[8];
-
     uint head_slot = tg_id.x;
     uint t_idx = tg_id.y;
-    if (t_idx >= p.t_count || head_slot >= p.num_heads + 2u * p.num_kv_heads || p.head_dim > 512u) {
-        return;
-    }
-
     bool is_q = head_slot < p.num_heads;
     bool is_k = (!is_q) && (head_slot < p.num_heads + p.num_kv_heads);
     bool is_v = head_slot >= (p.num_heads + p.num_kv_heads);
@@ -669,14 +663,13 @@ kernel void swa_qk_norm_rope_ring_write_bf16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    uint pos = p.pos_start + t_idx;
     if (!is_v) {
         uint half_d = p.head_dim >> 1;
         uint pairs = min(p.rotary_dim >> 1, half_d);
         uint stride_neox = ((p.flags & 8u) != 0u) ? half_d : pairs;
         bool neox = (p.flags & 1u) != 0u;
         for (uint i = tid; i < pairs; i += 256u) {
-            float angle = float(pos) * inv_freq[i];
+            float angle = float(rope_pos) * inv_freq[i];
             float sn = sin(angle);
             float cs = cos(angle);
             uint idx0 = neox ? i : (2u * i);
@@ -696,13 +689,87 @@ kernel void swa_qk_norm_rope_ring_write_bf16(
         }
     } else {
         uint ring_cap = max(p.slot_id, 1u);
-        uint ring_pos = pos % ring_cap;
+        uint ring_pos = kv_pos % ring_cap;
         ulong dst_base = (ulong(ring_pos) * ulong(p.num_kv_heads) + ulong(local_h)) * ulong(p.head_dim);
         device ushort* dst = is_k ? k_ring : v_ring;
         for (uint d = tid; d < p.head_dim; d += 256u) {
             dst[dst_base + ulong(d)] = f32_to_bf16(sm_vec[d]);
         }
     }
+}
+
+// Per-sequence SWA circular ring QK-norm + RoPE + KV append (`[ring_cap, num_kv_heads, head_dim]` BF16).
+// Uses MslQkNormRopeTqParams where `slot_id` carries `ring_cap`.
+// Grid: (num_heads + 2 * num_kv_heads, t_count, 1), Threadgroup: (256, 1, 1).
+kernel void swa_qk_norm_rope_ring_write_bf16(
+    device ushort* q_buf [[buffer(0)]],
+    device const ushort* k_in [[buffer(1)]],
+    device const ushort* v_in [[buffer(2)]],
+    device const float* q_bias [[buffer(3)]],
+    device const float* k_bias [[buffer(4)]],
+    device const float* v_bias [[buffer(5)]],
+    device const float* q_norm_w [[buffer(6)]],
+    device const float* k_norm_w [[buffer(7)]],
+    device const float* inv_freq [[buffer(8)]],
+    device ushort* k_ring [[buffer(9)]],
+    device ushort* v_ring [[buffer(10)]],
+    constant MslQkNormRopeTqParams& p [[buffer(11)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_vec[512];
+    threadgroup float sm_red[8];
+
+    uint head_slot = tg_id.x;
+    uint t_idx = tg_id.y;
+    if (t_idx >= p.t_count || head_slot >= p.num_heads + 2u * p.num_kv_heads || p.head_dim > 512u) {
+        return;
+    }
+    uint pos = p.pos_start + t_idx;
+    swa_qk_norm_rope_ring_write_impl(
+        q_buf, k_in, v_in, q_bias, k_bias, v_bias, q_norm_w, k_norm_w, inv_freq,
+        k_ring, v_ring, p, pos, pos,
+        sm_vec, sm_red, tid, tg_id, simd_id, lane
+    );
+}
+
+// Tree-verify SWA circular ring QK-norm + depth-indexed RoPE + KV write.
+// Grid: (num_heads + 2 * num_kv_heads, n_nodes, 1), Threadgroup: (256, 1, 1).
+kernel void swa_qk_norm_rope_tree_write_bf16(
+    device ushort* q_buf [[buffer(0)]],
+    device const ushort* k_in [[buffer(1)]],
+    device const ushort* v_in [[buffer(2)]],
+    device const float* q_bias [[buffer(3)]],
+    device const float* k_bias [[buffer(4)]],
+    device const float* v_bias [[buffer(5)]],
+    device const float* q_norm_w [[buffer(6)]],
+    device const float* k_norm_w [[buffer(7)]],
+    device const float* inv_freq [[buffer(8)]],
+    device ushort* k_ring [[buffer(9)]],
+    device ushort* v_ring [[buffer(10)]],
+    constant MslQkNormRopeTqParams& p [[buffer(11)]],
+    constant MslTreeAttnParams& tree_p [[buffer(12)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_vec[512];
+    threadgroup float sm_red[8];
+
+    uint head_slot = tg_id.x;
+    uint t_idx = tg_id.y;
+    if (t_idx >= p.t_count || head_slot >= p.num_heads + 2u * p.num_kv_heads || p.head_dim > 512u) {
+        return;
+    }
+    uint depth = (tree_p.tree_depth_packed[t_idx >> 2u] >> ((t_idx & 3u) * 8u)) & 0xFFu;
+    swa_qk_norm_rope_ring_write_impl(
+        q_buf, k_in, v_in, q_bias, k_bias, v_bias, q_norm_w, k_norm_w, inv_freq,
+        k_ring, v_ring, p, p.pos_start + depth, p.pos_start + t_idx,
+        sm_vec, sm_red, tid, tg_id, simd_id, lane
+    );
 }
 
 // Per-sequence SWA circular ring GQA decode (`t_count = 1`), indexing `(k_pos % ring_cap)`.
@@ -940,31 +1007,154 @@ kernel void paged_gqa_swa_ring_prefill(
     }
 }
 
-// Fused MLA KV-latent RMSNorm + RoPE (on `k_pe` and all heads of `q_rope`) + latent cache append.
-// Writes `[c_kv, k_pe]` into `latent_kv[start_pos + t, 0..d_kv_lora + d_rope]`.
-// Grid: (t_count, 1, 1), Threadgroup: (256, 1, 1).
-kernel void mla_kv_rope_append_bf16(
-    device const ushort* kv_a [[buffer(0)]],
-    device const float* kv_a_norm [[buffer(1)]],
-    device const float* inv_freq [[buffer(2)]],
-    device ushort* q_rope [[buffer(3)]],
-    device ushort* latent_kv [[buffer(4)]],
-    constant MslMlaAppendParams& p [[buffer(5)]],
+// Per-sequence SWA circular ring tree-masked GQA verify (`n_nodes <= 16`).
+// `ring_cap` is passed at buffer(5).
+// Grid: (num_heads, n_nodes, 1), Threadgroup: (128, 1, 1).
+kernel void paged_gqa_swa_ring_tree_verify(
+    device const ushort* q_buf [[buffer(0)]],
+    device const ushort* k_ring [[buffer(1)]],
+    device const ushort* v_ring [[buffer(2)]],
+    device ushort* out_buf [[buffer(3)]],
+    constant MslTreeAttnParams& p [[buffer(4)]],
+    constant uint& ring_cap_in [[buffer(5)]],
     uint tid [[thread_index_in_threadgroup]],
-    uint t_idx [[threadgroup_position_in_grid]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
     uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float sm_red[8];
-    threadgroup float sm_pe[256];
+    threadgroup float sm_q[512];
+    threadgroup float sm_m[4];
+    threadgroup float sm_l[4];
+    threadgroup float sm_o[128];
 
-    if (t_idx >= p.t_count) {
+    uint h = tg_id.x;
+    uint t_q = tg_id.y;
+    if (h >= p.num_heads || t_q >= p.t_count) {
         return;
     }
 
+    uint gqa_group = p.num_heads / max(p.num_kv_heads, 1u);
+    uint kvh = h / max(gqa_group, 1u);
+    uint ring_cap = max((ring_cap_in > 0u) ? ring_cap_in : p.sliding_window, 1u);
+    uint win = max(p.sliding_window, 1u);
+    uint q_depth = (p.tree_depth_packed[t_q >> 2u] >> ((t_q & 3u) * 8u)) & 0xFFu;
+    uint q_mask = (p.tree_mask_packed[t_q >> 1u] >> ((t_q & 1u) * 16u)) & 0xFFFFu;
+    uint win_end = p.pos_start + q_depth + 1u;
+    uint min_pos = (win_end > win) ? (win_end - win) : 0u;
+    uint max_kp = p.pos_start + p.t_count;
+
+    ulong q_base = (ulong(t_q) * ulong(p.num_heads) + ulong(h)) * ulong(p.head_dim);
+    uint q_tg_lim = min(p.head_dim, 512u);
+    for (uint d = tid; d < q_tg_lim; d += 128u) {
+        sm_q[d] = bf16_to_f32(q_buf[q_base + ulong(d)]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint n_chunks = min((p.head_dim + 31u) >> 5, 16u);
+    float m_loc = NEG_INF_SENTINEL;
+    float l_loc = 0.0f;
+    float o_loc[16];
+    for (uint c = 0u; c < 16u; ++c) {
+        o_loc[c] = 0.0f;
+    }
+
+    for (uint kp = min_pos + simd_id; kp < max_kp; kp += 4u) {
+        if (kp >= p.pos_start) {
+            uint tree_j = kp - p.pos_start;
+            if (tree_j >= 16u || ((q_mask >> tree_j) & 1u) == 0u) {
+                continue;
+            }
+        }
+        uint rp = kp % ring_cap;
+        ulong kv_base = (ulong(rp) * ulong(p.num_kv_heads) + ulong(kvh)) * ulong(p.head_dim);
+        float dot = 0.0f;
+        for (uint c = 0u; c < n_chunks; ++c) {
+            uint d = c * 32u + lane;
+            if (d < p.head_dim) {
+                float qv = (d < 512u) ? sm_q[d] : bf16_to_f32(q_buf[q_base + ulong(d)]);
+                dot = fma(qv, bf16_to_f32(k_ring[kv_base + ulong(d)]), dot);
+            }
+        }
+        float score = simd_sum(dot) * p.scale;
+        if (p.softcap > 0.0f) {
+            score = tanh_clamped_f32(score / p.softcap) * p.softcap;
+        }
+        if (isfinite(score)) {
+            float new_m = max(m_loc, score);
+            float alpha = (l_loc > 0.0f) ? exp(m_loc - new_m) : 0.0f;
+            float w = exp(score - new_m);
+            m_loc = new_m;
+            l_loc = l_loc * alpha + w;
+            for (uint c = 0u; c < n_chunks; ++c) {
+                uint d = c * 32u + lane;
+                float vv = (d < p.head_dim) ? bf16_to_f32(v_ring[kv_base + ulong(d)]) : 0.0f;
+                o_loc[c] = o_loc[c] * alpha + w * vv;
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        sm_m[simd_id] = m_loc;
+        sm_l[simd_id] = l_loc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_glob = NEG_INF_SENTINEL;
+    for (uint st = 0u; st < 4u; ++st) {
+        if (sm_l[st] > 0.0f) {
+            m_glob = max(m_glob, sm_m[st]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float scale_s = (l_loc > 0.0f) ? exp(m_loc - m_glob) : 0.0f;
+    if (lane == 0u) {
+        sm_l[simd_id] = l_loc * scale_s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float l_glob = 0.0f;
+    for (uint st = 0u; st < 4u; ++st) {
+        l_glob += sm_l[st];
+    }
+    float inv_l = (l_glob > 0.0f && isfinite(l_glob)) ? (1.0f / l_glob) : 0.0f;
+
+    for (uint c = 0u; c < n_chunks; ++c) {
+        sm_o[simd_id * 32u + lane] = o_loc[c] * scale_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            uint d = c * 32u + lane;
+            if (d < p.head_dim) {
+                float tot_o = 0.0f;
+                for (uint st = 0u; st < 4u; ++st) {
+                    tot_o += sm_o[st * 32u + lane];
+                }
+                out_buf[q_base + ulong(d)] = f32_to_bf16(tot_o * inv_l);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+inline void mla_kv_rope_append_impl(
+    device const ushort* kv_a,
+    device const float* kv_a_norm,
+    device const float* inv_freq,
+    device ushort* q_rope,
+    device ushort* latent_kv,
+    constant MslMlaAppendParams& p,
+    uint rope_pos,
+    uint kv_pos,
+    threadgroup float* sm_red,
+    threadgroup float* sm_pe,
+    uint tid,
+    uint t_idx,
+    uint simd_id,
+    uint lane
+) {
     uint stride = p.d_kv_lora + p.d_rope;
     ulong src_base = ulong(t_idx) * ulong(stride);
-    ulong dst_base = ulong(p.start_pos + t_idx) * ulong(stride);
+    ulong dst_base = ulong(kv_pos) * ulong(stride);
 
     float sq = 0.0f;
     for (uint l = tid; l < p.d_kv_lora; l += 256u) {
@@ -984,11 +1174,10 @@ kernel void mla_kv_rope_append_bf16(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint pos = p.start_pos + t_idx;
     uint pairs = min(p.rotary_dim, p.d_rope) >> 1;
     bool neox = p.rope_neox != 0u;
     for (uint i = tid; i < pairs; i += 256u) {
-        float angle = float(pos) * inv_freq[i];
+        float angle = float(rope_pos) * inv_freq[i];
         float sn = sin(angle);
         float cs = cos(angle);
         uint idx0 = neox ? i : (2u * i);
@@ -1009,7 +1198,7 @@ kernel void mla_kv_rope_append_bf16(
     for (uint h = 0u; h < p.num_heads; ++h) {
         ulong qr_base = (ulong(t_idx) * ulong(p.num_heads) + ulong(h)) * ulong(p.d_rope);
         for (uint i = tid; i < pairs; i += 256u) {
-            float angle = float(pos) * inv_freq[i];
+            float angle = float(rope_pos) * inv_freq[i];
             float sn = sin(angle);
             float cs = cos(angle);
             uint idx0 = neox ? i : (2u * i);
@@ -1020,6 +1209,60 @@ kernel void mla_kv_rope_append_bf16(
             q_rope[qr_base + ulong(idx1)] = f32_to_bf16(x0 * sn + x1 * cs);
         }
     }
+}
+
+// Fused MLA KV-latent RMSNorm + RoPE (on `k_pe` and all heads of `q_rope`) + latent cache append.
+// Writes `[c_kv, k_pe]` into `latent_kv[start_pos + t, 0..d_kv_lora + d_rope]`.
+// Grid: (t_count, 1, 1), Threadgroup: (256, 1, 1).
+kernel void mla_kv_rope_append_bf16(
+    device const ushort* kv_a [[buffer(0)]],
+    device const float* kv_a_norm [[buffer(1)]],
+    device const float* inv_freq [[buffer(2)]],
+    device ushort* q_rope [[buffer(3)]],
+    device ushort* latent_kv [[buffer(4)]],
+    constant MslMlaAppendParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint t_idx [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_red[8];
+    threadgroup float sm_pe[256];
+    if (t_idx >= p.t_count) {
+        return;
+    }
+    uint pos = p.start_pos + t_idx;
+    mla_kv_rope_append_impl(
+        kv_a, kv_a_norm, inv_freq, q_rope, latent_kv, p,
+        pos, pos, sm_red, sm_pe, tid, t_idx, simd_id, lane
+    );
+}
+
+// Tree-verify MLA KV-latent RMSNorm + depth-indexed RoPE + latent cache append.
+// Grid: (n_nodes, 1, 1), Threadgroup: (256, 1, 1).
+kernel void mla_kv_rope_tree_append_bf16(
+    device const ushort* kv_a [[buffer(0)]],
+    device const float* kv_a_norm [[buffer(1)]],
+    device const float* inv_freq [[buffer(2)]],
+    device ushort* q_rope [[buffer(3)]],
+    device ushort* latent_kv [[buffer(4)]],
+    constant MslMlaAppendParams& p [[buffer(5)]],
+    constant MslTreeAttnParams& tree_p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint t_idx [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_red[8];
+    threadgroup float sm_pe[256];
+    if (t_idx >= p.t_count) {
+        return;
+    }
+    uint depth = (tree_p.tree_depth_packed[t_idx >> 2u] >> ((t_idx & 3u) * 8u)) & 0xFFu;
+    mla_kv_rope_append_impl(
+        kv_a, kv_a_norm, inv_freq, q_rope, latent_kv, p,
+        p.start_pos + depth, p.start_pos + t_idx, sm_red, sm_pe, tid, t_idx, simd_id, lane
+    );
 }
 
 // Batched multi-token MLA Q absorption: `q_absorbed[t, h, l] = sum_d q_nope[t, h, d] * w_uk[h, d, l]`.
@@ -1064,29 +1307,25 @@ kernel void mla_absorb_q_batch_bf16(
     }
 }
 
-// Multi-token causal FlashMLA over cached `[c_kv, k_pe]` (`[start_pos + t_count, d_kv_lora + d_rope]` BF16).
-// Grid: (num_heads, t_count, 1), Threadgroup: (128, 1, 1).
-kernel void mla_latent_prefill_bf16(
-    device const ushort* q_absorbed [[buffer(0)]],
-    device const ushort* q_rope [[buffer(1)]],
-    device const ushort* latent_kv [[buffer(2)]],
-    device float* out_latent [[buffer(3)]],
-    constant MslMlaPrefillParams& p [[buffer(4)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint2 tg_id [[threadgroup_position_in_grid]],
-    uint simd_id [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+inline void mla_latent_prefill_impl(
+    device const ushort* q_absorbed,
+    device const ushort* q_rope,
+    device const ushort* latent_kv,
+    device float* out_latent,
+    constant MslMlaPrefillParams& p,
+    bool is_tree,
+    uint tree_mask_q,
+    threadgroup float* q_abs_tg,
+    threadgroup float* q_pe_tg,
+    threadgroup float* tg_reduce,
+    threadgroup float* tg_score,
+    uint tid,
+    uint2 tg_id,
+    uint simd_id,
+    uint lane
 ) {
-    threadgroup float q_abs_tg[1024];
-    threadgroup float q_pe_tg[256];
-    threadgroup float tg_reduce[4];
-    threadgroup float tg_score;
-
     uint h = tg_id.x;
     uint t_q = tg_id.y;
-    if (h >= p.num_heads || t_q >= p.t_count) {
-        return;
-    }
 
     ulong q_abs_base = (ulong(t_q) * ulong(p.num_heads) + ulong(h)) * ulong(p.d_kv_lora);
     ulong q_pe_base = (ulong(t_q) * ulong(p.num_heads) + ulong(h)) * ulong(p.d_rope);
@@ -1111,8 +1350,14 @@ kernel void mla_latent_prefill_bf16(
         c_reg[c] = 0.0f;
     }
 
-    uint k_end = p.start_pos + t_q + 1u;
+    uint k_end = is_tree ? (p.start_pos + p.t_count) : (p.start_pos + t_q + 1u);
     for (uint t = 0u; t < k_end; ++t) {
+        if (is_tree && t >= p.start_pos) {
+            uint tree_j = t - p.start_pos;
+            if (tree_j >= 16u || ((tree_mask_q >> tree_j) & 1u) == 0u) {
+                continue;
+            }
+        }
         ulong kv_base = ulong(t) * ulong(stride);
         float dot = 0.0f;
         for (uint c = 0u; c < n_chunks; ++c) {
@@ -1146,12 +1391,12 @@ kernel void mla_latent_prefill_bf16(
             float s4 = (lane < 4u) ? tg_reduce[lane] : 0.0f;
             s4 = simd_sum(s4);
             if (lane == 0u) {
-                tg_score = s4;
+                *tg_score = s4;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float score = tg_score * p.scale;
+        float score = (*tg_score) * p.scale;
         if (isfinite(score)) {
             float new_m = max(m_loc, score);
             float alpha = (l_loc > 0.0f) ? exp(m_loc - new_m) : 0.0f;
@@ -1171,6 +1416,61 @@ kernel void mla_latent_prefill_bf16(
             out_latent[q_abs_base + ulong(l)] = o_loc[c] * inv_l;
         }
     }
+}
+
+// Multi-token causal FlashMLA over cached `[c_kv, k_pe]` (`[start_pos + t_count, d_kv_lora + d_rope]` BF16).
+// Grid: (num_heads, t_count, 1), Threadgroup: (128, 1, 1).
+kernel void mla_latent_prefill_bf16(
+    device const ushort* q_absorbed [[buffer(0)]],
+    device const ushort* q_rope [[buffer(1)]],
+    device const ushort* latent_kv [[buffer(2)]],
+    device float* out_latent [[buffer(3)]],
+    constant MslMlaPrefillParams& p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float q_abs_tg[1024];
+    threadgroup float q_pe_tg[256];
+    threadgroup float tg_reduce[4];
+    threadgroup float tg_score;
+    if (tg_id.x >= p.num_heads || tg_id.y >= p.t_count) {
+        return;
+    }
+    mla_latent_prefill_impl(
+        q_absorbed, q_rope, latent_kv, out_latent, p, false, 0u,
+        q_abs_tg, q_pe_tg, tg_reduce, &tg_score, tid, tg_id, simd_id, lane
+    );
+}
+
+// Tree-masked FlashMLA verification (`n_nodes <= 16`).
+// Grid: (num_heads, n_nodes, 1), Threadgroup: (128, 1, 1).
+kernel void mla_latent_tree_verify_bf16(
+    device const ushort* q_absorbed [[buffer(0)]],
+    device const ushort* q_rope [[buffer(1)]],
+    device const ushort* latent_kv [[buffer(2)]],
+    device float* out_latent [[buffer(3)]],
+    constant MslMlaPrefillParams& p [[buffer(4)]],
+    constant MslTreeAttnParams& tree_p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float q_abs_tg[1024];
+    threadgroup float q_pe_tg[256];
+    threadgroup float tg_reduce[4];
+    threadgroup float tg_score;
+    if (tg_id.x >= p.num_heads || tg_id.y >= p.t_count) {
+        return;
+    }
+    uint t_q = tg_id.y;
+    uint tree_mask_q = (tree_p.tree_mask_packed[t_q >> 1u] >> ((t_q & 1u) * 16u)) & 0xFFFFu;
+    mla_latent_prefill_impl(
+        q_absorbed, q_rope, latent_kv, out_latent, p, true, tree_mask_q,
+        q_abs_tg, q_pe_tg, tg_reduce, &tg_score, tid, tg_id, simd_id, lane
+    );
 }
 
 // Batched multi-token MLA V projection: `out_v[t, h, v] = sum_l w_uv[h, v, l] * out_latent[t, h, l]`.

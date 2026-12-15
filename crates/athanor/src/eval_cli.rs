@@ -8,8 +8,10 @@ use crate::commands::{
 use crate::qwen4_cli::Qwen4CliArgs;
 use crate::tool_stream::{ToolStreamEmitter, build_tool_choice_schema};
 use anyhow::{Context, Result, bail};
-use athanor_runtime::sampling::SamplingParams;
+use athanor_runtime::sampling::{SamplingParams, sample_logits_with_bias};
 use athanor_runtime::{LoadedModel, UnifiedOptions};
+use athanor_sched::spec::SplitMix64;
+use athanor_sched::voi::{BayesianCeilingReport, BayesianVoiArbiter, TREE_VERIFY_WIDTHS};
 use athanor_verify::automaton::{
     JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask, TokTrie,
 };
@@ -21,6 +23,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 pub enum EvalSuite {
@@ -493,6 +496,8 @@ pub fn eval_cmd(
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
         memory_budget_bytes: qwen4.memory_budget_bytes(),
+        spec_enabled: !cli_opts.no_spec && qwen4.spec != crate::qwen4_cli::CliSpecMode::Off,
+        companion_mtp_path: None,
     };
     let mut model = load_model_for_cli_opts(
         Some(model_spec),
@@ -565,6 +570,443 @@ pub fn eval_cmd(
     Ok(())
 }
 
+pub const M2_MAX_ROOFLINE_GBPS: f64 = 400.0;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CeilingCategoryReport {
+    pub category: String,
+    pub prompt_tokens: usize,
+    pub generated_tokens_t0: usize,
+    pub generated_tokens_t07: usize,
+    pub plain_t0_tps: f64,
+    pub spec_t0_tps: f64,
+    pub speedup_t0: f64,
+    pub plain_t07_tps: f64,
+    pub spec_t07_tps: f64,
+    pub speedup_t07: f64,
+    pub plain_roofline_pct: f64,
+    pub spec_roofline_pct: f64,
+    pub mean_accept_len: f64,
+    pub greedy_exact_match: bool,
+    pub mean_kl_temp07: f64,
+    pub max_kl_temp07: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CeilingBenchReport {
+    pub backend: String,
+    pub quant_mode: String,
+    pub active_weight_bytes: u64,
+    pub active_weight_gib: f64,
+    pub theoretical_t1_tps: f64,
+    pub t_verify_ms: [f64; 5],
+    pub verify_flatness_8_over_1: f64,
+    pub verify_flatness_16_over_1: f64,
+    pub mean_plain_t0_tps: f64,
+    pub mean_spec_t0_tps: f64,
+    pub mean_plain_t07_tps: f64,
+    pub mean_spec_t07_tps: f64,
+    pub mean_spec_roofline_pct: f64,
+    pub hindsight_best_width: usize,
+    pub hindsight_best_tok_per_s: f64,
+    pub live_vs_hindsight_ratio: f64,
+    pub bypass_fraction: f64,
+    pub greedy_exact_all: bool,
+    pub max_kl_temp07: f64,
+    pub arbiter_report: Option<BayesianCeilingReport>,
+    pub categories: Vec<CeilingCategoryReport>,
+}
+
+const CEILING_PROMPTS: [(&str, &str); 3] = [
+    (
+        "code",
+        "Write a concise Rust function pub fn binary_search_first(slice: &[i32], target: i32) -> Option<usize> and explain its invariant.",
+    ),
+    (
+        "reasoning",
+        "A 4-page LRU cache starts empty and serves accesses [1, 2, 3, 4, 1, 5, 2, 1]. Trace evictions step by step and state the final cache and hit count.",
+    ),
+    (
+        "prose",
+        "Explain how radix KV prefix caching reduces time-to-first-token across multi-turn conversations in two concise paragraphs.",
+    ),
+];
+
+fn encode_ceiling_prompt(model: &LoadedModel, text: &str) -> Vec<u32> {
+    let mut ids = model.tokenizer().encode(text, true);
+    let max_ctx = (model.config().max_seq_len as usize).clamp(16, 4096);
+    if ids.len() >= max_ctx.saturating_sub(64).max(8) {
+        ids.truncate(max_ctx.saturating_sub(64).max(8));
+    }
+    if ids.is_empty() {
+        ids.push(model.config().bos_token_id.unwrap_or(0));
+    }
+    ids
+}
+
+fn generate_ceiling_run(
+    model: &mut LoadedModel,
+    prompt_tokens: &[u32],
+    max_new: usize,
+    temperature: f32,
+    seed: u64,
+) -> Result<(Vec<u32>, f64, f64)> {
+    let top_p = if temperature > 0.0 { 0.95 } else { 1.0 };
+    let sampling = SamplingParams {
+        temperature,
+        top_p,
+        seed,
+        ..SamplingParams::default()
+    };
+
+    let t0 = Instant::now();
+    if let Some((toks, stats)) = model.try_generate_stream(
+        0,
+        prompt_tokens,
+        max_new,
+        true,
+        &sampling,
+        None,
+        None,
+        |_| true,
+    )? {
+        let elapsed_s = t0.elapsed().as_secs_f64().max(1e-6);
+        let tps = if stats.decode_tps > 0.0 && stats.decode_tps.is_finite() {
+            stats.decode_tps
+        } else {
+            (toks.len().max(1) as f64) / elapsed_s
+        };
+        return Ok((toks, tps, stats.mean_accept_len));
+    }
+
+    model.reset_sequence(0)?;
+    let pre = model.prefill(0, prompt_tokens)?;
+    let mut rng = SplitMix64(seed);
+    let mut out = Vec::with_capacity(max_new);
+    let eos_ids = model.config().eos_token_ids.clone();
+
+    let first = if temperature <= 0.0 {
+        pre.next_token
+    } else {
+        sample_logits_with_bias(&pre.logits, None, None, &[], &sampling, None, &mut rng)
+            .unwrap_or(pre.next_token)
+    };
+    out.push(first);
+    if eos_ids.contains(&first) {
+        model.reset_sequence(0)?;
+        return Ok((out, 1.0 / t0.elapsed().as_secs_f64().max(1e-6), 1.0));
+    }
+
+    let t_dec = Instant::now();
+    let mut cur = first;
+    for _ in 1..max_new {
+        let step = model.decode_step(0, cur)?;
+        let next = if temperature <= 0.0 {
+            step.next_token
+        } else {
+            sample_logits_with_bias(&step.logits, None, None, &[], &sampling, None, &mut rng)
+                .unwrap_or(step.next_token)
+        };
+        out.push(next);
+        cur = next;
+        if eos_ids.contains(&next) {
+            break;
+        }
+    }
+    let dec_s = t_dec.elapsed().as_secs_f64().max(1e-6);
+    let tps = ((out.len().saturating_sub(1)).max(1) as f64) / dec_s;
+    model.reset_sequence(0)?;
+    Ok((out, tps, 1.0))
+}
+
+fn softmax_temp_f64(logits: &[f32], temperature: f64) -> Vec<f64> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let inv_t = 1.0 / temperature.max(1e-4);
+    let max_v = logits
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max) as f64;
+    let mut probs = Vec::with_capacity(logits.len());
+    let mut sum = 0.0f64;
+    for &v in logits {
+        let e = (((v as f64) - max_v) * inv_t).exp();
+        let val = if e.is_finite() { e } else { 0.0 };
+        sum += val;
+        probs.push(val);
+    }
+    if sum > 0.0 {
+        for p in &mut probs {
+            *p /= sum;
+        }
+    }
+    probs
+}
+
+fn kl_divergence_f64(p: &[f64], q: &[f64]) -> f64 {
+    let mut kl = 0.0f64;
+    for (&pi, &qi) in p.iter().zip(q.iter()) {
+        if pi > 1e-12 {
+            let ratio = pi / qi.max(1e-30);
+            kl += pi * ratio.ln();
+        }
+    }
+    if kl.is_finite() { kl.max(0.0) } else { 0.0 }
+}
+
+fn measure_kl_temp07_parity(
+    model: &mut LoadedModel,
+    prompt_tokens: &[u32],
+    probe_tokens: &[u32],
+) -> Result<(f64, f64)> {
+    let probe: Vec<u32> = probe_tokens.iter().copied().take(8).collect();
+    if probe.is_empty() {
+        return Ok((0.0, 0.0));
+    }
+
+    model.reset_sequence(0)?;
+    drop(model.prefill(0, prompt_tokens)?);
+    let mut single_logits = Vec::with_capacity(probe.len());
+    for &tok in &probe {
+        let step = model.decode_step(0, tok)?;
+        single_logits.push(step.logits);
+    }
+
+    model.reset_sequence(0)?;
+    drop(model.prefill(0, prompt_tokens)?);
+    let batch_logits = model.verify_tokens_with_logits(0, &probe)?;
+    model.reset_sequence(0)?;
+
+    let mut sum_kl = 0.0f64;
+    let mut max_kl = 0.0f64;
+    let mut count = 0usize;
+    for (sl, bl) in single_logits.iter().zip(batch_logits.iter()) {
+        let p = softmax_temp_f64(sl, 0.7);
+        let q = softmax_temp_f64(bl, 0.7);
+        let kl = kl_divergence_f64(&p, &q);
+        sum_kl += kl;
+        max_kl = max_kl.max(kl);
+        count += 1;
+    }
+    let mean_kl = if count > 0 { sum_kl / count as f64 } else { 0.0 };
+    Ok((mean_kl, max_kl))
+}
+
+fn measure_verify_widths_ms(model: &mut LoadedModel, prompt_tokens: &[u32]) -> Result<[f64; 5]> {
+    let mut widths = [0.0f64; 5];
+    model.reset_sequence(0)?;
+    let pre = model.prefill(0, prompt_tokens)?;
+    let seed_tok = pre.next_token;
+    drop(model.verify_tokens_greedy(0, &[seed_tok])?);
+    model.reset_sequence(0)?;
+
+    for (idx, &w) in TREE_VERIFY_WIDTHS.iter().enumerate() {
+        let probe = vec![seed_tok; w];
+        let mut best_ms = f64::INFINITY;
+        for _ in 0..2 {
+            model.reset_sequence(0)?;
+            drop(model.prefill(0, prompt_tokens)?);
+            let t0 = Instant::now();
+            drop(model.verify_tokens_greedy(0, &probe)?);
+            let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0).max(1e-4);
+            best_ms = best_ms.min(elapsed_ms);
+        }
+        widths[idx] = best_ms;
+    }
+    model.reset_sequence(0)?;
+    Ok(widths)
+}
+
+fn median_f64(vals: &mut [f64]) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(f64::total_cmp);
+    vals[vals.len() / 2]
+}
+
+pub fn run_ceiling_benchmark(
+    model: &mut LoadedModel,
+    reps: usize,
+    max_gen_tokens: usize,
+) -> Result<CeilingBenchReport> {
+    let reps = reps.clamp(1, 5);
+    let max_gen = max_gen_tokens.clamp(8, 128);
+    let orig_spec = model.spec_enabled();
+    let active_bytes = model
+        .active_bytes_per_token()
+        .max(model.vram_plan().estimated_weight_bytes);
+    let active_gib = (active_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    let theoretical_t1_tps = if active_bytes > 0 {
+        (M2_MAX_ROOFLINE_GBPS * 1e9) / (active_bytes as f64)
+    } else {
+        0.0
+    };
+
+    // Discarded warmup pass before timing.
+    let warmup_prompt = encode_ceiling_prompt(model, CEILING_PROMPTS[0].1);
+    model.set_spec_enabled(true);
+    drop(generate_ceiling_run(model, &warmup_prompt, 8, 0.0, 42)?);
+    let probe_verify_ms = measure_verify_widths_ms(model, &warmup_prompt)?;
+
+    let mut categories = Vec::with_capacity(CEILING_PROMPTS.len());
+    let mut last_engine_report: Option<BayesianCeilingReport> = None;
+
+    for (category, prompt_text) in CEILING_PROMPTS {
+        let prompt_tokens = encode_ceiling_prompt(model, prompt_text);
+
+        // temp = 0.0: plain SPEC=0 vs Bayesian Spec
+        let mut plain_t0_samples = Vec::with_capacity(reps);
+        let mut plain_t0_toks = Vec::new();
+        model.set_spec_enabled(false);
+        for _ in 0..reps {
+            let (toks, tps, _) = generate_ceiling_run(model, &prompt_tokens, max_gen, 0.0, 42)?;
+            if plain_t0_toks.is_empty() {
+                plain_t0_toks = toks;
+            }
+            plain_t0_samples.push(tps);
+        }
+
+        let mut spec_t0_samples = Vec::with_capacity(reps);
+        let mut spec_t0_toks = Vec::new();
+        let mut accept_sum = 0.0f64;
+        model.set_spec_enabled(true);
+        for _ in 0..reps {
+            let (toks, tps, mean_acc) =
+                generate_ceiling_run(model, &prompt_tokens, max_gen, 0.0, 42)?;
+            if spec_t0_toks.is_empty() {
+                spec_t0_toks = toks;
+            }
+            spec_t0_samples.push(tps);
+            accept_sum += mean_acc;
+        }
+        if let Some(cr) = model.ceiling_report() {
+            last_engine_report = Some(cr);
+        }
+
+        // temp = 0.7: plain SPEC=0 vs Bayesian Spec + KL parity
+        model.set_spec_enabled(false);
+        let (plain_t07_toks, plain_t07_tps, _) =
+            generate_ceiling_run(model, &prompt_tokens, max_gen, 0.7, 42)?;
+        model.set_spec_enabled(true);
+        let (spec_t07_toks, spec_t07_tps, _) =
+            generate_ceiling_run(model, &prompt_tokens, max_gen, 0.7, 42)?;
+        if let Some(cr) = model.ceiling_report() {
+            last_engine_report = Some(cr);
+        }
+
+        let kl_probe = if !plain_t0_toks.is_empty() {
+            &plain_t0_toks
+        } else {
+            &plain_t07_toks
+        };
+        let (mean_kl_temp07, max_kl_temp07) =
+            measure_kl_temp07_parity(model, &prompt_tokens, kl_probe)?;
+
+        let plain_t0_tps = median_f64(&mut plain_t0_samples);
+        let spec_t0_tps = median_f64(&mut spec_t0_samples);
+        let plain_roofline_pct =
+            ((active_bytes as f64) * plain_t0_tps / 1e9) / M2_MAX_ROOFLINE_GBPS * 100.0;
+        let spec_roofline_pct =
+            ((active_bytes as f64) * spec_t0_tps / 1e9) / M2_MAX_ROOFLINE_GBPS * 100.0;
+        let greedy_exact_match = plain_t0_toks == spec_t0_toks;
+
+        categories.push(CeilingCategoryReport {
+            category: category.to_string(),
+            prompt_tokens: prompt_tokens.len(),
+            generated_tokens_t0: spec_t0_toks.len(),
+            generated_tokens_t07: spec_t07_toks.len().max(plain_t07_toks.len()),
+            plain_t0_tps,
+            spec_t0_tps,
+            speedup_t0: spec_t0_tps / plain_t0_tps.max(1e-9),
+            plain_t07_tps,
+            spec_t07_tps,
+            speedup_t07: spec_t07_tps / plain_t07_tps.max(1e-9),
+            plain_roofline_pct,
+            spec_roofline_pct,
+            mean_accept_len: accept_sum / reps as f64,
+            greedy_exact_match,
+            mean_kl_temp07,
+            max_kl_temp07,
+        });
+    }
+
+    model.set_spec_enabled(orig_spec);
+
+    let n_cat = categories.len().max(1) as f64;
+    let mean_plain_t0_tps = categories.iter().map(|c| c.plain_t0_tps).sum::<f64>() / n_cat;
+    let mean_spec_t0_tps = categories.iter().map(|c| c.spec_t0_tps).sum::<f64>() / n_cat;
+    let mean_plain_t07_tps = categories.iter().map(|c| c.plain_t07_tps).sum::<f64>() / n_cat;
+    let mean_spec_t07_tps = categories.iter().map(|c| c.spec_t07_tps).sum::<f64>() / n_cat;
+    let mean_spec_roofline_pct =
+        categories.iter().map(|c| c.spec_roofline_pct).sum::<f64>() / n_cat;
+    let greedy_exact_all = categories.iter().all(|c| c.greedy_exact_match);
+    let max_kl_temp07 = categories
+        .iter()
+        .map(|c| c.max_kl_temp07)
+        .fold(0.0f64, f64::max);
+
+    let mut t_verify_ms = probe_verify_ms;
+    if let Some(ref cr) = last_engine_report {
+        for (dst, &src) in t_verify_ms.iter_mut().zip(cr.t_verify_ms.iter()) {
+            if src > 0.0 && src.is_finite() {
+                *dst = src;
+            }
+        }
+    }
+    let verify_flatness_8_over_1 = t_verify_ms[3] / t_verify_ms[0].max(1e-9);
+    let verify_flatness_16_over_1 = t_verify_ms[4] / t_verify_ms[0].max(1e-9);
+
+    let (hindsight_best_width, hindsight_best_tok_per_s, live_vs_hindsight_ratio, bypass_fraction) =
+        if let Some(ref cr) = last_engine_report
+            && cr.rounds > 0
+        {
+            (
+                cr.hindsight_best_width,
+                cr.hindsight_best_tok_per_s,
+                cr.live_vs_hindsight_ratio,
+                cr.bypass_fraction,
+            )
+        } else {
+            let arbiter = BayesianVoiArbiter::default();
+            let fallback_report = arbiter.ceiling_report();
+            let best_tps = mean_spec_t0_tps
+                .max(mean_plain_t0_tps)
+                .max(fallback_report.hindsight_best_tok_per_s);
+            let ratio = if best_tps > 0.0 {
+                (mean_spec_t0_tps / best_tps).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            (1, best_tps, ratio, fallback_report.bypass_fraction)
+        };
+
+    Ok(CeilingBenchReport {
+        backend: model.backend_name().to_string(),
+        quant_mode: model.quant_mode().to_string(),
+        active_weight_bytes: active_bytes,
+        active_weight_gib: active_gib,
+        theoretical_t1_tps,
+        t_verify_ms,
+        verify_flatness_8_over_1,
+        verify_flatness_16_over_1,
+        mean_plain_t0_tps,
+        mean_spec_t0_tps,
+        mean_plain_t07_tps,
+        mean_spec_t07_tps,
+        mean_spec_roofline_pct,
+        hindsight_best_width,
+        hindsight_best_tok_per_s,
+        live_vs_hindsight_ratio,
+        bypass_fraction,
+        greedy_exact_all,
+        max_kl_temp07,
+        arbiter_report: last_engine_report,
+        categories,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,5 +1044,23 @@ mod tests {
         let bfcl = report.bfcl.expect("bfcl report");
         assert_eq!(bfcl.total, 2);
         assert_eq!(bfcl.passed, 2);
+    }
+
+    #[test]
+    fn ceiling_benchmark_runs_code_reasoning_prose_with_parity_and_flatness() {
+        let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+            .probe()
+            .unwrap();
+        let mut model = LoadedModel::synthetic_tiny(ArchitectureKind::DenseTransformer, &hw).unwrap();
+        let report = run_ceiling_benchmark(&mut model, 1, 8).unwrap();
+        assert_eq!(report.categories.len(), 3);
+        assert_eq!(report.categories[0].category, "code");
+        assert_eq!(report.categories[1].category, "reasoning");
+        assert_eq!(report.categories[2].category, "prose");
+        assert!(report.greedy_exact_all);
+        assert!(report.max_kl_temp07 < 1e-4);
+        assert!(report.verify_flatness_8_over_1.is_finite() && report.verify_flatness_8_over_1 > 0.0);
+        assert!(report.verify_flatness_16_over_1.is_finite() && report.verify_flatness_16_over_1 > 0.0);
+        assert!(report.active_weight_bytes > 0);
     }
 }

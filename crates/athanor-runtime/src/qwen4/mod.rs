@@ -116,6 +116,8 @@ pub struct Qwen4Options {
     pub hypercone_count: usize,
     pub norm_topk_prob: bool,
     pub profile: bool,
+    pub spec_enabled: bool,
+    pub companion_mtp_path: Option<PathBuf>,
 }
 
 impl Default for Qwen4Options {
@@ -143,6 +145,8 @@ impl Default for Qwen4Options {
             hypercone_count: QWEN4_DEFAULT_CONES,
             norm_topk_prob: true,
             profile: false,
+            spec_enabled: true,
+            companion_mtp_path: None,
         }
     }
 }

@@ -7,6 +7,9 @@ use crate::sampling::{
 use crate::suffix_spec::{SuffixCorpus, SuffixDrafter};
 use athanor_quant::Tokenizer;
 use athanor_sched::spec::{AdaptiveDraftConfig, AdaptiveDraftPolicy, SplitMix64};
+use athanor_sched::voi::{
+    BayesianCeilingReport, BayesianVoiArbiter, SpecDrafterSource, SpecTreePlan,
+};
 use athanor_verify::automaton::{LockstepAutomaton, MaskResult, TokenBitmask, ff_tokens};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -115,6 +118,7 @@ pub struct GuardedStreamOutcome {
     pub decode_ms: f64,
     pub decode_tps: f64,
     pub policy: AdaptiveDraftPolicy,
+    pub ceiling_report: BayesianCeilingReport,
 }
 
 fn decode_piece<'a>(
@@ -250,6 +254,7 @@ where
     let mut suffix_drafter =
         SuffixDrafter::with_corpus(prompt_ids, 6, cfg.suffix_corpus.clone());
     let mut policy = AdaptiveDraftPolicy::new(cfg.adaptive_config.clone());
+    let mut voi_arbiter = BayesianVoiArbiter::default();
 
     let mut generated = Vec::with_capacity(cfg.max_new_tokens);
     let mut repetition_stopped = false;
@@ -520,6 +525,18 @@ where
                         if cfg.enable_adaptive_policy {
                             policy.observe_round(&confs[..draft.len()], accepted, round_ms);
                         }
+                        if let Ok(tree_plan) =
+                            SpecTreePlan::from_linear(prev_tok, SpecDrafterSource::Suffix, &draft)
+                        {
+                            let path = tree_plan.path_to_node(accepted);
+                            voi_arbiter.observe_tree_round(
+                                &tree_plan,
+                                &path,
+                                round_ms,
+                                Some(0.0),
+                                None,
+                            );
+                        }
                         if stopped {
                             break;
                         }
@@ -673,9 +690,13 @@ where
             if step == 0 {
                 ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
                 decode_start = Some(Instant::now());
-            } else if cfg.enable_adaptive_policy {
+            } else {
                 let plain_ms = plain_t0.elapsed().as_secs_f64() * 1000.0;
-                policy.observe_plain_step(plain_ms);
+                if cfg.enable_adaptive_policy {
+                    policy.observe_plain_step(plain_ms);
+                }
+                let plain_plan = SpecTreePlan::plain_decode(prev_tok_opt.unwrap_or(0));
+                voi_arbiter.observe_tree_round(&plain_plan, &[0], plain_ms, None, None);
             }
 
             generated.push(tok);
@@ -727,6 +748,7 @@ where
         decode_ms,
         decode_tps,
         policy,
+        ceiling_report: voi_arbiter.ceiling_report(),
     })
 }
 
@@ -947,6 +969,8 @@ mod tests {
         assert_eq!(out_spec.tokens, out_plain.tokens);
         assert!(out_spec.spec_accepted >= 4);
         assert_eq!(out_spec.tokens[..4], vec![12, 13, 10, 11]);
+        assert!(out_spec.ceiling_report.rounds > 0);
+        assert!(out_spec.ceiling_report.total_tokens >= out_spec.tokens.len().saturating_sub(1));
 
         // Adversarial MTP misprediction causes AdaptiveDraftPolicy to calibrate downward / recover cleanly.
         let mut b_bad = MockDriverBackend::new(32, |ctx| {

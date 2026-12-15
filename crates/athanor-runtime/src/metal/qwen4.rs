@@ -6,10 +6,13 @@ use crate::metal::forward::{
     push_metal_experts_bufs, push_metal_gated_pair_bufs, push_metal_linear_bufs, tg_1d,
 };
 use crate::metal::weights::{
-    try_upload_metal_experts_raw_exl3, upload_bf16_linear, upload_metal_experts,
-    upload_metal_gated_pair_with_gguf, upload_metal_linear_with_gguf,
+    try_upload_metal_experts_raw_exl3, try_upload_metal_experts_raw_gguf, upload_bf16_linear,
+    upload_metal_experts, upload_metal_gated_pair_with_gguf, upload_metal_linear_with_gguf,
 };
-use crate::metal::{MetalExperts, MetalGatedPair, MetalKernels, MetalLinear, quantize_bf16_to_fp8_host};
+use crate::metal::{
+    MetalExperts, MetalGatedPair, MetalGgufExpertFormat, MetalKernels, MetalLinear,
+    quantize_bf16_to_fp8_host,
+};
 use crate::qwen4::weights::read_f32_scalar;
 use crate::qwen4::{
     DenseQuantMode, KvCacheMode, Qwen4Dims, Qwen4Options, Qwen4Profile, Qwen4RunStats, SpecMode,
@@ -42,7 +45,14 @@ use athanor_quant::{
     MetalLibrary, MetalPipeline, MetalResidencyGuard, MtlSize, NgramHistory, PLE_NGRAM_HEADS,
     PLE_TOKEN_BYTES, QuantError, SafetensorsArchive, TensorSource, Tokenizer,
 };
-use athanor_sched::spec::{AdaptiveDraftConfig, AdaptiveDraftPolicy, SplitMix64};
+use athanor_sched::spec::{
+    AdaptiveDraftConfig, AdaptiveDraftPolicy, DraftScratch, SpecTreeVerifyOutcome,
+    SpeculativeVerifier, SplitMix64,
+};
+use athanor_sched::voi::{
+    BayesianCeilingReport, BayesianVoiArbiter, MAX_SPEC_TREE_NODES, SpecDrafterSource,
+    SpecTreeCandidate, SpecTreePlan,
+};
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,6 +61,110 @@ use std::time::Instant;
 
 pub const QWEN4_METAL_T_CHUNK: usize = 16;
 pub const QWEN4_METAL_QSA_SPLITS: usize = 16;
+const QWEN4_MAX_DFLASH_TAPS: usize = 16;
+type Qwen4TreeVerifyOutput = (Vec<f32>, Vec<u32>, [NgramHistory; QWEN4_METAL_T_CHUNK]);
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MslQwen4TreeGdnParams {
+    parent_idx: [i32; 16],
+    commit_nodes: [u32; 16],
+    t_count: u32,
+    d_tot: u32,
+    qk_heads: u32,
+    v_heads: u32,
+    head_dim: u32,
+    commit_len: u32,
+    tiled_heads: u32,
+    ring_cap: u32,
+    ring_head: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MslQwen4TreePleConvParams {
+    parent_idx: [i32; 16],
+    commit_nodes: [u32; 16],
+    t_count: u32,
+    sh_dim: u32,
+    commit_len: u32,
+    _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MslQwen4TreeQsaPrepParams {
+    tree_depth: [u32; 16],
+    t_count: u32,
+    start_pos: u32,
+    n_q: u32,
+    n_kv: u32,
+    n_idx: u32,
+    head_dim: u32,
+    idx_head_dim: u32,
+    rotary_dim: u32,
+    kv_is_int8: u32,
+    eps: f32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MslQwen4TreeQsaAttnParams {
+    tree_mask: [u32; 16],
+    t_count: u32,
+    start_pos: u32,
+    n_q: u32,
+    n_kv: u32,
+    head_dim: u32,
+    num_splits: u32,
+    kv_is_int8: u32,
+    budget_blocks: u32,
+    attn_scale: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MslQwen4TreeQsaCompactParams {
+    commit_nodes: [u32; 16],
+    start_pos: u32,
+    commit_len: u32,
+    n_kv: u32,
+    head_dim: u32,
+    idx_head_dim: u32,
+    kv_is_int8: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MslQwen4MtpPrepParams {
+    t_count: u32,
+    h_dim: u32,
+    s_streams: u32,
+    eps: f32,
+    add_one: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MslQwen4TapScatterParams {
+    t_count: u32,
+    h_dim: u32,
+    n_taps: u32,
+    tap_idx: u32,
+}
 
 pub struct Qwen4MetalKernels {
     pub unified: MetalKernels,
@@ -59,8 +173,12 @@ pub struct Qwen4MetalKernels {
     pub gr_norm_grouped: MetalPipeline,
     pub gr_down_silu_inject_bf16: MetalPipeline,
     pub gr_down_silu_inject_fp8: MetalPipeline,
+    pub gr_down_silu_inject_bf16_vec: MetalPipeline,
+    pub gr_down_silu_inject_fp8_vec: MetalPipeline,
     pub gr_up_mix_reduce_bf16: MetalPipeline,
     pub gr_up_mix_reduce_fp8: MetalPipeline,
+    pub gr_up_mix_reduce_bf16_vec: MetalPipeline,
+    pub gr_up_mix_reduce_fp8_vec: MetalPipeline,
     pub gr_residual_inject: MetalPipeline,
     pub moe_shared_gr_finalize: MetalPipeline,
     pub ple_dequant_fp8: MetalPipeline,
@@ -70,6 +188,7 @@ pub struct Qwen4MetalKernels {
     pub gdn_fused_frontend_bf16: MetalPipeline,
     pub gdn_recurrent_fp32: MetalPipeline,
     pub gdn_recurrent_fp32_prenorm: MetalPipeline,
+    pub gdn_recurrent_fp32_prenorm_vec4: MetalPipeline,
     pub gdn_out_norm_sigmoid: MetalPipeline,
     pub gdn_out_norm_silu: MetalPipeline,
     pub qsa_qk_norm_rope_kv_append: MetalPipeline,
@@ -77,6 +196,19 @@ pub struct Qwen4MetalKernels {
     pub qsa_indexer_top512: MetalPipeline,
     pub qsa_attention_splitk: MetalPipeline,
     pub qsa_attention_merge_sigmoid: MetalPipeline,
+    pub gdn_tree_conv_verify_bf16: MetalPipeline,
+    pub gdn_tree_verify_fp32: MetalPipeline,
+    pub gdn_tree_commit_fp32: MetalPipeline,
+    pub gdn_tree_conv_commit_bf16: MetalPipeline,
+    pub ple_tree_dilated_conv_inject: MetalPipeline,
+    pub ple_tree_conv_commit: MetalPipeline,
+    pub qsa_tree_qk_norm_rope_kv_append: MetalPipeline,
+    pub qsa_tree_indexer_score: MetalPipeline,
+    pub qsa_tree_indexer_top512: MetalPipeline,
+    pub qsa_attention_tree_splitk: MetalPipeline,
+    pub qsa_kv_tree_compact: MetalPipeline,
+    pub mtp_norm_collapse_bf16: MetalPipeline,
+    pub tap_scatter_bf16: MetalPipeline,
 }
 
 impl Qwen4MetalKernels {
@@ -89,8 +221,13 @@ impl Qwen4MetalKernels {
             gr_norm_grouped: qwen4_lib.pipeline("qwen4_gr_norm_grouped")?,
             gr_down_silu_inject_bf16: qwen4_lib.pipeline("qwen4_gr_down_silu_inject_bf16")?,
             gr_down_silu_inject_fp8: qwen4_lib.pipeline("qwen4_gr_down_silu_inject_fp8")?,
+            gr_down_silu_inject_bf16_vec: qwen4_lib
+                .pipeline("qwen4_gr_down_silu_inject_bf16_vec")?,
+            gr_down_silu_inject_fp8_vec: qwen4_lib.pipeline("qwen4_gr_down_silu_inject_fp8_vec")?,
             gr_up_mix_reduce_bf16: qwen4_lib.pipeline("qwen4_gr_up_mix_reduce_bf16")?,
             gr_up_mix_reduce_fp8: qwen4_lib.pipeline("qwen4_gr_up_mix_reduce_fp8")?,
+            gr_up_mix_reduce_bf16_vec: qwen4_lib.pipeline("qwen4_gr_up_mix_reduce_bf16_vec")?,
+            gr_up_mix_reduce_fp8_vec: qwen4_lib.pipeline("qwen4_gr_up_mix_reduce_fp8_vec")?,
             gr_residual_inject: qwen4_lib.pipeline("qwen4_gr_residual_inject")?,
             moe_shared_gr_finalize: qwen4_lib.pipeline("qwen4_moe_shared_gr_finalize")?,
             ple_dequant_fp8: qwen4_lib.pipeline("qwen4_ple_dequant_fp8")?,
@@ -100,13 +237,31 @@ impl Qwen4MetalKernels {
             gdn_fused_frontend_bf16: qwen4_lib.pipeline("qwen4_gdn_fused_frontend_bf16")?,
             gdn_recurrent_fp32: qwen4_lib.pipeline("qwen4_gdn_recurrent_fp32")?,
             gdn_recurrent_fp32_prenorm: qwen4_lib.pipeline("qwen4_gdn_recurrent_fp32_prenorm")?,
+            gdn_recurrent_fp32_prenorm_vec4: qwen4_lib
+                .pipeline("qwen4_gdn_recurrent_fp32_prenorm_vec4")?,
             gdn_out_norm_sigmoid: qwen4_lib.pipeline("qwen4_gdn_out_norm_sigmoid")?,
             gdn_out_norm_silu: qwen4_lib.pipeline("qwen4_gdn_out_norm_silu")?,
             qsa_qk_norm_rope_kv_append: qwen4_lib.pipeline("qwen4_qsa_qk_norm_rope_kv_append")?,
-            qsa_indexer_update_and_score: qwen4_lib.pipeline("qwen4_qsa_indexer_update_and_score")?,
+            qsa_indexer_update_and_score: qwen4_lib
+                .pipeline("qwen4_qsa_indexer_update_and_score")?,
             qsa_indexer_top512: qwen4_lib.pipeline("qwen4_qsa_indexer_top512")?,
             qsa_attention_splitk: qwen4_lib.pipeline("qwen4_qsa_attention_splitk")?,
             qsa_attention_merge_sigmoid: qwen4_lib.pipeline("qwen4_qsa_attention_merge_sigmoid")?,
+            gdn_tree_conv_verify_bf16: qwen4_lib.pipeline("qwen4_gdn_tree_conv_verify_bf16")?,
+            gdn_tree_verify_fp32: qwen4_lib.pipeline("qwen4_gdn_tree_verify_fp32")?,
+            gdn_tree_commit_fp32: qwen4_lib.pipeline("qwen4_gdn_tree_commit_fp32")?,
+            gdn_tree_conv_commit_bf16: qwen4_lib.pipeline("qwen4_gdn_tree_conv_commit_bf16")?,
+            ple_tree_dilated_conv_inject: qwen4_lib
+                .pipeline("qwen4_ple_tree_dilated_conv_inject")?,
+            ple_tree_conv_commit: qwen4_lib.pipeline("qwen4_ple_tree_conv_commit")?,
+            qsa_tree_qk_norm_rope_kv_append: qwen4_lib
+                .pipeline("qwen4_qsa_tree_qk_norm_rope_kv_append")?,
+            qsa_tree_indexer_score: qwen4_lib.pipeline("qwen4_qsa_tree_indexer_score")?,
+            qsa_tree_indexer_top512: qwen4_lib.pipeline("qwen4_qsa_tree_indexer_top512")?,
+            qsa_attention_tree_splitk: qwen4_lib.pipeline("qwen4_qsa_attention_tree_splitk")?,
+            qsa_kv_tree_compact: qwen4_lib.pipeline("qwen4_qsa_kv_tree_compact")?,
+            mtp_norm_collapse_bf16: qwen4_lib.pipeline("qwen4_mtp_norm_collapse_bf16")?,
+            tap_scatter_bf16: qwen4_lib.pipeline("qwen4_tap_scatter_bf16")?,
             _qwen4_lib: qwen4_lib,
         })
     }
@@ -282,9 +437,15 @@ pub struct MetalQwen4NextnWeights {
     pub attn_o: Option<MetalLinear>,
     pub ffn_gate_up: Option<MetalGatedPair>,
     pub ffn_down: Option<MetalLinear>,
+    pub qsa_layer: Option<Box<Qwen4MetalLayerWeights>>,
+    pub head_mixer: Option<MetalGrMixerWeights>,
 }
 
 impl MetalQwen4NextnWeights {
+    pub fn has_full_layer(&self) -> bool {
+        self.qsa_layer.is_some() && self.eh_proj.is_some() && self.hnorm.is_some()
+    }
+
     pub fn byte_len(&self) -> usize {
         self.enorm.bytes
             + self.hnorm.as_ref().map_or(0, |b| b.bytes)
@@ -296,6 +457,8 @@ impl MetalQwen4NextnWeights {
             + self.attn_o.as_ref().map_or(0, MetalLinear::byte_len)
             + self.ffn_gate_up.as_ref().map_or(0, MetalGatedPair::byte_len)
             + self.ffn_down.as_ref().map_or(0, MetalLinear::byte_len)
+            + self.qsa_layer.as_ref().map_or(0, |l| l.byte_len())
+            + self.head_mixer.as_ref().map_or(0, MetalGrMixerWeights::byte_len)
     }
 
     pub fn push_residency_bufs<'a>(&'a self, out: &mut Vec<&'a MetalBuffer>) {
@@ -321,6 +484,132 @@ impl MetalQwen4NextnWeights {
         if let Some(lin) = &self.ffn_down {
             push_metal_linear_bufs(lin, out);
         }
+        if let Some(ref layer) = self.qsa_layer {
+            push_gr_mixer_bufs(&layer.attn_hc, out);
+            if let MetalAttnBranchWeights::Qsa(ref qsa) = layer.attn {
+                push_metal_linear_bufs(&qsa.q_proj, out);
+                push_metal_linear_bufs(&qsa.k_proj, out);
+                push_metal_linear_bufs(&qsa.v_proj, out);
+                push_metal_linear_bufs(&qsa.o_proj, out);
+                out.push(&qsa.q_norm_p1);
+                out.push(&qsa.k_norm_p1);
+                push_metal_linear_bufs(&qsa.index_qk_proj, out);
+                out.push(&qsa.idx_q_norm_p1);
+                out.push(&qsa.idx_k_norm_p1);
+            }
+            push_gr_mixer_bufs(&layer.mlp_hc, out);
+            push_metal_linear_bufs(&layer.moe.router_gate, out);
+            out.push(&layer.moe.shared_gate_w);
+            push_metal_gated_pair_bufs(&layer.moe.shared_gate_up, out);
+            push_metal_linear_bufs(&layer.moe.shared_down, out);
+            push_metal_experts_bufs(&layer.moe.experts, out);
+        }
+        if let Some(ref hm) = self.head_mixer {
+            push_gr_mixer_bufs(hm, out);
+        }
+    }
+}
+
+pub struct MetalQwen4MtpState {
+    pub r: MetalBuffer,
+    pub eh_buf: MetalBuffer,
+    pub eh_out: MetalBuffer,
+    pub qsa_kv_k: MetalBuffer,
+    pub qsa_kv_v: MetalBuffer,
+    pub qsa_kv_scale_k: MetalBuffer,
+    pub qsa_kv_scale_v: MetalBuffer,
+    pub qsa_raw_ik: MetalBuffer,
+    pub qsa_pooled_k: MetalBuffer,
+    pub kv_pos: usize,
+    pub total_bytes: usize,
+}
+
+impl MetalQwen4MtpState {
+    pub fn allocate(
+        ctx: &MetalContext,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+    ) -> Result<Self, RuntimeError> {
+        let h = dims.hidden_size;
+        let sh = dims.hc_count * h;
+        let max_seq = opts.max_seq_len.max(16);
+        let max_blocks = (max_seq / 4).max(1);
+        let kv_elem_bytes = if opts.kv_cache.is_int8() { 1 } else { 2 };
+
+        let r = ctx.alloc_zeroed(sh * 2)?;
+        let eh_buf = ctx.alloc_zeroed(2 * h * 2)?;
+        let eh_out = ctx.alloc_zeroed(h * 2)?;
+        let qsa_kv_k = ctx.alloc_zeroed(max_seq * dims.num_kv_heads * dims.head_dim * kv_elem_bytes)?;
+        let qsa_kv_v = ctx.alloc_zeroed(max_seq * dims.num_kv_heads * dims.head_dim * kv_elem_bytes)?;
+        let qsa_kv_scale_k = ctx.alloc_zeroed(max_seq * dims.num_kv_heads * 4)?;
+        let qsa_kv_scale_v = ctx.alloc_zeroed(max_seq * dims.num_kv_heads * 4)?;
+        let qsa_raw_ik = ctx.alloc_zeroed(max_seq * dims.idx_head_dim * 2)?;
+        let qsa_pooled_k = ctx.alloc_zeroed(max_blocks * dims.idx_head_dim * 2)?;
+        let total_bytes = r.bytes
+            + eh_buf.bytes
+            + eh_out.bytes
+            + qsa_kv_k.bytes
+            + qsa_kv_v.bytes
+            + qsa_kv_scale_k.bytes
+            + qsa_kv_scale_v.bytes
+            + qsa_raw_ik.bytes
+            + qsa_pooled_k.bytes;
+        Ok(Self {
+            r,
+            eh_buf,
+            eh_out,
+            qsa_kv_k,
+            qsa_kv_v,
+            qsa_kv_scale_k,
+            qsa_kv_scale_v,
+            qsa_raw_ik,
+            qsa_pooled_k,
+            kv_pos: 0,
+            total_bytes,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.kv_pos = 0;
+        self.r.zero_fill();
+    }
+
+    pub fn reconfigure_kv_cache(
+        &mut self,
+        ctx: &MetalContext,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+    ) -> Result<(), RuntimeError> {
+        let max_seq = opts.max_seq_len.max(16);
+        let kv_elem_bytes = if opts.kv_cache.is_int8() { 1 } else { 2 };
+        let kv_bytes = max_seq * dims.num_kv_heads * dims.head_dim * kv_elem_bytes;
+        self.qsa_kv_k = ctx.alloc_zeroed(kv_bytes)?;
+        self.qsa_kv_v = ctx.alloc_zeroed(kv_bytes)?;
+        self.total_bytes = self.r.bytes
+            + self.eh_buf.bytes
+            + self.eh_out.bytes
+            + self.qsa_kv_k.bytes
+            + self.qsa_kv_v.bytes
+            + self.qsa_kv_scale_k.bytes
+            + self.qsa_kv_scale_v.bytes
+            + self.qsa_raw_ik.bytes
+            + self.qsa_pooled_k.bytes;
+        self.reset();
+        Ok(())
+    }
+
+    pub fn push_residency_bufs<'a>(&'a self, out: &mut Vec<&'a MetalBuffer>) {
+        out.extend_from_slice(&[
+            &self.r,
+            &self.eh_buf,
+            &self.eh_out,
+            &self.qsa_kv_k,
+            &self.qsa_kv_v,
+            &self.qsa_kv_scale_k,
+            &self.qsa_kv_scale_v,
+            &self.qsa_raw_ik,
+            &self.qsa_pooled_k,
+        ]);
     }
 }
 
@@ -379,6 +668,9 @@ impl Qwen4MetalWeights {
                         * ((*gate_k_bits + *up_k_bits) as usize)
                         / 8
                 }
+                MetalExperts::Gguf { gate_up_fmt, .. } => {
+                    dims.top_k * 2 * dims.moe_inter * gate_up_fmt.row_bytes(dims.hidden_size)
+                }
             };
             let expert_dn_bytes = match &l.moe.experts {
                 MetalExperts::Bf16 { .. } => dims.top_k * dims.hidden_size * dims.moe_inter * 2,
@@ -388,6 +680,9 @@ impl Qwen4MetalWeights {
                 }
                 MetalExperts::Exl3 { down_k_bits, .. } => {
                     dims.top_k * dims.hidden_size * dims.moe_inter * (*down_k_bits as usize) / 8
+                }
+                MetalExperts::Gguf { down_fmt, .. } => {
+                    dims.top_k * dims.hidden_size * down_fmt.row_bytes(dims.moe_inter)
                 }
             };
             bytes += (expert_gu_bytes + expert_dn_bytes) as u64;
@@ -596,6 +891,16 @@ fn load_qwen4_routed_experts(
     )? {
         return Ok(exl3_exp);
     }
+    if let Some(gguf_exp) = try_upload_metal_experts_raw_gguf(
+        ctx,
+        archive,
+        l,
+        dims.num_experts,
+        dims.hidden_size,
+        dims.moe_inter,
+    )? {
+        return Ok(gguf_exp);
+    }
     let probe_scale = format!("{lp}.mlp.experts.0.gate_proj.weight_scale");
     if archive.tensor_meta(&probe_scale).is_none() {
         let triples = load_expert_triples(archive, l, dims.num_experts, dims.hidden_size, dims.moe_inter)?;
@@ -736,36 +1041,397 @@ fn open_external_ple_from_gguf(
     }))
 }
 
-fn try_load_nextn_mtp_weights(
+#[allow(clippy::too_many_arguments)]
+fn load_qwen4_qsa_branch_weights(
     source: &dyn TensorSource,
-    layer_idx: usize,
+    blk: &str,
+    sa: &str,
+    dims: &Qwen4Dims,
     ctx: &MetalContext,
     kernels: &MetalKernels,
     mode: DenseQuantMode,
+    norm_offset: f32,
+    preserve_native_gguf: bool,
+) -> Result<MetalQsaLayerWeights, RuntimeError> {
+    let idx_qk = if let Some((_, combined)) = try_load_matrix_candidates(
+        source,
+        &[
+            format!("{blk}.attn_indexer_qk.weight"),
+            format!("{sa}.indexer.index_qk_proj.weight"),
+        ],
+    )? {
+        upload_metal_linear_with_gguf(ctx, kernels, combined, mode, true, preserve_native_gguf)?
+    } else {
+        let (_, iq) = load_matrix_candidates(
+            source,
+            &[
+                format!("{blk}.indexer.q_proj.weight"),
+                format!("{blk}.attn_indexer_q.weight"),
+                format!("{sa}.indexer.q_proj.weight"),
+            ],
+        )?;
+        let (_, ik) = load_matrix_candidates(
+            source,
+            &[
+                format!("{blk}.indexer.k_proj.weight"),
+                format!("{blk}.attn_indexer_k.weight"),
+                format!("{sa}.indexer.k_proj.weight"),
+            ],
+        )?;
+        let mut joined = iq.to_bf16();
+        joined.extend_from_slice(&ik.to_bf16());
+        let rows = iq.rows() + ik.rows();
+        upload_bf16_linear(ctx, &joined, rows, dims.hidden_size, mode)?
+    };
+    Ok(MetalQsaLayerWeights {
+        q_proj: load_metal_qwen4_linear_candidates(
+            source,
+            &[
+                format!("{blk}.attn_q.weight"),
+                format!("{sa}.q_proj.weight"),
+            ],
+            dims.num_heads * dims.head_dim * 2,
+            dims.hidden_size,
+            ctx,
+            kernels,
+            mode,
+            true,
+            preserve_native_gguf,
+        )?,
+        k_proj: load_metal_qwen4_linear_candidates(
+            source,
+            &[
+                format!("{blk}.attn_k.weight"),
+                format!("{sa}.k_proj.weight"),
+            ],
+            dims.num_kv_heads * dims.head_dim,
+            dims.hidden_size,
+            ctx,
+            kernels,
+            mode,
+            true,
+            preserve_native_gguf,
+        )?,
+        v_proj: load_metal_qwen4_linear_candidates(
+            source,
+            &[
+                format!("{blk}.attn_v.weight"),
+                format!("{sa}.v_proj.weight"),
+            ],
+            dims.num_kv_heads * dims.head_dim,
+            dims.hidden_size,
+            ctx,
+            kernels,
+            mode,
+            true,
+            preserve_native_gguf,
+        )?,
+        o_proj: load_metal_qwen4_linear_candidates(
+            source,
+            &[
+                format!("{blk}.attn_output.weight"),
+                format!("{sa}.o_proj.weight"),
+            ],
+            dims.hidden_size,
+            dims.num_heads * dims.head_dim,
+            ctx,
+            kernels,
+            mode,
+            true,
+            preserve_native_gguf,
+        )?,
+        q_norm_p1: ctx.upload_pod(&load_f32_with_offset(
+            source,
+            &[
+                format!("{blk}.attn_q_norm.weight"),
+                format!("{sa}.q_norm.weight"),
+            ],
+            norm_offset,
+        )?)?,
+        k_norm_p1: ctx.upload_pod(&load_f32_with_offset(
+            source,
+            &[
+                format!("{blk}.attn_k_norm.weight"),
+                format!("{sa}.k_norm.weight"),
+            ],
+            norm_offset,
+        )?)?,
+        index_qk_proj: idx_qk,
+        idx_q_norm_p1: ctx.upload_pod(&load_f32_with_offset(
+            source,
+            &[
+                format!("{blk}.indexer.q_norm.weight"),
+                format!("{blk}.attn_indexer_q_norm.weight"),
+                format!("{sa}.indexer.q_layernorm.weight"),
+            ],
+            norm_offset,
+        )?)?,
+        idx_k_norm_p1: ctx.upload_pod(&load_f32_with_offset(
+            source,
+            &[
+                format!("{blk}.indexer.k_norm.weight"),
+                format!("{blk}.attn_indexer_k_norm.weight"),
+                format!("{sa}.indexer.k_layernorm.weight"),
+            ],
+            norm_offset,
+        )?)?,
+    })
+}
+
+fn load_qwen4_prefixed_fused_experts(
+    source: &dyn TensorSource,
+    lp: &str,
+    dims: &Qwen4Dims,
+    ctx: &MetalContext,
+    mode: DenseQuantMode,
+) -> Result<Option<MetalExperts>, RuntimeError> {
+    let Some((gu_meta, gu_all)) = try_load_matrix_candidates(
+        source,
+        &[
+            format!("{lp}.mlp.experts.gate_up_proj"),
+            format!("{lp}.mlp.experts.gate_up_proj.weight"),
+        ],
+    )?
+    else {
+        return Ok(None);
+    };
+    let (dn_meta, dn_all) = load_matrix_candidates(
+        source,
+        &[
+            format!("{lp}.mlp.experts.down_proj"),
+            format!("{lp}.mlp.experts.down_proj.weight"),
+        ],
+    )?;
+    let ne = dims.num_experts;
+    let hidden = dims.hidden_size;
+    let inter = dims.moe_inter;
+    let gu_bf16 = gu_all.into_bf16();
+    let dn_bf16 = dn_all.into_bf16();
+    let gu_exp_elems = 2 * inter * hidden;
+    let half_elems = inter * hidden;
+    let dn_exp_elems = hidden * inter;
+    if gu_bf16.len() != ne * gu_exp_elems || dn_bf16.len() != ne * dn_exp_elems {
+        return Err(QuantError::InvalidShape(format!(
+            "{lp} fused 3D MoE shape mismatch: gu={:?}, dn={:?}",
+            gu_meta.shape, dn_meta.shape
+        ))
+        .into());
+    }
+    let gu_transposed = gu_meta.shape.len() == 3
+        && gu_meta.shape[1] as usize == hidden
+        && gu_meta.shape[2] as usize == 2 * inter
+        && hidden != 2 * inter;
+    let dn_transposed = dn_meta.shape.len() == 3
+        && dn_meta.shape[1] as usize == inter
+        && dn_meta.shape[2] as usize == hidden
+        && hidden != inter;
+
+    let mut triples = Vec::with_capacity(ne);
+    for e in 0..ne {
+        let raw_gu = &gu_bf16[e * gu_exp_elems..(e + 1) * gu_exp_elems];
+        let gu_rc = if gu_transposed {
+            let mut t = vec![0u16; gu_exp_elems];
+            for r in 0..hidden {
+                for c in 0..(2 * inter) {
+                    t[c * hidden + r] = raw_gu[r * (2 * inter) + c];
+                }
+            }
+            t
+        } else {
+            raw_gu.to_vec()
+        };
+        let g_vec = gu_rc[..half_elems].to_vec();
+        let u_vec = gu_rc[half_elems..].to_vec();
+        let raw_dn = &dn_bf16[e * dn_exp_elems..(e + 1) * dn_exp_elems];
+        let d_vec = if dn_transposed {
+            let mut t = vec![0u16; dn_exp_elems];
+            for r in 0..inter {
+                for c in 0..hidden {
+                    t[c * inter + r] = raw_dn[r * hidden + c];
+                }
+            }
+            t
+        } else {
+            raw_dn.to_vec()
+        };
+        triples.push((g_vec, u_vec, d_vec));
+    }
+    upload_metal_experts(ctx, triples, hidden, inter, mode).map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_qwen4_moe_weights(
+    source: &dyn TensorSource,
+    blk: &str,
+    lp: &str,
+    layer_idx: usize,
+    dims: &Qwen4Dims,
+    ctx: &MetalContext,
+    kernels: &MetalKernels,
+    dense_quant: DenseQuantMode,
+    preserve_native_gguf: bool,
+) -> Result<MetalQwen4MoeWeights, RuntimeError> {
+    let router_gate = load_metal_qwen4_linear_candidates(
+        source,
+        &[
+            format!("{blk}.ffn_gate_inp.weight"),
+            format!("{lp}.mlp.gate.weight"),
+        ],
+        dims.num_experts,
+        dims.hidden_size,
+        ctx,
+        kernels,
+        DenseQuantMode::Fp8,
+        false,
+        false,
+    )?;
+    let shared_gate_v = load_matrix_candidates(
+        source,
+        &[
+            format!("{blk}.ffn_gate_inp_shexp.weight"),
+            format!("{lp}.mlp.shared_expert_gate.weight"),
+        ],
+    )?
+    .1
+    .to_bf16();
+    let shared_gate_w = ctx.upload_pod(&shared_gate_v)?;
+    let (_, se_gate_mat) = load_matrix_candidates(
+        source,
+        &[
+            format!("{blk}.ffn_gate_shexp.weight"),
+            format!("{lp}.mlp.shared_expert.gate_proj.weight"),
+        ],
+    )?;
+    let (_, se_up_mat) = load_matrix_candidates(
+        source,
+        &[
+            format!("{blk}.ffn_up_shexp.weight"),
+            format!("{lp}.mlp.shared_expert.up_proj.weight"),
+        ],
+    )?;
+    let shared_gate_up = upload_metal_gated_pair_with_gguf(
+        ctx,
+        kernels,
+        se_gate_mat,
+        se_up_mat,
+        dense_quant,
+        preserve_native_gguf,
+    )?;
+    let shared_down = load_metal_qwen4_linear_candidates(
+        source,
+        &[
+            format!("{blk}.ffn_down_shexp.weight"),
+            format!("{lp}.mlp.shared_expert.down_proj.weight"),
+        ],
+        dims.hidden_size,
+        dims.shared_inter,
+        ctx,
+        kernels,
+        dense_quant,
+        true,
+        preserve_native_gguf,
+    )?;
+    let experts = if let Some(fused) =
+        load_qwen4_prefixed_fused_experts(source, lp, dims, ctx, dense_quant)?
+    {
+        fused
+    } else {
+        load_qwen4_routed_experts(source, lp, layer_idx, dims, ctx, dense_quant)?
+    };
+    Ok(MetalQwen4MoeWeights {
+        router_gate,
+        shared_gate_w,
+        shared_gate_up,
+        shared_down,
+        experts,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_load_nextn_mtp_weights(
+    source: &dyn TensorSource,
+    layer_idx: usize,
+    dims: &Qwen4Dims,
+    ctx: &MetalContext,
+    kernels: &MetalKernels,
+    opts: &Qwen4Options,
     is_gguf: bool,
 ) -> Result<Option<MetalQwen4NextnWeights>, RuntimeError> {
     let prefix = format!("blk.{layer_idx}.nextn");
     let norm_offset = if is_gguf { 0.0 } else { 1.0 };
-    let Some(enorm_v) = try_load_f32_candidates(
+    let mode = opts.dense_quant;
+    let Some(mut enorm_v) = try_load_f32_candidates(
         source,
         &[
             format!("{prefix}.enorm.weight"),
             format!("{prefix}.norm.weight"),
             format!("{prefix}.attn_norm.weight"),
+            "mtp.pre_fc_norm_embedding.weight".into(),
+            "mtp.layers.0.enorm.weight".into(),
         ],
-    )? else {
+    )?
+    else {
         return Ok(None);
     };
+    if norm_offset != 0.0 {
+        for x in &mut enorm_v {
+            *x += norm_offset;
+        }
+    }
     let enorm = ctx.upload_pod(&enorm_v)?;
-    let hnorm = try_load_f32_candidates(source, &[format!("{prefix}.hnorm.weight")])?
-        .map(|v| ctx.upload_pod(&v))
-        .transpose()?;
-    let eh_proj = try_load_matrix_candidates(
+
+    let hnorm = try_load_f32_candidates(
         source,
-        &[format!("{prefix}.eh_proj.weight"), format!("{prefix}.fc.weight")],
+        &[
+            format!("{prefix}.hnorm.weight"),
+            "mtp.pre_fc_norm_hidden.weight".into(),
+            "mtp.layers.0.hnorm.weight".into(),
+        ],
     )?
-    .map(|(_, m)| upload_metal_linear_with_gguf(ctx, kernels, m, mode, true, is_gguf))
+    .map(|mut v| {
+        if norm_offset != 0.0 {
+            for x in &mut v {
+                *x += norm_offset;
+            }
+        }
+        // Broadcast single-stream hnorm to [hc_count, h_dim] so `qwen4_mtp_norm_collapse_bf16` handles both uniformly.
+        if v.len() == dims.hidden_size && dims.hc_count > 1 {
+            let single = v.clone();
+            v.clear();
+            for _ in 0..dims.hc_count {
+                v.extend_from_slice(&single);
+            }
+        }
+        ctx.upload_pod(&v)
+    })
     .transpose()?;
+
+    let eh_proj = if let Some((_, m)) = try_load_matrix_candidates(
+        source,
+        &[
+            format!("{prefix}.eh_proj.weight"),
+            format!("{prefix}.fc.weight"),
+            "mtp.layers.0.eh_proj.weight".into(),
+        ],
+    )? {
+        Some(upload_metal_linear_with_gguf(ctx, kernels, m, mode, true, is_gguf)?)
+    } else if let (Some((_, fc_emb)), Some((_, fc_hid))) = (
+        try_load_matrix_candidates(source, &["mtp.fc_embedding.weight".into()])?,
+        try_load_matrix_candidates(source, &["mtp.fc_hidden.weight".into()])?,
+    ) {
+        let h = dims.hidden_size;
+        let emb_bf = fc_emb.to_bf16();
+        let hid_bf = fc_hid.to_bf16();
+        let mut joined = Vec::with_capacity(h * 2 * h);
+        for row in 0..h {
+            joined.extend_from_slice(&emb_bf[row * h..(row + 1) * h]);
+            joined.extend_from_slice(&hid_bf[row * h..(row + 1) * h]);
+        }
+        Some(upload_bf16_linear(ctx, &joined, h, 2 * h, opts.draft_quant)?)
+    } else {
+        None
+    };
+
     let shared_head_norm = try_load_f32_candidates(
         source,
         &[
@@ -782,31 +1448,168 @@ fn try_load_nextn_mtp_weights(
         ctx.upload_pod(&v)
     })
     .transpose()?;
-    let attn_q = try_load_matrix_candidates(source, &[format!("{prefix}.attn_q.weight")])?
-        .map(|(_, m)| upload_metal_linear_with_gguf(ctx, kernels, m, mode, true, is_gguf))
-        .transpose()?;
-    let attn_k = try_load_matrix_candidates(source, &[format!("{prefix}.attn_k.weight")])?
-        .map(|(_, m)| upload_metal_linear_with_gguf(ctx, kernels, m, mode, true, is_gguf))
-        .transpose()?;
-    let attn_v = try_load_matrix_candidates(source, &[format!("{prefix}.attn_v.weight")])?
-        .map(|(_, m)| upload_metal_linear_with_gguf(ctx, kernels, m, mode, true, is_gguf))
-        .transpose()?;
-    let attn_o = try_load_matrix_candidates(source, &[format!("{prefix}.attn_output.weight")])?
-        .map(|(_, m)| upload_metal_linear_with_gguf(ctx, kernels, m, mode, true, is_gguf))
-        .transpose()?;
-    let ffn_gate_up = if let (Some((_, g)), Some((_, u))) = (
-        try_load_matrix_candidates(source, &[format!("{prefix}.ffn_gate.weight")])?,
-        try_load_matrix_candidates(source, &[format!("{prefix}.ffn_up.weight")])?,
-    ) {
-        Some(upload_metal_gated_pair_with_gguf(
-            ctx, kernels, g, u, mode, is_gguf,
-        )?)
+
+    let has_full_qsa_layer = source
+        .tensor_meta(&format!("blk.{layer_idx}.hc_attn_norm.weight"))
+        .is_some()
+        || source
+            .tensor_meta("mtp.layers.0.attn_hyper_connection.hc_norm.weight")
+            .is_some();
+
+    let (qsa_layer, head_mixer) = if has_full_qsa_layer {
+        let blk = format!("blk.{layer_idx}");
+        let lp = "mtp.layers.0";
+        let sa = format!("{lp}.self_attn");
+        let hc_norm_add_one = if is_gguf { 0.0 } else { 1.0 };
+        let attn_hc = load_metal_gr_mixer_candidates(
+            source,
+            &[
+                format!("{blk}.hc_attn_norm.weight"),
+                format!("{lp}.attn_hyper_connection.hc_norm.weight"),
+            ],
+            &[format!("{blk}.hc_attn_down_inject.weight")],
+            &[
+                format!("{blk}.hc_attn_down.weight"),
+                format!("{lp}.attn_hyper_connection.input_mix_weight_down.weight"),
+            ],
+            &[
+                format!("{blk}.hc_attn_inject.weight"),
+                format!("{lp}.attn_hyper_connection.block_inject_weight.weight"),
+            ],
+            &[
+                format!("{blk}.hc_attn_up.weight"),
+                format!("{lp}.attn_hyper_connection.input_mix_weight_up.weight"),
+            ],
+            ctx,
+            dims,
+            true,
+            opts.gr_quant,
+            hc_norm_add_one,
+        )?;
+        let mlp_hc = load_metal_gr_mixer_candidates(
+            source,
+            &[
+                format!("{blk}.hc_ffn_norm.weight"),
+                format!("{lp}.mlp_hyper_connection.hc_norm.weight"),
+            ],
+            &[format!("{blk}.hc_ffn_down_inject.weight")],
+            &[
+                format!("{blk}.hc_ffn_down.weight"),
+                format!("{lp}.mlp_hyper_connection.input_mix_weight_down.weight"),
+            ],
+            &[
+                format!("{blk}.hc_ffn_inject.weight"),
+                format!("{lp}.mlp_hyper_connection.block_inject_weight.weight"),
+            ],
+            &[
+                format!("{blk}.hc_ffn_up.weight"),
+                format!("{lp}.mlp_hyper_connection.input_mix_weight_up.weight"),
+            ],
+            ctx,
+            dims,
+            true,
+            opts.gr_quant,
+            hc_norm_add_one,
+        )?;
+        let qsa = load_qwen4_qsa_branch_weights(
+            source,
+            &blk,
+            &sa,
+            dims,
+            ctx,
+            kernels,
+            mode,
+            norm_offset,
+            is_gguf,
+        )?;
+        let moe = load_qwen4_moe_weights(
+            source,
+            &blk,
+            lp,
+            layer_idx,
+            dims,
+            ctx,
+            kernels,
+            mode,
+            is_gguf,
+        )?;
+        let head_mixer = if source
+            .tensor_meta(&format!("{prefix}.hc_head_norm.weight"))
+            .is_some()
+            || source
+                .tensor_meta("mtp.hyper_connection_mixer.hc_norm.weight")
+                .is_some()
+        {
+            Some(load_metal_gr_mixer_candidates(
+                source,
+                &[
+                    format!("{prefix}.hc_head_norm.weight"),
+                    "mtp.hyper_connection_mixer.hc_norm.weight".into(),
+                ],
+                &[],
+                &[
+                    format!("{prefix}.hc_head_down.weight"),
+                    "mtp.hyper_connection_mixer.input_mix_weight_down.weight".into(),
+                ],
+                &[],
+                &[
+                    format!("{prefix}.hc_head_up.weight"),
+                    "mtp.hyper_connection_mixer.input_mix_weight_up.weight".into(),
+                ],
+                ctx,
+                dims,
+                false,
+                opts.gr_quant,
+                hc_norm_add_one,
+            )?)
+        } else {
+            None
+        };
+        (
+            Some(Box::new(Qwen4MetalLayerWeights {
+                attn_hc,
+                attn: MetalAttnBranchWeights::Qsa(qsa),
+                mlp_hc,
+                moe,
+                ple: None,
+            })),
+            head_mixer,
+        )
     } else {
-        None
+        (None, None)
     };
-    let ffn_down = try_load_matrix_candidates(source, &[format!("{prefix}.ffn_down.weight")])?
-        .map(|(_, m)| upload_metal_linear_with_gguf(ctx, kernels, m, mode, true, is_gguf))
-        .transpose()?;
+
+    let (attn_q, attn_k, attn_v, attn_o, ffn_gate_up, ffn_down) = if qsa_layer.is_none() {
+        let aq = try_load_matrix_candidates(source, &[format!("{prefix}.attn_q.weight")])?
+            .map(|(_, m)| upload_metal_linear_with_gguf(ctx, kernels, m, mode, true, is_gguf))
+            .transpose()?;
+        let ak = try_load_matrix_candidates(source, &[format!("{prefix}.attn_k.weight")])?
+            .map(|(_, m)| upload_metal_linear_with_gguf(ctx, kernels, m, mode, true, is_gguf))
+            .transpose()?;
+        let av = try_load_matrix_candidates(source, &[format!("{prefix}.attn_v.weight")])?
+            .map(|(_, m)| upload_metal_linear_with_gguf(ctx, kernels, m, mode, true, is_gguf))
+            .transpose()?;
+        let ao = try_load_matrix_candidates(source, &[format!("{prefix}.attn_output.weight")])?
+            .map(|(_, m)| upload_metal_linear_with_gguf(ctx, kernels, m, mode, true, is_gguf))
+            .transpose()?;
+        let gu = if let (Some((_, g)), Some((_, u))) = (
+            try_load_matrix_candidates(source, &[format!("{prefix}.ffn_gate.weight")])?,
+            try_load_matrix_candidates(source, &[format!("{prefix}.ffn_up.weight")])?,
+        ) {
+            Some(upload_metal_gated_pair_with_gguf(
+                ctx, kernels, g, u, mode, is_gguf,
+            )?)
+        } else {
+            None
+        };
+        let dn = try_load_matrix_candidates(source, &[format!("{prefix}.ffn_down.weight")])?
+            .map(|(_, m)| upload_metal_linear_with_gguf(ctx, kernels, m, mode, true, is_gguf))
+            .transpose()?;
+        (aq, ak, av, ao, gu, dn)
+    } else {
+        (None, None, None, None, None, None)
+    };
+
     Ok(Some(MetalQwen4NextnWeights {
         enorm,
         hnorm,
@@ -818,6 +1621,8 @@ fn try_load_nextn_mtp_weights(
         attn_o,
         ffn_gate_up,
         ffn_down,
+        qsa_layer,
+        head_mixer,
     }))
 }
 
@@ -968,134 +1773,17 @@ pub fn load_qwen4_metal_weights_from_source(
 
         let attn = if dims.is_qsa[l] {
             let sa = format!("{lp}.self_attn");
-            let idx_qk = if let Some((_, combined)) = try_load_matrix_candidates(
+            MetalAttnBranchWeights::Qsa(load_qwen4_qsa_branch_weights(
                 source,
-                &[
-                    format!("{blk}.attn_indexer_qk.weight"),
-                    format!("{sa}.indexer.index_qk_proj.weight"),
-                ],
-            )? {
-                upload_metal_linear_with_gguf(
-                    ctx,
-                    kernels,
-                    combined,
-                    opts.dense_quant,
-                    true,
-                    preserve_native_gguf,
-                )?
-            } else {
-                let (_, iq) = load_matrix_candidates(
-                    source,
-                    &[
-                        format!("{blk}.indexer.q_proj.weight"),
-                        format!("{blk}.attn_indexer_q.weight"),
-                    ],
-                )?;
-                let (_, ik) = load_matrix_candidates(
-                    source,
-                    &[
-                        format!("{blk}.indexer.k_proj.weight"),
-                        format!("{blk}.attn_indexer_k.weight"),
-                    ],
-                )?;
-                let mut joined = iq.to_bf16();
-                joined.extend_from_slice(&ik.to_bf16());
-                let rows = iq.rows() + ik.rows();
-                upload_bf16_linear(ctx, &joined, rows, dims.hidden_size, opts.dense_quant)?
-            };
-            MetalAttnBranchWeights::Qsa(MetalQsaLayerWeights {
-                q_proj: load_metal_qwen4_linear_candidates(
-                    source,
-                    &[
-                        format!("{blk}.attn_q.weight"),
-                        format!("{sa}.q_proj.weight"),
-                    ],
-                    dims.num_heads * dims.head_dim * 2,
-                    dims.hidden_size,
-                    ctx,
-                    kernels,
-                    opts.dense_quant,
-                    true,
-                    preserve_native_gguf,
-                )?,
-                k_proj: load_metal_qwen4_linear_candidates(
-                    source,
-                    &[
-                        format!("{blk}.attn_k.weight"),
-                        format!("{sa}.k_proj.weight"),
-                    ],
-                    dims.num_kv_heads * dims.head_dim,
-                    dims.hidden_size,
-                    ctx,
-                    kernels,
-                    opts.dense_quant,
-                    true,
-                    preserve_native_gguf,
-                )?,
-                v_proj: load_metal_qwen4_linear_candidates(
-                    source,
-                    &[
-                        format!("{blk}.attn_v.weight"),
-                        format!("{sa}.v_proj.weight"),
-                    ],
-                    dims.num_kv_heads * dims.head_dim,
-                    dims.hidden_size,
-                    ctx,
-                    kernels,
-                    opts.dense_quant,
-                    true,
-                    preserve_native_gguf,
-                )?,
-                o_proj: load_metal_qwen4_linear_candidates(
-                    source,
-                    &[
-                        format!("{blk}.attn_output.weight"),
-                        format!("{sa}.o_proj.weight"),
-                    ],
-                    dims.hidden_size,
-                    dims.num_heads * dims.head_dim,
-                    ctx,
-                    kernels,
-                    opts.dense_quant,
-                    true,
-                    preserve_native_gguf,
-                )?,
-                q_norm_p1: ctx.upload_pod(&load_f32_with_offset(
-                    source,
-                    &[
-                        format!("{blk}.attn_q_norm.weight"),
-                        format!("{sa}.q_norm.weight"),
-                    ],
-                    norm_offset,
-                )?)?,
-                k_norm_p1: ctx.upload_pod(&load_f32_with_offset(
-                    source,
-                    &[
-                        format!("{blk}.attn_k_norm.weight"),
-                        format!("{sa}.k_norm.weight"),
-                    ],
-                    norm_offset,
-                )?)?,
-                index_qk_proj: idx_qk,
-                idx_q_norm_p1: ctx.upload_pod(&load_f32_with_offset(
-                    source,
-                    &[
-                        format!("{blk}.indexer.q_norm.weight"),
-                        format!("{blk}.attn_indexer_q_norm.weight"),
-                        format!("{sa}.indexer.q_layernorm.weight"),
-                    ],
-                    norm_offset,
-                )?)?,
-                idx_k_norm_p1: ctx.upload_pod(&load_f32_with_offset(
-                    source,
-                    &[
-                        format!("{blk}.indexer.k_norm.weight"),
-                        format!("{blk}.attn_indexer_k_norm.weight"),
-                        format!("{sa}.indexer.k_layernorm.weight"),
-                    ],
-                    norm_offset,
-                )?)?,
-            })
+                &blk,
+                &sa,
+                dims,
+                ctx,
+                kernels,
+                opts.dense_quant,
+                norm_offset,
+                preserve_native_gguf,
+            )?)
         } else {
             let la = format!("{lp}.linear_attn");
             let gate_quant = DenseQuantMode::Fp8;
@@ -1248,68 +1936,17 @@ pub fn load_qwen4_metal_weights_from_source(
             })
         };
 
-        let router_gate = load_metal_qwen4_linear_candidates(
+        let moe = load_qwen4_moe_weights(
             source,
-            &[
-                format!("{blk}.ffn_gate_inp.weight"),
-                format!("{lp}.mlp.gate.weight"),
-            ],
-            dims.num_experts,
-            dims.hidden_size,
-            ctx,
-            kernels,
-            DenseQuantMode::Fp8,
-            false,
-            false,
-        )?;
-        let shared_gate_v = load_matrix_candidates(
-            source,
-            &[
-                format!("{blk}.ffn_gate_inp_shexp.weight"),
-                format!("{lp}.mlp.shared_expert_gate.weight"),
-            ],
-        )?
-        .1
-        .to_bf16();
-        let shared_gate_w = ctx.upload_pod(&shared_gate_v)?;
-
-        let (_, se_gate_mat) = load_matrix_candidates(
-            source,
-            &[
-                format!("{blk}.ffn_gate_shexp.weight"),
-                format!("{lp}.mlp.shared_expert.gate_proj.weight"),
-            ],
-        )?;
-        let (_, se_up_mat) = load_matrix_candidates(
-            source,
-            &[
-                format!("{blk}.ffn_up_shexp.weight"),
-                format!("{lp}.mlp.shared_expert.up_proj.weight"),
-            ],
-        )?;
-        let shared_gate_up = upload_metal_gated_pair_with_gguf(
-            ctx,
-            kernels,
-            se_gate_mat,
-            se_up_mat,
-            opts.dense_quant,
-            preserve_native_gguf,
-        )?;
-        let shared_down = load_metal_qwen4_linear_candidates(
-            source,
-            &[
-                format!("{blk}.ffn_down_shexp.weight"),
-                format!("{lp}.mlp.shared_expert.down_proj.weight"),
-            ],
-            dims.hidden_size,
-            dims.shared_inter,
+            &blk,
+            &lp,
+            l,
+            dims,
             ctx,
             kernels,
             opts.dense_quant,
-            true,
             preserve_native_gguf,
         )?;
-        let experts = load_qwen4_routed_experts(source, &lp, l, dims, ctx, opts.dense_quant)?;
 
         let ple_prefix = format!("{lp}.ple");
         let ple = if source
@@ -1391,25 +2028,46 @@ pub fn load_qwen4_metal_weights_from_source(
             attn_hc,
             attn,
             mlp_hc,
-            moe: MetalQwen4MoeWeights {
-                router_gate,
-                shared_gate_w,
-                shared_gate_up,
-                shared_down,
-                experts,
-            },
+            moe,
             ple,
         });
     }
 
-    let nextn = try_load_nextn_mtp_weights(
+    let mut nextn = try_load_nextn_mtp_weights(
         source,
         dims.num_layers,
+        dims,
         ctx,
         kernels,
-        opts.dense_quant,
+        opts,
         is_gguf,
     )?;
+    if nextn.is_none()
+        && let Some(ref comp_path) = opts.companion_mtp_path
+        && comp_path.is_file()
+    {
+        let comp_gguf = GgufArchive::open(comp_path)?;
+        nextn = try_load_nextn_mtp_weights(
+            &comp_gguf,
+            0,
+            dims,
+            ctx,
+            kernels,
+            opts,
+            true,
+        )?;
+        if nextn.is_none() {
+            nextn = try_load_nextn_mtp_weights(
+                &comp_gguf,
+                dims.num_layers,
+                dims,
+                ctx,
+                kernels,
+                opts,
+                true,
+            )?;
+        }
+    }
 
     let (ple_store, external_ple_store) = if let Some((gguf_ar, gguf_path)) = gguf_archive_and_path
     {
@@ -1522,6 +2180,11 @@ pub struct Qwen4MetalState {
     pub ple_c_dev: MetalBuffer,
     pub gdn_conv_states: Vec<MetalBuffer>,
     pub gdn_states: Vec<MetalBuffer>,
+    pub gdn_tree_ring_qkv: Vec<MetalBuffer>,
+    pub gdn_tree_ring_qkv_raw: Vec<MetalBuffer>,
+    pub gdn_tree_ring_decay: Vec<MetalBuffer>,
+    pub gdn_tree_ring_beta: Vec<MetalBuffer>,
+    pub ple_tree_c_ring: MetalBuffer,
     pub qsa_kv_k: Vec<MetalBuffer>,
     pub qsa_kv_v: Vec<MetalBuffer>,
     pub qsa_kv_scale_k: Vec<MetalBuffer>,
@@ -1533,9 +2196,15 @@ pub struct Qwen4MetalState {
     pub lm_topk_out_scores: MetalBuffer,
     pub lm_topk_out_ids: MetalBuffer,
     pub lm_logits_dev: MetalBuffer,
+    pub dflash_taps_dev: MetalBuffer,
     pub ple_history: NgramHistory,
     pub ple_row_ids_host: Vec<u64>,
     pub ple_fp8_host: Vec<u8>,
+    pub ple_tok_i32_host: Vec<i32>,
+    pub ple_f32_host: Vec<f32>,
+    pub ple_int4_host: Vec<u8>,
+    pub ple_packed_host: Vec<u8>,
+    pub dflash_taps_host: Vec<u16>,
     pub max_blocks: usize,
     pub idx_budget_blocks: usize,
     pub total_bytes: usize,
@@ -1623,14 +2292,23 @@ impl Qwen4MetalState {
         let ple_v_dev = ctx.alloc_zeroed(t * h * 2)?;
         let ple_u_dev = ctx.alloc_zeroed(t * sh * 2)?;
         let ple_c_dev = ctx.alloc_zeroed(t * sh * 2)?;
+        let ple_tree_c_ring = ctx.alloc_zeroed(t * sh * 2)?;
 
         let mut gdn_conv_states = Vec::with_capacity(dims.gdn_layer_count);
         let mut gdn_states = Vec::with_capacity(dims.gdn_layer_count);
+        let mut gdn_tree_ring_qkv = Vec::with_capacity(dims.gdn_layer_count);
+        let mut gdn_tree_ring_qkv_raw = Vec::with_capacity(dims.gdn_layer_count);
+        let mut gdn_tree_ring_decay = Vec::with_capacity(dims.gdn_layer_count);
+        let mut gdn_tree_ring_beta = Vec::with_capacity(dims.gdn_layer_count);
         for _ in 0..dims.gdn_layer_count {
             gdn_conv_states.push(ctx.alloc_zeroed(3 * dims.gdn_d_tot * 2)?);
             gdn_states.push(ctx.alloc_zeroed(
                 dims.gdn_v_heads * dims.gdn_head_dim * dims.gdn_head_dim * 4,
             )?);
+            gdn_tree_ring_qkv.push(ctx.alloc_zeroed(t * dims.gdn_d_tot * 2)?);
+            gdn_tree_ring_qkv_raw.push(ctx.alloc_zeroed(t * dims.gdn_d_tot * 2)?);
+            gdn_tree_ring_decay.push(ctx.alloc_zeroed(t * dims.gdn_v_heads * 4)?);
+            gdn_tree_ring_beta.push(ctx.alloc_zeroed(t * dims.gdn_v_heads * 4)?);
         }
 
         let kv_elem_bytes = if opts.kv_cache.is_int8() { 1 } else { 2 };
@@ -1658,6 +2336,7 @@ impl Qwen4MetalState {
         let lm_topk_out_scores = ctx.alloc_zeroed(t * METAL_TOPK_CANDIDATES * 4)?;
         let lm_topk_out_ids = ctx.alloc_zeroed(t * METAL_TOPK_CANDIDATES * 4)?;
         let lm_logits_dev = ctx.alloc_zeroed(t * dims.vocab_size * 4)?;
+        let dflash_taps_dev = ctx.alloc_zeroed(t * QWEN4_MAX_DFLASH_TAPS * h * 2)?;
 
         let mut st = Self {
             tok_dev,
@@ -1713,6 +2392,11 @@ impl Qwen4MetalState {
             ple_c_dev,
             gdn_conv_states,
             gdn_states,
+            gdn_tree_ring_qkv,
+            gdn_tree_ring_qkv_raw,
+            gdn_tree_ring_decay,
+            gdn_tree_ring_beta,
+            ple_tree_c_ring,
             qsa_kv_k,
             qsa_kv_v,
             qsa_kv_scale_k,
@@ -1724,9 +2408,15 @@ impl Qwen4MetalState {
             lm_topk_out_scores,
             lm_topk_out_ids,
             lm_logits_dev,
+            dflash_taps_dev,
             ple_history: NgramHistory::new(dims.eos_token_id as i32),
             ple_row_ids_host: vec![0u64; t * PLE_NGRAM_HEADS],
             ple_fp8_host: vec![0u8; t * PLE_TOKEN_BYTES],
+            ple_tok_i32_host: vec![0i32; t],
+            ple_f32_host: vec![0.0f32; t * PLE_NGRAM_HEADS * PLE_ROW_BYTES],
+            ple_int4_host: vec![0u8; t * PLE_NGRAM_HEADS * PLE_INT4_ROW_BYTES],
+            ple_packed_host: vec![0u8; t * h],
+            dflash_taps_host: vec![0u16; t * QWEN4_MAX_DFLASH_TAPS * h],
             max_blocks,
             idx_budget_blocks,
             total_bytes: 0,
@@ -1787,15 +2477,21 @@ impl Qwen4MetalState {
             + self.ple_v_dev.bytes
             + self.ple_u_dev.bytes
             + self.ple_c_dev.bytes
+            + self.ple_tree_c_ring.bytes
             + self.lm_topk_part_scores.bytes
             + self.lm_topk_part_ids.bytes
             + self.lm_topk_out_scores.bytes
             + self.lm_topk_out_ids.bytes
-            + self.lm_logits_dev.bytes;
+            + self.lm_logits_dev.bytes
+            + self.dflash_taps_dev.bytes;
         for b in self
             .gdn_conv_states
             .iter()
             .chain(self.gdn_states.iter())
+            .chain(self.gdn_tree_ring_qkv.iter())
+            .chain(self.gdn_tree_ring_qkv_raw.iter())
+            .chain(self.gdn_tree_ring_decay.iter())
+            .chain(self.gdn_tree_ring_beta.iter())
             .chain(self.qsa_kv_k.iter())
             .chain(self.qsa_kv_v.iter())
             .chain(self.qsa_kv_scale_k.iter())
@@ -1944,6 +2640,7 @@ fn collect_qwen4_residency_bufs<'a>(
     weights: &'a Qwen4MetalWeights,
     state: &'a Qwen4MetalState,
     dflash: Option<&'a MetalDFlash2Module>,
+    mtp_state: Option<&'a MetalQwen4MtpState>,
 ) -> Vec<&'a MetalBuffer> {
     let mut bufs = Vec::new();
     bufs.push(&weights.embed_tokens);
@@ -1952,6 +2649,9 @@ fn collect_qwen4_residency_bufs<'a>(
     bufs.push(&weights.qsa_rope_inv_freq);
     if let Some(nextn) = &weights.nextn {
         nextn.push_residency_bufs(&mut bufs);
+    }
+    if let Some(ms) = mtp_state {
+        ms.push_residency_bufs(&mut bufs);
     }
     if let Some(df) = dflash {
         df.push_residency_bufs(&mut bufs);
@@ -2051,16 +2751,22 @@ fn collect_qwen4_residency_bufs<'a>(
         &state.ple_v_dev,
         &state.ple_u_dev,
         &state.ple_c_dev,
+        &state.ple_tree_c_ring,
         &state.lm_topk_part_scores,
         &state.lm_topk_part_ids,
         &state.lm_topk_out_scores,
         &state.lm_topk_out_ids,
         &state.lm_logits_dev,
+        &state.dflash_taps_dev,
     ]);
     for b in state
         .gdn_conv_states
         .iter()
         .chain(state.gdn_states.iter())
+        .chain(state.gdn_tree_ring_qkv.iter())
+        .chain(state.gdn_tree_ring_qkv_raw.iter())
+        .chain(state.gdn_tree_ring_decay.iter())
+        .chain(state.gdn_tree_ring_beta.iter())
         .chain(state.qsa_kv_k.iter())
         .chain(state.qsa_kv_v.iter())
         .chain(state.qsa_kv_scale_k.iter())
@@ -2083,10 +2789,12 @@ pub struct Qwen4MetalEngine {
     pub opts: Qwen4Options,
     pub weights: Qwen4MetalWeights,
     pub state: Qwen4MetalState,
+    pub mtp_state: Option<MetalQwen4MtpState>,
     pub ple_store: Option<HostPleStore>,
     pub external_ple_store: Option<MetalExternalPleStore>,
     pub dflash: Option<MetalDFlash2Module>,
     pub adaptive_draft: AdaptiveDraftPolicy,
+    pub voi_arbiter: BayesianVoiArbiter,
     pub tokenizer: Tokenizer,
     pub spec_enabled: bool,
     pub spec_snapshot: Option<Qwen4MetalSpecSnapshot>,
@@ -2155,11 +2863,26 @@ impl Qwen4MetalEngine {
         {
             state.ple_history = NgramHistory::new(ple_eos);
         }
-        let spec_enabled = !matches!(
-            std::env::var("ATHANOR_METAL_SPEC").as_deref().map(str::trim),
-            Ok("0" | "false" | "FALSE" | "off" | "OFF")
+        let mtp_state = if weights
+            .nextn
+            .as_ref()
+            .is_some_and(MetalQwen4NextnWeights::has_full_layer)
+        {
+            Some(MetalQwen4MtpState::allocate(&ctx, &dims, &opts)?)
+        } else {
+            None
+        };
+        let spec_enabled = opts.spec_enabled
+            && !matches!(
+                std::env::var("ATHANOR_METAL_SPEC").as_deref().map(str::trim),
+                Ok("0" | "false" | "FALSE" | "off" | "OFF")
+            );
+        let residency_bufs = collect_qwen4_residency_bufs(
+            &weights,
+            &state,
+            dflash.as_ref(),
+            mtp_state.as_ref(),
         );
-        let residency_bufs = collect_qwen4_residency_bufs(&weights, &state, dflash.as_ref());
         let residency_guard = MetalResidencyGuard::acquire(&ctx, &residency_bufs)?;
 
         Ok(Self {
@@ -2171,10 +2894,12 @@ impl Qwen4MetalEngine {
             opts,
             weights,
             state,
+            mtp_state,
             ple_store,
             external_ple_store,
             dflash,
             adaptive_draft: AdaptiveDraftPolicy::new(AdaptiveDraftConfig::default()),
+            voi_arbiter: BayesianVoiArbiter::default(),
             tokenizer,
             spec_enabled,
             spec_snapshot: None,
@@ -2185,6 +2910,10 @@ impl Qwen4MetalEngine {
 
     pub fn set_spec_enabled(&mut self, enabled: bool) {
         self.spec_enabled = enabled;
+    }
+
+    pub fn ceiling_report(&self) -> BayesianCeilingReport {
+        self.voi_arbiter.ceiling_report()
     }
 
     pub fn config(&self) -> &ModelConfig {
@@ -2216,7 +2945,9 @@ impl Qwen4MetalEngine {
     }
 
     pub fn vram_used_bytes(&self) -> usize {
-        self.weights.total_bytes + self.state.total_bytes
+        self.weights.total_bytes
+            + self.state.total_bytes
+            + self.mtp_state.as_ref().map_or(0, |m| m.total_bytes)
     }
 
     pub fn vram_total_bytes(&self) -> usize {
@@ -2228,6 +2959,9 @@ impl Qwen4MetalEngine {
         self.last_row = 0;
         if let Some(df) = &mut self.dflash {
             df.reset();
+        }
+        if let Some(ms) = &mut self.mtp_state {
+            ms.reset();
         }
         self.state.reset(&self.dims)?;
         if let Some(ple_eos) = self
@@ -2248,63 +2982,79 @@ impl Qwen4MetalEngine {
             self._residency_guard = None;
             self.state
                 .reconfigure_kv_cache(&self.ctx, &self.dims, &self.opts)?;
-            let residency_bufs =
-                collect_qwen4_residency_bufs(&self.weights, &self.state, self.dflash.as_ref());
+            if let Some(ref mut ms) = self.mtp_state {
+                ms.reconfigure_kv_cache(&self.ctx, &self.dims, &self.opts)?;
+            }
+            let residency_bufs = collect_qwen4_residency_bufs(
+                &self.weights,
+                &self.state,
+                self.dflash.as_ref(),
+                self.mtp_state.as_ref(),
+            );
             self._residency_guard = MetalResidencyGuard::acquire(&self.ctx, &residency_bufs)?;
         }
         self.reset()
     }
 
-    fn write_ple_fp8_to_dev(&self, t_count: usize) -> Result<(), RuntimeError> {
-        let h = self.dims.hidden_size;
+    fn write_ple_fp8_to_dev(
+        state: &mut Qwen4MetalState,
+        h: usize,
+        t_count: usize,
+    ) -> Result<(), RuntimeError> {
         if h == PLE_TOKEN_BYTES {
-            self.state
+            state
                 .ple_fp8_dev
-                .write_bytes(0, &self.state.ple_fp8_host[..t_count * PLE_TOKEN_BYTES])?;
+                .write_bytes(0, &state.ple_fp8_host[..t_count * PLE_TOKEN_BYTES])?;
         } else {
-            let mut packed = vec![0u8; t_count * h];
             let copy_len = h.min(PLE_TOKEN_BYTES);
+            let packed = &mut state.ple_packed_host[..t_count * h];
+            packed.fill(0);
             for t in 0..t_count {
-                let src = &self.state.ple_fp8_host[t * PLE_TOKEN_BYTES..t * PLE_TOKEN_BYTES + copy_len];
+                let src = &state.ple_fp8_host[t * PLE_TOKEN_BYTES..t * PLE_TOKEN_BYTES + copy_len];
                 packed[t * h..t * h + copy_len].copy_from_slice(src);
             }
-            self.state.ple_fp8_dev.write_bytes(0, &packed)?;
+            state.ple_fp8_dev.write_bytes(0, packed)?;
         }
         Ok(())
     }
 
     fn gather_ple_for_tokens(&mut self, tokens: &[u32], advance: bool) -> Result<f32, RuntimeError> {
         let t_count = tokens.len();
-        let tok_i32: Vec<i32> = tokens.iter().map(|&id| id as i32).collect();
+        let h = self.dims.hidden_size;
+        for (dst, &id) in self.state.ple_tok_i32_host[..t_count].iter_mut().zip(tokens.iter()) {
+            *dst = id as i32;
+        }
         if let Some(ref store) = self.ple_store {
             let next_hist = store.gather_tokens(
-                &tok_i32,
+                &self.state.ple_tok_i32_host[..t_count],
                 self.state.ple_history,
-                &mut self.state.ple_row_ids_host,
-                &mut self.state.ple_fp8_host,
+                &mut self.state.ple_row_ids_host[..t_count * PLE_NGRAM_HEADS],
+                &mut self.state.ple_fp8_host[..t_count * PLE_TOKEN_BYTES],
             )?;
             if advance {
                 self.state.ple_history = next_hist;
             }
-            self.write_ple_fp8_to_dev(t_count)?;
-            return Ok(store.params().weight_scale);
+            let scale = store.params().weight_scale;
+            Self::write_ple_fp8_to_dev(&mut self.state, h, t_count)?;
+            return Ok(scale);
         }
         if let Some(ref ext) = self.external_ple_store {
             let total_rows = t_count * PLE_NGRAM_HEADS;
             if ext.use_int4 {
-                let mut int4_buf = vec![0u8; total_rows * PLE_INT4_ROW_BYTES];
+                let int4_len = total_rows * PLE_INT4_ROW_BYTES;
                 let next_hist = ext.reader.gather_tokens_int4(
-                    &tok_i32,
+                    &self.state.ple_tok_i32_host[..t_count],
                     self.state.ple_history,
-                    &mut self.state.ple_row_ids_host,
-                    &mut int4_buf,
+                    &mut self.state.ple_row_ids_host[..total_rows],
+                    &mut self.state.ple_int4_host[..int4_len],
                 )?;
                 if advance {
                     self.state.ple_history = next_hist;
                 }
                 let mut f32_row = [0.0f32; PLE_ROW_BYTES];
                 for r in 0..total_rows {
-                    let chunk = &int4_buf[r * PLE_INT4_ROW_BYTES..(r + 1) * PLE_INT4_ROW_BYTES];
+                    let chunk = &self.state.ple_int4_host
+                        [r * PLE_INT4_ROW_BYTES..(r + 1) * PLE_INT4_ROW_BYTES];
                     let mut scales = [0u16; 4];
                     for (idx, s) in scales.iter_mut().enumerate() {
                         *s = u16::from_le_bytes([chunk[idx * 2], chunk[idx * 2 + 1]]);
@@ -2318,27 +3068,123 @@ impl Qwen4MetalEngine {
                     }
                 }
             } else {
-                let mut f32_buf = vec![0.0f32; total_rows * PLE_ROW_BYTES];
+                let f32_len = total_rows * PLE_ROW_BYTES;
                 let next_hist = ext.reader.gather_tokens_f32(
-                    &tok_i32,
+                    &self.state.ple_tok_i32_host[..t_count],
                     self.state.ple_history,
-                    &mut self.state.ple_row_ids_host,
-                    &mut f32_buf,
+                    &mut self.state.ple_row_ids_host[..total_rows],
+                    &mut self.state.ple_f32_host[..f32_len],
                 )?;
                 if advance {
                     self.state.ple_history = next_hist;
                 }
-                for (d, &v) in self.state.ple_fp8_host[..total_rows * PLE_ROW_BYTES]
+                for (d, &v) in self.state.ple_fp8_host[..f32_len]
                     .iter_mut()
-                    .zip(f32_buf.iter())
+                    .zip(self.state.ple_f32_host[..f32_len].iter())
                 {
                     *d = f32_to_e4m3fn(v);
                 }
             }
-            self.write_ple_fp8_to_dev(t_count)?;
-            return Ok(ext.weight_scale);
+            let scale = ext.weight_scale;
+            Self::write_ple_fp8_to_dev(&mut self.state, h, t_count)?;
+            return Ok(scale);
         }
         Ok(1.0)
+    }
+
+    fn gather_ple_for_tree(
+        &mut self,
+        tokens: &[u32],
+        parent_idx: &[i8],
+    ) -> Result<(f32, [NgramHistory; QWEN4_METAL_T_CHUNK]), RuntimeError> {
+        let t_count = tokens.len();
+        let h = self.dims.hidden_size;
+        let mut hist_after = [self.state.ple_history; QWEN4_METAL_T_CHUNK];
+        if t_count == 0 {
+            return Ok((1.0, hist_after));
+        }
+        for (dst, &id) in self.state.ple_tok_i32_host[..t_count].iter_mut().zip(tokens.iter()) {
+            *dst = id as i32;
+        }
+        let mut row_ids_1 = [0u64; PLE_NGRAM_HEADS];
+        if let Some(ref store) = self.ple_store {
+            for t in 0..t_count {
+                let p = parent_idx[t];
+                let base_h = if p < 0 {
+                    self.state.ple_history
+                } else {
+                    hist_after[p as usize]
+                };
+                let dst = &mut self.state.ple_fp8_host
+                    [t * PLE_TOKEN_BYTES..(t + 1) * PLE_TOKEN_BYTES];
+                hist_after[t] = store.gather_tokens(
+                    &self.state.ple_tok_i32_host[t..t + 1],
+                    base_h,
+                    &mut row_ids_1,
+                    dst,
+                )?;
+            }
+            let scale = store.params().weight_scale;
+            Self::write_ple_fp8_to_dev(&mut self.state, h, t_count)?;
+            return Ok((scale, hist_after));
+        }
+        if let Some(ref ext) = self.external_ple_store {
+            let mut f32_row = [0.0f32; PLE_ROW_BYTES];
+            for t in 0..t_count {
+                let p = parent_idx[t];
+                let base_h = if p < 0 {
+                    self.state.ple_history
+                } else {
+                    hist_after[p as usize]
+                };
+                if ext.use_int4 {
+                    let int4_len = PLE_NGRAM_HEADS * PLE_INT4_ROW_BYTES;
+                    hist_after[t] = ext.reader.gather_tokens_int4(
+                        &self.state.ple_tok_i32_host[t..t + 1],
+                        base_h,
+                        &mut row_ids_1,
+                        &mut self.state.ple_int4_host[..int4_len],
+                    )?;
+                    for r in 0..PLE_NGRAM_HEADS {
+                        let chunk = &self.state.ple_int4_host
+                            [r * PLE_INT4_ROW_BYTES..(r + 1) * PLE_INT4_ROW_BYTES];
+                        let mut scales = [0u16; 4];
+                        for (idx, s) in scales.iter_mut().enumerate() {
+                            *s = u16::from_le_bytes([chunk[idx * 2], chunk[idx * 2 + 1]]);
+                        }
+                        let mut qs = [0u8; PLE_ROW_BYTES / 2];
+                        qs.copy_from_slice(&chunk[8..]);
+                        decode_ple_row_int4(&PleInt4Row { scales, qs }, &mut f32_row);
+                        let dst = &mut self.state.ple_fp8_host
+                            [t * PLE_TOKEN_BYTES + r * PLE_ROW_BYTES
+                                ..t * PLE_TOKEN_BYTES + (r + 1) * PLE_ROW_BYTES];
+                        for (d, &v) in dst.iter_mut().zip(f32_row.iter()) {
+                            *d = f32_to_e4m3fn(v);
+                        }
+                    }
+                } else {
+                    let f32_len = PLE_NGRAM_HEADS * PLE_ROW_BYTES;
+                    hist_after[t] = ext.reader.gather_tokens_f32(
+                        &self.state.ple_tok_i32_host[t..t + 1],
+                        base_h,
+                        &mut row_ids_1,
+                        &mut self.state.ple_f32_host[..f32_len],
+                    )?;
+                    let dst = &mut self.state.ple_fp8_host
+                        [t * PLE_TOKEN_BYTES..(t + 1) * PLE_TOKEN_BYTES];
+                    for (d, &v) in dst
+                        .iter_mut()
+                        .zip(self.state.ple_f32_host[..f32_len].iter())
+                    {
+                        *d = f32_to_e4m3fn(v);
+                    }
+                }
+            }
+            let scale = ext.weight_scale;
+            Self::write_ple_fp8_to_dev(&mut self.state, h, t_count)?;
+            return Ok((scale, hist_after));
+        }
+        Ok((1.0, hist_after))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2346,6 +3192,31 @@ impl Qwen4MetalEngine {
         enc: &mut MetalComputeEncoder<'_>,
         kernels: &Qwen4MetalKernels,
         hc: &MetalGrMixerWeights,
+        state: &Qwen4MetalState,
+        dims: &Qwen4Dims,
+        t_count: usize,
+        with_inject: bool,
+        out_x: &MetalBuffer,
+    ) {
+        Self::encode_gr_mix_r(
+            enc,
+            kernels,
+            hc,
+            &state.r,
+            state,
+            dims,
+            t_count,
+            with_inject,
+            out_x,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_gr_mix_r(
+        enc: &mut MetalComputeEncoder<'_>,
+        kernels: &Qwen4MetalKernels,
+        hc: &MetalGrMixerWeights,
+        r_buf: &MetalBuffer,
         state: &Qwen4MetalState,
         dims: &Qwen4Dims,
         t_count: usize,
@@ -2367,13 +3238,15 @@ impl Qwen4MetalEngine {
             add_one: hc.hc_norm_add_one,
         };
         enc.set_pipeline(&kernels.gr_norm_grouped);
-        enc.set_buffer(0, &state.r, 0);
+        enc.set_buffer(0, r_buf, 0);
         enc.set_buffer(1, &hc.hc_norm, 0);
         enc.set_buffer(2, &state.xn, 0);
         enc.set_bytes(3, &norm_p);
         enc.dispatch_threadgroups(MtlSize::grid_1d(t_count * dims.hc_count), tg_1d(256));
 
         let down_rows = dims.hc_lowrank + if with_inject { dims.hc_count } else { 0 };
+        let sh_vec = (dims.hc_count * dims.hidden_size).is_multiple_of(4);
+        let h_vec = dims.hidden_size.is_multiple_of(4) && dims.hc_lowrank.is_multiple_of(4);
         let down_p = MslQwen4GrDownParams {
             t_count: t_u,
             sh_dim: sh_u,
@@ -2383,19 +3256,32 @@ impl Qwen4MetalEngine {
             _pad0: 0,
         };
         let inj_buf = hc.inj_w.as_ref().unwrap_or(&state.dummy);
+        let down_grid = if sh_vec {
+            MtlSize::grid_2d(down_rows.div_ceil(8), t_count)
+        } else {
+            MtlSize::grid_2d(down_rows, t_count)
+        };
         match &hc.down_w {
             MetalGrMatrix::Bf16(dw) => {
-                enc.set_pipeline(&kernels.gr_down_silu_inject_bf16);
+                enc.set_pipeline(if sh_vec {
+                    &kernels.gr_down_silu_inject_bf16_vec
+                } else {
+                    &kernels.gr_down_silu_inject_bf16
+                });
                 enc.set_buffer(0, &state.xn, 0);
                 enc.set_buffer(1, dw, 0);
                 enc.set_buffer(2, inj_buf, 0);
                 enc.set_buffer(3, &state.gr_r, 0);
                 enc.set_buffer(4, &state.gr_inj, 0);
                 enc.set_bytes(5, &down_p);
-                enc.dispatch_threadgroups(MtlSize::grid_2d(down_rows, t_count), tg_1d(256));
+                enc.dispatch_threadgroups(down_grid, tg_1d(256));
             }
             MetalGrMatrix::Fp8 { w, scales } => {
-                enc.set_pipeline(&kernels.gr_down_silu_inject_fp8);
+                enc.set_pipeline(if sh_vec {
+                    &kernels.gr_down_silu_inject_fp8_vec
+                } else {
+                    &kernels.gr_down_silu_inject_fp8
+                });
                 enc.set_buffer(0, &state.xn, 0);
                 enc.set_buffer(1, w, 0);
                 enc.set_buffer(2, scales, 0);
@@ -2403,7 +3289,7 @@ impl Qwen4MetalEngine {
                 enc.set_buffer(4, &state.gr_r, 0);
                 enc.set_buffer(5, &state.gr_inj, 0);
                 enc.set_bytes(6, &down_p);
-                enc.dispatch_threadgroups(MtlSize::grid_2d(down_rows, t_count), tg_1d(256));
+                enc.dispatch_threadgroups(down_grid, tg_1d(256));
             }
         }
 
@@ -2416,7 +3302,11 @@ impl Qwen4MetalEngine {
         let up_grid = MtlSize::grid_2d(dims.hidden_size.div_ceil(8), t_count);
         match &hc.up_perm {
             MetalGrMatrix::Bf16(up) => {
-                enc.set_pipeline(&kernels.gr_up_mix_reduce_bf16);
+                enc.set_pipeline(if h_vec {
+                    &kernels.gr_up_mix_reduce_bf16_vec
+                } else {
+                    &kernels.gr_up_mix_reduce_bf16
+                });
                 enc.set_buffer(0, &state.xn, 0);
                 enc.set_buffer(1, &state.gr_r, 0);
                 enc.set_buffer(2, up, 0);
@@ -2425,7 +3315,11 @@ impl Qwen4MetalEngine {
                 enc.dispatch_threadgroups(up_grid, tg_1d(256));
             }
             MetalGrMatrix::Fp8 { w, scales } => {
-                enc.set_pipeline(&kernels.gr_up_mix_reduce_fp8);
+                enc.set_pipeline(if h_vec {
+                    &kernels.gr_up_mix_reduce_fp8_vec
+                } else {
+                    &kernels.gr_up_mix_reduce_fp8
+                });
                 enc.set_buffer(0, &state.xn, 0);
                 enc.set_buffer(1, &state.gr_r, 0);
                 enc.set_buffer(2, w, 0);
@@ -2619,17 +3513,31 @@ impl Qwen4MetalEngine {
                 write_in_place: u32::from(write_in_place),
                 tiled_heads: u32::from(tiled_heads),
             };
-            enc.set_pipeline(&kernels.gdn_recurrent_fp32_prenorm);
-            enc.set_buffer(0, &state.qkv, 0);
-            enc.set_buffer(1, &state.gdn_decay, 0);
-            enc.set_buffer(2, &state.gdn_beta, 0);
-            enc.set_buffer(3, &state.gdn_states[g_idx], 0);
-            enc.set_buffer(4, &state.gdn_y, 0);
-            enc.set_bytes(5, &rec_p);
-            enc.dispatch_threadgroups(
-                MtlSize::grid_2d(dims.gdn_v_heads, dims.gdn_head_dim),
-                tg_1d(32),
-            );
+            if dims.gdn_head_dim <= 128 && dims.gdn_head_dim.is_multiple_of(4) {
+                enc.set_pipeline(&kernels.gdn_recurrent_fp32_prenorm_vec4);
+                enc.set_buffer(0, &state.qkv, 0);
+                enc.set_buffer(1, &state.gdn_decay, 0);
+                enc.set_buffer(2, &state.gdn_beta, 0);
+                enc.set_buffer(3, &state.gdn_states[g_idx], 0);
+                enc.set_buffer(4, &state.gdn_y, 0);
+                enc.set_bytes(5, &rec_p);
+                enc.dispatch_threadgroups(
+                    MtlSize::grid_2d(dims.gdn_v_heads, dims.gdn_head_dim.div_ceil(4)),
+                    MtlSize::new(32, 4, 1),
+                );
+            } else {
+                enc.set_pipeline(&kernels.gdn_recurrent_fp32_prenorm);
+                enc.set_buffer(0, &state.qkv, 0);
+                enc.set_buffer(1, &state.gdn_decay, 0);
+                enc.set_buffer(2, &state.gdn_beta, 0);
+                enc.set_buffer(3, &state.gdn_states[g_idx], 0);
+                enc.set_buffer(4, &state.gdn_y, 0);
+                enc.set_bytes(5, &rec_p);
+                enc.dispatch_threadgroups(
+                    MtlSize::grid_2d(dims.gdn_v_heads, dims.gdn_head_dim),
+                    tg_1d(32),
+                );
+            }
         } else {
             let conv_p = MslQwen4GdnConvParams {
                 t_count: t_count as u32,
@@ -2728,6 +3636,45 @@ impl Qwen4MetalEngine {
         t_count: usize,
         start_pos: u32,
     ) {
+        Self::encode_qsa_branch_with_kv(
+            enc,
+            kernels,
+            qsa,
+            weights,
+            &state.r,
+            &state.qsa_kv_k[q_idx],
+            &state.qsa_kv_v[q_idx],
+            &state.qsa_kv_scale_k[q_idx],
+            &state.qsa_kv_scale_v[q_idx],
+            &state.qsa_raw_ik[q_idx],
+            &state.qsa_pooled_k[q_idx],
+            state,
+            dims,
+            opts,
+            t_count,
+            start_pos,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_qsa_branch_with_kv(
+        enc: &mut MetalComputeEncoder<'_>,
+        kernels: &Qwen4MetalKernels,
+        qsa: &MetalQsaLayerWeights,
+        weights: &Qwen4MetalWeights,
+        r_buf: &MetalBuffer,
+        kv_k: &MetalBuffer,
+        kv_v: &MetalBuffer,
+        kv_scale_k: &MetalBuffer,
+        kv_scale_v: &MetalBuffer,
+        raw_ik: &MetalBuffer,
+        pooled_k: &MetalBuffer,
+        state: &Qwen4MetalState,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+        t_count: usize,
+        start_pos: u32,
+    ) {
         encode_linear(
             enc,
             &kernels.unified,
@@ -2806,12 +3753,12 @@ impl Qwen4MetalEngine {
         enc.set_buffer(7, &weights.qsa_rope_inv_freq, 0);
         enc.set_buffer(8, &state.q_rot, 0);
         enc.set_buffer(9, &state.gate_buf, 0);
-        enc.set_buffer(10, &state.qsa_kv_k[q_idx], 0);
-        enc.set_buffer(11, &state.qsa_kv_v[q_idx], 0);
-        enc.set_buffer(12, &state.qsa_kv_scale_k[q_idx], 0);
-        enc.set_buffer(13, &state.qsa_kv_scale_v[q_idx], 0);
+        enc.set_buffer(10, kv_k, 0);
+        enc.set_buffer(11, kv_v, 0);
+        enc.set_buffer(12, kv_scale_k, 0);
+        enc.set_buffer(13, kv_scale_v, 0);
         enc.set_buffer(14, &state.iq_rot, 0);
-        enc.set_buffer(15, &state.qsa_raw_ik[q_idx], 0);
+        enc.set_buffer(15, raw_ik, 0);
         enc.set_bytes(16, &prep_p);
         enc.dispatch_threadgroups(MtlSize::grid_2d(qk_gx, t_count), tg_1d(256));
 
@@ -2828,10 +3775,10 @@ impl Qwen4MetalEngine {
             eps: dims.rms_norm_eps,
         };
         enc.set_pipeline(&kernels.qsa_indexer_update_and_score);
-        enc.set_buffer(0, &state.qsa_raw_ik[q_idx], 0);
+        enc.set_buffer(0, raw_ik, 0);
         enc.set_buffer(1, &qsa.idx_k_norm_p1, 0);
         enc.set_buffer(2, &weights.qsa_rope_inv_freq, 0);
-        enc.set_buffer(3, &state.qsa_pooled_k[q_idx], 0);
+        enc.set_buffer(3, pooled_k, 0);
         enc.set_buffer(4, &state.iq_rot, 0);
         enc.set_buffer(5, &state.qsa_scores, 0);
         enc.set_bytes(6, &idx_p);
@@ -2863,6 +3810,462 @@ impl Qwen4MetalEngine {
             _pad0: 0,
         };
         enc.set_pipeline(&kernels.qsa_attention_splitk);
+        enc.set_buffer(0, &state.q_rot, 0);
+        enc.set_buffer(1, kv_k, 0);
+        enc.set_buffer(2, kv_v, 0);
+        enc.set_buffer(3, kv_scale_k, 0);
+        enc.set_buffer(4, kv_scale_v, 0);
+        enc.set_buffer(5, &state.qsa_sel_blocks, 0);
+        enc.set_buffer(6, &state.qsa_sel_counts, 0);
+        enc.set_buffer(7, &state.qsa_splitk_o, 0);
+        enc.set_buffer(8, &state.qsa_splitk_m, 0);
+        enc.set_buffer(9, &state.qsa_splitk_l, 0);
+        enc.set_bytes(10, &attn_p);
+        enc.dispatch_threadgroups(
+            MtlSize::grid_3d(QWEN4_METAL_QSA_SPLITS, dims.num_heads, t_count),
+            tg_1d(256),
+        );
+
+        let merge_p = MslQwen4QsaMergeParams {
+            t_count: t_count as u32,
+            n_q: dims.num_heads as u32,
+            head_dim: dims.head_dim as u32,
+            num_splits: QWEN4_METAL_QSA_SPLITS as u32,
+        };
+        enc.set_pipeline(&kernels.qsa_attention_merge_sigmoid);
+        enc.set_buffer(0, &state.qsa_splitk_o, 0);
+        enc.set_buffer(1, &state.qsa_splitk_m, 0);
+        enc.set_buffer(2, &state.qsa_splitk_l, 0);
+        enc.set_buffer(3, &state.gate_buf, 0);
+        enc.set_buffer(4, &state.qsa_y, 0);
+        enc.set_bytes(5, &merge_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(dims.num_heads, t_count), tg_1d(256));
+
+        encode_linear(
+            enc,
+            &kernels.unified,
+            &state.dummy,
+            state.exl3_refs(),
+            &qsa.o_proj,
+            &state.qsa_y,
+            0,
+            &state.branch_out,
+            &state.dummy,
+            t_count,
+            0,
+        );
+
+        let inj_p = MslQwen4GrInjectParams {
+            t_count: t_count as u32,
+            h_dim: dims.hidden_size as u32,
+            s_streams: dims.hc_count as u32,
+            top_k: 0,
+        };
+        enc.set_pipeline(&kernels.gr_residual_inject);
+        enc.set_buffer(0, r_buf, 0);
+        enc.set_buffer(1, &state.branch_out, 0);
+        enc.set_buffer(2, &state.gr_inj, 0);
+        enc.set_bytes(3, &inj_p);
+        enc.dispatch_threadgroups(
+            MtlSize::grid_2d(dims.hidden_size.div_ceil(256), t_count),
+            tg_1d(256),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_ple_tree_block(
+        enc: &mut MetalComputeEncoder<'_>,
+        kernels: &Qwen4MetalKernels,
+        ple: &MetalPleWeights,
+        state: &Qwen4MetalState,
+        weight_scale: f32,
+        parent_idx: [i32; 16],
+        t_count: usize,
+        dims: &Qwen4Dims,
+    ) {
+        let total_elems = t_count * dims.hidden_size;
+        let dq_p = MslQwen4PleDequantParams {
+            total_elems: total_elems as u32,
+            weight_scale,
+        };
+        enc.set_pipeline(&kernels.ple_dequant_fp8);
+        enc.set_buffer(0, &state.ple_fp8_dev, 0);
+        enc.set_buffer(1, &state.ple_bf16_dev, 0);
+        enc.set_bytes(2, &dq_p);
+        enc.dispatch_threadgroups(MtlSize::grid_1d(total_elems.div_ceil(256)), tg_1d(256));
+
+        encode_linear(
+            enc,
+            &kernels.unified,
+            &state.dummy,
+            state.exl3_refs(),
+            &ple.key_proj,
+            &state.ple_bf16_dev,
+            0,
+            &state.ple_k_dev,
+            &state.dummy,
+            t_count,
+            0,
+        );
+        encode_linear(
+            enc,
+            &kernels.unified,
+            &state.dummy,
+            state.exl3_refs(),
+            &ple.value_proj,
+            &state.ple_bf16_dev,
+            0,
+            &state.ple_v_dev,
+            &state.dummy,
+            t_count,
+            0,
+        );
+
+        let gate_p = MslQwen4PleGateParams {
+            t_count: t_count as u32,
+            h_dim: dims.hidden_size as u32,
+            s_streams: dims.hc_count as u32,
+            eps: dims.rms_norm_eps,
+        };
+        enc.set_pipeline(&kernels.ple_gate_gv_conv_norm);
+        enc.set_buffer(0, &state.r, 0);
+        enc.set_buffer(1, &state.ple_k_dev, 0);
+        enc.set_buffer(2, &state.ple_v_dev, 0);
+        enc.set_buffer(3, &ple.norm_key_p1, 0);
+        enc.set_buffer(4, &ple.norm_query_p1, 0);
+        enc.set_buffer(5, &ple.norm_conv_p1, 0);
+        enc.set_buffer(6, &state.ple_u_dev, 0);
+        enc.set_buffer(7, &state.ple_c_dev, 0);
+        enc.set_bytes(8, &gate_p);
+        enc.dispatch_threadgroups(MtlSize::grid_1d(t_count * dims.hc_count), tg_1d(256));
+
+        let sh_dim = dims.hc_count * dims.hidden_size;
+        let tree_p = MslQwen4TreePleConvParams {
+            parent_idx,
+            commit_nodes: [0u32; 16],
+            t_count: t_count as u32,
+            sh_dim: sh_dim as u32,
+            commit_len: 0,
+            _pad0: 0,
+        };
+        enc.set_pipeline(&kernels.ple_tree_dilated_conv_inject);
+        enc.set_buffer(0, &state.r, 0);
+        enc.set_buffer(1, &state.ple_u_dev, 0);
+        enc.set_buffer(2, &state.ple_c_dev, 0);
+        enc.set_buffer(3, &ple.conv_w, 0);
+        enc.set_buffer(4, &state.ple_conv_state, 0);
+        enc.set_buffer(5, &state.ple_tree_c_ring, 0);
+        enc.set_bytes(6, &tree_p);
+        enc.dispatch_threadgroups(MtlSize::grid_1d(sh_dim.div_ceil(256)), tg_1d(256));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_gdn_tree_branch(
+        enc: &mut MetalComputeEncoder<'_>,
+        kernels: &Qwen4MetalKernels,
+        gdn: &MetalGdnLayerWeights,
+        state: &Qwen4MetalState,
+        g_idx: usize,
+        dims: &Qwen4Dims,
+        parent_idx: [i32; 16],
+        t_count: usize,
+        tiled_heads: bool,
+    ) {
+        encode_linear(
+            enc,
+            &kernels.unified,
+            &state.dummy,
+            state.exl3_refs(),
+            &gdn.in_proj_qkv,
+            &state.x,
+            0,
+            &state.qkv,
+            &state.dummy,
+            t_count,
+            0,
+        );
+        encode_linear(
+            enc,
+            &kernels.unified,
+            &state.dummy,
+            state.exl3_refs(),
+            &gdn.in_proj_z,
+            &state.x,
+            0,
+            &state.z,
+            &state.dummy,
+            t_count,
+            0,
+        );
+        encode_linear(
+            enc,
+            &kernels.unified,
+            &state.dummy,
+            state.exl3_refs(),
+            &gdn.in_proj_a,
+            &state.x,
+            0,
+            &state.g_a,
+            &state.dummy,
+            t_count,
+            0,
+        );
+        encode_linear(
+            enc,
+            &kernels.unified,
+            &state.dummy,
+            state.exl3_refs(),
+            &gdn.in_proj_b,
+            &state.x,
+            0,
+            &state.g_b,
+            &state.dummy,
+            t_count,
+            0,
+        );
+
+        let tree_p = MslQwen4TreeGdnParams {
+            parent_idx,
+            commit_nodes: [0u32; 16],
+            t_count: t_count as u32,
+            d_tot: dims.gdn_d_tot as u32,
+            qk_heads: dims.gdn_qk_heads as u32,
+            v_heads: dims.gdn_v_heads as u32,
+            head_dim: dims.gdn_head_dim as u32,
+            commit_len: 0,
+            tiled_heads: u32::from(tiled_heads),
+            ring_cap: QWEN4_METAL_T_CHUNK as u32,
+            ring_head: 0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        enc.set_pipeline(&kernels.gdn_tree_conv_verify_bf16);
+        enc.set_buffer(0, &state.qkv, 0);
+        enc.set_buffer(1, &gdn.conv_w, 0);
+        enc.set_buffer(2, &state.gdn_conv_states[g_idx], 0);
+        enc.set_buffer(3, &state.gdn_tree_ring_qkv_raw[g_idx], 0);
+        enc.set_bytes(4, &tree_p);
+        enc.dispatch_threadgroups(
+            MtlSize::grid_1d(dims.gdn_d_tot.div_ceil(256)),
+            tg_1d(256),
+        );
+
+        enc.set_pipeline(&kernels.gdn_tree_verify_fp32);
+        enc.set_buffer(0, &state.qkv, 0);
+        enc.set_buffer(1, &state.g_a, 0);
+        enc.set_buffer(2, &state.g_b, 0);
+        enc.set_buffer(3, &gdn.dt_bias, 0);
+        enc.set_buffer(4, &gdn.a_log, 0);
+        enc.set_buffer(5, &state.gdn_states[g_idx], 0);
+        enc.set_buffer(6, &state.gdn_y, 0);
+        enc.set_buffer(7, &state.gdn_tree_ring_qkv[g_idx], 0);
+        enc.set_buffer(8, &state.gdn_tree_ring_decay[g_idx], 0);
+        enc.set_buffer(9, &state.gdn_tree_ring_beta[g_idx], 0);
+        enc.set_bytes(10, &tree_p);
+        enc.dispatch_threadgroups(
+            MtlSize::grid_2d(dims.gdn_v_heads, dims.gdn_head_dim.div_ceil(4)),
+            MtlSize::new(32, 4, 1),
+        );
+
+        let norm_p = MslQwen4GdnOutNormParams {
+            t_count: t_count as u32,
+            v_heads: dims.gdn_v_heads as u32,
+            head_dim: dims.gdn_head_dim as u32,
+            eps: dims.rms_norm_eps,
+        };
+        enc.set_pipeline(&kernels.gdn_out_norm_sigmoid);
+        enc.set_buffer(0, &state.gdn_y, 0);
+        enc.set_buffer(1, &state.z, 0);
+        enc.set_buffer(2, &gdn.norm_w, 0);
+        enc.set_buffer(3, &state.gdn_y, 0);
+        enc.set_bytes(4, &norm_p);
+        enc.dispatch_threadgroups(MtlSize::grid_1d(t_count * dims.gdn_v_heads), tg_1d(256));
+
+        encode_linear(
+            enc,
+            &kernels.unified,
+            &state.dummy,
+            state.exl3_refs(),
+            &gdn.out_proj,
+            &state.gdn_y,
+            0,
+            &state.branch_out,
+            &state.dummy,
+            t_count,
+            0,
+        );
+
+        let inj_p = MslQwen4GrInjectParams {
+            t_count: t_count as u32,
+            h_dim: dims.hidden_size as u32,
+            s_streams: dims.hc_count as u32,
+            top_k: 0,
+        };
+        enc.set_pipeline(&kernels.gr_residual_inject);
+        enc.set_buffer(0, &state.r, 0);
+        enc.set_buffer(1, &state.branch_out, 0);
+        enc.set_buffer(2, &state.gr_inj, 0);
+        enc.set_bytes(3, &inj_p);
+        enc.dispatch_threadgroups(
+            MtlSize::grid_2d(dims.hidden_size.div_ceil(256), t_count),
+            tg_1d(256),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_qsa_tree_branch(
+        enc: &mut MetalComputeEncoder<'_>,
+        kernels: &Qwen4MetalKernels,
+        qsa: &MetalQsaLayerWeights,
+        weights: &Qwen4MetalWeights,
+        state: &Qwen4MetalState,
+        q_idx: usize,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+        tree_depth: [u32; 16],
+        tree_mask: [u32; 16],
+        t_count: usize,
+        start_pos: u32,
+    ) {
+        encode_linear(
+            enc,
+            &kernels.unified,
+            &state.dummy,
+            state.exl3_refs(),
+            &qsa.q_proj,
+            &state.x,
+            0,
+            &state.q_gate,
+            &state.dummy,
+            t_count,
+            0,
+        );
+        encode_linear(
+            enc,
+            &kernels.unified,
+            &state.dummy,
+            state.exl3_refs(),
+            &qsa.k_proj,
+            &state.x,
+            0,
+            &state.k_in,
+            &state.dummy,
+            t_count,
+            0,
+        );
+        encode_linear(
+            enc,
+            &kernels.unified,
+            &state.dummy,
+            state.exl3_refs(),
+            &qsa.v_proj,
+            &state.x,
+            0,
+            &state.v_in,
+            &state.dummy,
+            t_count,
+            0,
+        );
+        encode_linear(
+            enc,
+            &kernels.unified,
+            &state.dummy,
+            state.exl3_refs(),
+            &qsa.index_qk_proj,
+            &state.x,
+            0,
+            &state.iqk,
+            &state.dummy,
+            t_count,
+            0,
+        );
+
+        let kv_is_int8 = u32::from(opts.kv_cache.is_int8());
+        let prep_p = MslQwen4TreeQsaPrepParams {
+            tree_depth,
+            t_count: t_count as u32,
+            start_pos,
+            n_q: dims.num_heads as u32,
+            n_kv: dims.num_kv_heads as u32,
+            n_idx: dims.idx_q_heads as u32,
+            head_dim: dims.head_dim as u32,
+            idx_head_dim: dims.idx_head_dim as u32,
+            rotary_dim: dims.rotary_dim as u32,
+            kv_is_int8,
+            eps: dims.rms_norm_eps,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let qk_gx = dims.num_heads + 2 * dims.num_kv_heads + dims.idx_q_heads + 1;
+        enc.set_pipeline(&kernels.qsa_tree_qk_norm_rope_kv_append);
+        enc.set_buffer(0, &state.q_gate, 0);
+        enc.set_buffer(1, &state.k_in, 0);
+        enc.set_buffer(2, &state.v_in, 0);
+        enc.set_buffer(3, &state.iqk, 0);
+        enc.set_buffer(4, &qsa.q_norm_p1, 0);
+        enc.set_buffer(5, &qsa.k_norm_p1, 0);
+        enc.set_buffer(6, &qsa.idx_q_norm_p1, 0);
+        enc.set_buffer(7, &weights.qsa_rope_inv_freq, 0);
+        enc.set_buffer(8, &state.q_rot, 0);
+        enc.set_buffer(9, &state.gate_buf, 0);
+        enc.set_buffer(10, &state.qsa_kv_k[q_idx], 0);
+        enc.set_buffer(11, &state.qsa_kv_v[q_idx], 0);
+        enc.set_buffer(12, &state.qsa_kv_scale_k[q_idx], 0);
+        enc.set_buffer(13, &state.qsa_kv_scale_v[q_idx], 0);
+        enc.set_buffer(14, &state.iq_rot, 0);
+        enc.set_buffer(15, &state.qsa_raw_ik[q_idx], 0);
+        enc.set_bytes(16, &prep_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(qk_gx, t_count), tg_1d(256));
+
+        let prefix_blocks = ((start_pos as usize) >> 2).max(1);
+        let idx_gx = prefix_blocks.div_ceil(4);
+        let idx_p = MslQwen4QsaIdxParams {
+            t_count: t_count as u32,
+            start_pos,
+            n_idx: dims.idx_q_heads as u32,
+            idx_head_dim: dims.idx_head_dim as u32,
+            rotary_dim: dims.rotary_dim as u32,
+            max_blocks: state.max_blocks as u32,
+            budget_blocks: state.idx_budget_blocks as u32,
+            eps: dims.rms_norm_eps,
+        };
+        enc.set_pipeline(&kernels.qsa_tree_indexer_score);
+        enc.set_buffer(0, &state.qsa_pooled_k[q_idx], 0);
+        enc.set_buffer(1, &state.iq_rot, 0);
+        enc.set_buffer(2, &state.qsa_scores, 0);
+        enc.set_bytes(3, &idx_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(idx_gx, t_count), tg_1d(128));
+
+        let top_p = MslQwen4QsaTopkParams {
+            t_count: t_count as u32,
+            start_pos,
+            max_blocks: state.max_blocks as u32,
+            budget_blocks: state.idx_budget_blocks as u32,
+        };
+        enc.set_pipeline(&kernels.qsa_tree_indexer_top512);
+        enc.set_buffer(0, &state.qsa_scores, 0);
+        enc.set_buffer(1, &state.qsa_sel_blocks, 0);
+        enc.set_buffer(2, &state.qsa_sel_counts, 0);
+        enc.set_bytes(3, &top_p);
+        enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+
+        let attn_p = MslQwen4TreeQsaAttnParams {
+            tree_mask,
+            t_count: t_count as u32,
+            start_pos,
+            n_q: dims.num_heads as u32,
+            n_kv: dims.num_kv_heads as u32,
+            head_dim: dims.head_dim as u32,
+            num_splits: QWEN4_METAL_QSA_SPLITS as u32,
+            kv_is_int8,
+            budget_blocks: state.idx_budget_blocks as u32,
+            attn_scale: 1.0f32 / (dims.head_dim as f32).sqrt(),
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        enc.set_pipeline(&kernels.qsa_attention_tree_splitk);
         enc.set_buffer(0, &state.q_rot, 0);
         enc.set_buffer(1, &state.qsa_kv_k[q_idx], 0);
         enc.set_buffer(2, &state.qsa_kv_v[q_idx], 0);
@@ -2930,6 +4333,20 @@ impl Qwen4MetalEngine {
         enc: &mut MetalComputeEncoder<'_>,
         kernels: &Qwen4MetalKernels,
         moe: &MetalQwen4MoeWeights,
+        state: &Qwen4MetalState,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+        t_count: usize,
+    ) {
+        Self::encode_moe_branch_r(enc, kernels, moe, &state.r, state, dims, opts, t_count);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_moe_branch_r(
+        enc: &mut MetalComputeEncoder<'_>,
+        kernels: &Qwen4MetalKernels,
+        moe: &MetalQwen4MoeWeights,
+        r_buf: &MetalBuffer,
         state: &Qwen4MetalState,
         dims: &Qwen4Dims,
         opts: &Qwen4Options,
@@ -3133,6 +4550,48 @@ impl Qwen4MetalEngine {
                     0,
                 );
             }
+            MetalExperts::Gguf {
+                gate_up_w,
+                gate_up_fmt,
+                down_w,
+                down_fmt,
+            } => {
+                let up_pso = match gate_up_fmt {
+                    MetalGgufExpertFormat::Q4K => &kernels.unified.moe_up_act_q4k,
+                    MetalGgufExpertFormat::Q5K => &kernels.unified.moe_up_act_q5k,
+                    MetalGgufExpertFormat::Q6K => &kernels.unified.moe_up_act_q6k,
+                    MetalGgufExpertFormat::Q8_0 => &kernels.unified.moe_up_act_q8_0,
+                    MetalGgufExpertFormat::Iq4Xs => &kernels.unified.moe_up_act_iq4xs,
+                    MetalGgufExpertFormat::Iq4Nl => &kernels.unified.moe_up_act_iq4nl,
+                };
+                enc.set_pipeline(up_pso);
+                enc.set_buffer(0, &state.x, 0);
+                enc.set_buffer(1, &state.topk_ids, 0);
+                enc.set_buffer(2, gate_up_w, 0);
+                enc.set_buffer(3, &state.moe_h, 0);
+                enc.set_bytes(4, &ffn_p);
+                enc.dispatch_threadgroups(up_grid, tg_1d(256));
+
+                let dn_pso = match down_fmt {
+                    MetalGgufExpertFormat::Q4K => &kernels.unified.moe_down_combine_q4k,
+                    MetalGgufExpertFormat::Q5K => &kernels.unified.moe_down_combine_q5k,
+                    MetalGgufExpertFormat::Q6K => &kernels.unified.moe_down_combine_q6k,
+                    MetalGgufExpertFormat::Q8_0 => &kernels.unified.moe_down_combine_q8_0,
+                    MetalGgufExpertFormat::Iq4Xs => &kernels.unified.moe_down_combine_iq4xs,
+                    MetalGgufExpertFormat::Iq4Nl => &kernels.unified.moe_down_combine_iq4nl,
+                };
+                enc.set_pipeline(dn_pso);
+                enc.set_buffer(0, &state.moe_h, 0);
+                enc.set_buffer(1, &state.topk_ids, 0);
+                enc.set_buffer(2, &state.topk_weights, 0);
+                enc.set_buffer(3, down_w, 0);
+                enc.set_buffer(4, &state.y_accum, 0);
+                enc.set_bytes(5, &ffn_p);
+                enc.dispatch_threadgroups(
+                    MtlSize::grid_2d(dims.hidden_size.div_ceil(16), tk_total),
+                    tg_1d(256),
+                );
+            }
         }
 
         let fin_p = MslQwen4GrInjectParams {
@@ -3142,7 +4601,7 @@ impl Qwen4MetalEngine {
             top_k: tk_u,
         };
         enc.set_pipeline(&kernels.moe_shared_gr_finalize);
-        enc.set_buffer(0, &state.r, 0);
+        enc.set_buffer(0, r_buf, 0);
         enc.set_buffer(1, &state.y_accum, 0);
         enc.set_buffer(2, &state.shared_y, 0);
         enc.set_buffer(3, &state.shared_scale, 0);
@@ -3151,6 +4610,153 @@ impl Qwen4MetalEngine {
         enc.dispatch_threadgroups(
             MtlSize::grid_2d(dims.hidden_size.div_ceil(256), t_count),
             tg_1d(256),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_hidden_forward_chunk_ops(
+        enc: &mut MetalComputeEncoder<'_>,
+        kernels: &Qwen4MetalKernels,
+        weights: &Qwen4MetalWeights,
+        state: &Qwen4MetalState,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+        t_count: usize,
+        start_pos: u32,
+        ple_scale: f32,
+        tap_targets: &[usize],
+    ) {
+        let emb_p = MslQwen4EmbedParams {
+            t_count: t_count as u32,
+            h_dim: dims.hidden_size as u32,
+            s_streams: dims.hc_count as u32,
+            vocab_size: dims.vocab_size as u32,
+        };
+        let emb_grid = MtlSize::grid_2d(dims.hidden_size.div_ceil(256), t_count);
+        let n_taps = tap_targets.len().min(QWEN4_MAX_DFLASH_TAPS);
+        let tap_grid = MtlSize::grid_2d(dims.hidden_size.div_ceil(256), t_count);
+
+        enc.set_pipeline(&kernels.embed_gather_4stream);
+        enc.set_buffer(0, &state.tok_dev, 0);
+        enc.set_buffer(1, &weights.embed_tokens, 0);
+        enc.set_buffer(2, &state.r, 0);
+        enc.set_bytes(3, &emb_p);
+        enc.dispatch_threadgroups(emb_grid, tg_1d(256));
+
+        for l in 0..dims.num_layers {
+            let lw = &weights.layers[l];
+            if !opts.ple_post_mlp
+                && let Some(ref ple) = lw.ple
+            {
+                Self::encode_ple_block(
+                    enc,
+                    kernels,
+                    ple,
+                    state,
+                    ple_scale,
+                    t_count,
+                    dims,
+                    true,
+                );
+            }
+
+            Self::encode_gr_mix(
+                enc,
+                kernels,
+                &lw.attn_hc,
+                state,
+                dims,
+                t_count,
+                true,
+                &state.x,
+            );
+
+            if n_taps > 0
+                && let Some(tap_idx) = tap_targets[..n_taps].iter().position(|&id| id == l)
+            {
+                let tap_p = MslQwen4TapScatterParams {
+                    t_count: t_count as u32,
+                    h_dim: dims.hidden_size as u32,
+                    n_taps: n_taps as u32,
+                    tap_idx: tap_idx as u32,
+                };
+                enc.set_pipeline(&kernels.tap_scatter_bf16);
+                enc.set_buffer(0, &state.x, 0);
+                enc.set_buffer(1, &state.dflash_taps_dev, 0);
+                enc.set_bytes(2, &tap_p);
+                enc.dispatch_threadgroups(tap_grid, tg_1d(256));
+            }
+
+            match &lw.attn {
+                MetalAttnBranchWeights::Gdn(gdn) => {
+                    let g_idx = dims.gdn_index_of_layer[l].expect("gdn index");
+                    Self::encode_gdn_branch(
+                        enc,
+                        kernels,
+                        gdn,
+                        state,
+                        g_idx,
+                        dims,
+                        t_count,
+                        true,
+                        weights.gdn_tiled_heads,
+                    );
+                }
+                MetalAttnBranchWeights::Qsa(qsa) => {
+                    let q_idx = dims.qsa_index_of_layer[l].expect("qsa index");
+                    Self::encode_qsa_branch(
+                        enc,
+                        kernels,
+                        qsa,
+                        weights,
+                        state,
+                        q_idx,
+                        dims,
+                        opts,
+                        t_count,
+                        start_pos,
+                    );
+                }
+            }
+
+            Self::encode_gr_mix(
+                enc,
+                kernels,
+                &lw.mlp_hc,
+                state,
+                dims,
+                t_count,
+                true,
+                &state.x,
+            );
+
+            Self::encode_moe_branch(enc, kernels, &lw.moe, state, dims, opts, t_count);
+
+            if opts.ple_post_mlp
+                && let Some(ref ple) = lw.ple
+            {
+                Self::encode_ple_block(
+                    enc,
+                    kernels,
+                    ple,
+                    state,
+                    ple_scale,
+                    t_count,
+                    dims,
+                    true,
+                );
+            }
+        }
+
+        Self::encode_gr_mix(
+            enc,
+            kernels,
+            &weights.final_mixer,
+            state,
+            dims,
+            t_count,
+            false,
+            &state.final_h,
         );
     }
 
@@ -3184,11 +4790,6 @@ impl Qwen4MetalEngine {
             .map(|d| d.target_layer_ids().to_vec())
             .unwrap_or_default();
         let n_taps = tap_targets.len();
-        let mut taps_bf16 = if n_taps > 0 {
-            vec![0u16; t_count * n_taps * self.dims.hidden_size]
-        } else {
-            Vec::new()
-        };
         let emb_p = MslQwen4EmbedParams {
             t_count: t_count as u32,
             h_dim: self.dims.hidden_size as u32,
@@ -3198,6 +4799,11 @@ impl Qwen4MetalEngine {
         let emb_grid = MtlSize::grid_2d(self.dims.hidden_size.div_ceil(256), t_count);
 
         if let Some(ref mut p) = prof {
+            let mut taps_bf16 = if n_taps > 0 {
+                vec![0u16; t_count * n_taps * self.dims.hidden_size]
+            } else {
+                Vec::new()
+            };
             let t0 = Instant::now();
             let mut cmd = self.ctx.command_buffer_unretained()?;
             {
@@ -3390,284 +4996,870 @@ impl Qwen4MetalEngine {
             }
             cmd.commit_and_wait()?;
             p.gr_mix_ms += t_fin.elapsed().as_secs_f64() * 1000.0;
-        } else if n_taps == 0 {
-            let mut cmd = self.ctx.command_buffer_unretained()?;
+
+            if n_taps > 0
+                && let Some(ref mut df) = self.dflash
             {
-                let mut enc = cmd.compute_encoder()?;
-                enc.set_pipeline(&self.kernels.embed_gather_4stream);
-                enc.set_buffer(0, &self.state.tok_dev, 0);
-                enc.set_buffer(1, &self.weights.embed_tokens, 0);
-                enc.set_buffer(2, &self.state.r, 0);
-                enc.set_bytes(3, &emb_p);
-                enc.dispatch_threadgroups(emb_grid, tg_1d(256));
-
-                for l in 0..self.dims.num_layers {
-                    let lw = &self.weights.layers[l];
-                    if !self.opts.ple_post_mlp
-                        && let Some(ref ple) = lw.ple
-                    {
-                        Self::encode_ple_block(
-                            &mut enc,
-                            &self.kernels,
-                            ple,
-                            &self.state,
-                            ple_scale,
-                            t_count,
-                            &self.dims,
-                            true,
-                        );
-                    }
-
-                    Self::encode_gr_mix(
-                        &mut enc,
-                        &self.kernels,
-                        &lw.attn_hc,
-                        &self.state,
-                        &self.dims,
-                        t_count,
-                        true,
-                        &self.state.x,
-                    );
-
-                    match &lw.attn {
-                        MetalAttnBranchWeights::Gdn(gdn) => {
-                            let g_idx = self.dims.gdn_index_of_layer[l].expect("gdn index");
-                            Self::encode_gdn_branch(
-                                &mut enc,
-                                &self.kernels,
-                                gdn,
-                                &self.state,
-                                g_idx,
-                                &self.dims,
-                                t_count,
-                                true,
-                                self.weights.gdn_tiled_heads,
-                            );
-                        }
-                        MetalAttnBranchWeights::Qsa(qsa) => {
-                            let q_idx = self.dims.qsa_index_of_layer[l].expect("qsa index");
-                            Self::encode_qsa_branch(
-                                &mut enc,
-                                &self.kernels,
-                                qsa,
-                                &self.weights,
-                                &self.state,
-                                q_idx,
-                                &self.dims,
-                                &self.opts,
-                                t_count,
-                                start_pos,
-                            );
-                        }
-                    }
-
-                    Self::encode_gr_mix(
-                        &mut enc,
-                        &self.kernels,
-                        &lw.mlp_hc,
-                        &self.state,
-                        &self.dims,
-                        t_count,
-                        true,
-                        &self.state.x,
-                    );
-
-                    Self::encode_moe_branch(
-                        &mut enc,
-                        &self.kernels,
-                        &lw.moe,
-                        &self.state,
-                        &self.dims,
-                        &self.opts,
-                        t_count,
-                    );
-
-                    if self.opts.ple_post_mlp
-                        && let Some(ref ple) = lw.ple
-                    {
-                        Self::encode_ple_block(
-                            &mut enc,
-                            &self.kernels,
-                            ple,
-                            &self.state,
-                            ple_scale,
-                            t_count,
-                            &self.dims,
-                            true,
-                        );
-                    }
-                }
-
-                Self::encode_gr_mix(
-                    &mut enc,
-                    &self.kernels,
-                    &self.weights.final_mixer,
-                    &self.state,
-                    &self.dims,
-                    t_count,
-                    false,
-                    &self.state.final_h,
-                );
-                enc.end();
+                df.ingest_context_taps(&self.ctx, &self.kernels.unified, &taps_bf16, t_count)?;
             }
-            cmd.commit_and_wait()?;
         } else {
             let mut cmd = self.ctx.command_buffer_unretained()?;
             {
                 let mut enc = cmd.compute_encoder()?;
-                enc.set_pipeline(&self.kernels.embed_gather_4stream);
-                enc.set_buffer(0, &self.state.tok_dev, 0);
-                enc.set_buffer(1, &self.weights.embed_tokens, 0);
-                enc.set_buffer(2, &self.state.r, 0);
-                enc.set_bytes(3, &emb_p);
-                enc.dispatch_threadgroups(emb_grid, tg_1d(256));
+                Self::encode_hidden_forward_chunk_ops(
+                    &mut enc,
+                    &self.kernels,
+                    &self.weights,
+                    &self.state,
+                    &self.dims,
+                    &self.opts,
+                    t_count,
+                    start_pos,
+                    ple_scale,
+                    &tap_targets,
+                );
                 enc.end();
             }
             cmd.commit_and_wait()?;
 
-            for l in 0..self.dims.num_layers {
-                let lw = &self.weights.layers[l];
-                let mut cmd_l = self.ctx.command_buffer_unretained()?;
-                {
-                    let mut enc = cmd_l.compute_encoder()?;
-                    if !self.opts.ple_post_mlp
-                        && let Some(ref ple) = lw.ple
-                    {
-                        Self::encode_ple_block(
-                            &mut enc,
-                            &self.kernels,
-                            ple,
-                            &self.state,
-                            ple_scale,
-                            t_count,
-                            &self.dims,
-                            true,
-                        );
-                    }
-                    Self::encode_gr_mix(
-                        &mut enc,
-                        &self.kernels,
-                        &lw.attn_hc,
-                        &self.state,
-                        &self.dims,
+            if n_taps > 0 {
+                let taps_len = t_count * n_taps * self.dims.hidden_size;
+                self.state
+                    .dflash_taps_dev
+                    .read_pod(0, &mut self.state.dflash_taps_host[..taps_len])?;
+                if let Some(ref mut df) = self.dflash {
+                    df.ingest_context_taps(
+                        &self.ctx,
+                        &self.kernels.unified,
+                        &self.state.dflash_taps_host[..taps_len],
                         t_count,
-                        true,
-                        &self.state.x,
-                    );
-                    enc.end();
+                    )?;
                 }
-                cmd_l.commit_and_wait()?;
-
-                if let Some(tap_idx) = tap_targets.iter().position(|&id| id == l) {
-                    let h = self.dims.hidden_size;
-                    let mut tap_chunk = vec![0u16; t_count * h];
-                    self.state.x.read_pod(0, &mut tap_chunk)?;
-                    for t_i in 0..t_count {
-                        let dst_off = (t_i * n_taps + tap_idx) * h;
-                        taps_bf16[dst_off..dst_off + h]
-                            .copy_from_slice(&tap_chunk[t_i * h..(t_i + 1) * h]);
-                    }
-                }
-
-                let mut cmd_b = self.ctx.command_buffer_unretained()?;
-                {
-                    let mut enc = cmd_b.compute_encoder()?;
-                    match &lw.attn {
-                        MetalAttnBranchWeights::Gdn(gdn) => {
-                            let g_idx = self.dims.gdn_index_of_layer[l].expect("gdn index");
-                            Self::encode_gdn_branch(
-                                &mut enc,
-                                &self.kernels,
-                                gdn,
-                                &self.state,
-                                g_idx,
-                                &self.dims,
-                                t_count,
-                                true,
-                                self.weights.gdn_tiled_heads,
-                            );
-                        }
-                        MetalAttnBranchWeights::Qsa(qsa) => {
-                            let q_idx = self.dims.qsa_index_of_layer[l].expect("qsa index");
-                            Self::encode_qsa_branch(
-                                &mut enc,
-                                &self.kernels,
-                                qsa,
-                                &self.weights,
-                                &self.state,
-                                q_idx,
-                                &self.dims,
-                                &self.opts,
-                                t_count,
-                                start_pos,
-                            );
-                        }
-                    }
-                    Self::encode_gr_mix(
-                        &mut enc,
-                        &self.kernels,
-                        &lw.mlp_hc,
-                        &self.state,
-                        &self.dims,
-                        t_count,
-                        true,
-                        &self.state.x,
-                    );
-                    Self::encode_moe_branch(
-                        &mut enc,
-                        &self.kernels,
-                        &lw.moe,
-                        &self.state,
-                        &self.dims,
-                        &self.opts,
-                        t_count,
-                    );
-                    if self.opts.ple_post_mlp
-                        && let Some(ref ple) = lw.ple
-                    {
-                        Self::encode_ple_block(
-                            &mut enc,
-                            &self.kernels,
-                            ple,
-                            &self.state,
-                            ple_scale,
-                            t_count,
-                            &self.dims,
-                            true,
-                        );
-                    }
-                    enc.end();
-                }
-                cmd_b.commit_and_wait()?;
             }
-
-            let mut cmd_fin = self.ctx.command_buffer_unretained()?;
-            {
-                let mut enc = cmd_fin.compute_encoder()?;
-                Self::encode_gr_mix(
-                    &mut enc,
-                    &self.kernels,
-                    &self.weights.final_mixer,
-                    &self.state,
-                    &self.dims,
-                    t_count,
-                    false,
-                    &self.state.final_h,
-                );
-                enc.end();
-            }
-            cmd_fin.commit_and_wait()?;
-        }
-
-        if n_taps > 0
-            && let Some(ref mut df) = self.dflash
-        {
-            df.ingest_context_taps(&self.ctx, &self.kernels.unified, &taps_bf16, t_count)?;
         }
 
         self.seq_pos += t_count;
         self.last_row = t_count.saturating_sub(1);
         Ok(self.last_row)
+    }
+
+    fn run_t1_decode_topk(&mut self, token: u32) -> Result<u32, RuntimeError> {
+        let _qos = MetalEncodeQosGuard::enter_user_interactive();
+        if self.seq_pos + 1 > self.opts.max_seq_len {
+            return Err(RuntimeError::StateError(format!(
+                "sequence length {} exceeds max_seq_len {}",
+                self.seq_pos + 1,
+                self.opts.max_seq_len
+            )));
+        }
+
+        let start_pos = self.seq_pos as u32;
+        let ple_scale = self.gather_ple_for_tokens(&[token], true)?;
+        self.state.tok_dev.write_pod(0, &[token])?;
+
+        let mut tap_buf = [0usize; QWEN4_MAX_DFLASH_TAPS];
+        let n_taps = if let Some(ref df) = self.dflash {
+            let ids = df.target_layer_ids();
+            let n = ids.len().min(QWEN4_MAX_DFLASH_TAPS);
+            tap_buf[..n].copy_from_slice(&ids[..n]);
+            n
+        } else {
+            0
+        };
+
+        let hidden = self.dims.hidden_size;
+        let vocab = self.dims.vocab_size;
+        let n_parts = vocab.div_ceil(8).clamp(1, METAL_TOPK_PARTS_CAP);
+        let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
+
+        let mut cmd = self.ctx.command_buffer_unretained()?;
+        {
+            let mut enc = cmd.compute_encoder()?;
+            Self::encode_hidden_forward_chunk_ops(
+                &mut enc,
+                &self.kernels,
+                &self.weights,
+                &self.state,
+                &self.dims,
+                &self.opts,
+                1,
+                start_pos,
+                ple_scale,
+                &tap_buf[..n_taps],
+            );
+            encode_lm_head_topk(
+                &mut enc,
+                &self.kernels.unified,
+                &self.weights.lm_head,
+                &self.state.final_h,
+                0,
+                &self.state.lm_topk_part_scores,
+                &self.state.lm_topk_part_ids,
+                &self.state.lm_topk_out_scores,
+                &self.state.lm_topk_out_ids,
+                1,
+                vocab,
+                hidden,
+                n_parts,
+                1,
+                softcap,
+            )?;
+            enc.end();
+        }
+        cmd.commit_and_wait()?;
+
+        if n_taps > 0 {
+            let taps_len = n_taps * hidden;
+            self.state
+                .dflash_taps_dev
+                .read_pod(0, &mut self.state.dflash_taps_host[..taps_len])?;
+            if let Some(ref mut df) = self.dflash {
+                df.ingest_context_taps(
+                    &self.ctx,
+                    &self.kernels.unified,
+                    &self.state.dflash_taps_host[..taps_len],
+                    1,
+                )?;
+            }
+        }
+
+        let mut top_id = [0u32; 1];
+        self.state.lm_topk_out_ids.read_pod(0, &mut top_id)?;
+        self.seq_pos += 1;
+        self.last_row = 0;
+        Ok(top_id[0])
+    }
+
+    pub fn supports_gpu_tree_verify(&self) -> bool {
+        self.dims.gdn_head_dim <= 128 && self.dims.gdn_head_dim.is_multiple_of(4)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_hidden_tree_verify_ops(
+        enc: &mut MetalComputeEncoder<'_>,
+        kernels: &Qwen4MetalKernels,
+        weights: &Qwen4MetalWeights,
+        state: &Qwen4MetalState,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+        plan: &SpecTreePlan,
+        start_pos: u32,
+        ple_scale: f32,
+        tap_targets: &[usize],
+    ) {
+        let t_count = plan.node_count;
+        let mut parent_i32 = [-1i32; 16];
+        let mut tree_depth = [0u32; 16];
+        let mut tree_mask = [0u32; 16];
+        for i in 0..t_count {
+            parent_i32[i] = plan.parent_idx[i] as i32;
+            tree_depth[i] = plan.depth[i] as u32;
+            tree_mask[i] = plan.tree_mask[i] as u32;
+        }
+        let emb_p = MslQwen4EmbedParams {
+            t_count: t_count as u32,
+            h_dim: dims.hidden_size as u32,
+            s_streams: dims.hc_count as u32,
+            vocab_size: dims.vocab_size as u32,
+        };
+        let emb_grid = MtlSize::grid_2d(dims.hidden_size.div_ceil(256), t_count);
+        let n_taps = tap_targets.len().min(QWEN4_MAX_DFLASH_TAPS);
+        let tap_grid = MtlSize::grid_2d(dims.hidden_size.div_ceil(256), t_count);
+
+        enc.set_pipeline(&kernels.embed_gather_4stream);
+        enc.set_buffer(0, &state.tok_dev, 0);
+        enc.set_buffer(1, &weights.embed_tokens, 0);
+        enc.set_buffer(2, &state.r, 0);
+        enc.set_bytes(3, &emb_p);
+        enc.dispatch_threadgroups(emb_grid, tg_1d(256));
+
+        for l in 0..dims.num_layers {
+            let lw = &weights.layers[l];
+            if !opts.ple_post_mlp
+                && let Some(ref ple) = lw.ple
+            {
+                Self::encode_ple_tree_block(
+                    enc,
+                    kernels,
+                    ple,
+                    state,
+                    ple_scale,
+                    parent_i32,
+                    t_count,
+                    dims,
+                );
+            }
+
+            Self::encode_gr_mix(
+                enc,
+                kernels,
+                &lw.attn_hc,
+                state,
+                dims,
+                t_count,
+                true,
+                &state.x,
+            );
+
+            if n_taps > 0
+                && let Some(tap_idx) = tap_targets[..n_taps].iter().position(|&id| id == l)
+            {
+                let tap_p = MslQwen4TapScatterParams {
+                    t_count: t_count as u32,
+                    h_dim: dims.hidden_size as u32,
+                    n_taps: n_taps as u32,
+                    tap_idx: tap_idx as u32,
+                };
+                enc.set_pipeline(&kernels.tap_scatter_bf16);
+                enc.set_buffer(0, &state.x, 0);
+                enc.set_buffer(1, &state.dflash_taps_dev, 0);
+                enc.set_bytes(2, &tap_p);
+                enc.dispatch_threadgroups(tap_grid, tg_1d(256));
+            }
+
+            match &lw.attn {
+                MetalAttnBranchWeights::Gdn(gdn) => {
+                    let g_idx = dims.gdn_index_of_layer[l].expect("gdn index");
+                    Self::encode_gdn_tree_branch(
+                        enc,
+                        kernels,
+                        gdn,
+                        state,
+                        g_idx,
+                        dims,
+                        parent_i32,
+                        t_count,
+                        weights.gdn_tiled_heads,
+                    );
+                }
+                MetalAttnBranchWeights::Qsa(qsa) => {
+                    let q_idx = dims.qsa_index_of_layer[l].expect("qsa index");
+                    Self::encode_qsa_tree_branch(
+                        enc,
+                        kernels,
+                        qsa,
+                        weights,
+                        state,
+                        q_idx,
+                        dims,
+                        opts,
+                        tree_depth,
+                        tree_mask,
+                        t_count,
+                        start_pos,
+                    );
+                }
+            }
+
+            Self::encode_gr_mix(
+                enc,
+                kernels,
+                &lw.mlp_hc,
+                state,
+                dims,
+                t_count,
+                true,
+                &state.x,
+            );
+
+            Self::encode_moe_branch(enc, kernels, &lw.moe, state, dims, opts, t_count);
+
+            if opts.ple_post_mlp
+                && let Some(ref ple) = lw.ple
+            {
+                Self::encode_ple_tree_block(
+                    enc,
+                    kernels,
+                    ple,
+                    state,
+                    ple_scale,
+                    parent_i32,
+                    t_count,
+                    dims,
+                );
+            }
+        }
+
+        Self::encode_gr_mix(
+            enc,
+            kernels,
+            &weights.final_mixer,
+            state,
+            dims,
+            t_count,
+            false,
+            &state.final_h,
+        );
+    }
+
+    fn run_tree_verify_internal(
+        &mut self,
+        plan: &SpecTreePlan,
+        full_logits: bool,
+    ) -> Result<Qwen4TreeVerifyOutput, RuntimeError> {
+        let _qos = MetalEncodeQosGuard::enter_user_interactive();
+        let t_count = plan.node_count;
+        if t_count == 0 || t_count > QWEN4_METAL_T_CHUNK {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "invalid Qwen4 Metal tree len {t_count}"
+            )));
+        }
+        if !self.supports_gpu_tree_verify() {
+            return Err(RuntimeError::StateError(format!(
+                "GPU tree verify requires gdn_head_dim <= 128 and % 4 == 0, got {}",
+                self.dims.gdn_head_dim
+            )));
+        }
+        if self.seq_pos + t_count > self.opts.max_seq_len {
+            return Err(RuntimeError::StateError(format!(
+                "sequence length {} exceeds max_seq_len {}",
+                self.seq_pos + t_count,
+                self.opts.max_seq_len
+            )));
+        }
+
+        let mut tokens = [0u32; QWEN4_METAL_T_CHUNK];
+        for i in 0..t_count {
+            tokens[i] = plan.nodes[i].token_id;
+        }
+        let start_pos = self.seq_pos as u32;
+        let (ple_scale, hist_after) =
+            self.gather_ple_for_tree(&tokens[..t_count], &plan.parent_idx[..t_count])?;
+        self.state.tok_dev.write_pod(0, &tokens[..t_count])?;
+
+        let mut tap_buf = [0usize; QWEN4_MAX_DFLASH_TAPS];
+        let n_taps = if let Some(ref df) = self.dflash {
+            let ids = df.target_layer_ids();
+            let n = ids.len().min(QWEN4_MAX_DFLASH_TAPS);
+            tap_buf[..n].copy_from_slice(&ids[..n]);
+            n
+        } else {
+            0
+        };
+
+        let hidden = self.dims.hidden_size;
+        let vocab = self.dims.vocab_size;
+        let n_parts = vocab.div_ceil(8).clamp(1, METAL_TOPK_PARTS_CAP);
+        let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
+
+        let mut cmd = self.ctx.command_buffer_unretained()?;
+        {
+            let mut enc = cmd.compute_encoder()?;
+            Self::encode_hidden_tree_verify_ops(
+                &mut enc,
+                &self.kernels,
+                &self.weights,
+                &self.state,
+                &self.dims,
+                &self.opts,
+                plan,
+                start_pos,
+                ple_scale,
+                &tap_buf[..n_taps],
+            );
+            if full_logits {
+                encode_lm_head_logits(
+                    &mut enc,
+                    &self.kernels.unified,
+                    &self.state.dummy,
+                    &self.state.exl3_x_rot,
+                    &self.weights.lm_head,
+                    &self.state.final_h,
+                    0,
+                    &self.state.lm_logits_dev,
+                    t_count,
+                    vocab,
+                    hidden,
+                    softcap,
+                );
+            } else {
+                encode_lm_head_topk(
+                    &mut enc,
+                    &self.kernels.unified,
+                    &self.weights.lm_head,
+                    &self.state.final_h,
+                    0,
+                    &self.state.lm_topk_part_scores,
+                    &self.state.lm_topk_part_ids,
+                    &self.state.lm_topk_out_scores,
+                    &self.state.lm_topk_out_ids,
+                    t_count,
+                    vocab,
+                    hidden,
+                    n_parts,
+                    1,
+                    softcap,
+                )?;
+            }
+            enc.end();
+        }
+        cmd.commit_and_wait()?;
+
+        if n_taps > 0 {
+            let taps_len = t_count * n_taps * hidden;
+            self.state
+                .dflash_taps_dev
+                .read_pod(0, &mut self.state.dflash_taps_host[..taps_len])?;
+        }
+
+        if full_logits {
+            let mut logits = vec![0.0f32; t_count * vocab];
+            self.state.lm_logits_dev.read_pod(0, &mut logits)?;
+            Ok((logits, Vec::new(), hist_after))
+        } else {
+            let mut ids = vec![0u32; t_count];
+            self.state.lm_topk_out_ids.read_pod(0, &mut ids)?;
+            Ok((Vec::new(), ids, hist_after))
+        }
+    }
+
+    pub fn commit_tree_branch(
+        &mut self,
+        commit_nodes: &[usize],
+        hist_after: &[NgramHistory; QWEN4_METAL_T_CHUNK],
+    ) -> Result<(), RuntimeError> {
+        let _qos = MetalEncodeQosGuard::enter_user_interactive();
+        let c_len = commit_nodes.len();
+        if c_len == 0 || c_len > QWEN4_METAL_T_CHUNK {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "invalid commit_nodes len {c_len}"
+            )));
+        }
+        let mut commit_u32 = [0u32; 16];
+        for (s, &node) in commit_nodes.iter().enumerate() {
+            if node < s || node >= QWEN4_METAL_T_CHUNK {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "commit_nodes[{s}]={node} must satisfy s <= node < {QWEN4_METAL_T_CHUNK}"
+                )));
+            }
+            commit_u32[s] = node as u32;
+        }
+
+        let start_pos = self.seq_pos as u32;
+        let has_ple = self.weights.layers.iter().any(|l| l.ple.is_some());
+        let sh_dim = self.dims.hc_count * self.dims.hidden_size;
+        let kv_is_int8 = u32::from(self.opts.kv_cache.is_int8());
+        let prev_blocks = self.seq_pos >> 2;
+        let end_blocks = (self.seq_pos + c_len) >> 2;
+        let need_pool_update = end_blocks > prev_blocks;
+
+        let mut cmd = self.ctx.command_buffer_unretained()?;
+        {
+            let mut enc = cmd.compute_encoder()?;
+            let gdn_p = MslQwen4TreeGdnParams {
+                parent_idx: [-1i32; 16],
+                commit_nodes: commit_u32,
+                t_count: c_len as u32,
+                d_tot: self.dims.gdn_d_tot as u32,
+                qk_heads: self.dims.gdn_qk_heads as u32,
+                v_heads: self.dims.gdn_v_heads as u32,
+                head_dim: self.dims.gdn_head_dim as u32,
+                commit_len: c_len as u32,
+                tiled_heads: u32::from(self.weights.gdn_tiled_heads),
+                ring_cap: QWEN4_METAL_T_CHUNK as u32,
+                ring_head: 0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            for g_idx in 0..self.dims.gdn_layer_count {
+                enc.set_pipeline(&self.kernels.gdn_tree_commit_fp32);
+                enc.set_buffer(0, &self.state.gdn_tree_ring_qkv[g_idx], 0);
+                enc.set_buffer(1, &self.state.gdn_tree_ring_decay[g_idx], 0);
+                enc.set_buffer(2, &self.state.gdn_tree_ring_beta[g_idx], 0);
+                enc.set_buffer(3, &self.state.gdn_states[g_idx], 0);
+                enc.set_bytes(4, &gdn_p);
+                enc.dispatch_threadgroups(
+                    MtlSize::grid_2d(self.dims.gdn_v_heads, self.dims.gdn_head_dim.div_ceil(4)),
+                    MtlSize::new(32, 4, 1),
+                );
+
+                enc.set_pipeline(&self.kernels.gdn_tree_conv_commit_bf16);
+                enc.set_buffer(0, &self.state.gdn_tree_ring_qkv_raw[g_idx], 0);
+                enc.set_buffer(1, &self.state.gdn_conv_states[g_idx], 0);
+                enc.set_bytes(2, &gdn_p);
+                enc.dispatch_threadgroups(
+                    MtlSize::grid_1d(self.dims.gdn_d_tot.div_ceil(256)),
+                    tg_1d(256),
+                );
+            }
+
+            if has_ple {
+                let ple_p = MslQwen4TreePleConvParams {
+                    parent_idx: [-1i32; 16],
+                    commit_nodes: commit_u32,
+                    t_count: c_len as u32,
+                    sh_dim: sh_dim as u32,
+                    commit_len: c_len as u32,
+                    _pad0: 0,
+                };
+                enc.set_pipeline(&self.kernels.ple_tree_conv_commit);
+                enc.set_buffer(0, &self.state.ple_tree_c_ring, 0);
+                enc.set_buffer(1, &self.state.ple_conv_state, 0);
+                enc.set_bytes(2, &ple_p);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(sh_dim.div_ceil(256)), tg_1d(256));
+            }
+
+            let compact_p = MslQwen4TreeQsaCompactParams {
+                commit_nodes: commit_u32,
+                start_pos,
+                commit_len: c_len as u32,
+                n_kv: self.dims.num_kv_heads as u32,
+                head_dim: self.dims.head_dim as u32,
+                idx_head_dim: self.dims.idx_head_dim as u32,
+                kv_is_int8,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let idx_p = MslQwen4QsaIdxParams {
+                t_count: c_len as u32,
+                start_pos,
+                n_idx: self.dims.idx_q_heads as u32,
+                idx_head_dim: self.dims.idx_head_dim as u32,
+                rotary_dim: self.dims.rotary_dim as u32,
+                max_blocks: self.state.max_blocks as u32,
+                budget_blocks: self.state.idx_budget_blocks as u32,
+                eps: self.dims.rms_norm_eps,
+            };
+            let idx_gx = end_blocks.max(1).div_ceil(4);
+            for q_idx in 0..self.dims.qsa_layer_count {
+                enc.set_pipeline(&self.kernels.qsa_kv_tree_compact);
+                enc.set_buffer(0, &self.state.qsa_kv_k[q_idx], 0);
+                enc.set_buffer(1, &self.state.qsa_kv_v[q_idx], 0);
+                enc.set_buffer(2, &self.state.qsa_kv_scale_k[q_idx], 0);
+                enc.set_buffer(3, &self.state.qsa_kv_scale_v[q_idx], 0);
+                enc.set_buffer(4, &self.state.qsa_raw_ik[q_idx], 0);
+                enc.set_bytes(5, &compact_p);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(1), tg_1d(256));
+            }
+            if need_pool_update {
+                for l in 0..self.dims.num_layers {
+                    if let MetalAttnBranchWeights::Qsa(ref qsa) = self.weights.layers[l].attn {
+                        let q_idx = self.dims.qsa_index_of_layer[l].expect("qsa index");
+                        enc.set_pipeline(&self.kernels.qsa_indexer_update_and_score);
+                        enc.set_buffer(0, &self.state.qsa_raw_ik[q_idx], 0);
+                        enc.set_buffer(1, &qsa.idx_k_norm_p1, 0);
+                        enc.set_buffer(2, &self.weights.qsa_rope_inv_freq, 0);
+                        enc.set_buffer(3, &self.state.qsa_pooled_k[q_idx], 0);
+                        enc.set_buffer(4, &self.state.iq_rot, 0);
+                        enc.set_buffer(5, &self.state.qsa_scores, 0);
+                        enc.set_bytes(6, &idx_p);
+                        enc.dispatch_threadgroups(MtlSize::grid_2d(idx_gx, c_len), tg_1d(128));
+                    }
+                }
+            }
+            enc.end();
+        }
+        cmd.commit_and_wait()?;
+
+        self.state.ple_history = hist_after[commit_nodes[c_len - 1]];
+        if let Some(ref mut df) = self.dflash {
+            let n_taps = df.target_layer_ids().len().min(QWEN4_MAX_DFLASH_TAPS);
+            if n_taps > 0 {
+                let stride = n_taps * self.dims.hidden_size;
+                for (s, &node) in commit_nodes.iter().enumerate() {
+                    if node != s {
+                        let src_off = node * stride;
+                        let dst_off = s * stride;
+                        self.state
+                            .dflash_taps_host
+                            .copy_within(src_off..src_off + stride, dst_off);
+                    }
+                }
+                df.ingest_context_taps(
+                    &self.ctx,
+                    &self.kernels.unified,
+                    &self.state.dflash_taps_host[..c_len * stride],
+                    c_len,
+                )?;
+            }
+        }
+        self.seq_pos += c_len;
+        self.last_row = commit_nodes[c_len - 1];
+        Ok(())
+    }
+
+    pub fn has_full_mtp_drafter(&self) -> bool {
+        self.mtp_state.is_some()
+            && self
+                .weights
+                .nextn
+                .as_ref()
+                .is_some_and(MetalQwen4NextnWeights::has_full_layer)
+    }
+
+    pub fn mtp_kv_len(&self) -> usize {
+        self.mtp_state.as_ref().map_or(0, |m| m.kv_pos)
+    }
+
+    pub fn truncate_mtp_kv(&mut self, kv_len: usize) {
+        if let Some(ref mut ms) = self.mtp_state {
+            ms.kv_pos = kv_len.min(self.opts.max_seq_len);
+        }
+    }
+
+    pub fn draft_nextn_tokens(
+        &mut self,
+        root_tok: u32,
+        max_draft: usize,
+    ) -> Result<Vec<(u32, f32)>, RuntimeError> {
+        let _qos = MetalEncodeQosGuard::enter_user_interactive();
+        let Some(ref nextn) = self.weights.nextn else {
+            return Ok(Vec::new());
+        };
+        let Some(ref qsa_layer) = nextn.qsa_layer else {
+            return Ok(Vec::new());
+        };
+        let Some(ref hnorm) = nextn.hnorm else {
+            return Ok(Vec::new());
+        };
+        let Some(ref eh_proj) = nextn.eh_proj else {
+            return Ok(Vec::new());
+        };
+        let Some(ref mut ms) = self.mtp_state else {
+            return Ok(Vec::new());
+        };
+        let MetalAttnBranchWeights::Qsa(ref qsa) = qsa_layer.attn else {
+            return Ok(Vec::new());
+        };
+        if max_draft == 0 {
+            return Ok(Vec::new());
+        }
+        let max_steps = max_draft.min(self.opts.max_seq_len.saturating_sub(ms.kv_pos));
+        if max_steps == 0 {
+            return Ok(Vec::new());
+        }
+
+        let hidden = self.dims.hidden_size;
+        let sh = self.dims.hc_count * hidden;
+        let vocab = self.dims.vocab_size;
+        let k_top = 8usize.clamp(1, METAL_TOPK_CANDIDATES).min(vocab);
+        let n_parts = vocab.div_ceil(8).clamp(1, METAL_TOPK_PARTS_CAP);
+        let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
+        let head_mixer = nextn
+            .head_mixer
+            .as_ref()
+            .unwrap_or(&self.weights.final_mixer);
+
+        let mut out = Vec::with_capacity(max_steps);
+        let mut cur_tok = root_tok;
+        let mut scores_host = [0.0f32; 8];
+        let mut ids_host = [0u32; 8];
+        let prep_p = MslQwen4MtpPrepParams {
+            t_count: 1,
+            h_dim: hidden as u32,
+            s_streams: self.dims.hc_count as u32,
+            eps: self.dims.rms_norm_eps,
+            add_one: 0.0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let bcast_p = MslQwen4EmbedParams {
+            t_count: 1,
+            h_dim: hidden as u32,
+            s_streams: self.dims.hc_count as u32,
+            vocab_size: 1,
+        };
+
+        for step in 0..max_steps {
+            self.state.tok_dev.write_pod(0, &[cur_tok])?;
+            let (r_src, r_off) = if step == 0 {
+                (&self.state.r, self.last_row * sh * 2)
+            } else {
+                (&ms.r, 0)
+            };
+            let mtp_pos = ms.kv_pos as u32;
+            let mut cmd = self.ctx.command_buffer_unretained()?;
+            {
+                let mut enc = cmd.compute_encoder()?;
+                enc.set_pipeline(&self.kernels.mtp_norm_collapse_bf16);
+                enc.set_buffer(0, &self.state.tok_dev, 0);
+                enc.set_buffer(1, &self.weights.embed_tokens, 0);
+                enc.set_buffer(2, r_src, r_off);
+                enc.set_buffer(3, &nextn.enorm, 0);
+                enc.set_buffer(4, hnorm, 0);
+                enc.set_buffer(5, &ms.eh_buf, 0);
+                enc.set_bytes(6, &prep_p);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(1), tg_1d(256));
+
+                encode_linear(
+                    &mut enc,
+                    &self.kernels.unified,
+                    &self.state.dummy,
+                    self.state.exl3_refs(),
+                    eh_proj,
+                    &ms.eh_buf,
+                    0,
+                    &ms.eh_out,
+                    &self.state.dummy,
+                    1,
+                    0,
+                );
+
+                enc.set_pipeline(&self.kernels.embed_gather_4stream);
+                enc.set_buffer(0, &self.state.dummy, 0);
+                enc.set_buffer(1, &ms.eh_out, 0);
+                enc.set_buffer(2, &ms.r, 0);
+                enc.set_bytes(3, &bcast_p);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(hidden.div_ceil(256), 1), tg_1d(256));
+
+                Self::encode_gr_mix_r(
+                    &mut enc,
+                    &self.kernels,
+                    &qsa_layer.attn_hc,
+                    &ms.r,
+                    &self.state,
+                    &self.dims,
+                    1,
+                    true,
+                    &self.state.x,
+                );
+                Self::encode_qsa_branch_with_kv(
+                    &mut enc,
+                    &self.kernels,
+                    qsa,
+                    &self.weights,
+                    &ms.r,
+                    &ms.qsa_kv_k,
+                    &ms.qsa_kv_v,
+                    &ms.qsa_kv_scale_k,
+                    &ms.qsa_kv_scale_v,
+                    &ms.qsa_raw_ik,
+                    &ms.qsa_pooled_k,
+                    &self.state,
+                    &self.dims,
+                    &self.opts,
+                    1,
+                    mtp_pos,
+                );
+                Self::encode_gr_mix_r(
+                    &mut enc,
+                    &self.kernels,
+                    &qsa_layer.mlp_hc,
+                    &ms.r,
+                    &self.state,
+                    &self.dims,
+                    1,
+                    true,
+                    &self.state.x,
+                );
+                Self::encode_moe_branch_r(
+                    &mut enc,
+                    &self.kernels,
+                    &qsa_layer.moe,
+                    &ms.r,
+                    &self.state,
+                    &self.dims,
+                    &self.opts,
+                    1,
+                );
+                Self::encode_gr_mix_r(
+                    &mut enc,
+                    &self.kernels,
+                    head_mixer,
+                    &ms.r,
+                    &self.state,
+                    &self.dims,
+                    1,
+                    false,
+                    &self.state.final_h,
+                );
+                encode_lm_head_topk(
+                    &mut enc,
+                    &self.kernels.unified,
+                    &self.weights.lm_head,
+                    &self.state.final_h,
+                    0,
+                    &self.state.lm_topk_part_scores,
+                    &self.state.lm_topk_part_ids,
+                    &self.state.lm_topk_out_scores,
+                    &self.state.lm_topk_out_ids,
+                    1,
+                    vocab,
+                    hidden,
+                    n_parts,
+                    k_top,
+                    softcap,
+                )?;
+                enc.end();
+            }
+            cmd.commit_and_wait()?;
+
+            self.state
+                .lm_topk_out_scores
+                .read_pod(0, &mut scores_host[..k_top])?;
+            self.state
+                .lm_topk_out_ids
+                .read_pod(0, &mut ids_host[..k_top])?;
+            let max_s = scores_host[0];
+            let denom: f32 = scores_host[..k_top]
+                .iter()
+                .map(|&s| (s - max_s).exp())
+                .sum::<f32>()
+                .max(1e-6);
+            let conf = (1.0f32 / denom).clamp(0.05, 0.99);
+            let next_tok = ids_host[0];
+            out.push((next_tok, conf));
+            ms.kv_pos += 1;
+            cur_tok = next_tok;
+        }
+        Ok(out)
+    }
+
+    pub fn verify_and_commit_tree_greedy(
+        &mut self,
+        plan: &SpecTreePlan,
+    ) -> Result<SpecTreeVerifyOutcome, RuntimeError> {
+        let (_logits, top_ids, hist_after) = self.run_tree_verify_internal(plan, false)?;
+        let mut committed_tokens = Vec::with_capacity(plan.node_count);
+        let mut accepted_node_path = Vec::with_capacity(plan.node_count);
+        accepted_node_path.push(0);
+        let mut cur_node = 0usize;
+        loop {
+            let target_tok = top_ids[cur_node];
+            let parent_i8 = cur_node as i8;
+            let matched_child = (cur_node + 1..plan.node_count)
+                .find(|&c| plan.parent_idx[c] == parent_i8 && plan.nodes[c].token_id == target_tok);
+            committed_tokens.push(target_tok);
+            if let Some(child_idx) = matched_child {
+                accepted_node_path.push(child_idx);
+                cur_node = child_idx;
+            } else {
+                break;
+            }
+        }
+        self.commit_tree_branch(&accepted_node_path, &hist_after)?;
+        let accepted_draft_count = committed_tokens.len().saturating_sub(1);
+        Ok(SpecTreeVerifyOutcome {
+            committed_tokens,
+            accepted_node_path,
+            accepted_draft_count,
+        })
+    }
+
+    pub fn verify_tree_and_commit_with_sampling(
+        &mut self,
+        plan: &SpecTreePlan,
+        temperature: f32,
+        seed: u64,
+        scratch: &mut athanor_sched::spec::DraftScratch,
+    ) -> Result<SpecTreeVerifyOutcome, RuntimeError> {
+        let (logits, _ids, hist_after) = self.run_tree_verify_internal(plan, true)?;
+        let vocab = self.dims.vocab_size;
+        let mut probs = Vec::with_capacity(logits.len());
+        SpeculativeVerifier::softmax_rows(&logits, vocab, temperature, &mut probs)
+            .map_err(|e| RuntimeError::StateError(e.to_string()))?;
+        let outcome = SpeculativeVerifier::verify_tree_leviathan_deterministic(
+            plan,
+            &probs,
+            vocab,
+            seed,
+            scratch,
+        )
+        .map_err(|e| RuntimeError::StateError(e.to_string()))?;
+        self.commit_tree_branch(&outcome.accepted_node_path, &hist_after)?;
+        Ok(outcome)
     }
 
     fn run_prefill_chunks(
@@ -3792,9 +5984,7 @@ impl Qwen4MetalEngine {
     }
 
     pub fn decode_step_greedy(&mut self, token: u32) -> Result<u32, RuntimeError> {
-        let last_row = self.run_hidden_forward_chunk(&[token], None)?;
-        let (_scores, ids) = self.compute_topk_rows(1, last_row, 1, None)?;
-        Ok(ids[0])
+        self.run_t1_decode_topk(token)
     }
 
     pub fn decode_step_with_logits(&mut self, token: u32) -> Result<(u32, Vec<f32>), RuntimeError> {
@@ -3843,8 +6033,12 @@ impl Qwen4MetalEngine {
         }
         let mut out = Vec::with_capacity(tokens.len());
         for chunk in tokens.chunks(QWEN4_METAL_T_CHUNK) {
+            let vt0 = Instant::now();
             self.run_hidden_forward_chunk(chunk, None)?;
             let (_scores, ids) = self.compute_topk_rows(chunk.len(), 0, 1, None)?;
+            let elapsed_ms = vt0.elapsed().as_secs_f64() * 1000.0;
+            self.voi_arbiter
+                .observe_tree_verify_cost(chunk.len(), elapsed_ms, None, None);
             out.extend_from_slice(&ids);
         }
         Ok(out)
@@ -3866,19 +6060,28 @@ impl Qwen4MetalEngine {
         if max_new_tokens > 0 {
             let mut last_row = self.run_prefill_chunks(prompt_ids, prof.as_mut())?;
             for step in 0..max_new_tokens {
-                if step > 0 {
+                let tok = if step > 0 && !use_full_logits && prof.is_none() {
                     if self.seq_pos + 1 > self.opts.max_seq_len {
                         break;
                     }
                     let prev = *generated.last().expect("step > 0 implies generated");
-                    last_row = self.run_hidden_forward_chunk(&[prev], prof.as_mut())?;
-                }
-                let tok = if use_full_logits {
-                    let logits = self.compute_logits_rows(1, last_row, prof.as_mut())?;
-                    argmax_f32(&logits)
+                    self.run_t1_decode_topk(prev)?
                 } else {
-                    let (_scores, ids) = self.compute_topk_rows(1, last_row, 1, prof.as_mut())?;
-                    ids[0]
+                    if step > 0 {
+                        if self.seq_pos + 1 > self.opts.max_seq_len {
+                            break;
+                        }
+                        let prev = *generated.last().expect("step > 0 implies generated");
+                        last_row = self.run_hidden_forward_chunk(&[prev], prof.as_mut())?;
+                    }
+                    if use_full_logits {
+                        let logits = self.compute_logits_rows(1, last_row, prof.as_mut())?;
+                        argmax_f32(&logits)
+                    } else {
+                        let (_scores, ids) =
+                            self.compute_topk_rows(1, last_row, 1, prof.as_mut())?;
+                        ids[0]
+                    }
                 };
                 if let Some(ref mut p) = prof {
                     p.steps += 1;
@@ -3981,6 +6184,8 @@ impl Qwen4MetalEngine {
         let mut prev_dflash_confs: Vec<f32> = Vec::new();
         let mut has_prev_dflash_confs = false;
         let mut has_plain_t1_cost = false;
+        let mut draft_scratch = DraftScratch::default();
+        self.voi_arbiter.reset_ceiling_tracker();
 
         if max_new_tokens > 0 {
             let mut last_row = self.run_prefill_chunks(prompt_ids, prof.as_mut())?;
@@ -4014,223 +6219,272 @@ impl Qwen4MetalEngine {
                 let is_greedy = !sampling.temperature.is_finite()
                     || sampling.temperature <= 0.0
                     || sampling.top_k == 1;
+                let can_stochastic_leviathan = !is_greedy
+                    && !sampling.has_token_penalties()
+                    && !sampling.has_dry()
+                    && sampling.top_k == 0
+                    && (sampling.top_p >= 1.0 || sampling.top_p <= 0.0);
 
                 if step > 0
                     && self.spec_enabled
                     && self.opts.spec_mode != SpecMode::Off
-                    && is_greedy
+                    && (is_greedy || can_stochastic_leviathan)
                     && !needs_full
                     && !schema_active
+                    && prof.is_none()
+                    && self.supports_gpu_tree_verify()
                     && matches!(guard_action, None | Some(GuardAction::Continue))
                 {
                     let remaining = max_new_tokens - generated.len();
-                    let avail_seq = self.opts.max_seq_len.saturating_sub(self.seq_pos + 1);
-                    let mut used_dflash = false;
-                    let mut dflash_round_t0: Option<Instant> = None;
-                    let mut saved_df_kv = 0usize;
-                    let draft = if let Some(ref mut df) = self.dflash {
-                        let max_r = remaining
-                            .saturating_sub(1)
-                            .min(avail_seq)
-                            .min(df.block_size().saturating_sub(1));
-                        if max_r >= 1 {
-                            let want_r = if has_prev_dflash_confs && has_plain_t1_cost {
-                                self.adaptive_draft
-                                    .select_draft_width(&prev_dflash_confs, max_r)
-                                    .clamp(1, max_r)
-                            } else {
-                                max_r
-                            };
-                            let ptok = *generated.last().ok_or_else(|| {
-                                RuntimeError::StateError("missing previous token".into())
-                            })?;
-                            saved_df_kv = df.kv_len();
-                            dflash_round_t0 = Some(Instant::now());
-                            let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
-                            let out = df.draft_block(
-                                &self.ctx,
-                                &self.kernels.unified,
-                                &self.weights.embed_tokens,
-                                &self.weights.lm_head,
-                                softcap,
-                                ptok,
-                                want_r,
-                            )?;
-                            prev_dflash_confs = out.confidences;
-                            has_prev_dflash_confs = !prev_dflash_confs.is_empty();
-                            used_dflash = true;
-                            out.tokens
-                        } else {
-                            Vec::new()
-                        }
-                    } else {
-                        suffix_drafter.propose(remaining.saturating_sub(1).min(avail_seq).min(6))
-                    };
-                    if (used_dflash && !draft.is_empty()) || draft.len() >= 2 {
-                        let ptok = *generated
-                            .last()
-                            .ok_or_else(|| RuntimeError::StateError("missing previous token".into()))?;
-                        if self.spec_snapshot.is_none() {
-                            self.spec_snapshot = Some(self.state.alloc_spec_snapshot(&self.ctx)?);
-                        }
-                        let snap = self.spec_snapshot.as_mut().ok_or_else(|| {
-                            RuntimeError::StateError("missing Qwen4 spec snapshot".into())
+                    let avail_seq = self.opts.max_seq_len.saturating_sub(self.seq_pos);
+                    let avail_nodes = remaining.min(avail_seq).min(MAX_SPEC_TREE_NODES);
+                    if avail_nodes >= 2 {
+                        let ptok = *generated.last().ok_or_else(|| {
+                            RuntimeError::StateError("missing previous token".into())
                         })?;
-                        self.state.snapshot_into(self.seq_pos, snap)?;
+                        let mut candidates: Vec<SpecTreeCandidate> = Vec::with_capacity(3);
+                        let mut used_dflash = false;
+                        let mut used_mtp = false;
+                        let mut saved_df_kv = 0usize;
+                        let mut saved_mtp_kv = 0usize;
+                        let mut df_draft_ms = 0.0f64;
+                        let mut mtp_draft_ms = 0.0f64;
 
-                        let mut verify_batch = Vec::with_capacity(draft.len() + 1);
-                        verify_batch.push(ptok);
-                        verify_batch.extend_from_slice(&draft);
-                        let targets = self.verify_tokens_greedy(&verify_batch)?;
-                        let mut accepted = 0usize;
-                        let mut stopped = false;
-                        let mut bonus_emitted = false;
-                        for (i, &d_tok) in draft.iter().enumerate() {
-                            let t_tok = targets[i];
-                            let matched = t_tok == d_tok;
-                            let is_eos_stop = stop_on_eos
-                                && (self.config.eos_token_ids.contains(&t_tok)
-                                    || self.tokenizer.eos_id() == Some(t_tok)
-                                    || guard_tokenizer.is_some_and(|t| t.eos_id() == Some(t_tok)));
-                            generated.push(t_tok);
-                            suffix_drafter.push(t_tok);
-                            if track_history {
-                                history.push(t_tok);
-                            }
-                            if let Some(ref mut p) = prof {
-                                p.steps += 1;
-                            }
-                            let cont = on_token(t_tok);
-                            if matched {
-                                accepted += 1;
-                            }
-                            let mut guard_stop = false;
-                            let mut guard_break = false;
-                            if let Some(g) = guard.as_deref_mut() {
-                                let tok_ref = guard_tokenizer.unwrap_or(&self.tokenizer);
-                                let piece = decode_guard_piece(
-                                    t_tok,
-                                    Some(tok_ref),
-                                    &mut utf8_tail,
-                                    &mut utf8_len,
-                                    &mut piece_scratch,
-                                );
-                                match g.observe_token(t_tok, piece, false) {
-                                    GuardAction::StopRepetition => {
-                                        repetition_stopped = true;
-                                        guard_stop = true;
-                                    }
-                                    GuardAction::Continue => {}
-                                    GuardAction::ForceToken(_)
-                                    | GuardAction::BiasToken { .. } => {
-                                        guard_break = true;
-                                    }
+                        let probe_gpu_drafter =
+                            |arbiter: &BayesianVoiArbiter, src: SpecDrafterSource, max_k: usize| -> bool {
+                                if step <= 2 || step.is_multiple_of(32) {
+                                    return true;
                                 }
-                            }
-                            if !cont
-                                || is_eos_stop
-                                || guard_stop
-                                || generated.len() >= max_new_tokens
+                                let dummy_toks = [0u32; 4];
+                                if let Ok(cand) = SpecTreeCandidate::from_linear(
+                                    ptok,
+                                    src,
+                                    &dummy_toks[..max_k.clamp(1, 4)],
+                                    None,
+                                ) {
+                                    !arbiter.choose_optimal_plan(ptok, &[cand]).bypassed
+                                } else {
+                                    false
+                                }
+                            };
+
+                        if let Some(ref mut df) = self.dflash {
+                            let max_r = (avail_nodes - 1)
+                                .min(df.block_size().saturating_sub(1));
+                            if max_r >= 1
+                                && probe_gpu_drafter(&self.voi_arbiter, SpecDrafterSource::DFlash2, max_r)
                             {
-                                stopped = true;
-                                break;
-                            }
-                            if !matched || guard_break {
-                                break;
-                            }
-                        }
-                        if !stopped
-                            && accepted == draft.len()
-                            && generated.len() < max_new_tokens
-                            && matches!(
-                                guard.as_deref().map(LoopGuard::next_action),
-                                None | Some(GuardAction::Continue)
-                            )
-                        {
-                            bonus_emitted = true;
-                            let bonus = targets[draft.len()];
-                            let is_eos_stop = stop_on_eos
-                                && (self.config.eos_token_ids.contains(&bonus)
-                                    || self.tokenizer.eos_id() == Some(bonus)
-                                    || guard_tokenizer.is_some_and(|t| t.eos_id() == Some(bonus)));
-                            generated.push(bonus);
-                            suffix_drafter.push(bonus);
-                            if track_history {
-                                history.push(bonus);
-                            }
-                            if let Some(ref mut p) = prof {
-                                p.steps += 1;
-                            }
-                            let cont = on_token(bonus);
-                            if let Some(g) = guard.as_deref_mut() {
-                                let tok_ref = guard_tokenizer.unwrap_or(&self.tokenizer);
-                                let piece = decode_guard_piece(
-                                    bonus,
-                                    Some(tok_ref),
-                                    &mut utf8_tail,
-                                    &mut utf8_len,
-                                    &mut piece_scratch,
-                                );
-                                if g.observe_token(bonus, piece, false)
-                                    == GuardAction::StopRepetition
+                                let want_r = if has_prev_dflash_confs && has_plain_t1_cost {
+                                    self.adaptive_draft
+                                        .select_draft_width(&prev_dflash_confs, max_r)
+                                        .clamp(1, max_r)
+                                } else {
+                                    max_r
+                                };
+                                saved_df_kv = df.kv_len();
+                                let dt0 = Instant::now();
+                                let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
+                                let out = df.draft_block(
+                                    &self.ctx,
+                                    &self.kernels.unified,
+                                    &self.weights.embed_tokens,
+                                    &self.weights.lm_head,
+                                    softcap,
+                                    ptok,
+                                    want_r,
+                                )?;
+                                df_draft_ms = dt0.elapsed().as_secs_f64() * 1000.0;
+                                prev_dflash_confs = out.confidences;
+                                has_prev_dflash_confs = !prev_dflash_confs.is_empty();
+                                used_dflash = true;
+                                if !out.tokens.is_empty()
+                                    && let Ok(mut plan) = SpecTreePlan::from_linear(
+                                        ptok,
+                                        SpecDrafterSource::DFlash2,
+                                        &out.tokens,
+                                    )
                                 {
-                                    repetition_stopped = true;
-                                    stopped = true;
+                                    for (i, &c) in prev_dflash_confs.iter().enumerate() {
+                                        if i + 1 < plan.node_count {
+                                            plan.nodes[i + 1].cond_accept_prior = c.clamp(0.01, 0.99);
+                                        }
+                                    }
+                                    let mut cand = SpecTreeCandidate::from_tree(plan);
+                                    cand.draft_cost_ms_override = Some(df_draft_ms);
+                                    candidates.push(cand);
                                 }
                             }
-                            if !cont || is_eos_stop {
-                                stopped = true;
+                        } else if self.has_full_mtp_drafter() {
+                            let max_m = (avail_nodes - 1).min(3);
+                            if max_m >= 1
+                                && probe_gpu_drafter(&self.voi_arbiter, SpecDrafterSource::Mtp, max_m)
+                            {
+                                saved_mtp_kv = self.mtp_kv_len();
+                                let mt0 = Instant::now();
+                                let mtp_pairs = self.draft_nextn_tokens(ptok, max_m)?;
+                                mtp_draft_ms = mt0.elapsed().as_secs_f64() * 1000.0;
+                                used_mtp = true;
+                                if !mtp_pairs.is_empty() {
+                                    let m_toks: Vec<u32> =
+                                        mtp_pairs.iter().map(|&(t, _)| t).collect();
+                                    if let Ok(mut plan) = SpecTreePlan::from_linear(
+                                        ptok,
+                                        SpecDrafterSource::Mtp,
+                                        &m_toks,
+                                    ) {
+                                        for (i, &(_, c)) in mtp_pairs.iter().enumerate() {
+                                            if i + 1 < plan.node_count {
+                                                plan.nodes[i + 1].cond_accept_prior =
+                                                    c.clamp(0.05, 0.99);
+                                            }
+                                        }
+                                        let mut cand = SpecTreeCandidate::from_tree(plan);
+                                        cand.draft_cost_ms_override = Some(mtp_draft_ms);
+                                        candidates.push(cand);
+                                    }
+                                }
                             }
                         }
-                        if accepted == draft.len() && !stopped && bonus_emitted {
-                            last_row = accepted.min(verify_batch.len().saturating_sub(1));
-                        } else {
-                            let snap = self.spec_snapshot.as_ref().ok_or_else(|| {
-                                RuntimeError::StateError("missing Qwen4 spec snapshot".into())
-                            })?;
-                            self.seq_pos = self.state.restore_from(snap)?;
+
+                        let suf_plan = suffix_drafter.propose_tree(avail_nodes);
+                        if suf_plan.node_count >= 2 {
+                            let mut cand = SpecTreeCandidate::from_tree(suf_plan);
+                            cand.draft_cost_ms_override = Some(0.01);
+                            candidates.push(cand);
+                        }
+
+                        if !candidates.is_empty() {
+                            let chosen = self.voi_arbiter.choose_optimal_plan(ptok, &candidates);
+                            if !chosen.bypassed && chosen.node_count >= 2 {
+                                if used_dflash
+                                    && let Some(ref mut df) = self.dflash
+                                {
+                                    df.truncate_kv(saved_df_kv);
+                                }
+                                if used_mtp && chosen.primary_source != SpecDrafterSource::Mtp {
+                                    self.truncate_mtp_kv(saved_mtp_kv);
+                                }
+                                let verify_t0 = Instant::now();
+                                let outcome = if is_greedy {
+                                    self.verify_and_commit_tree_greedy(&chosen)?
+                                } else {
+                                    let seed = rng.next_u64();
+                                    self.verify_tree_and_commit_with_sampling(
+                                        &chosen,
+                                        sampling.temperature,
+                                        seed,
+                                        &mut draft_scratch,
+                                    )?
+                                };
+                                let verify_ms = verify_t0.elapsed().as_secs_f64() * 1000.0;
+                                if used_mtp && chosen.primary_source == SpecDrafterSource::Mtp {
+                                    self.truncate_mtp_kv(
+                                        saved_mtp_kv + outcome.accepted_draft_count,
+                                    );
+                                }
+                                let d_ms_opt = match chosen.primary_source {
+                                    SpecDrafterSource::DFlash2 if used_dflash => Some(df_draft_ms),
+                                    SpecDrafterSource::Mtp if used_mtp => Some(mtp_draft_ms),
+                                    _ => Some(0.01),
+                                };
+                                self.voi_arbiter.observe_tree_round(
+                                    &chosen,
+                                    &outcome.accepted_node_path,
+                                    verify_ms,
+                                    d_ms_opt,
+                                    None,
+                                );
+                                suffix_drafter.record_tree_outcome(
+                                    chosen.node_count.saturating_sub(1),
+                                    outcome.accepted_draft_count,
+                                );
+                                if chosen.primary_source == SpecDrafterSource::DFlash2
+                                    && used_dflash
+                                {
+                                    self.adaptive_draft.observe_round(
+                                        &prev_dflash_confs,
+                                        outcome.accepted_draft_count,
+                                        df_draft_ms + verify_ms,
+                                    );
+                                }
+
+                                let mut stopped = false;
+                                for &t_tok in &outcome.committed_tokens {
+                                    let is_eos_stop = stop_on_eos
+                                        && (self.config.eos_token_ids.contains(&t_tok)
+                                            || self.tokenizer.eos_id() == Some(t_tok)
+                                            || guard_tokenizer
+                                                .is_some_and(|t| t.eos_id() == Some(t_tok)));
+                                    generated.push(t_tok);
+                                    suffix_drafter.push(t_tok);
+                                    if track_history {
+                                        history.push(t_tok);
+                                    }
+                                    let cont = on_token(t_tok);
+                                    let mut guard_stop = false;
+                                    if let Some(g) = guard.as_deref_mut() {
+                                        let tok_ref = guard_tokenizer.unwrap_or(&self.tokenizer);
+                                        let piece = decode_guard_piece(
+                                            t_tok,
+                                            Some(tok_ref),
+                                            &mut utf8_tail,
+                                            &mut utf8_len,
+                                            &mut piece_scratch,
+                                        );
+                                        if g.observe_token(t_tok, piece, false)
+                                            == GuardAction::StopRepetition
+                                        {
+                                            repetition_stopped = true;
+                                            guard_stop = true;
+                                        }
+                                    }
+                                    if !cont
+                                        || is_eos_stop
+                                        || guard_stop
+                                        || generated.len() >= max_new_tokens
+                                    {
+                                        stopped = true;
+                                        break;
+                                    }
+                                }
+                                if stopped {
+                                    break;
+                                }
+                                continue;
+                            }
                             if used_dflash
                                 && let Some(ref mut df) = self.dflash
                             {
                                 df.truncate_kv(saved_df_kv);
                             }
-                            if !stopped {
-                                let replay_len = if accepted == draft.len() {
-                                    accepted
-                                } else {
-                                    1 + accepted
-                                };
-                                last_row = self.run_hidden_forward_chunk(
-                                    &verify_batch[..replay_len],
-                                    prof.as_mut(),
-                                )?;
+                            if used_mtp {
+                                self.truncate_mtp_kv(saved_mtp_kv);
                             }
                         }
-                        if used_dflash && let Some(rt0) = dflash_round_t0 {
-                            let round_ms = rt0.elapsed().as_secs_f64() * 1000.0;
-                            self.adaptive_draft.observe_round(
-                                &prev_dflash_confs,
-                                accepted,
-                                round_ms,
-                            );
-                        }
-                        suffix_drafter.record_outcome(draft.len(), accepted);
-                        if stopped {
-                            break;
-                        }
-                        continue;
                     }
                 }
 
                 let plain_step_t0 = (step > 0).then(Instant::now);
+                let mut fused_greedy_tok: Option<u32> = None;
                 if step > 0 {
                     let prev_tok = *generated
                         .last()
                         .ok_or_else(|| RuntimeError::StateError("missing previous token".into()))?;
-                    last_row = self.run_hidden_forward_chunk(&[prev_tok], prof.as_mut())?;
+                    if !schema_active
+                        && matches!(guard_action, None | Some(GuardAction::Continue))
+                        && is_greedy
+                        && !needs_full
+                        && prof.is_none()
+                    {
+                        fused_greedy_tok = Some(self.run_t1_decode_topk(prev_tok)?);
+                    } else {
+                        last_row = self.run_hidden_forward_chunk(&[prev_tok], prof.as_mut())?;
+                    }
                 }
 
-                let picked = if schema_active
+                let picked = if let Some(tok) = fused_greedy_tok {
+                    Some((tok, false))
+                } else if schema_active
                     && let Some(aut) = automaton.as_deref_mut()
                     && let Some(bm_ref) = bitmask.as_mut()
                 {
@@ -4406,8 +6660,13 @@ impl Qwen4MetalEngine {
                 };
 
                 if let Some(pt0) = plain_step_t0 {
-                    self.adaptive_draft
-                        .observe_plain_step(pt0.elapsed().as_secs_f64() * 1000.0);
+                    let plain_ms = pt0.elapsed().as_secs_f64() * 1000.0;
+                    self.adaptive_draft.observe_plain_step(plain_ms);
+                    if let Some(&ptok) = generated.last() {
+                        let plain_plan = SpecTreePlan::plain_decode(ptok);
+                        self.voi_arbiter
+                            .observe_tree_round(&plain_plan, &[0], plain_ms, None, None);
+                    }
                     has_plain_t1_cost = true;
                 }
                 if let Some(ref mut p) = prof {
@@ -4500,6 +6759,12 @@ impl Qwen4MetalEngine {
         };
         let vram_used = self.vram_used_bytes();
         let vram_total = self.vram_total_bytes();
+        let ceil = self.voi_arbiter.ceiling_report();
+        let (mean_accept_len, decode_rounds) = if ceil.rounds > 0 {
+            (ceil.mean_accepted_per_round.max(1.0), ceil.rounds)
+        } else {
+            (1.0, generated_tokens)
+        };
         Qwen4RunStats {
             prompt_tokens,
             generated_tokens,
@@ -4514,10 +6779,10 @@ impl Qwen4MetalEngine {
             sm_count: 0,
             measured_d2d_gb_s: 0.0,
             theoretical_bw_gb_s: 0.0,
-            mean_accept_len: 1.0,
-            decode_rounds: generated_tokens,
-            true_round_ms: if generated_tokens > 0 {
-                decode_ms / (generated_tokens as f64)
+            mean_accept_len,
+            decode_rounds,
+            true_round_ms: if decode_rounds > 0 {
+                decode_ms / (decode_rounds as f64)
             } else {
                 0.0
             },
@@ -4545,6 +6810,7 @@ mod tests {
     use crate::engine::LoadedModel;
     use crate::metal::quantize_bf16_to_nvfp4_host;
     use athanor_ir::vram::{HardwareProbe, SyntheticHardwareProbe};
+    use athanor_sched::voi::SpecTreeNode;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -4690,6 +6956,10 @@ mod tests {
     }
 
     fn build_mini_qwen4_dir(tag: &str) -> TempDirGuard {
+        build_mini_qwen4_dir_with_mtp(tag, false)
+    }
+
+    fn build_mini_qwen4_dir_with_mtp(tag: &str, with_hf_mtp: bool) -> TempDirGuard {
         let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "athanor_metal_qwen4_{tag}_{}_{}",
@@ -4875,6 +7145,56 @@ mod tests {
                     );
                 }
             }
+        }
+
+        if with_hf_mtp {
+            st.push_f32_const("mtp.pre_fc_norm_embedding.weight".into(), vec![h], -0.2);
+            st.push_f32_const("mtp.pre_fc_norm_hidden.weight".into(), vec![hc * h], -0.1);
+            st.push_bf16("mtp.fc_embedding.weight".into(), vec![h, h], 0.08);
+            st.push_bf16("mtp.fc_hidden.weight".into(), vec![h, h], 0.08);
+            st.push_gr("mtp.hyper_connection_mixer", false, hc, h, lr);
+            st.push_gr("mtp.layers.0.attn_hyper_connection", true, hc, h, lr);
+            st.push_gr("mtp.layers.0.mlp_hyper_connection", true, hc, h, lr);
+            st.push_bf16("mtp.layers.0.self_attn.q_proj.weight".into(), vec![n_q * hd * 2, h], 0.1);
+            st.push_bf16("mtp.layers.0.self_attn.k_proj.weight".into(), vec![n_kv * hd, h], 0.1);
+            st.push_bf16("mtp.layers.0.self_attn.v_proj.weight".into(), vec![n_kv * hd, h], 0.1);
+            st.push_bf16("mtp.layers.0.self_attn.o_proj.weight".into(), vec![h, n_q * hd], 0.1);
+            st.push_f32_const("mtp.layers.0.self_attn.q_norm.weight".into(), vec![hd], 0.0);
+            st.push_f32_const("mtp.layers.0.self_attn.k_norm.weight".into(), vec![hd], 0.0);
+            st.push_bf16(
+                "mtp.layers.0.self_attn.indexer.index_qk_proj.weight".into(),
+                vec![(n_idx_q + n_idx_kv) * idx_hd, h],
+                0.1,
+            );
+            st.push_f32_const("mtp.layers.0.self_attn.indexer.q_layernorm.weight".into(), vec![idx_hd], 0.0);
+            st.push_f32_const("mtp.layers.0.self_attn.indexer.k_layernorm.weight".into(), vec![idx_hd], 0.0);
+            st.push_bf16("mtp.layers.0.mlp.gate.weight".into(), vec![n_exp, h], 0.15);
+            st.push_bf16("mtp.layers.0.mlp.shared_expert_gate.weight".into(), vec![1, h], 0.15);
+            st.push_bf16(
+                "mtp.layers.0.mlp.shared_expert.gate_proj.weight".into(),
+                vec![shared_inter, h],
+                0.1,
+            );
+            st.push_bf16(
+                "mtp.layers.0.mlp.shared_expert.up_proj.weight".into(),
+                vec![shared_inter, h],
+                0.1,
+            );
+            st.push_bf16(
+                "mtp.layers.0.mlp.shared_expert.down_proj.weight".into(),
+                vec![h, shared_inter],
+                0.1,
+            );
+            st.push_bf16(
+                "mtp.layers.0.mlp.experts.gate_up_proj".into(),
+                vec![n_exp, 2 * moe_inter, h],
+                0.1,
+            );
+            st.push_bf16(
+                "mtp.layers.0.mlp.experts.down_proj".into(),
+                vec![n_exp, h, moe_inter],
+                0.1,
+            );
         }
 
         write_safetensors(&dir.join("model.safetensors"), st.tensors);
@@ -5366,5 +7686,99 @@ mod tests {
             .expect("spec decode on qwen4exp gguf");
         assert_eq!(plain_toks.len(), 8);
         assert_eq!(spec_toks, plain_toks);
+    }
+
+    #[test]
+    fn qwen4_metal_tree_verify_commit_matches_sequential_greedy() {
+        if athanor_quant::probe_metal_device(0).is_none() {
+            return;
+        }
+        let model_dir = build_mini_qwen4_dir("tree_verify_commit");
+        let opts = Qwen4Options {
+            device_ordinal: 0,
+            max_seq_len: 128,
+            dense_quant: DenseQuantMode::Nvfp4,
+            draft_quant: DenseQuantMode::Bf16,
+            gr_quant: DenseQuantMode::Fp8,
+            lm_head_quant: DenseQuantMode::Bf16,
+            kv_cache: KvCacheMode::Bf16,
+            profile: false,
+            ..Qwen4Options::default()
+        };
+        let mut seq_engine =
+            Qwen4MetalEngine::open(&model_dir.0, opts.clone()).expect("open seq engine");
+        let mut tree_engine = Qwen4MetalEngine::open(&model_dir.0, opts).expect("open tree engine");
+
+        let prompt = [3u32, 4, 5, 6, 7, 8, 9, 10];
+        let p_seq = seq_engine.prefill(&prompt).expect("seq prefill");
+        let p_tree = tree_engine.prefill(&prompt).expect("tree prefill");
+        assert_eq!(p_seq, p_tree);
+
+        // Build ground-truth sequential path starting from `p_seq`: d1, d2, tail...
+        let t_d1 = p_seq;
+        let t_d2 = seq_engine.decode_step_greedy(t_d1).expect("seq d1");
+        let t_bonus = seq_engine.decode_step_greedy(t_d2).expect("seq d2");
+        let wrong_child = (t_d2 + 1) % 32;
+        let wrong_grand = (t_bonus + 1) % 32;
+
+        // Branching tree:
+        // 0: t_d1 (parent -1)
+        // 1: wrong_child (parent 0)
+        // 2: t_d2 (parent 0)         <- matches!
+        // 3: wrong_grand (parent 2)  <- misses against t_bonus!
+        // 4: 11 (parent 1)           <- sibling branch under wrong child
+        let nodes = [
+            SpecTreeNode::new(t_d1, -1, SpecDrafterSource::Suffix),
+            SpecTreeNode::new(wrong_child, 0, SpecDrafterSource::Suffix),
+            SpecTreeNode::new(t_d2, 0, SpecDrafterSource::Suffix),
+            SpecTreeNode::new(wrong_grand, 2, SpecDrafterSource::Suffix),
+            SpecTreeNode::new(11, 1, SpecDrafterSource::Suffix),
+        ];
+        let plan = SpecTreePlan::from_nodes(&nodes).expect("valid tree plan");
+        let outcome = tree_engine
+            .verify_and_commit_tree_greedy(&plan)
+            .expect("verify_and_commit_tree_greedy");
+
+        assert_eq!(outcome.accepted_node_path, vec![0, 2]);
+        assert_eq!(outcome.committed_tokens, vec![t_d2, t_bonus]);
+        assert_eq!(tree_engine.seq_pos, seq_engine.seq_pos);
+
+        // Continuing plain decode from committed state must match seq_engine bitwise-identically!
+        let mut next_prev = t_bonus;
+        for step in 0..5 {
+            let s_tok = seq_engine.decode_step_greedy(next_prev).expect("seq step");
+            let t_tok = tree_engine.decode_step_greedy(next_prev).expect("tree step");
+            assert_eq!(t_tok, s_tok, "post-commit step {step} diverged");
+            next_prev = s_tok;
+        }
+    }
+
+    #[test]
+    fn qwen4_metal_hf_mtp_layer_loads_and_drafts_cleanly() {
+        if athanor_quant::probe_metal_device(0).is_none() {
+            return;
+        }
+        let dir = build_mini_qwen4_dir_with_mtp("hf_mtp", true);
+        let opts = Qwen4Options {
+            device_ordinal: 0,
+            max_seq_len: 64,
+            dense_quant: DenseQuantMode::Nvfp4,
+            draft_quant: DenseQuantMode::Bf16,
+            gr_quant: DenseQuantMode::Fp8,
+            lm_head_quant: DenseQuantMode::Bf16,
+            kv_cache: KvCacheMode::Bf16,
+            profile: false,
+            ..Qwen4Options::default()
+        };
+        let mut engine = Qwen4MetalEngine::open(&dir.0, opts).expect("open hf mtp engine");
+        assert!(engine.has_full_mtp_drafter());
+        let first = engine.prefill(&[3, 4, 5, 6]).expect("prefill");
+        let drafted = engine.draft_nextn_tokens(first, 3).expect("draft_nextn_tokens");
+        assert_eq!(drafted.len(), 3);
+        let vocab = engine.dims.vocab_size;
+        for &(tok, conf) in &drafted {
+            assert!((tok as usize) < vocab);
+            assert!(conf.is_finite() && conf > 0.0 && conf <= 1.0);
+        }
     }
 }

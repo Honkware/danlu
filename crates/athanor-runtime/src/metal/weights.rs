@@ -14,7 +14,7 @@ use athanor_ir::model::{LayerKind, ModelConfig, MoeConfig};
 use athanor_ir::quant::SmartQuantPolicy;
 use athanor_quant::blocks::UE4M3_LUT;
 use athanor_quant::msl::MslExl3LinearParams;
-use athanor_quant::{MetalBuffer, MetalContext, MtlSize, TensorSource, encode_ue4m3};
+use athanor_quant::{GgmlType, MetalBuffer, MetalContext, MtlSize, TensorSource, encode_ue4m3};
 use half::bf16;
 
 const E2M1_POSITIVE: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
@@ -275,6 +275,49 @@ pub enum MetalExperts {
         down_k_bits: u32,
         down_cb_id: u32,
     },
+    Gguf {
+        gate_up_w: MetalBuffer,
+        gate_up_fmt: MetalGgufExpertFormat,
+        down_w: MetalBuffer,
+        down_fmt: MetalGgufExpertFormat,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalGgufExpertFormat {
+    Q4K,
+    Q5K,
+    Q6K,
+    Q8_0,
+    Iq4Xs,
+    Iq4Nl,
+}
+
+impl MetalGgufExpertFormat {
+    #[inline]
+    pub const fn block_elems(self) -> usize {
+        match self {
+            Self::Q4K | Self::Q5K | Self::Q6K | Self::Iq4Xs => 256,
+            Self::Q8_0 | Self::Iq4Nl => 32,
+        }
+    }
+
+    #[inline]
+    pub const fn block_bytes(self) -> usize {
+        match self {
+            Self::Q4K => 144,
+            Self::Q5K => 176,
+            Self::Q6K => 210,
+            Self::Q8_0 => 34,
+            Self::Iq4Xs => 136,
+            Self::Iq4Nl => 18,
+        }
+    }
+
+    #[inline]
+    pub const fn row_bytes(self, cols: usize) -> usize {
+        (cols / self.block_elems()) * self.block_bytes()
+    }
 }
 
 impl MetalExperts {
@@ -326,6 +369,9 @@ impl MetalExperts {
                     + down_suh.bytes
                     + down_svh.bytes
             }
+            Self::Gguf {
+                gate_up_w, down_w, ..
+            } => gate_up_w.bytes + down_w.bytes,
         }
     }
 }
@@ -922,6 +968,36 @@ pub(crate) fn validate_exl3_dims(
     Ok(())
 }
 
+/// Losslessly permutes EXL3 trellis tiles from `[k_tiles, n_tiles, k_bits*8]` u32 words
+/// to `[n_tiles, k_tiles, k_bits*8]` for coalesced Metal `gemv_coal` / `mma_few_coal` reads.
+pub(crate) fn transpose_exl3_trellis_tk_to_tn(
+    trellis_tk: &[u8],
+    rows: usize,
+    cols: usize,
+    k_bits: u32,
+) -> Result<Vec<u8>, RuntimeError> {
+    let n_tiles = rows / 16;
+    let k_tiles = cols / 16;
+    let tile_bytes = (k_bits as usize) * 8 * 4;
+    let expect = n_tiles * k_tiles * tile_bytes;
+    if trellis_tk.len() != expect {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "EXL3 trellis byte len {} != expected {} for {rows}x{cols} {k_bits}-bit",
+            trellis_tk.len(),
+            expect
+        )));
+    }
+    let mut out = vec![0u8; expect];
+    for tn in 0..n_tiles {
+        for tk in 0..k_tiles {
+            let src = (tk * n_tiles + tn) * tile_bytes;
+            let dst = (tn * k_tiles + tk) * tile_bytes;
+            out[dst..dst + tile_bytes].copy_from_slice(&trellis_tk[src..src + tile_bytes]);
+        }
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dequant_exl3_to_bf16_metal(
     ctx: &MetalContext,
@@ -996,7 +1072,7 @@ pub(crate) fn dequant_exl3_to_bf16_metal(
     Ok(out)
 }
 
-fn materialize_matrix_bf16_if_exl3(
+pub(crate) fn materialize_matrix_bf16_if_exl3(
     ctx: &MetalContext,
     kernels: &MetalKernels,
     mat: DecodedMatrix,
@@ -1070,8 +1146,9 @@ pub(crate) fn upload_metal_linear_with_gguf(
     {
         validate_exl3_dims(rows, cols, *k_bits, *cb_id)?;
         if allow_native_exl3 && rows < 32768 {
+            let trellis_tn = transpose_exl3_trellis_tk_to_tn(trellis, rows, cols, *k_bits)?;
             return Ok(MetalLinear::Exl3 {
-                trellis: ctx.upload_bytes(trellis)?,
+                trellis: ctx.upload_bytes(&trellis_tn)?,
                 suh: ctx.upload_bytes(suh)?,
                 svh: ctx.upload_bytes(svh)?,
                 rows: rows as u32,
@@ -1199,11 +1276,13 @@ pub(crate) fn upload_metal_gated_pair_with_gguf(
     {
         validate_exl3_dims(inter, cols, *g_kb, *g_cb)?;
         validate_exl3_dims(inter, cols, *u_kb, *u_cb)?;
+        let g_tn = transpose_exl3_trellis_tk_to_tn(g_tr, inter, cols, *g_kb)?;
+        let u_tn = transpose_exl3_trellis_tk_to_tn(u_tr, inter, cols, *u_kb)?;
         return Ok(MetalGatedPair::Exl3 {
-            gate_trellis: ctx.upload_bytes(g_tr)?,
+            gate_trellis: ctx.upload_bytes(&g_tn)?,
             gate_suh: ctx.upload_bytes(g_su)?,
             gate_svh: ctx.upload_bytes(g_sv)?,
-            up_trellis: ctx.upload_bytes(u_tr)?,
+            up_trellis: ctx.upload_bytes(&u_tn)?,
             up_suh: ctx.upload_bytes(u_su)?,
             up_svh: ctx.upload_bytes(u_sv)?,
             inter: inter as u32,
@@ -1624,6 +1703,195 @@ pub(crate) fn try_upload_metal_experts_raw_exl3(
     }))
 }
 
+fn decoded_matrix_gguf_expert_raw(
+    mat: &DecodedMatrix,
+    expected_cols: usize,
+) -> Option<(MetalGgufExpertFormat, &[u8])> {
+    if mat.cols() != expected_cols {
+        return None;
+    }
+    let (fmt, bytes) = match mat {
+        DecodedMatrix::RawQ4K { bytes, .. } => (MetalGgufExpertFormat::Q4K, bytes.as_slice()),
+        DecodedMatrix::RawQ5K { bytes, .. } => (MetalGgufExpertFormat::Q5K, bytes.as_slice()),
+        DecodedMatrix::RawQ6K { bytes, .. } => (MetalGgufExpertFormat::Q6K, bytes.as_slice()),
+        DecodedMatrix::RawQ8_0 { bytes, .. } => (MetalGgufExpertFormat::Q8_0, bytes.as_slice()),
+        DecodedMatrix::RawIq4Xs { bytes, .. } => (MetalGgufExpertFormat::Iq4Xs, bytes.as_slice()),
+        DecodedMatrix::RawIq4Nl { bytes, .. } => (MetalGgufExpertFormat::Iq4Nl, bytes.as_slice()),
+        _ => return None,
+    };
+    if expected_cols < fmt.block_elems() || !expected_cols.is_multiple_of(fmt.block_elems()) {
+        return None;
+    }
+    let expect_bytes = mat.rows() * fmt.row_bytes(expected_cols);
+    (bytes.len() == expect_bytes).then_some((fmt, bytes))
+}
+
+fn has_raw_gguf_expert_tensor(source: &dyn TensorSource, names: &[String]) -> bool {
+    names.iter().any(|name| {
+        source.tensor_meta(name).is_some_and(|meta| {
+            matches!(
+                meta.ggml_type,
+                Some(
+                    GgmlType::Q4_K
+                        | GgmlType::Q5_K
+                        | GgmlType::Q6_K
+                        | GgmlType::Q8_0
+                        | GgmlType::IQ4_XS
+                        | GgmlType::IQ4_NL
+                )
+            )
+        })
+    })
+}
+
+pub(crate) fn try_upload_metal_experts_raw_gguf(
+    ctx: &MetalContext,
+    source: &dyn TensorSource,
+    layer: usize,
+    ne: usize,
+    hidden: usize,
+    inter: usize,
+) -> Result<Option<MetalExperts>, RuntimeError> {
+    if ne == 0 || hidden == 0 || inter == 0 {
+        return Ok(None);
+    }
+
+    let fused_gu_name = format!("blk.{layer}.ffn_gate_up_exps.weight");
+    let fused_dn_name = format!("blk.{layer}.ffn_down_exps.weight");
+    if has_raw_gguf_expert_tensor(source, std::slice::from_ref(&fused_gu_name))
+        && has_raw_gguf_expert_tensor(source, std::slice::from_ref(&fused_dn_name))
+        && let Some((_, gu_all)) = try_load_matrix_candidates(source, &[fused_gu_name])?
+        && let Some((_, dn_all)) =
+            try_load_matrix_candidates(source, std::slice::from_ref(&fused_dn_name))?
+    {
+        if gu_all.rows() == ne * 2 * inter
+            && dn_all.rows() == ne * hidden
+            && let Some((gate_up_fmt, gu_bytes)) = decoded_matrix_gguf_expert_raw(&gu_all, hidden)
+            && let Some((down_fmt, dn_bytes)) = decoded_matrix_gguf_expert_raw(&dn_all, inter)
+        {
+            return Ok(Some(MetalExperts::Gguf {
+                gate_up_w: ctx.upload_bytes(gu_bytes)?,
+                gate_up_fmt,
+                down_w: ctx.upload_bytes(dn_bytes)?,
+                down_fmt,
+            }));
+        }
+        return Ok(None);
+    }
+
+    let gate_exps_name = format!("blk.{layer}.ffn_gate_exps.weight");
+    let up_exps_name = format!("blk.{layer}.ffn_up_exps.weight");
+    if has_raw_gguf_expert_tensor(source, std::slice::from_ref(&gate_exps_name))
+        && has_raw_gguf_expert_tensor(source, std::slice::from_ref(&up_exps_name))
+        && has_raw_gguf_expert_tensor(source, std::slice::from_ref(&fused_dn_name))
+        && let Some((_, g_all)) = try_load_matrix_candidates(source, &[gate_exps_name])?
+        && let Some((_, u_all)) = try_load_matrix_candidates(source, &[up_exps_name])?
+        && let Some((_, d_all)) = try_load_matrix_candidates(source, &[fused_dn_name])?
+    {
+        if g_all.rows() == ne * inter
+            && u_all.rows() == ne * inter
+            && d_all.rows() == ne * hidden
+            && let Some((gate_fmt, g_bytes)) = decoded_matrix_gguf_expert_raw(&g_all, hidden)
+            && let Some((up_fmt, u_bytes)) = decoded_matrix_gguf_expert_raw(&u_all, hidden)
+            && let Some((down_fmt, d_bytes)) = decoded_matrix_gguf_expert_raw(&d_all, inter)
+            && gate_fmt == up_fmt
+        {
+            let exp_half = inter * gate_fmt.row_bytes(hidden);
+            let mut gu_bytes = Vec::with_capacity(ne * 2 * exp_half);
+            for e in 0..ne {
+                let s = e * exp_half;
+                gu_bytes.extend_from_slice(&g_bytes[s..s + exp_half]);
+                gu_bytes.extend_from_slice(&u_bytes[s..s + exp_half]);
+            }
+            return Ok(Some(MetalExperts::Gguf {
+                gate_up_w: ctx.upload_bytes(&gu_bytes)?,
+                gate_up_fmt: gate_fmt,
+                down_w: ctx.upload_bytes(d_bytes)?,
+                down_fmt,
+            }));
+        }
+        return Ok(None);
+    }
+
+    let e0_gate_names = layer_candidates(
+        layer,
+        &["ffn_gate.0.weight"],
+        &[
+            "mlp.experts.0.gate_proj.weight",
+            "block_sparse_moe.experts.0.w1.weight",
+            "experts.0.gate_proj.weight",
+        ],
+    );
+    if has_raw_gguf_expert_tensor(source, &e0_gate_names)
+        && try_load_matrix_candidates(source, &e0_gate_names)?.is_some()
+    {
+        let mut gu_bytes = Vec::new();
+        let mut dn_bytes = Vec::new();
+        let mut fmt_pair: Option<(MetalGgufExpertFormat, MetalGgufExpertFormat)> = None;
+        for e in 0..ne {
+            let g_gguf = format!("ffn_gate.{e}.weight");
+            let u_gguf = format!("ffn_up.{e}.weight");
+            let d_gguf = format!("ffn_down.{e}.weight");
+            let g_hf0 = format!("mlp.experts.{e}.gate_proj.weight");
+            let g_hf1 = format!("block_sparse_moe.experts.{e}.w1.weight");
+            let g_hf2 = format!("experts.{e}.gate_proj.weight");
+            let u_hf0 = format!("mlp.experts.{e}.up_proj.weight");
+            let u_hf1 = format!("block_sparse_moe.experts.{e}.w3.weight");
+            let u_hf2 = format!("experts.{e}.up_proj.weight");
+            let d_hf0 = format!("mlp.experts.{e}.down_proj.weight");
+            let d_hf1 = format!("block_sparse_moe.experts.{e}.w2.weight");
+            let d_hf2 = format!("experts.{e}.down_proj.weight");
+            let (_, ge) = load_matrix_candidates(
+                source,
+                &layer_candidates(layer, &[&g_gguf], &[&g_hf0, &g_hf1, &g_hf2]),
+            )?;
+            let (_, ue) = load_matrix_candidates(
+                source,
+                &layer_candidates(layer, &[&u_gguf], &[&u_hf0, &u_hf1, &u_hf2]),
+            )?;
+            let (_, de) = load_matrix_candidates(
+                source,
+                &layer_candidates(layer, &[&d_gguf], &[&d_hf0, &d_hf1, &d_hf2]),
+            )?;
+            if ge.rows() != inter || ue.rows() != inter || de.rows() != hidden {
+                return Ok(None);
+            }
+            let (Some((gf, gb)), Some((uf, ub)), Some((df, db))) = (
+                decoded_matrix_gguf_expert_raw(&ge, hidden),
+                decoded_matrix_gguf_expert_raw(&ue, hidden),
+                decoded_matrix_gguf_expert_raw(&de, inter),
+            ) else {
+                return Ok(None);
+            };
+            if gf != uf {
+                return Ok(None);
+            }
+            match fmt_pair {
+                Some((eg, ed)) if eg != gf || ed != df => return Ok(None),
+                None => {
+                    fmt_pair = Some((gf, df));
+                    gu_bytes.reserve(ne * (gb.len() + ub.len()));
+                    dn_bytes.reserve(ne * db.len());
+                }
+                _ => {}
+            }
+            gu_bytes.extend_from_slice(gb);
+            gu_bytes.extend_from_slice(ub);
+            dn_bytes.extend_from_slice(db);
+        }
+        if let Some((gate_up_fmt, down_fmt)) = fmt_pair {
+            return Ok(Some(MetalExperts::Gguf {
+                gate_up_w: ctx.upload_bytes(&gu_bytes)?,
+                gate_up_fmt,
+                down_w: ctx.upload_bytes(&dn_bytes)?,
+                down_fmt,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
 type MetalExpertTriple = (Vec<u16>, Vec<u16>, Vec<u16>);
 
 fn load_expert_triples_metal(
@@ -1821,6 +2089,17 @@ fn load_moe_ffn_metal(
         moe_inter,
     )? {
         exl3_exp
+    } else if env.preserve_native_gguf
+        && let Some(gguf_exp) = try_upload_metal_experts_raw_gguf(
+            env.ctx,
+            env.source,
+            l,
+            ne,
+            env.hidden,
+            moe_inter,
+        )?
+    {
+        gguf_exp
     } else {
         let triples = load_expert_triples_metal(
             env.ctx,

@@ -204,6 +204,7 @@ pub struct HfRepoListing {
     pub revision: String,
     pub gguf_quants: Vec<HfQuantOption>,
     pub branches: Vec<HfBranchOption>,
+    pub mtp_sidecars: Vec<HfQuantOption>,
     pub has_main_safetensors: bool,
     pub safetensors_bytes: u64,
 }
@@ -1740,12 +1741,41 @@ fn is_metadata_or_template_file(path: &str) -> bool {
         || lower == "tokenizer-compat/tokenizer_config.json"
 }
 
+pub fn is_mtp_gguf_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") {
+        return false;
+    }
+    for comp in Path::new(&lower).components() {
+        if let Component::Normal(seg) = comp {
+            let s = seg.to_string_lossy();
+            if s.as_ref() == "mtp" {
+                return true;
+            }
+        }
+    }
+    let base = Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let stem = base.strip_suffix(".gguf").unwrap_or(base);
+    stem.starts_with("mtp-")
+        || stem.starts_with("mtp_")
+        || stem.contains("-mtp-")
+        || stem.contains("_mtp_")
+        || stem.ends_with("-mtp")
+        || stem.ends_with("_mtp")
+}
+
 fn is_auxiliary_gguf_path(path: &str) -> bool {
+    if is_mtp_gguf_path(path) {
+        return true;
+    }
     let lower = path.to_ascii_lowercase();
     for comp in Path::new(&lower).components() {
         if let Component::Normal(seg) = comp {
             let s = seg.to_string_lossy();
-            if matches!(s.as_ref(), "mmproj" | "mtp" | "engram" | "ple") {
+            if matches!(s.as_ref(), "mmproj" | "engram" | "ple") {
                 return true;
             }
         }
@@ -1756,12 +1786,6 @@ fn is_auxiliary_gguf_path(path: &str) -> bool {
         .unwrap_or("");
     let stem = base.strip_suffix(".gguf").unwrap_or(base);
     stem.contains("mmproj")
-        || stem.starts_with("mtp-")
-        || stem.starts_with("mtp_")
-        || stem.contains("-mtp-")
-        || stem.contains("_mtp_")
-        || stem.ends_with("-mtp")
-        || stem.ends_with("_mtp")
         || stem.starts_with("engram-")
         || stem.contains("-engram-")
         || stem.ends_with("-engram")
@@ -1798,11 +1822,90 @@ pub fn select_repo_files(
     files: &[HfTreeEntry],
     spec: &HfModelSpec,
 ) -> Result<Vec<HfTreeEntry>, PullError> {
+    select_repo_files_with_mtp(files, spec, false)
+}
+
+fn select_companion_mtp_entries(
+    valid_files: &[&HfTreeEntry],
+    quant_tag: Option<&str>,
+) -> Vec<HfTreeEntry> {
+    let mut mtp_ggufs: Vec<&HfTreeEntry> = valid_files
+        .iter()
+        .copied()
+        .filter(|e| !is_skipped_path(&e.path) && is_mtp_gguf_path(&e.path))
+        .collect();
+    if mtp_ggufs.is_empty() {
+        return Vec::new();
+    }
+    mtp_ggufs.sort_by(|a, b| a.path.cmp(&b.path));
+    let q_lower = quant_tag.map(|q| q.to_ascii_lowercase());
+    let chosen = q_lower
+        .as_deref()
+        .and_then(|ql| {
+            mtp_ggufs
+                .iter()
+                .copied()
+                .find(|e| matches_quant_boundary(&e.path.to_ascii_lowercase(), ql))
+                .or_else(|| {
+                    mtp_ggufs
+                        .iter()
+                        .copied()
+                        .find(|e| e.path.to_ascii_lowercase().contains(ql))
+                })
+        })
+        .or_else(|| {
+            mtp_ggufs
+                .iter()
+                .copied()
+                .find(|e| matches_quant_boundary(&e.path.to_ascii_lowercase(), "q8_0"))
+        })
+        .or_else(|| {
+            mtp_ggufs
+                .iter()
+                .copied()
+                .find(|e| matches_quant_boundary(&e.path.to_ascii_lowercase(), "bf16"))
+        })
+        .or_else(|| {
+            mtp_ggufs
+                .iter()
+                .copied()
+                .find(|e| matches_quant_boundary(&e.path.to_ascii_lowercase(), "f16"))
+        })
+        .unwrap_or(mtp_ggufs[0]);
+    expand_gguf_shards(chosen, valid_files)
+        .into_iter()
+        .filter(|e| e.path.to_ascii_lowercase().ends_with(".gguf"))
+        .collect()
+}
+
+pub fn select_repo_files_with_mtp(
+    files: &[HfTreeEntry],
+    spec: &HfModelSpec,
+    with_mtp: bool,
+) -> Result<Vec<HfTreeEntry>, PullError> {
     let mut valid_files: Vec<&HfTreeEntry> = files
         .iter()
         .filter(|e| e.kind == "file" && validate_rel_path(&e.path).is_ok())
         .collect();
     valid_files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let mut selected = select_primary_repo_files(&valid_files, spec)?;
+    if with_mtp && spec.filename.is_none() {
+        let mut seen: BTreeSet<String> = selected.iter().map(|e| e.path.clone()).collect();
+        for mtp in select_companion_mtp_entries(&valid_files, spec.quant_tag.as_deref()) {
+            if seen.insert(mtp.path.clone()) {
+                selected.push(mtp);
+            }
+        }
+        selected.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    Ok(selected)
+}
+
+fn select_primary_repo_files(
+    valid_files: &[&HfTreeEntry],
+    spec: &HfModelSpec,
+) -> Result<Vec<HfTreeEntry>, PullError> {
 
     if let Some(fname) = &spec.filename {
         let matched = valid_files.iter().copied().find(|e| e.path == *fname).or_else(|| {
@@ -1823,7 +1926,7 @@ pub fn select_repo_files(
                 spec.repo_id
             )));
         };
-        return Ok(expand_gguf_shards(entry, &valid_files));
+        return Ok(expand_gguf_shards(entry, valid_files));
     }
 
     let mut ggufs: Vec<&HfTreeEntry> = valid_files
@@ -1864,7 +1967,7 @@ pub fn select_repo_files(
                 avail.join(", ")
             )));
         };
-        return Ok(expand_gguf_shards(entry, &valid_files));
+        return Ok(expand_gguf_shards(entry, valid_files));
     }
 
     let safetensors: Vec<&HfTreeEntry> = valid_files
@@ -1932,7 +2035,7 @@ pub fn select_repo_files(
                     .find(|e| matches_quant_boundary(&e.path.to_ascii_lowercase(), "q8_0"))
             })
             .unwrap_or(ggufs[0]);
-        return Ok(expand_gguf_shards(chosen, &valid_files));
+        return Ok(expand_gguf_shards(chosen, valid_files));
     }
 
     Err(PullError::NoMatchingFiles(format!(
@@ -2341,6 +2444,17 @@ fn snapshot_satisfies_spec(snapshot_dir: &Path, spec: &HfModelSpec) -> bool {
     ggufs.first().is_some_and(|p| gguf_split_complete(p))
 }
 
+fn snapshot_has_mtp_gguf(snapshot_dir: &Path) -> bool {
+    let files = collect_snapshot_files(snapshot_dir);
+    let no_part = |p: &Path| !part_path_for(p).exists() && !bitmap_path_for(p).exists();
+    files.iter().any(|p| {
+        p.strip_prefix(snapshot_dir)
+            .ok()
+            .and_then(|rel| rel.to_str())
+            .is_some_and(|rel_s| is_mtp_gguf_path(rel_s) && no_part(p) && gguf_split_complete(p))
+    })
+}
+
 fn snapshot_has_metadata(snapshot_dir: &Path, spec: &HfModelSpec) -> bool {
     let files = collect_snapshot_files(snapshot_dir);
     if files.is_empty() {
@@ -2405,6 +2519,15 @@ pub async fn resolve_hf_tree_and_files(
     pull_opts: &PullOptions,
     spec: &HfModelSpec,
 ) -> Result<ResolvedRemoteTree, PullError> {
+    resolve_hf_tree_and_files_with_opts(hub_client, pull_opts, spec, false).await
+}
+
+pub async fn resolve_hf_tree_and_files_with_opts(
+    hub_client: &reqwest::Client,
+    pull_opts: &PullOptions,
+    spec: &HfModelSpec,
+    with_mtp: bool,
+) -> Result<ResolvedRemoteTree, PullError> {
     let bearer = pull_opts.bearer_token.as_deref();
     let (mut entries, mut commit) = list_hf_repo_tree(
         hub_client,
@@ -2420,7 +2543,7 @@ pub async fn resolve_hf_tree_and_files(
     let can_switch_branch = spec.revision == "main" && spec.filename.is_none();
 
     if let Some(qtag) = &spec.quant_tag {
-        match select_repo_files(&entries, &selection_spec) {
+        match select_repo_files_with_mtp(&entries, &selection_spec, with_mtp) {
             Ok(selected) => {
                 return Ok(ResolvedRemoteTree {
                     effective_revision: effective_rev,
@@ -2494,7 +2617,7 @@ pub async fn resolve_hf_tree_and_files(
         }
     }
 
-    let selected = select_repo_files(&entries, &selection_spec)?;
+    let selected = select_repo_files_with_mtp(&entries, &selection_spec, with_mtp)?;
     Ok(ResolvedRemoteTree {
         effective_revision: effective_rev,
         commit,
@@ -2542,6 +2665,8 @@ pub async fn inspect_hf_repo_options(
 
     let mut gguf_groups: std::collections::BTreeMap<String, (usize, u64)> =
         std::collections::BTreeMap::new();
+    let mut mtp_groups: std::collections::BTreeMap<String, (usize, u64)> =
+        std::collections::BTreeMap::new();
     let mut has_main_safetensors = false;
     let mut safetensors_bytes = 0u64;
 
@@ -2552,9 +2677,6 @@ pub async fn inspect_hf_repo_options(
         let lower = e.path.to_ascii_lowercase();
         let bytes = e.lfs.as_ref().map(|l| l.size).or(e.size).unwrap_or(0);
         if lower.ends_with(".gguf") {
-            if is_auxiliary_gguf_path(&e.path) {
-                continue;
-            }
             let key = if let Some((prefix, _, _)) = split_gguf_parts(&e.path) {
                 prefix.to_string()
             } else {
@@ -2564,6 +2686,15 @@ pub async fn inspect_hf_repo_options(
                     .unwrap_or(&e.path)
                     .to_string()
             };
+            if is_mtp_gguf_path(&e.path) {
+                let entry = mtp_groups.entry(key).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.saturating_add(bytes);
+                continue;
+            }
+            if is_auxiliary_gguf_path(&e.path) {
+                continue;
+            }
             let entry = gguf_groups.entry(key).or_insert((0, 0));
             entry.0 += 1;
             entry.1 = entry.1.saturating_add(bytes);
@@ -2574,6 +2705,14 @@ pub async fn inspect_hf_repo_options(
     }
 
     let gguf_quants = gguf_groups
+        .into_iter()
+        .map(|(name, (shards, total_bytes))| HfQuantOption {
+            name,
+            shards,
+            total_bytes,
+        })
+        .collect();
+    let mtp_sidecars = mtp_groups
         .into_iter()
         .map(|(name, (shards, total_bytes))| HfQuantOption {
             name,
@@ -2603,6 +2742,7 @@ pub async fn inspect_hf_repo_options(
         revision: spec.revision,
         gguf_quants,
         branches,
+        mtp_sidecars,
         has_main_safetensors,
         safetensors_bytes,
     })
@@ -2645,6 +2785,17 @@ pub fn format_hf_repo_listing(listing: &HfRepoListing) -> String {
             out.push('\n');
         }
     }
+    if !listing.mtp_sidecars.is_empty() {
+        out.push_str("Companion MTP sidecars (--with-mtp):\n");
+        for m in &listing.mtp_sidecars {
+            let sz = (m.total_bytes as f64) / gib;
+            if m.shards > 1 {
+                out.push_str(&format!("  {}  ({sz:.2} GiB, {} shards)\n", m.name, m.shards));
+            } else {
+                out.push_str(&format!("  {}  ({sz:.2} GiB)\n", m.name));
+            }
+        }
+    }
     if listing.gguf_quants.is_empty() && listing.branches.is_empty() && !listing.has_main_safetensors {
         out.push_str("No downloadable model weights or quant branches found.\n");
     } else {
@@ -2657,6 +2808,14 @@ pub async fn resolve_and_pull_hf(
     spec: &HfModelSpec,
     opts: &ResolveHfOptions,
 ) -> Result<PathBuf, PullError> {
+    resolve_and_pull_hf_with_opts(spec, opts, false).await
+}
+
+pub async fn resolve_and_pull_hf_with_opts(
+    spec: &HfModelSpec,
+    opts: &ResolveHfOptions,
+    with_mtp: bool,
+) -> Result<PathBuf, PullError> {
     if let Some(fname) = &spec.filename {
         validate_rel_path(fname)?;
     }
@@ -2666,6 +2825,7 @@ pub async fn resolve_and_pull_hf(
     if !opts.refresh {
         if let Some(cached) = find_cached_snapshot(&repo_cache, &spec.revision)
             && snapshot_satisfies_spec(&cached, spec)
+            && (!with_mtp || opts.offline || snapshot_has_mtp_gguf(&cached))
         {
             return Ok(cached);
         }
@@ -2676,7 +2836,9 @@ pub async fn resolve_and_pull_hf(
         {
             let mut branch_spec = spec.clone();
             branch_spec.quant_tag = None;
-            if snapshot_satisfies_spec(&cached, &branch_spec) {
+            if snapshot_satisfies_spec(&cached, &branch_spec)
+                && (!with_mtp || opts.offline || snapshot_has_mtp_gguf(&cached))
+            {
                 return Ok(cached);
             }
         }
@@ -2693,7 +2855,7 @@ pub async fn resolve_and_pull_hf(
 
     let hub_client = build_hub_http_client()?;
     let bulk_client = build_bulk_http_client()?;
-    let resolved = resolve_hf_tree_and_files(&hub_client, &opts.pull, spec).await?;
+    let resolved = resolve_hf_tree_and_files_with_opts(&hub_client, &opts.pull, spec, with_mtp).await?;
 
     let snapshot_id = resolved
         .commit
@@ -4673,10 +4835,133 @@ mod tests {
         let gguf_listing = inspect_hf_repo_options("org/multi-gguf", None, &pull_opts)
             .await
             .unwrap();
+        let gguf_text = format_hf_repo_listing(&gguf_listing);
         assert_eq!(gguf_listing.gguf_quants.len(), 1);
         assert_eq!(gguf_listing.gguf_quants[0].name, "model-Q4_K_M");
         assert_eq!(gguf_listing.gguf_quants[0].shards, 2);
         assert_eq!(gguf_listing.gguf_quants[0].total_bytes, 8192);
+        assert_eq!(gguf_listing.mtp_sidecars.len(), 1);
+        assert!(gguf_text.contains("Companion MTP sidecars (--with-mtp):"));
+        assert!(gguf_text.contains("MTP/model-MTP-BF16"));
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&cache_dir); // ignore: cleanup temp cache dir.
+    }
+
+    #[tokio::test]
+    async fn with_mtp_pull_selects_and_upgrades_companion_sidecars() {
+        let cache_dir = temp_dir("with_mtp");
+        let main_gguf = vec![0x41u8; 4096];
+        let main_sha = sha256_hex_bytes(&main_gguf);
+        let mtp_q8 = vec![0x42u8; 2048];
+        let mtp_q8_sha = sha256_hex_bytes(&mtp_q8);
+        let mtp_bf16 = vec![0x43u8; 2048];
+        let mtp_bf16_sha = sha256_hex_bytes(&mtp_bf16);
+
+        let tree_entries = vec![
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "gemma-4-26B-A4B-it-Q8_0.gguf".into(),
+                size: Some(main_gguf.len() as u64),
+                lfs: Some(HfLfsInfo {
+                    oid: main_sha.clone(),
+                    size: main_gguf.len() as u64,
+                }),
+            },
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "MTP/gemma-4-26B-A4B-it-MTP-Q8_0.gguf".into(),
+                size: Some(mtp_q8.len() as u64),
+                lfs: Some(HfLfsInfo {
+                    oid: mtp_q8_sha.clone(),
+                    size: mtp_q8.len() as u64,
+                }),
+            },
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "MTP/gemma-4-26B-A4B-it-MTP-BF16.gguf".into(),
+                size: Some(mtp_bf16.len() as u64),
+                lfs: Some(HfLfsInfo {
+                    oid: mtp_bf16_sha.clone(),
+                    size: mtp_bf16.len() as u64,
+                }),
+            },
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "engram/gemma-4-26B-A4B-it-Q8_0.gguf".into(),
+                size: Some(1024),
+                lfs: None,
+            },
+            HfTreeEntry {
+                kind: "file".into(),
+                path: "mmproj-F16.gguf".into(),
+                size: Some(1024),
+                lfs: None,
+            },
+        ];
+        let spec = parse_hf_spec("unsloth/gemma-4-26B-A4B-it-GGUF:Q8_0").unwrap();
+
+        let without_mtp: Vec<String> = select_repo_files_with_mtp(&tree_entries, &spec, false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(without_mtp, vec!["gemma-4-26B-A4B-it-Q8_0.gguf"]);
+
+        let with_mtp: Vec<String> = select_repo_files_with_mtp(&tree_entries, &spec, true)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(
+            with_mtp,
+            vec![
+                "MTP/gemma-4-26B-A4B-it-MTP-Q8_0.gguf",
+                "gemma-4-26B-A4B-it-Q8_0.gguf",
+            ]
+        );
+
+        // First pull without --with-mtp downloads only main model; upgrading with_mtp=true skips
+        // re-downloading main model and downloads only MTP/gemma-4-26B-A4B-it-MTP-Q8_0.gguf.
+        let tree_json = serde_json::json!([
+            {"type": "file", "path": "gemma-4-26B-A4B-it-Q8_0.gguf", "size": main_gguf.len(), "lfs": {"oid": main_sha, "size": main_gguf.len()}},
+            {"type": "file", "path": "MTP/gemma-4-26B-A4B-it-MTP-Q8_0.gguf", "size": mtp_q8.len(), "lfs": {"oid": mtp_q8_sha, "size": mtp_q8.len()}},
+            {"type": "file", "path": "MTP/gemma-4-26B-A4B-it-MTP-BF16.gguf", "size": mtp_bf16.len(), "lfs": {"oid": mtp_bf16_sha, "size": mtp_bf16.len()}}
+        ])
+        .to_string();
+        let mut files = HashMap::new();
+        files.insert("gemma-4-26B-A4B-it-Q8_0.gguf".into(), main_gguf.clone());
+        files.insert("MTP/gemma-4-26B-A4B-it-MTP-Q8_0.gguf".into(), mtp_q8.clone());
+        files.insert("MTP/gemma-4-26B-A4B-it-MTP-BF16.gguf".into(), mtp_bf16);
+        let (addr, hits, srv) = spawn_mock_hf(tree_json, files, None, Some("gemma4rev".into())).await;
+        let opts = ResolveHfOptions {
+            pull: PullOptions {
+                base_url: format!("http://{addr}"),
+                concurrency: 4,
+                segment_bytes: 64 * 1024,
+                max_retries: 1,
+                base_backoff_ms: 5,
+                bearer_token: None,
+            },
+            cache_dir: cache_dir.clone(),
+            offline: false,
+            refresh: false,
+        };
+
+        let snap1 = resolve_and_pull_hf_with_opts(&spec, &opts, false)
+            .await
+            .unwrap();
+        assert!(snap1.join("gemma-4-26B-A4B-it-Q8_0.gguf").is_file());
+        assert!(!snap1.join("MTP/gemma-4-26B-A4B-it-MTP-Q8_0.gguf").exists());
+        let hits_after_main = hits.load(Ordering::SeqCst);
+
+        let snap2 = resolve_and_pull_hf_with_opts(&spec, &opts, true)
+            .await
+            .unwrap();
+        assert_eq!(snap1, snap2);
+        assert!(snap2.join("MTP/gemma-4-26B-A4B-it-MTP-Q8_0.gguf").is_file());
+        // Sidecar hit skips re-downloading main GGUF; only tree + HEAD/GET for MTP runs.
+        assert!(hits.load(Ordering::SeqCst) <= hits_after_main + 4);
 
         srv.abort();
         let _ = fs::remove_dir_all(&cache_dir); // ignore: cleanup temp cache dir.

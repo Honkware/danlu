@@ -1345,3 +1345,184 @@ fn oracle_radix_priority_cow_fork_and_diff_diag() {
     assert_eq!(exact_diag.miss_pos, None);
     assert_eq!(exact_diag.miss_reason, CacheMissReason::FullHit);
 }
+
+#[test]
+fn oracle_bayesian_tree_scheduler_widths_bypass_and_ceiling() {
+    use athanor_sched::voi::{
+        BayesianVoiArbiter, SpecDrafterSource, SpecTreeCandidate, SpecTreeNode, SpecTreePlan,
+    };
+
+    // Build a 2-branch tree:
+    // 0(root) -> 1(tok=10) -> 2(tok=20) -> 3(tok=30)
+    //                      -> 4(tok=21) -> 5(tok=31)
+    let raw = vec![
+        SpecTreeNode::new(99, -1, SpecDrafterSource::Suffix).with_probs(1.0, 1.0),
+        SpecTreeNode::new(10, 0, SpecDrafterSource::Suffix).with_probs(1.0, 0.90),
+        SpecTreeNode::new(20, 1, SpecDrafterSource::Suffix).with_probs(0.65, 0.85),
+        SpecTreeNode::new(30, 2, SpecDrafterSource::Suffix).with_probs(1.0, 0.80),
+        SpecTreeNode::new(21, 1, SpecDrafterSource::Suffix).with_probs(0.35, 0.14),
+        SpecTreeNode::new(31, 4, SpecDrafterSource::Suffix).with_probs(1.0, 0.70),
+    ];
+    let tree = SpecTreePlan::from_nodes(&raw).unwrap();
+    assert_eq!(tree.node_count, 6);
+    assert_eq!(tree.depth[..6], [0, 1, 2, 3, 2, 3]);
+    assert_eq!(tree.parent_idx_i32()[..6], [-1, 0, 1, 2, 1, 4]);
+    // Sibling masks must exclude each other.
+    assert_eq!(tree.tree_mask[2], 0b00_0111);
+    assert_eq!(tree.tree_mask[4], 0b01_0011);
+    assert_eq!(tree.path_to_node(5), vec![0, 1, 4, 5]);
+
+    // Calibrate flat verify curve across w = [1, 2, 4, 8, 16].
+    let mut arb = BayesianVoiArbiter::default();
+    for &(w, ms) in &[(1, 2.50), (2, 2.55), (4, 2.65), (8, 2.85), (16, 3.20)] {
+        arb.observe_tree_verify_cost(w, ms, Some(SpecDrafterSource::Suffix), Some(0.02));
+    }
+
+    let mut scored = tree.clone();
+    arb.score_tree_plan(&mut scored, None);
+    // Sibling conservation prevents depth-2 mass from exceeding depth-1 survival (<= 1.0 per level).
+    assert!(scored.expected_accepted > 1.0 && scored.expected_accepted <= 4.0);
+
+    let chosen = arb.choose_optimal_plan(99, &[SpecTreeCandidate::from_tree(tree.clone())]);
+    assert!(!chosen.bypassed);
+    assert!(chosen.node_count >= 4);
+
+    // Record several profitable rounds vs potential match depth.
+    for _ in 0..12 {
+        let mut round_plan = arb.choose_optimal_plan(99, &[SpecTreeCandidate::from_tree(tree.clone())]);
+        arb.score_tree_plan(&mut round_plan, None);
+        let acc_path = round_plan.path_to_node((round_plan.node_count - 1).min(3));
+        arb.observe_tree_round(&round_plan, &acc_path, 2.65, Some(0.02), Some(3));
+    }
+    let report = arb.ceiling_report();
+    assert_eq!(report.rounds, 12);
+    assert!(report.speedup_vs_plain > 1.5);
+    assert!(report.live_vs_hindsight_ratio >= 0.85);
+    assert!(report.verify_flatness_8_over_1 < 1.25);
+    assert!(report.verify_flatness_16_over_1 < 1.40);
+
+    // Now simulate persistent draft rejections on DFlash2 -> k=0 auto-bypass triggers.
+    let bad_lin = SpecTreePlan::from_linear(99, SpecDrafterSource::DFlash2, &[1, 2, 3, 4]).unwrap();
+    for _ in 0..24 {
+        arb.observe_tree_round(&bad_lin, &[0], 2.85, Some(0.90), Some(0));
+    }
+    let bypassed = arb.choose_optimal_plan(
+        99,
+        &[SpecTreeCandidate::from_tree(bad_lin)],
+    );
+    assert!(bypassed.bypassed);
+    assert_eq!(bypassed.node_count, 1);
+}
+
+#[test]
+fn oracle_spec_tree_verify_greedy_and_lossless_leviathan_kl_zero() {
+    use athanor_sched::spec::{DraftScratch, SpeculativeVerifier, SplitMix64};
+    use athanor_sched::voi::{SpecDrafterSource, SpecTreeNode, SpecTreePlan};
+
+    let raw = vec![
+        SpecTreeNode::new(0, -1, SpecDrafterSource::Suffix).with_probs(1.0, 1.0),
+        SpecTreeNode::new(1, 0, SpecDrafterSource::Suffix).with_probs(0.6, 0.0),
+        SpecTreeNode::new(3, 1, SpecDrafterSource::Suffix).with_probs(1.0, 0.0),
+        SpecTreeNode::new(2, 0, SpecDrafterSource::Suffix).with_probs(0.4, 0.0),
+        SpecTreeNode::new(4, 3, SpecDrafterSource::Suffix).with_probs(1.0, 0.0),
+    ];
+    let plan = SpecTreePlan::from_nodes(&raw).unwrap();
+    let vocab = 6usize;
+
+    // Greedy test: root selects token 2 (node 3), node 3 selects token 4 (node 4), node 4 bonus = 5.
+    let mut g_logits = vec![-5.0_f32; plan.node_count * vocab];
+    g_logits[2] = 5.0; // node 0 -> tok 2 (child idx 3)
+    g_logits[3 * vocab + 4] = 5.0; // node 3 -> tok 4 (child idx 4)
+    g_logits[4 * vocab + 5] = 5.0; // node 4 bonus -> tok 5
+    let greedy_res = SpeculativeVerifier::verify_tree_greedy(&plan, &g_logits, vocab).unwrap();
+    assert_eq!(greedy_res.committed_tokens, vec![2, 4, 5]);
+    assert_eq!(greedy_res.accepted_node_path, vec![0, 3, 4]);
+    assert_eq!(greedy_res.accepted_draft_count, 2);
+
+    // Monte Carlo exactness check (temp > 0): both deterministic & stochastic Leviathan preserve P(tok_0 == v).
+    let logits = vec![0.4_f32, 1.8, 1.1, -0.3, 0.7, -1.2];
+    let mut row_p = Vec::new();
+    SpeculativeVerifier::softmax_rows(&logits, vocab, 0.8, &mut row_p).unwrap();
+
+    let mut all_p = Vec::with_capacity(plan.node_count * vocab);
+    for _ in 0..plan.node_count {
+        all_p.extend_from_slice(&row_p);
+    }
+
+    // Check 1: deterministic multi-branch residual (no draft_distributions).
+    let mut counts_det = vec![0usize; vocab];
+    let mut scratch = DraftScratch::default();
+    let trials = 20_000usize;
+    let mut rng = SplitMix64(0xCAFE_BEEF_1234_5678);
+    for _ in 0..trials {
+        let out = SpeculativeVerifier::verify_tree_leviathan_deterministic(
+            &plan,
+            &all_p,
+            vocab,
+            rng.next_u64(),
+            &mut scratch,
+        )
+        .unwrap();
+        counts_det[out.committed_tokens[0] as usize] += 1;
+    }
+
+    // Check 2: stochastic proposal distributions skewed differently from target (drafts sampled from row_q).
+    let q_logits = vec![1.5_f32, 0.2, 1.6, 0.9, -0.5, 0.1];
+    let mut row_q = Vec::new();
+    SpeculativeVerifier::softmax_rows(&q_logits, vocab, 1.0, &mut row_q).unwrap();
+    let sample_from_q = |r: &mut SplitMix64| -> u32 {
+        let u = r.next_f64_unit();
+        let mut cdf = 0.0_f64;
+        for (idx, &qp) in row_q.iter().enumerate() {
+            cdf += qp as f64;
+            if u < cdf {
+                return idx as u32;
+            }
+        }
+        (vocab - 1) as u32
+    };
+    let mut all_q = Vec::with_capacity(plan.node_count * vocab);
+    for _ in 0..plan.node_count {
+        all_q.extend_from_slice(&row_q);
+    }
+    let mut counts_stoch = vec![0usize; vocab];
+    for _ in 0..trials {
+        let c1 = sample_from_q(&mut rng);
+        let c2 = sample_from_q(&mut rng);
+        let d3 = sample_from_q(&mut rng);
+        let d4 = sample_from_q(&mut rng);
+        let trial_nodes = vec![
+            SpecTreeNode::new(0, -1, SpecDrafterSource::CompanionDraft),
+            SpecTreeNode::new(c1, 0, SpecDrafterSource::CompanionDraft),
+            SpecTreeNode::new(d3, 1, SpecDrafterSource::CompanionDraft),
+            SpecTreeNode::new(c2, 0, SpecDrafterSource::CompanionDraft),
+            SpecTreeNode::new(d4, 3, SpecDrafterSource::CompanionDraft),
+        ];
+        let trial_plan = SpecTreePlan::from_nodes(&trial_nodes).unwrap();
+        let out = SpeculativeVerifier::verify_tree_leviathan_stochastic(
+            &trial_plan,
+            &all_p,
+            vocab,
+            Some(&all_q),
+            rng.next_u64(),
+            &mut scratch,
+        )
+        .unwrap();
+        counts_stoch[out.committed_tokens[0] as usize] += 1;
+    }
+
+    for (name, counts) in [("deterministic", &counts_det), ("stochastic", &counts_stoch)] {
+        let mut tv = 0.0_f64;
+        let mut kl = 0.0_f64;
+        for (&cnt, &tgt_raw) in counts.iter().zip(row_p.iter()) {
+            let emp = (cnt as f64) / (trials as f64);
+            let tgt = tgt_raw as f64;
+            tv += 0.5 * (emp - tgt).abs();
+            if emp > 0.0 && tgt > 0.0 {
+                kl += emp * (emp / tgt).ln();
+            }
+        }
+        assert!(tv < 0.015, "{name} TV too large: {tv:.5}");
+        assert!(kl < 0.004, "{name} KL too large: {kl:.5}");
+    }
+}

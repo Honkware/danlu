@@ -14,6 +14,7 @@ use athanor_quant::tokenizer::Tokenizer;
 use athanor_sched::radix::{
     KV_PAGE_TOKENS, PhysicalPagePool, PrefixToken, RadixState, RetainedPayload,
 };
+use athanor_sched::voi::BayesianCeilingReport;
 use athanor_verify::automaton::JsonSchemaAutomaton;
 use athanor_verify::parity::LayerTap;
 use serde::{Deserialize, Serialize};
@@ -97,6 +98,13 @@ pub struct LoadedModel {
     radix: RadixState,
     trace: TraceRecorder,
     gguf_chat_template: Option<String>,
+    spec_enabled: bool,
+    companion_mtp_path: Option<PathBuf>,
+    last_ceiling_report: Option<BayesianCeilingReport>,
+}
+
+fn env_metal_spec_enabled(opt_enabled: bool) -> bool {
+    opt_enabled && std::env::var("ATHANOR_METAL_SPEC").ok().as_deref() != Some("0")
 }
 
 impl LoadedModel {
@@ -196,6 +204,8 @@ impl LoadedModel {
         if want_ptx {
             let mut opts = unified_opts;
             opts.max_slots = requested_slots;
+            let spec_enabled = opts.spec_enabled;
+            let companion_mtp = opts.companion_mtp_path.clone();
             let engine = crate::unified::UnifiedEngine::open_from_source(source, cfg.clone(), opts)?;
             let decode_plan =
                 build_decode_plan(&cfg, 1, requested_slots as u32, pages_per_slot as u32);
@@ -212,6 +222,9 @@ impl LoadedModel {
                 radix,
                 trace: TraceRecorder::new(),
                 gguf_chat_template: None,
+                spec_enabled,
+                companion_mtp_path: companion_mtp,
+                last_ceiling_report: None,
             });
         }
 
@@ -230,8 +243,12 @@ impl LoadedModel {
         if want_metal {
             let mut opts = unified_opts;
             opts.max_slots = requested_slots;
-            let engine =
+            let effective_spec = env_metal_spec_enabled(opts.spec_enabled);
+            opts.spec_enabled = effective_spec;
+            let companion_mtp = opts.companion_mtp_path.clone();
+            let mut engine =
                 crate::metal::UnifiedMetalEngine::open_from_source(source, cfg.clone(), opts)?;
+            engine.set_spec_enabled(effective_spec);
             let decode_plan =
                 build_decode_plan(&cfg, 1, requested_slots as u32, pages_per_slot as u32);
             let total_pages = (pages_per_slot * requested_slots).max(16);
@@ -247,6 +264,9 @@ impl LoadedModel {
                 radix,
                 trace: TraceRecorder::new(),
                 gguf_chat_template: None,
+                spec_enabled: effective_spec,
+                companion_mtp_path: companion_mtp,
+                last_ceiling_report: None,
             });
         }
 
@@ -278,6 +298,9 @@ impl LoadedModel {
             radix,
             trace: TraceRecorder::new(),
             gguf_chat_template: None,
+            spec_enabled: unified_opts.spec_enabled,
+            companion_mtp_path: unified_opts.companion_mtp_path,
+            last_ceiling_report: None,
         })
     }
 
@@ -287,6 +310,8 @@ impl LoadedModel {
         hw: &HostHardwareProfile,
     ) -> Result<Self, RuntimeError> {
         let dir = dir.as_ref();
+        let spec_enabled = opts.spec_enabled && opts.spec_mode != crate::qwen4::SpecMode::Off;
+        let companion_mtp_path = opts.companion_mtp_path.clone();
         let engine = crate::qwen4::Qwen4Engine::open(dir, opts)?;
         let config = engine.config().clone();
         let tokenizer = Tokenizer::open_model_dir(dir)?
@@ -313,15 +338,23 @@ impl LoadedModel {
             radix,
             trace: TraceRecorder::new(),
             gguf_chat_template: None,
+            spec_enabled,
+            companion_mtp_path,
+            last_ceiling_report: None,
         })
     }
 
     fn build_qwen4_metal_model(
-        engine: crate::metal::Qwen4MetalEngine,
+        mut engine: crate::metal::Qwen4MetalEngine,
         tokenizer: Tokenizer,
         gguf_chat_template: Option<String>,
         hw: &HostHardwareProfile,
     ) -> Result<Self, RuntimeError> {
+        let effective_spec = env_metal_spec_enabled(
+            engine.opts.spec_enabled && engine.opts.spec_mode != crate::qwen4::SpecMode::Off,
+        );
+        engine.set_spec_enabled(effective_spec);
+        let companion_mtp_path = engine.opts.companion_mtp_path.clone();
         let config = engine.config().clone();
         let mut vram_plan = plan_vram(&config, hw, None)?;
         vram_plan.max_concurrent_slots = 1;
@@ -344,6 +377,9 @@ impl LoadedModel {
             radix,
             trace: TraceRecorder::new(),
             gguf_chat_template,
+            spec_enabled: effective_spec,
+            companion_mtp_path,
+            last_ceiling_report: None,
         })
     }
 
@@ -428,9 +464,17 @@ impl LoadedModel {
                 let (_want_cuda, want_metal_qwen4) =
                     qwen4_accelerator_routing(hw, pref, unified_opts.device_ordinal)?;
                 if want_metal_qwen4 {
+                    let effective_spec = env_metal_spec_enabled(unified_opts.spec_enabled);
                     let q_opts = crate::qwen4::Qwen4Options {
                         device_ordinal: unified_opts.device_ordinal,
                         max_seq_len: unified_opts.max_seq_len,
+                        spec_enabled: effective_spec,
+                        spec_mode: if effective_spec {
+                            crate::qwen4::SpecMode::BayesianCascade
+                        } else {
+                            crate::qwen4::SpecMode::Off
+                        },
+                        companion_mtp_path: unified_opts.companion_mtp_path.clone(),
                         ..crate::qwen4::Qwen4Options::default()
                     };
                     let engine = crate::metal::Qwen4MetalEngine::open(&gguf_path, q_opts)?;
@@ -456,12 +500,32 @@ impl LoadedModel {
                 qwen4_accelerator_routing(hw, pref, unified_opts.device_ordinal)?;
             if let Ok(cfg) = load_config_from_dir(base_dir) && cfg.is_qwen4_moe() {
                 if want_cuda {
-                    return Self::open_qwen4(base_dir, crate::qwen4::Qwen4Options::default(), hw);
-                }
-                if want_metal_qwen4 {
                     let q_opts = crate::qwen4::Qwen4Options {
                         device_ordinal: unified_opts.device_ordinal,
                         max_seq_len: unified_opts.max_seq_len,
+                        spec_enabled: unified_opts.spec_enabled,
+                        spec_mode: if unified_opts.spec_enabled {
+                            crate::qwen4::SpecMode::BayesianCascade
+                        } else {
+                            crate::qwen4::SpecMode::Off
+                        },
+                        companion_mtp_path: unified_opts.companion_mtp_path.clone(),
+                        ..crate::qwen4::Qwen4Options::default()
+                    };
+                    return Self::open_qwen4(base_dir, q_opts, hw);
+                }
+                if want_metal_qwen4 {
+                    let effective_spec = env_metal_spec_enabled(unified_opts.spec_enabled);
+                    let q_opts = crate::qwen4::Qwen4Options {
+                        device_ordinal: unified_opts.device_ordinal,
+                        max_seq_len: unified_opts.max_seq_len,
+                        spec_enabled: effective_spec,
+                        spec_mode: if effective_spec {
+                            crate::qwen4::SpecMode::BayesianCascade
+                        } else {
+                            crate::qwen4::SpecMode::Off
+                        },
+                        companion_mtp_path: unified_opts.companion_mtp_path.clone(),
                         ..crate::qwen4::Qwen4Options::default()
                     };
                     return Self::open_qwen4_metal(base_dir, q_opts, hw);
@@ -514,6 +578,58 @@ impl LoadedModel {
 
     pub fn decode_plan(&self) -> &DecodePlan {
         &self.decode_plan
+    }
+
+    pub fn set_spec_enabled(&mut self, enabled: bool) {
+        self.spec_enabled = enabled;
+        match &mut self.backend {
+            ExecutionBackend::Metal(eng) => eng.set_spec_enabled(enabled),
+            ExecutionBackend::Qwen4Metal(eng) => eng.set_spec_enabled(enabled),
+            ExecutionBackend::Qwen4(q) => {
+                q.opts.spec_enabled = enabled;
+                q.opts.spec_mode = if enabled {
+                    crate::qwen4::SpecMode::BayesianCascade
+                } else {
+                    crate::qwen4::SpecMode::Off
+                };
+            }
+            ExecutionBackend::Cpu(_) | ExecutionBackend::Ptx(_) => {}
+        }
+    }
+
+    pub fn spec_enabled(&self) -> bool {
+        self.spec_enabled
+    }
+
+    pub fn companion_mtp_path(&self) -> Option<&Path> {
+        self.companion_mtp_path.as_deref()
+    }
+
+    pub fn active_bytes_per_token(&self) -> u64 {
+        match &self.backend {
+            ExecutionBackend::Qwen4Metal(eng) => eng.active_bytes_per_token(),
+            ExecutionBackend::Qwen4(q) => q.active_bytes_per_token(),
+            ExecutionBackend::Metal(eng) => eng.active_bytes_per_token(),
+            ExecutionBackend::Ptx(_) | ExecutionBackend::Cpu(_) => {
+                self.vram_plan.estimated_weight_bytes
+            }
+        }
+    }
+
+    pub fn ceiling_report(&self) -> Option<BayesianCeilingReport> {
+        match &self.backend {
+            ExecutionBackend::Metal(eng) => {
+                eng.ceiling_report().or_else(|| self.last_ceiling_report.clone())
+            }
+            ExecutionBackend::Qwen4Metal(eng) => Some(eng.ceiling_report()),
+            ExecutionBackend::Qwen4(_) | ExecutionBackend::Ptx(_) | ExecutionBackend::Cpu(_) => {
+                self.last_ceiling_report.clone()
+            }
+        }
+    }
+
+    pub fn set_ceiling_report(&mut self, report: BayesianCeilingReport) {
+        self.last_ceiling_report = Some(report);
     }
 
     pub fn is_qwen4(&self) -> bool {

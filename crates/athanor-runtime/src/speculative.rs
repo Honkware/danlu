@@ -6,7 +6,9 @@ use crate::sampling::{
 };
 use athanor_quant::Tokenizer;
 use athanor_sched::spec::{AdaptiveDraftPolicy, DraftPolicyKind, SplitMix64};
-use athanor_sched::voi::BayesianVoiArbiter;
+use athanor_sched::voi::{
+    BayesianCeilingReport, BayesianVoiArbiter, SpecDrafterSource, SpecTreePlan,
+};
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -19,6 +21,7 @@ pub struct SpeculativeRunStats {
     pub repetition_stopped: bool,
     pub ttft_ms: f64,
     pub decode_ms: f64,
+    pub ceiling_report: Option<BayesianCeilingReport>,
 }
 
 struct StackUtf8 {
@@ -246,6 +249,7 @@ where
                 repetition_stopped: report.repetition_stopped,
                 ttft_ms: run_stats.ttft_ms,
                 decode_ms: run_stats.decode_ms,
+                ceiling_report: None,
             },
         ));
     }
@@ -365,6 +369,7 @@ where
             repetition_stopped,
             ttft_ms,
             decode_ms: decode_start.elapsed().as_secs_f64() * 1000.0,
+            ceiling_report: None,
         },
     ))
 }
@@ -1033,6 +1038,20 @@ where
                 .then(|| draft_time_ms / (draft_calls as f64));
             voi_arbiter.observe_dflash_round(block_k, matching_draft);
             voi_arbiter.update_step_cost(block_k + 1, verify_ms, per_draft_ms);
+            if let Ok(plan) = SpecTreePlan::from_linear(
+                generated.last().copied().unwrap_or(0),
+                SpecDrafterSource::CompanionDraft,
+                &draft_tokens,
+            ) {
+                let path = plan.path_to_node(matching_draft);
+                voi_arbiter.observe_tree_round(
+                    &plan,
+                    &path,
+                    verify_ms,
+                    Some(draft_time_ms),
+                    None,
+                );
+            }
             voi_rounds += 1;
         }
     }
@@ -1053,6 +1072,7 @@ where
             repetition_stopped,
             ttft_ms,
             decode_ms: decode_start.elapsed().as_secs_f64() * 1000.0,
+            ceiling_report: Some(voi_arbiter.ceiling_report()),
         },
     ))
 }
@@ -1787,6 +1807,7 @@ where
             repetition_stopped,
             ttft_ms,
             decode_ms: decode_start.elapsed().as_secs_f64() * 1000.0,
+            ceiling_report: None,
         },
     ))
 }

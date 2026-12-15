@@ -292,6 +292,338 @@ impl ConjugateBeta {
     }
 }
 
+pub const MAX_SPEC_TREE_NODES: usize = 16;
+pub const SPEC_TREE_MAX_DEPTH: usize = 15;
+pub const SPEC_DRAFTER_COUNT: usize = 4;
+pub const TREE_VERIFY_WIDTHS: [usize; 5] = [1, 2, 4, 8, 16];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SpecDrafterSource {
+    Mtp = 0,
+    DFlash2 = 1,
+    Suffix = 2,
+    CompanionDraft = 3,
+}
+
+impl SpecDrafterSource {
+    pub const ALL: [Self; SPEC_DRAFTER_COUNT] = [
+        Self::Mtp,
+        Self::DFlash2,
+        Self::Suffix,
+        Self::CompanionDraft,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpecTreeNode {
+    pub token_id: u32,
+    pub parent_idx: i8,
+    pub depth: u8,
+    pub source: SpecDrafterSource,
+    pub draft_prob: f32,
+    pub cond_accept_prior: f32,
+}
+
+impl Default for SpecTreeNode {
+    fn default() -> Self {
+        Self {
+            token_id: 0,
+            parent_idx: -1,
+            depth: 0,
+            source: SpecDrafterSource::Suffix,
+            draft_prob: 1.0,
+            cond_accept_prior: 0.0,
+        }
+    }
+}
+
+impl SpecTreeNode {
+    pub fn new(token_id: u32, parent_idx: i8, source: SpecDrafterSource) -> Self {
+        Self {
+            token_id,
+            parent_idx,
+            depth: if parent_idx < 0 { 0 } else { 1 },
+            source,
+            draft_prob: 1.0,
+            cond_accept_prior: 0.0,
+        }
+    }
+
+    pub fn with_probs(mut self, draft_prob: f32, cond_accept_prior: f32) -> Self {
+        self.draft_prob = draft_prob;
+        self.cond_accept_prior = cond_accept_prior;
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpecTreePlan {
+    pub node_count: usize,
+    pub nodes: [SpecTreeNode; MAX_SPEC_TREE_NODES],
+    pub parent_idx: [i8; MAX_SPEC_TREE_NODES],
+    pub tree_mask: [u16; MAX_SPEC_TREE_NODES],
+    pub depth: [u8; MAX_SPEC_TREE_NODES],
+    pub primary_source: SpecDrafterSource,
+    pub verify_width: usize,
+    pub expected_accepted: f64,
+    pub expected_round_ms: f64,
+    pub expected_tok_per_ms: f64,
+    pub bypassed: bool,
+}
+
+impl SpecTreePlan {
+    pub fn plain_decode(root_token: u32) -> Self {
+        let mut nodes = [SpecTreeNode::default(); MAX_SPEC_TREE_NODES];
+        nodes[0] = SpecTreeNode {
+            token_id: root_token,
+            parent_idx: -1,
+            depth: 0,
+            source: SpecDrafterSource::Suffix,
+            draft_prob: 1.0,
+            cond_accept_prior: 1.0,
+        };
+        let mut parent_idx = [-1i8; MAX_SPEC_TREE_NODES];
+        parent_idx[0] = -1;
+        let mut tree_mask = [0u16; MAX_SPEC_TREE_NODES];
+        tree_mask[0] = 1;
+        let depth = [0u8; MAX_SPEC_TREE_NODES];
+        Self {
+            node_count: 1,
+            nodes,
+            parent_idx,
+            tree_mask,
+            depth,
+            primary_source: SpecDrafterSource::Suffix,
+            verify_width: 1,
+            expected_accepted: 1.0,
+            expected_round_ms: DEFAULT_TREE_VERIFY_MS[0],
+            expected_tok_per_ms: 1.0 / DEFAULT_TREE_VERIFY_MS[0],
+            bypassed: true,
+        }
+    }
+
+    pub fn from_linear(
+        root_token: u32,
+        source: SpecDrafterSource,
+        draft_tokens: &[u32],
+    ) -> Result<Self, SchedError> {
+        if draft_tokens.len() > SPEC_TREE_MAX_DEPTH {
+            return Err(SchedError::InvalidConfig(format!(
+                "linear draft length {} exceeds max {}",
+                draft_tokens.len(),
+                SPEC_TREE_MAX_DEPTH
+            )));
+        }
+        let mut raw_nodes = Vec::with_capacity(1 + draft_tokens.len());
+        raw_nodes.push(SpecTreeNode {
+            token_id: root_token,
+            parent_idx: -1,
+            depth: 0,
+            source,
+            draft_prob: 1.0,
+            cond_accept_prior: 1.0,
+        });
+        for (i, &tok) in draft_tokens.iter().enumerate() {
+            raw_nodes.push(SpecTreeNode::new(tok, i as i8, source));
+        }
+        Self::from_nodes(&raw_nodes)
+    }
+
+    pub fn from_nodes(raw_nodes: &[SpecTreeNode]) -> Result<Self, SchedError> {
+        if raw_nodes.is_empty() || raw_nodes.len() > MAX_SPEC_TREE_NODES {
+            return Err(SchedError::InvalidConfig(format!(
+                "spec tree node_count {} must be in 1..={MAX_SPEC_TREE_NODES}",
+                raw_nodes.len()
+            )));
+        }
+        if raw_nodes[0].parent_idx >= 0 {
+            return Err(SchedError::InvalidConfig(
+                "spec tree root node 0 must have parent_idx < 0".into(),
+            ));
+        }
+
+        let mut nodes = [SpecTreeNode::default(); MAX_SPEC_TREE_NODES];
+        let mut parent_idx = [-1i8; MAX_SPEC_TREE_NODES];
+        let mut tree_mask = [0u16; MAX_SPEC_TREE_NODES];
+        let mut depth = [0u8; MAX_SPEC_TREE_NODES];
+
+        nodes[0] = raw_nodes[0];
+        nodes[0].parent_idx = -1;
+        nodes[0].depth = 0;
+        parent_idx[0] = -1;
+        tree_mask[0] = 1;
+        depth[0] = 0;
+
+        for (i, &raw) in raw_nodes.iter().enumerate().skip(1) {
+            if raw.parent_idx < 0 || (raw.parent_idx as usize) >= i {
+                return Err(SchedError::InvalidConfig(format!(
+                    "spec tree node {i} has non-topological parent_idx {}",
+                    raw.parent_idx
+                )));
+            }
+            let p = raw.parent_idx as usize;
+            let d = depth[p].checked_add(1).ok_or_else(|| {
+                SchedError::InvalidConfig("spec tree depth overflow".into())
+            })?;
+            if (d as usize) > SPEC_TREE_MAX_DEPTH {
+                return Err(SchedError::InvalidConfig(format!(
+                    "spec tree depth {d} exceeds {SPEC_TREE_MAX_DEPTH}"
+                )));
+            }
+            nodes[i] = raw;
+            nodes[i].parent_idx = p as i8;
+            nodes[i].depth = d;
+            parent_idx[i] = p as i8;
+            depth[i] = d;
+            tree_mask[i] = tree_mask[p] | (1u16 << i);
+        }
+
+        let primary_source = raw_nodes.get(1).map_or(raw_nodes[0].source, |n| n.source);
+        let node_count = raw_nodes.len();
+        Ok(Self {
+            node_count,
+            nodes,
+            parent_idx,
+            tree_mask,
+            depth,
+            primary_source,
+            verify_width: snap_tree_width(node_count),
+            expected_accepted: 1.0,
+            expected_round_ms: DEFAULT_TREE_VERIFY_MS[0],
+            expected_tok_per_ms: 1.0 / DEFAULT_TREE_VERIFY_MS[0],
+            bypassed: node_count <= 1,
+        })
+    }
+
+    #[inline]
+    pub fn draft_count(&self) -> usize {
+        self.node_count.saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn active_nodes(&self) -> &[SpecTreeNode] {
+        &self.nodes[..self.node_count]
+    }
+
+    pub fn tokens(&self) -> Vec<u32> {
+        self.active_nodes().iter().map(|n| n.token_id).collect()
+    }
+
+    pub fn parent_idx_i32(&self) -> [i32; MAX_SPEC_TREE_NODES] {
+        let mut out = [-1i32; MAX_SPEC_TREE_NODES];
+        for (dst, &src) in out.iter_mut().zip(self.parent_idx.iter()).take(self.node_count) {
+            *dst = src as i32;
+        }
+        out
+    }
+
+    pub fn path_to_node(&self, node_idx: usize) -> Vec<usize> {
+        if node_idx >= self.node_count {
+            return Vec::new();
+        }
+        let mut rev = Vec::with_capacity(self.depth[node_idx] as usize + 1);
+        let mut cur = node_idx as i8;
+        while cur >= 0 {
+            let idx = cur as usize;
+            rev.push(idx);
+            cur = self.parent_idx[idx];
+        }
+        rev.reverse();
+        rev
+    }
+
+    pub fn children_of(&self, parent: usize) -> Vec<usize> {
+        if parent >= self.node_count {
+            return Vec::new();
+        }
+        let target_p = parent as i8;
+        (parent + 1..self.node_count)
+            .filter(|&i| self.parent_idx[i] == target_p)
+            .collect()
+    }
+
+    pub fn prefix_subtree(&self, keep_nodes: usize) -> Self {
+        let keep = keep_nodes.clamp(1, self.node_count);
+        if keep == 1 {
+            return Self::plain_decode(self.nodes[0].token_id);
+        }
+        Self::from_nodes(&self.nodes[..keep])
+            .unwrap_or_else(|_| Self::plain_decode(self.nodes[0].token_id))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpecTreeCandidate {
+    pub plan: SpecTreePlan,
+    pub draft_cost_ms_override: Option<f64>,
+    pub can_prune_to_prefix: bool,
+}
+
+impl SpecTreeCandidate {
+    pub fn from_tree(plan: SpecTreePlan) -> Self {
+        Self {
+            plan,
+            draft_cost_ms_override: None,
+            can_prune_to_prefix: true,
+        }
+    }
+
+    pub fn from_linear(
+        root_token: u32,
+        source: SpecDrafterSource,
+        draft_tokens: &[u32],
+        confs: Option<&[f32]>,
+    ) -> Result<Self, SchedError> {
+        let mut plan = SpecTreePlan::from_linear(root_token, source, draft_tokens)?;
+        if let Some(cs) = confs {
+            for (i, &c) in cs.iter().enumerate().take(plan.draft_count()) {
+                plan.nodes[i + 1].cond_accept_prior = c;
+            }
+        }
+        Ok(Self {
+            plan,
+            draft_cost_ms_override: None,
+            can_prune_to_prefix: true,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BayesianCeilingTracker {
+    pub rounds: usize,
+    pub total_tokens: usize,
+    pub total_elapsed_ms: f64,
+    pub bypass_rounds: usize,
+    pub total_draft_accepted: usize,
+    pub static_tokens_by_width: [usize; 5],
+    pub static_elapsed_by_width: [f64; 5],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BayesianCeilingReport {
+    pub rounds: usize,
+    pub total_tokens: usize,
+    pub total_elapsed_ms: f64,
+    pub live_tok_per_s: f64,
+    pub baseline_plain_tok_per_s: f64,
+    pub speedup_vs_plain: f64,
+    pub hindsight_best_width: usize,
+    pub hindsight_best_tok_per_s: f64,
+    pub live_vs_hindsight_ratio: f64,
+    pub t_verify_ms: [f64; 5],
+    pub verify_flatness_8_over_1: f64,
+    pub verify_flatness_16_over_1: f64,
+    pub bypass_rounds: usize,
+    pub bypass_fraction: f64,
+    pub mean_accepted_per_round: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpecArbiterPlan {
     PlainDecode,
@@ -303,8 +635,10 @@ pub enum SpecArbiterPlan {
 }
 
 /// Bayesian Value-of-Information speculative arbiter maximizing E[accepted_tokens] / E[round_ms]
-/// across captured CUDA graph widths {1, 4, 8, 12, 16}.
+/// across captured CUDA graph widths {1, 4, 8, 12, 16} and Metal tree widths {1, 2, 4, 8, 16}.
 const DEFAULT_VERIFY_MS: [f64; 5] = [2.25, 2.75, 3.45, 4.10, 4.75];
+const DEFAULT_TREE_VERIFY_MS: [f64; 5] = [2.25, 2.38, 2.55, 2.85, 3.35];
+const DEFAULT_DRAFTER_COST_MS: [f64; SPEC_DRAFTER_COUNT] = [0.45, 0.72, 0.02, 0.95];
 const DEFAULT_POS_ACCEPT_EMA: [f64; 8] = [0.75, 0.62, 0.50, 0.40, 0.32, 0.25, 0.20, 0.16];
 const DEFAULT_STEP_SLOPE_MS: f64 = (DEFAULT_VERIFY_MS[2] - DEFAULT_VERIFY_MS[0]) / 7.0;
 const POS_ACCEPT_EMA_ALPHA: f64 = 0.20;
@@ -384,6 +718,28 @@ pub struct BayesianVoiArbiter {
     pub t1_ms: f64,
     pub step_slope_ms: f64,
     pub has_slope_obs: bool,
+    pub drafter_depth_post: [[ConjugateBeta; SPEC_TREE_MAX_DEPTH]; SPEC_DRAFTER_COUNT],
+    pub drafter_cost_ms: [f64; SPEC_DRAFTER_COUNT],
+    pub has_drafter_cost_obs: [bool; SPEC_DRAFTER_COUNT],
+    pub tree_verify_ms: [f64; 5],
+    pub has_tree_verify_obs: [bool; 5],
+    pub ceiling_tracker: BayesianCeilingTracker,
+}
+
+fn default_drafter_depth_post() -> [[ConjugateBeta; SPEC_TREE_MAX_DEPTH]; SPEC_DRAFTER_COUNT] {
+    let dummy = ConjugateBeta::from_prior(0.5, 2.0);
+    let mut out = [[dummy; SPEC_TREE_MAX_DEPTH]; SPEC_DRAFTER_COUNT];
+    for d in 0..SPEC_TREE_MAX_DEPTH {
+        let df = (0.90 - 0.048 * (d as f64)).clamp(0.24, 0.92);
+        let mtp = (0.80 - 0.042 * (d as f64)).clamp(0.18, 0.85);
+        let sfx = (0.78 - 0.036 * (d as f64)).clamp(0.24, 0.88);
+        let cmp = (0.84 - 0.040 * (d as f64)).clamp(0.26, 0.88);
+        out[SpecDrafterSource::Mtp.index()][d] = ConjugateBeta::from_prior(mtp, 3.5);
+        out[SpecDrafterSource::DFlash2.index()][d] = ConjugateBeta::from_prior(df, 4.0);
+        out[SpecDrafterSource::Suffix.index()][d] = ConjugateBeta::from_prior(sfx, 3.0);
+        out[SpecDrafterSource::CompanionDraft.index()][d] = ConjugateBeta::from_prior(cmp, 3.5);
+    }
+    out
 }
 
 impl Default for BayesianVoiArbiter {
@@ -412,6 +768,12 @@ impl Default for BayesianVoiArbiter {
             t1_ms: DEFAULT_VERIFY_MS[0],
             step_slope_ms: DEFAULT_STEP_SLOPE_MS,
             has_slope_obs: false,
+            drafter_depth_post: default_drafter_depth_post(),
+            drafter_cost_ms: DEFAULT_DRAFTER_COST_MS,
+            has_drafter_cost_obs: [false; SPEC_DRAFTER_COUNT],
+            tree_verify_ms: DEFAULT_TREE_VERIFY_MS,
+            has_tree_verify_obs: [false; 5],
+            ceiling_tracker: BayesianCeilingTracker::default(),
         }
     }
 }
@@ -707,6 +1069,381 @@ impl BayesianVoiArbiter {
         }
 
         best_plan
+    }
+
+    pub fn tree_verify_cost_ms(&self, width: usize) -> f64 {
+        let w = width.clamp(1, MAX_SPEC_TREE_NODES);
+        for (idx, &rung) in TREE_VERIFY_WIDTHS.iter().enumerate() {
+            if w == rung {
+                return self.tree_verify_ms[idx].max(1e-6);
+            }
+            if w < rung && idx > 0 {
+                let w_lo = TREE_VERIFY_WIDTHS[idx - 1] as f64;
+                let w_hi = rung as f64;
+                let frac = ((w as f64) - w_lo) / (w_hi - w_lo);
+                let lo_ms = self.tree_verify_ms[idx - 1];
+                let hi_ms = self.tree_verify_ms[idx];
+                return (lo_ms + frac * (hi_ms - lo_ms)).max(1e-6);
+            }
+        }
+        self.tree_verify_ms[4].max(1e-6)
+    }
+
+    pub fn drafter_cost(&self, source: SpecDrafterSource) -> f64 {
+        self.drafter_cost_ms[source.index()].max(0.0)
+    }
+
+    pub fn drafter_depth_accept_prob(&self, source: SpecDrafterSource, depth_1_based: usize) -> f64 {
+        let idx = depth_1_based.saturating_sub(1).min(SPEC_TREE_MAX_DEPTH - 1);
+        self.drafter_depth_post[source.index()][idx].mean()
+    }
+
+    pub fn observe_tree_verify_cost(
+        &mut self,
+        width: usize,
+        verify_ms: f64,
+        source: Option<SpecDrafterSource>,
+        draft_ms: Option<f64>,
+    ) {
+        if verify_ms.is_finite() && verify_ms > 0.0 {
+            let idx = tree_rung_idx(width);
+            if self.has_tree_verify_obs[idx] {
+                self.tree_verify_ms[idx] = 0.85 * self.tree_verify_ms[idx] + 0.15 * verify_ms;
+            } else {
+                self.tree_verify_ms[idx] = verify_ms;
+                self.has_tree_verify_obs[idx] = true;
+            }
+            let (obs_sum, def_sum) = self
+                .tree_verify_ms
+                .iter()
+                .zip(DEFAULT_TREE_VERIFY_MS)
+                .zip(self.has_tree_verify_obs)
+                .filter(|((_, _), seen)| *seen)
+                .fold((0.0_f64, 0.0_f64), |(o, d), ((cur, def), _)| (o + *cur, d + def));
+            if def_sum > 0.0 {
+                let scale = obs_sum / def_sum;
+                for ((cur, def), seen) in self
+                    .tree_verify_ms
+                    .iter_mut()
+                    .zip(DEFAULT_TREE_VERIFY_MS)
+                    .zip(self.has_tree_verify_obs)
+                {
+                    if !seen {
+                        *cur = def * scale;
+                    }
+                }
+            }
+        }
+        if let (Some(src), Some(dms)) = (source, draft_ms)
+            && dms.is_finite()
+            && dms >= 0.0
+        {
+            let s_idx = src.index();
+            if self.has_drafter_cost_obs[s_idx] {
+                self.drafter_cost_ms[s_idx] = 0.85 * self.drafter_cost_ms[s_idx] + 0.15 * dms;
+            } else {
+                self.drafter_cost_ms[s_idx] = dms;
+                self.has_drafter_cost_obs[s_idx] = true;
+            }
+        }
+    }
+
+    pub fn score_tree_plan(&self, plan: &mut SpecTreePlan, draft_cost_override: Option<f64>) {
+        if plan.node_count <= 1 {
+            let t1 = self.tree_verify_cost_ms(1);
+            plan.verify_width = 1;
+            plan.expected_accepted = 1.0;
+            plan.expected_round_ms = t1;
+            plan.expected_tok_per_ms = 1.0 / t1;
+            plan.bypassed = true;
+            return;
+        }
+
+        let mut surv = [0.0_f64; MAX_SPEC_TREE_NODES];
+        let mut sibling_used = [0.0_f64; MAX_SPEC_TREE_NODES];
+        let mut first_child_q = [0.0_f64; MAX_SPEC_TREE_NODES];
+        surv[0] = 1.0;
+        let mut expected = 1.0_f64;
+
+        for i in 1..plan.node_count {
+            let node = plan.nodes[i];
+            let p = plan.parent_idx[i] as usize;
+            let d = (node.depth as usize).max(1);
+            let post_p = self.drafter_depth_accept_prob(node.source, d);
+            let q_node = if node.draft_prob.is_finite() && node.draft_prob > 0.0 {
+                (node.draft_prob as f64).clamp(0.01, 1.0)
+            } else {
+                1.0
+            };
+
+            let raw_p = if node.cond_accept_prior.is_finite() && node.cond_accept_prior > 0.0 {
+                0.5 * post_p + 0.5 * (node.cond_accept_prior as f64).clamp(0.01, 0.99)
+            } else if first_child_q[p] <= 0.0 {
+                post_p
+            } else {
+                post_p * (q_node / first_child_q[p]).clamp(0.05, 1.0)
+            };
+
+            if first_child_q[p] <= 0.0 {
+                first_child_q[p] = q_node;
+            }
+            let rem = (1.0 - sibling_used[p]).max(0.0);
+            let eff_p = raw_p.clamp(0.0, 0.99).min(rem);
+            sibling_used[p] += eff_p;
+            surv[i] = surv[p] * eff_p;
+            expected += surv[i];
+        }
+
+        let t_draft = draft_cost_override
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or_else(|| self.drafter_cost(plan.primary_source));
+        let t_verify = self.tree_verify_cost_ms(plan.node_count);
+        let round_ms = (t_draft + t_verify).max(1e-6);
+
+        plan.verify_width = snap_tree_width(plan.node_count);
+        plan.expected_accepted = expected;
+        plan.expected_round_ms = round_ms;
+        plan.expected_tok_per_ms = expected / round_ms;
+        plan.bypassed = false;
+    }
+
+    /// Selects the highest-throughput tree plan across all candidate drafters and valid pruned
+    /// prefixes, automatically falling back to `k = 0` plain decode (`bypassed = true`) when
+    /// speculation cannot beat plain decode throughput `1 / T_verify(1)`.
+    pub fn choose_optimal_plan(
+        &self,
+        root_token: u32,
+        candidates: &[SpecTreeCandidate],
+    ) -> SpecTreePlan {
+        let mut best = SpecTreePlan::plain_decode(root_token);
+        self.score_tree_plan(&mut best, None);
+        let plain_rate = best.expected_tok_per_ms;
+
+        for cand in candidates {
+            if cand.plan.node_count <= 1 {
+                continue;
+            }
+            let min_keep = if cand.can_prune_to_prefix {
+                2
+            } else {
+                cand.plan.node_count
+            };
+            for keep in min_keep..=cand.plan.node_count {
+                let mut sub = if keep == cand.plan.node_count {
+                    cand.plan.clone()
+                } else {
+                    cand.plan.prefix_subtree(keep)
+                };
+                self.score_tree_plan(&mut sub, cand.draft_cost_ms_override);
+                // Require a small 1% net throughput margin before leaving plain decode.
+                let beats_plain = sub.expected_tok_per_ms > plain_rate * 1.01;
+                if beats_plain
+                    && (sub.expected_tok_per_ms > best.expected_tok_per_ms + 1e-12
+                        || ((sub.expected_tok_per_ms - best.expected_tok_per_ms).abs() <= 1e-12
+                            && sub.node_count < best.node_count))
+                {
+                    best = sub;
+                }
+            }
+        }
+        best
+    }
+
+    pub fn observe_tree_round(
+        &mut self,
+        plan: &SpecTreePlan,
+        accepted_node_path: &[usize],
+        verify_ms: f64,
+        draft_ms: Option<f64>,
+        potential_match_depth: Option<usize>,
+    ) {
+        let cap = 32.0;
+        let actual_path: &[usize] = if accepted_node_path.is_empty() {
+            &[0]
+        } else {
+            accepted_node_path
+        };
+
+        // Update depth posteriors for every accepted draft node after root 0.
+        for &node_idx in actual_path.iter().skip(1) {
+            if node_idx < plan.node_count {
+                let node = plan.nodes[node_idx];
+                let d_idx = (node.depth as usize).saturating_sub(1).min(SPEC_TREE_MAX_DEPTH - 1);
+                self.drafter_depth_post[node.source.index()][d_idx]
+                    .observe(true, self.posterior_decay, cap);
+                self.accept_post.observe(true, self.posterior_decay, cap);
+                match node.source {
+                    SpecDrafterSource::DFlash2 => {
+                        if d_idx < self.dflash_pos_post.len() {
+                            self.dflash_pos_post[d_idx].observe(true, self.posterior_decay, cap);
+                        }
+                    }
+                    SpecDrafterSource::Suffix => {
+                        if d_idx < self.suffix_pos_post.len() {
+                            self.suffix_pos_post[d_idx].observe(true, self.posterior_decay, cap);
+                        }
+                    }
+                    SpecDrafterSource::Mtp | SpecDrafterSource::CompanionDraft => {}
+                }
+            }
+        }
+
+        // Observe rejections on unaccepted children of the final accepted node.
+        if let Some(&last_acc) = actual_path.last() {
+            for child_idx in plan.children_of(last_acc) {
+                let node = plan.nodes[child_idx];
+                let d_idx = (node.depth as usize).saturating_sub(1).min(SPEC_TREE_MAX_DEPTH - 1);
+                self.drafter_depth_post[node.source.index()][d_idx]
+                    .observe(false, self.posterior_decay, cap);
+                self.accept_post.observe(false, self.posterior_decay, cap);
+                match node.source {
+                    SpecDrafterSource::DFlash2 => {
+                        if d_idx < self.dflash_pos_post.len() {
+                            self.dflash_pos_post[d_idx].observe(false, self.posterior_decay, cap);
+                        }
+                    }
+                    SpecDrafterSource::Suffix => {
+                        if d_idx < self.suffix_pos_post.len() {
+                            self.suffix_pos_post[d_idx].observe(false, self.posterior_decay, cap);
+                        }
+                    }
+                    SpecDrafterSource::Mtp | SpecDrafterSource::CompanionDraft => {}
+                }
+            }
+        }
+
+        let obs_draft_ms = draft_ms.unwrap_or(0.0).max(0.0);
+        let obs_verify_ms = if verify_ms.is_finite() && verify_ms > 0.0 {
+            verify_ms
+        } else {
+            self.tree_verify_cost_ms(plan.node_count)
+        };
+        let src_opt = (!plan.bypassed && plan.node_count > 1).then_some(plan.primary_source);
+        self.observe_tree_verify_cost(plan.node_count, obs_verify_ms, src_opt, draft_ms);
+        self.update_step_cost(plan.node_count, obs_verify_ms, src_opt.and(draft_ms));
+
+        let accepted_draft = actual_path.len().saturating_sub(1);
+        let emitted = 1 + accepted_draft;
+        self.ceiling_tracker.rounds += 1;
+        self.ceiling_tracker.total_tokens += emitted;
+        self.ceiling_tracker.total_elapsed_ms += obs_verify_ms + obs_draft_ms;
+        self.ceiling_tracker.total_draft_accepted += accepted_draft;
+        if plan.bypassed || plan.node_count <= 1 {
+            self.ceiling_tracker.bypass_rounds += 1;
+        }
+
+        let max_oracle_match = potential_match_depth.unwrap_or(accepted_draft);
+        let round_draft_cost = if plan.bypassed {
+            self.drafter_cost(plan.primary_source)
+        } else {
+            obs_draft_ms
+        };
+        for (rung_idx, &w) in TREE_VERIFY_WIDTHS.iter().enumerate() {
+            let static_acc = if w <= 1 {
+                0
+            } else {
+                max_oracle_match.min(w - 1)
+            };
+            let static_draft_ms = if w <= 1 { 0.0 } else { round_draft_cost };
+            let static_verify_ms = if w == plan.node_count {
+                obs_verify_ms
+            } else {
+                self.tree_verify_cost_ms(w)
+            };
+            self.ceiling_tracker.static_tokens_by_width[rung_idx] += 1 + static_acc;
+            self.ceiling_tracker.static_elapsed_by_width[rung_idx] +=
+                static_verify_ms + static_draft_ms;
+        }
+    }
+
+    pub fn ceiling_report(&self) -> BayesianCeilingReport {
+        let tr = &self.ceiling_tracker;
+        let t_verify_ms = self.tree_verify_ms;
+        let baseline_plain_tok_per_s = 1000.0 / t_verify_ms[0].max(1e-6);
+        let live_tok_per_s = if tr.total_elapsed_ms > 0.0 {
+            (tr.total_tokens as f64) * 1000.0 / tr.total_elapsed_ms
+        } else {
+            baseline_plain_tok_per_s
+        };
+        let speedup_vs_plain = live_tok_per_s / baseline_plain_tok_per_s.max(1e-6);
+
+        let mut hindsight_best_width = 1usize;
+        let mut hindsight_best_tok_per_s = baseline_plain_tok_per_s;
+        if tr.rounds > 0 {
+            hindsight_best_tok_per_s = 0.0;
+            for (idx, &w) in TREE_VERIFY_WIDTHS.iter().enumerate() {
+                let ms = tr.static_elapsed_by_width[idx];
+                let tps = if ms > 0.0 {
+                    (tr.static_tokens_by_width[idx] as f64) * 1000.0 / ms
+                } else {
+                    0.0
+                };
+                if tps > hindsight_best_tok_per_s {
+                    hindsight_best_tok_per_s = tps;
+                    hindsight_best_width = w;
+                }
+            }
+        }
+        let live_vs_hindsight_ratio = if hindsight_best_tok_per_s > 0.0 {
+            live_tok_per_s / hindsight_best_tok_per_s
+        } else {
+            1.0
+        };
+        let t1 = t_verify_ms[0].max(1e-6);
+        let verify_flatness_8_over_1 = t_verify_ms[3] / t1;
+        let verify_flatness_16_over_1 = t_verify_ms[4] / t1;
+        let bypass_fraction = if tr.rounds > 0 {
+            (tr.bypass_rounds as f64) / (tr.rounds as f64)
+        } else {
+            0.0
+        };
+        let mean_accepted_per_round = if tr.rounds > 0 {
+            (tr.total_tokens as f64) / (tr.rounds as f64)
+        } else {
+            1.0
+        };
+
+        BayesianCeilingReport {
+            rounds: tr.rounds,
+            total_tokens: tr.total_tokens,
+            total_elapsed_ms: tr.total_elapsed_ms,
+            live_tok_per_s,
+            baseline_plain_tok_per_s,
+            speedup_vs_plain,
+            hindsight_best_width,
+            hindsight_best_tok_per_s,
+            live_vs_hindsight_ratio,
+            t_verify_ms,
+            verify_flatness_8_over_1,
+            verify_flatness_16_over_1,
+            bypass_rounds: tr.bypass_rounds,
+            bypass_fraction,
+            mean_accepted_per_round,
+        }
+    }
+
+    pub fn reset_ceiling_tracker(&mut self) {
+        self.ceiling_tracker = BayesianCeilingTracker::default();
+    }
+}
+
+fn tree_rung_idx(width: usize) -> usize {
+    match width {
+        0..=1 => 0,
+        2 => 1,
+        3..=4 => 2,
+        5..=8 => 3,
+        _ => 4,
+    }
+}
+
+fn snap_tree_width(w: usize) -> usize {
+    match w {
+        0..=1 => 1,
+        2 => 2,
+        3..=4 => 4,
+        5..=8 => 8,
+        _ => 16,
     }
 }
 

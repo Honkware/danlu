@@ -5,8 +5,10 @@ use crate::chat_cli::{
 use crate::chat_template::{ChatRenderOptions, render_chat_prompt, stop_strings};
 use crate::config::{AthanorConfig, render_toml_with_auto_budget};
 use crate::draft_compat::{DrafterKind, validate_draft_compatibility};
+use crate::eval_cli::run_ceiling_benchmark;
 use crate::lifecycle::{
     ActiveModel, EngineSlot, LiveModelLoader, ModelTarget, block_on_async,
+    discover_companion_mtp_gguf,
 };
 use crate::metal_checks::run_metal_checks;
 use crate::ptx_checks::run_ptx_checks;
@@ -14,10 +16,11 @@ use crate::pull::{
     PullOptions, ResolveHfOptions, build_bulk_http_client, build_hub_http_client, download_file,
     fetch_hf_metadata_only, format_hf_repo_listing, hf_resolve_url, inspect_hf_repo_options,
     list_cached_models, parse_hf_spec, pull_hf_files, remove_cached_model, resolve_and_pull_hf,
-    resolve_hf_cache_dir, resolve_hf_tree_and_files, safe_join_rel, validate_rel_path,
+    resolve_and_pull_hf_with_opts, resolve_hf_cache_dir, resolve_hf_tree_and_files_with_opts,
+    safe_join_rel, validate_rel_path,
 };
 use crate::qwen4_cli::{
-    Qwen4CliArgs, bench_qwen4_metal, bench_qwen4_with_dflash, is_qwen4_model_dir,
+    CliSpecMode, Qwen4CliArgs, bench_qwen4_metal, bench_qwen4_with_dflash, is_qwen4_model_dir,
     parity_qwen4_metal, parity_qwen4_with_dflash,
 };
 use crate::tool_stream::{ToolStreamEmitter, Utf8ChunkDecoder};
@@ -76,6 +79,8 @@ pub struct CliModelOptions {
     pub refresh: bool,
     pub strict_vram: bool,
     pub no_loop_guard: bool,
+    pub no_spec: bool,
+    pub bench_ceiling: bool,
     pub thinking_budget: Option<usize>,
     pub suffix_corpus: Option<PathBuf>,
     pub ctx_checkpoints: bool,
@@ -315,6 +320,21 @@ pub fn load_model_for_cli(
     load_model_for_cli_opts(model_spec, synthetic, hw, backend, unified_opts, false, false)
 }
 
+fn attach_companion_mtp(path: &Path, unified_opts: &UnifiedOptions) -> UnifiedOptions {
+    let mut opts = unified_opts.clone();
+    if opts.spec_enabled
+        && opts.companion_mtp_path.is_none()
+        && let Some(mtp_path) = discover_companion_mtp_gguf(path)
+    {
+        tracing::info!(
+            mtp_path = %mtp_path.display(),
+            "attached companion MTP GGUF sidecar"
+        );
+        opts.companion_mtp_path = Some(mtp_path);
+    }
+    opts
+}
+
 pub(crate) fn load_model_for_cli_opts(
     model_spec: Option<&str>,
     synthetic: bool,
@@ -340,7 +360,8 @@ pub(crate) fn load_model_for_cli_opts(
                 )?
             } else {
                 let path = resolve_hf_target_for_cli(&raw, offline, refresh)?;
-                LoadedModel::open_path_with_options(&path, hw, pref, unified_opts.clone())?
+                let opts = attach_companion_mtp(&path, unified_opts);
+                LoadedModel::open_path_with_options(&path, hw, pref, opts)?
             }
         }
         ModelTarget::Path(path) => {
@@ -351,17 +372,20 @@ pub(crate) fn load_model_for_cli_opts(
                     pref,
                 )?
             } else {
-                LoadedModel::open_path_with_options(&path, hw, pref, unified_opts.clone())?
+                let opts = attach_companion_mtp(&path, unified_opts);
+                LoadedModel::open_path_with_options(&path, hw, pref, opts)?
             }
         }
         ModelTarget::WithDraft { target, .. } => match *target {
             ModelTarget::Synthetic(arch) => LoadedModel::synthetic_tiny_with_backend(arch, hw, pref)?,
             ModelTarget::Hf(raw) => {
                 let path = resolve_hf_target_for_cli(&raw, offline, refresh)?;
-                LoadedModel::open_path_with_options(&path, hw, pref, unified_opts.clone())?
+                let opts = attach_companion_mtp(&path, unified_opts);
+                LoadedModel::open_path_with_options(&path, hw, pref, opts)?
             }
             ModelTarget::Path(path) => {
-                LoadedModel::open_path_with_options(&path, hw, pref, unified_opts.clone())?
+                let opts = attach_companion_mtp(&path, unified_opts);
+                LoadedModel::open_path_with_options(&path, hw, pref, opts)?
             }
             ModelTarget::WithDraft { .. } => bail!("nested draft target is unsupported"),
         },
@@ -815,6 +839,8 @@ pub fn run_once(
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
         memory_budget_bytes: qwen4.memory_budget_bytes(),
+        spec_enabled: !cli_opts.no_spec && qwen4.spec != CliSpecMode::Off,
+        companion_mtp_path: None,
     };
     let active = load_active_for_cli(
         model_spec,
@@ -987,6 +1013,8 @@ pub fn chat_cmd(
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
         memory_budget_bytes: qwen4.memory_budget_bytes(),
+        spec_enabled: !cli_opts.no_spec && qwen4.spec != CliSpecMode::Off,
+        companion_mtp_path: None,
     };
     let active = load_active_for_cli(
         model_spec,
@@ -1194,6 +1222,7 @@ pub fn chat_cmd(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn pull_cmd(
     spec_raw: &str,
     revision: Option<&str>,
@@ -1202,6 +1231,7 @@ pub async fn pull_cmd(
     offline: bool,
     refresh: bool,
     list: bool,
+    with_mtp: bool,
 ) -> Result<()> {
     if list {
         let listing =
@@ -1222,7 +1252,7 @@ pub async fn pull_cmd(
                 offline,
                 refresh,
             };
-            let snapshot_path = resolve_and_pull_hf(&spec, &opts).await?;
+            let snapshot_path = resolve_and_pull_hf_with_opts(&spec, &opts, with_mtp).await?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -1230,6 +1260,7 @@ pub async fn pull_cmd(
                     "revision": spec.revision,
                     "quant_tag": spec.quant_tag,
                     "filename": spec.filename,
+                    "with_mtp": with_mtp,
                     "snapshot_path": snapshot_path.display().to_string(),
                     "cache_dir": opts.cache_dir.display().to_string(),
                 }))?
@@ -1244,7 +1275,9 @@ pub async fn pull_cmd(
         if files.is_empty() {
             let hub_client = build_hub_http_client()?;
             let bulk_client = build_bulk_http_client()?;
-            let resolved = resolve_hf_tree_and_files(&hub_client, &pull_opts, &spec).await?;
+            let resolved =
+                resolve_hf_tree_and_files_with_opts(&hub_client, &pull_opts, &spec, with_mtp)
+                    .await?;
             let mut summary = Vec::with_capacity(resolved.selected.len());
             for entry in &resolved.selected {
                 let dest = safe_join_rel(&dir, &entry.path)?;
@@ -1381,7 +1414,8 @@ pub fn bench_cmd(
         }
         _ => None,
     };
-    if !use_synth
+    if !cli_opts.bench_ceiling
+        && !use_synth
         && let Some(ref path) = resolved_path
         && is_qwen4_model_dir(path)
     {
@@ -1422,6 +1456,8 @@ pub fn bench_cmd(
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
         memory_budget_bytes: qwen4.memory_budget_bytes(),
+        spec_enabled: !cli_opts.no_spec && qwen4.spec != CliSpecMode::Off,
+        companion_mtp_path: None,
     };
 
     let t_load = Instant::now();
@@ -1434,6 +1470,62 @@ pub fn bench_cmd(
         cli_opts.offline,
         cli_opts.refresh,
     )?;
+    if cli_opts.bench_ceiling {
+        let report = run_ceiling_benchmark(&mut model, reps, 32)?;
+        let report_json = serde_json::to_string_pretty(&report)?;
+        if let Some(path) = out_json {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, &report_json)?;
+        }
+        if let Some(path) = out_csv {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let mut csv = String::from(
+                "category,plain_t0_tps,spec_t0_tps,speedup_t0,plain_t07_tps,spec_t07_tps,speedup_t07,spec_roofline_pct,greedy_exact,max_kl_temp07\n",
+            );
+            for c in &report.categories {
+                csv.push_str(&format!(
+                    "{},{:.2},{:.2},{:.3},{:.2},{:.2},{:.3},{:.2},{},{:.6}\n",
+                    c.category,
+                    c.plain_t0_tps,
+                    c.spec_t0_tps,
+                    c.speedup_t0,
+                    c.plain_t07_tps,
+                    c.spec_t07_tps,
+                    c.speedup_t07,
+                    c.spec_roofline_pct,
+                    c.greedy_exact_match,
+                    c.max_kl_temp07
+                ));
+            }
+            fs::write(path, csv)?;
+        }
+        eprintln!(
+            "[ceiling] backend={} quant={} active={:.2}GiB t1_roof={:.1}tok/s flatness_8={:.2}x flatness_16={:.2}x plain_t0={:.2} spec_t0={:.2} roofline={:.1}% hindsight={:.2}({:.1}%) greedy_exact={} max_kl_t07={:.6}",
+            report.backend,
+            report.quant_mode,
+            report.active_weight_gib,
+            report.theoretical_t1_tps,
+            report.verify_flatness_8_over_1,
+            report.verify_flatness_16_over_1,
+            report.mean_plain_t0_tps,
+            report.mean_spec_t0_tps,
+            report.mean_spec_roofline_pct,
+            report.hindsight_best_tok_per_s,
+            report.live_vs_hindsight_ratio * 100.0,
+            report.greedy_exact_all,
+            report.max_kl_temp07
+        );
+        println!("{report_json}");
+        return Ok(());
+    }
     let cold_start_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
     let prompt = "Explain quantized KV cache paging and radix prefix reuse briefly.";
@@ -1664,6 +1756,8 @@ pub fn parity_cmd(
         use_graphs: !qwen4.no_graphs,
         use_pdl: !qwen4.no_pdl,
         memory_budget_bytes: qwen4.memory_budget_bytes(),
+        spec_enabled: !cli_opts.no_spec && qwen4.spec != CliSpecMode::Off,
+        companion_mtp_path: None,
     };
 
     if compare_cpu_gpu {
