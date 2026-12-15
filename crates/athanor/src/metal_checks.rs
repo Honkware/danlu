@@ -1,8 +1,8 @@
 use athanor_quant::blocks::{BlockIq4Xs, BlockQ4K, QuantFormat, had_128_inplace};
 use athanor_quant::msl::{
     MslAttnParams, MslEmbedParams, MslExl3GatedParams, MslExl3LinearParams, MslExl3MoeParams,
-    MslLinearParams, MslLmHeadParams, MslNormParams, MslQkNormRopeParams, MslQkNormRopeTqParams,
-    MslQwen4EmbedParams, MslQwen4GdnConvParams, MslQwen4GdnFrontendParams, MslQwen4GdnOutNormParams,
+    MslLinearParams, MslLmHeadParams, MslMlaParams, MslNormParams, MslQkNormRopeParams,
+    MslQkNormRopeTqParams, MslQuestParams, MslQwen4EmbedParams, MslQwen4GdnConvParams, MslQwen4GdnFrontendParams, MslQwen4GdnOutNormParams,
     MslQwen4GdnRecParams, MslQwen4GrDownParams, MslQwen4GrInjectParams, MslQwen4GrNormParams,
     MslQwen4GrUpParams, MslQwen4PleConvParams, MslQwen4PleDequantParams, MslQwen4PleGateParams,
     MslQwen4QsaAttnParams, MslQwen4QsaIdxParams, MslQwen4QsaMergeParams, MslQwen4QsaPrepParams,
@@ -156,6 +156,9 @@ pub fn run_metal_checks(
         if matches_filter("metal.qwen4_parity") {
             tracker.run_cell("metal.qwen4_parity", cell_qwen4_parity)?;
         }
+        if matches_filter("metal.mla_quest_parity") {
+            tracker.run_cell("metal.mla_quest_parity", cell_mla_quest_parity)?;
+        }
     }
 
     Ok(())
@@ -163,8 +166,8 @@ pub fn run_metal_checks(
 
 fn cell_msl_static_oracle() -> Result<(), String> {
     let modules = build_all_unified_msl_modules();
-    if modules.len() != 5 {
-        return Err(format!("expected 5 unified MSL modules, got {}", modules.len()));
+    if modules.len() != 6 {
+        return Err(format!("expected 6 unified MSL modules, got {}", modules.len()));
     }
     let expected = [
         (
@@ -274,6 +277,18 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             ]
             .as_slice(),
         ),
+        (
+            "msl_mla_quest",
+            [
+                "mla_absorb_q_bf16",
+                "mla_latent_decode_bf16",
+                "mla_project_v_bf16",
+                "quest_update_page_bounds_bf16",
+                "quest_score_pages_bf16",
+                "paged_gqa_quest_decode_bf16",
+            ]
+            .as_slice(),
+        ),
     ];
 
     let mut total_kernels = 0usize;
@@ -301,13 +316,13 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             total_kernels += 1;
         }
     }
-    if total_kernels != 77 {
-        return Err(format!("expected 77 MSL kernels, verified {total_kernels}"));
+    if total_kernels != 83 {
+        return Err(format!("expected 83 MSL kernels, verified {total_kernels}"));
     }
 
     let qwen4_modules = build_all_qwen4_msl_modules();
-    if qwen4_modules.len() != 6 {
-        return Err(format!("expected 6 Qwen4 MSL modules, got {}", qwen4_modules.len()));
+    if qwen4_modules.len() != 7 {
+        return Err(format!("expected 7 Qwen4 MSL modules, got {}", qwen4_modules.len()));
     }
     let mut qwen4_total_kernels = 0usize;
     for (name, src) in &qwen4_modules {
@@ -319,9 +334,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
         }
         qwen4_total_kernels += src.matches("kernel void ").count();
     }
-    if qwen4_total_kernels != 98 {
+    if qwen4_total_kernels != 104 {
         return Err(format!(
-            "expected 98 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
+            "expected 104 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
         ));
     }
     Ok(())
@@ -4544,6 +4559,354 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                 "gguf_iq4xs bit-exact t=1 vs t=4 token-0 mismatch at epi={epilogue}"
             ));
         }
+    }
+
+    Ok(())
+}
+
+fn cell_mla_quest_parity() -> Result<(), String> {
+    use athanor_ir::model::MlaConfig;
+    use athanor_runtime::unified::mla::MlaLatentCache;
+    use athanor_runtime::unified::quest::QuestPageIndex;
+    use std::cmp::Ordering;
+
+    let ctx = MetalContext::open(0).map_err(|e| e.to_string())?;
+    let kernels = MetalKernels::compile_and_load(&ctx).map_err(|e| e.to_string())?;
+
+    // Subcheck A: FlashMLA absorbed latent decode (absorb_q -> latent_decode -> project_v).
+    {
+        let num_heads = 4usize;
+        let seq_len = 97usize;
+        let d_nope = 32usize;
+        let d_rope = 16usize;
+        let d_kv_lora = 64usize;
+        let d_v = 32usize;
+        let mla_scale = 1.0f32 / ((d_nope + d_rope) as f32).sqrt();
+        let stride = d_kv_lora + d_rope;
+
+        let q_nope_u16 = make_bf16_vec(num_heads * d_nope, 7101, 0.35);
+        let q_rope_u16 = make_bf16_vec(num_heads * d_rope, 7102, 0.35);
+        let w_uk_u16 = make_bf16_vec(num_heads * d_nope * d_kv_lora, 7103, 0.25);
+        let w_uv_u16 = make_bf16_vec(num_heads * d_v * d_kv_lora, 7104, 0.25);
+        let latent_kv_u16 = make_bf16_vec(seq_len * stride, 7105, 0.3);
+
+        let q_nope_f32: Vec<f32> = q_nope_u16.iter().copied().map(bf16_bits_to_f32).collect();
+        let q_rope_f32: Vec<f32> = q_rope_u16.iter().copied().map(bf16_bits_to_f32).collect();
+        let w_uk_f32: Vec<f32> = w_uk_u16.iter().copied().map(bf16_bits_to_f32).collect();
+        let w_uv_f32: Vec<f32> = w_uv_u16.iter().copied().map(bf16_bits_to_f32).collect();
+        let latent_f32: Vec<f32> = latent_kv_u16.iter().copied().map(bf16_bits_to_f32).collect();
+
+        let cfg = MlaConfig {
+            kv_lora_rank: d_kv_lora as u32,
+            q_lora_rank: Some(d_kv_lora as u32),
+            qk_nope_head_dim: d_nope as u32,
+            qk_rope_head_dim: d_rope as u32,
+            v_head_dim: d_v as u32,
+        };
+        let mut cache = MlaLatentCache::new(cfg, seq_len);
+        for t in 0..seq_len {
+            let row = &latent_f32[t * stride..(t + 1) * stride];
+            cache.append(&row[..d_kv_lora], &row[d_kv_lora..]);
+        }
+
+        let mut mla_ref = Vec::with_capacity(num_heads * d_v);
+        for h in 0..num_heads {
+            let qn = &q_nope_f32[h * d_nope..(h + 1) * d_nope];
+            let qp = &q_rope_f32[h * d_rope..(h + 1) * d_rope];
+            let wuk = &w_uk_f32[h * d_nope * d_kv_lora..(h + 1) * d_nope * d_kv_lora];
+            let wuv = &w_uv_f32[h * d_v * d_kv_lora..(h + 1) * d_v * d_kv_lora];
+            mla_ref.extend_from_slice(&cache.decode_head_absorbed(qn, qp, wuk, wuv, mla_scale));
+        }
+
+        let q_nope_dev = ctx.upload_pod(&q_nope_u16).map_err(|e| e.to_string())?;
+        let q_rope_dev = ctx.upload_pod(&q_rope_u16).map_err(|e| e.to_string())?;
+        let w_uk_dev = ctx.upload_pod(&w_uk_u16).map_err(|e| e.to_string())?;
+        let w_uv_dev = ctx.upload_pod(&w_uv_u16).map_err(|e| e.to_string())?;
+        let latent_dev = ctx.upload_pod(&latent_kv_u16).map_err(|e| e.to_string())?;
+        let q_abs_dev = ctx.alloc_zeroed(num_heads * d_kv_lora * 2).map_err(|e| e.to_string())?;
+        let out_lat_dev = ctx.alloc_zeroed(num_heads * d_kv_lora * 4).map_err(|e| e.to_string())?;
+        let out_v_dev = ctx.alloc_zeroed(num_heads * d_v * 2).map_err(|e| e.to_string())?;
+
+        let mla_p = MslMlaParams {
+            num_heads: num_heads as u32,
+            seq_len: seq_len as u32,
+            d_nope: d_nope as u32,
+            d_rope: d_rope as u32,
+            d_kv_lora: d_kv_lora as u32,
+            d_v: d_v as u32,
+            scale: mla_scale,
+            _pad0: 0,
+        };
+
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.mla_absorb_q_bf16);
+            enc.set_buffer(0, &q_nope_dev, 0);
+            enc.set_buffer(1, &w_uk_dev, 0);
+            enc.set_buffer(2, &q_abs_dev, 0);
+            enc.set_bytes(3, &mla_p);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_2d(d_kv_lora.div_ceil(128), num_heads),
+                MtlSize::grid_1d(128),
+            );
+
+            enc.set_pipeline(&kernels.mla_latent_decode_bf16);
+            enc.set_buffer(0, &q_abs_dev, 0);
+            enc.set_buffer(1, &q_rope_dev, 0);
+            enc.set_buffer(2, &latent_dev, 0);
+            enc.set_buffer(3, &out_lat_dev, 0);
+            enc.set_bytes(4, &mla_p);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(num_heads), MtlSize::grid_1d(128));
+
+            enc.set_pipeline(&kernels.mla_project_v_bf16);
+            enc.set_buffer(0, &out_lat_dev, 0);
+            enc.set_buffer(1, &w_uv_dev, 0);
+            enc.set_buffer(2, &out_v_dev, 0);
+            enc.set_bytes(3, &mla_p);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_2d(d_v.div_ceil(4), num_heads),
+                MtlSize::grid_1d(128),
+            );
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+        let mut out_v_u16 = vec![0u16; num_heads * d_v];
+        out_v_dev.read_pod(0, &mut out_v_u16).map_err(|e| e.to_string())?;
+        let out_v_f32: Vec<f32> = out_v_u16.iter().copied().map(bf16_bits_to_f32).collect();
+        compare_vectors("flash_mla_decode_bf16", &out_v_f32, &mla_ref, 0.999, Some(0.05))?;
+    }
+
+    // Subcheck B & C: Quest page bounds + upper-bound scoring + needle recall + sparse paged GQA decode.
+    {
+        let num_pages = 16usize;
+        let page_tokens = 64usize;
+        let seq_len = 1000usize;
+        let num_heads = 8usize;
+        let num_kv_heads = 2usize;
+        let head_dim = 64usize;
+        let top_k_pages = 4usize;
+        let gqa_ratio = num_heads / num_kv_heads;
+        let quest_scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        // Permuted physical page table to validate non-identity page indirection.
+        let page_table: [u32; 16] = [3, 11, 0, 14, 7, 2, 15, 9, 5, 13, 1, 10, 4, 12, 6, 8];
+
+        let mut q_u16 = make_bf16_vec(num_heads * head_dim, 8101, 0.25);
+        for h in 0..num_heads {
+            for d in 0..16 {
+                let v = bf16_bits_to_f32(q_u16[h * head_dim + d]) + 0.4;
+                q_u16[h * head_dim + d] = f32_to_bf16_bits(v);
+            }
+        }
+        let q_f32: Vec<f32> = q_u16.iter().copied().map(bf16_bits_to_f32).collect();
+
+        // Populate k_pool and v_pool; plant strong needle key in logical page 9 at token 23,
+        // and poison unused tail slots in partial page 15 to verify valid-token clamping.
+        let pool_len = num_pages * num_kv_heads * page_tokens * head_dim;
+        let mut k_pool_u16 = make_bf16_vec(pool_len, 8102, 0.12);
+        let v_pool_u16 = make_bf16_vec(pool_len, 8103, 0.35);
+
+        let needle_page = 9usize;
+        let needle_tok = 23usize;
+        let needle_phys = page_table[needle_page] as usize;
+        for kv_h in 0..num_kv_heads {
+            let base = ((needle_phys * num_kv_heads + kv_h) * page_tokens + needle_tok) * head_dim;
+            for d in 0..16 {
+                k_pool_u16[base + d] = f32_to_bf16_bits(2.0);
+            }
+            for d in 16..head_dim {
+                k_pool_u16[base + d] = f32_to_bf16_bits(0.0);
+            }
+        }
+        let last_phys = page_table[num_pages - 1] as usize;
+        let valid_last = seq_len - (num_pages - 1) * page_tokens;
+        for kv_h in 0..num_kv_heads {
+            for tok in valid_last..page_tokens {
+                let base = ((last_phys * num_kv_heads + kv_h) * page_tokens + tok) * head_dim;
+                for d in 0..head_dim {
+                    k_pool_u16[base + d] = f32_to_bf16_bits(50.0);
+                }
+            }
+        }
+
+        let k_pool_f32: Vec<f32> = k_pool_u16.iter().copied().map(bf16_bits_to_f32).collect();
+        let v_pool_f32: Vec<f32> = v_pool_u16.iter().copied().map(bf16_bits_to_f32).collect();
+
+        let mut quest_idx = QuestPageIndex::new(num_pages, num_kv_heads, head_dim);
+        for lp in 0..num_pages {
+            let phys = page_table[lp] as usize;
+            let start_tok = lp * page_tokens;
+            let valid = page_tokens.min(seq_len.saturating_sub(start_tok));
+            for kv_h in 0..num_kv_heads {
+                for tok in 0..valid {
+                    let base = ((phys * num_kv_heads + kv_h) * page_tokens + tok) * head_dim;
+                    quest_idx.observe_key(lp as u32, kv_h, &k_pool_f32[base..base + head_dim]);
+                }
+            }
+        }
+
+        let mut scores_ref = vec![0.0f32; num_heads * num_pages];
+        for h in 0..num_heads {
+            let kv_h = h / gqa_ratio;
+            let q_h = &q_f32[h * head_dim..(h + 1) * head_dim];
+            for lp in 0..num_pages {
+                scores_ref[h * num_pages + lp] = quest_idx.upper_bound_score(lp as u32, kv_h, q_h);
+            }
+        }
+
+        let q_dev = ctx.upload_pod(&q_u16).map_err(|e| e.to_string())?;
+        let k_pool_dev = ctx.upload_pod(&k_pool_u16).map_err(|e| e.to_string())?;
+        let v_pool_dev = ctx.upload_pod(&v_pool_u16).map_err(|e| e.to_string())?;
+        let pt_dev = ctx.upload_pod(&page_table).map_err(|e| e.to_string())?;
+        let k_min_dev = ctx
+            .alloc_zeroed(num_pages * num_kv_heads * head_dim * 2)
+            .map_err(|e| e.to_string())?;
+        let k_max_dev = ctx
+            .alloc_zeroed(num_pages * num_kv_heads * head_dim * 2)
+            .map_err(|e| e.to_string())?;
+        let scores_dev = ctx.alloc_zeroed(num_heads * num_pages * 4).map_err(|e| e.to_string())?;
+        let out_dev = ctx.alloc_zeroed(num_heads * head_dim * 2).map_err(|e| e.to_string())?;
+
+        let quest_p = MslQuestParams {
+            num_heads: num_heads as u32,
+            num_kv_heads: num_kv_heads as u32,
+            head_dim: head_dim as u32,
+            num_pages: num_pages as u32,
+            seq_len: seq_len as u32,
+            top_k_pages: top_k_pages as u32,
+            page_tokens: page_tokens as u32,
+            scale: quest_scale,
+        };
+
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.quest_update_page_bounds_bf16);
+            enc.set_buffer(0, &k_pool_dev, 0);
+            enc.set_buffer(1, &pt_dev, 0);
+            enc.set_buffer(2, &k_min_dev, 0);
+            enc.set_buffer(3, &k_max_dev, 0);
+            enc.set_bytes(4, &quest_p);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_3d(head_dim.div_ceil(64), num_kv_heads, num_pages),
+                MtlSize::grid_1d(64),
+            );
+
+            enc.set_pipeline(&kernels.quest_score_pages_bf16);
+            enc.set_buffer(0, &q_dev, 0);
+            enc.set_buffer(1, &k_min_dev, 0);
+            enc.set_buffer(2, &k_max_dev, 0);
+            enc.set_buffer(3, &scores_dev, 0);
+            enc.set_bytes(4, &quest_p);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_2d(num_pages.div_ceil(4), num_heads),
+                MtlSize::grid_1d(128),
+            );
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+        let mut scores_got = vec![0.0f32; num_heads * num_pages];
+        scores_dev.read_pod(0, &mut scores_got).map_err(|e| e.to_string())?;
+        compare_vectors("quest_score_pages_bf16", &scores_got, &scores_ref, 0.9999, Some(0.05))?;
+
+        // Select top-4 pages per head (pin sink page 0 and recent page 15, plus top-2 middle pages)
+        // and verify needle page 9 is recalled for every head.
+        let mut selected_pages = vec![0u32; num_heads * top_k_pages];
+        let logical_pages: Vec<u32> = (0..num_pages as u32).collect();
+        for h in 0..num_heads {
+            let kv_h = h / gqa_ratio;
+            let q_h = &q_f32[h * head_dim..(h + 1) * head_dim];
+            let oracle_chosen =
+                quest_idx.select_critical_pages(&logical_pages, kv_h, q_h, top_k_pages, 1, 1);
+
+            let head_scores = &scores_got[h * num_pages..(h + 1) * num_pages];
+            let mut mid: Vec<(usize, f32)> = (1..num_pages - 1)
+                .map(|p| (p, head_scores[p]))
+                .collect();
+            mid.sort_unstable_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let mut chosen = vec![0u32, mid[0].0 as u32, mid[1].0 as u32, (num_pages - 1) as u32];
+            chosen.sort_unstable();
+            if !chosen.contains(&(needle_page as u32)) {
+                return Err(format!(
+                    "quest_score_pages_bf16(head={h}): needle page {needle_page} missing from top-{top_k_pages}: {chosen:?}"
+                ));
+            }
+            if chosen != oracle_chosen {
+                return Err(format!(
+                    "quest_score_pages_bf16(head={h}): top-{top_k_pages} mismatch gpu={chosen:?} vs oracle={oracle_chosen:?}"
+                ));
+            }
+            selected_pages[h * top_k_pages..(h + 1) * top_k_pages].copy_from_slice(&chosen);
+        }
+
+        let sel_dev = ctx.upload_pod(&selected_pages).map_err(|e| e.to_string())?;
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.paged_gqa_quest_decode_bf16);
+            enc.set_buffer(0, &q_dev, 0);
+            enc.set_buffer(1, &k_pool_dev, 0);
+            enc.set_buffer(2, &v_pool_dev, 0);
+            enc.set_buffer(3, &pt_dev, 0);
+            enc.set_buffer(4, &sel_dev, 0);
+            enc.set_buffer(5, &out_dev, 0);
+            enc.set_bytes(6, &quest_p);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(num_heads), MtlSize::grid_1d(128));
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+        // CPU sparse attention oracle over the exact 4 selected pages per head.
+        let mut sparse_ref = vec![0.0f32; num_heads * head_dim];
+        for h in 0..num_heads {
+            let kv_h = h / gqa_ratio;
+            let q_h = &q_f32[h * head_dim..(h + 1) * head_dim];
+            let mut logits = Vec::new();
+            let mut vals: Vec<&[f32]> = Vec::new();
+            let mut max_l = f32::NEG_INFINITY;
+            for s in 0..top_k_pages {
+                let lp = selected_pages[h * top_k_pages + s] as usize;
+                let phys = page_table[lp] as usize;
+                let valid = page_tokens.min(seq_len.saturating_sub(lp * page_tokens));
+                for tok in 0..valid {
+                    let base = ((phys * num_kv_heads + kv_h) * page_tokens + tok) * head_dim;
+                    let k_vec = &k_pool_f32[base..base + head_dim];
+                    let v_vec = &v_pool_f32[base..base + head_dim];
+                    let dot: f32 = q_h.iter().zip(k_vec.iter()).map(|(a, b)| a * b).sum();
+                    let sc = dot * quest_scale;
+                    max_l = max_l.max(sc);
+                    logits.push(sc);
+                    vals.push(v_vec);
+                }
+            }
+            let exps: Vec<f32> = logits.iter().map(|&l| (l - max_l).exp()).collect();
+            let sum_e: f32 = exps.iter().sum();
+            let out_h = &mut sparse_ref[h * head_dim..(h + 1) * head_dim];
+            for (w, v_vec) in exps.iter().zip(vals.iter()) {
+                let p = *w / sum_e;
+                for d in 0..head_dim {
+                    out_h[d] += p * v_vec[d];
+                }
+            }
+        }
+
+        let mut out_u16 = vec![0u16; num_heads * head_dim];
+        out_dev.read_pod(0, &mut out_u16).map_err(|e| e.to_string())?;
+        let out_f32: Vec<f32> = out_u16.iter().copied().map(bf16_bits_to_f32).collect();
+        compare_vectors(
+            "paged_gqa_quest_decode_bf16",
+            &out_f32,
+            &sparse_ref,
+            0.999,
+            Some(0.02),
+        )?;
     }
 
     Ok(())
