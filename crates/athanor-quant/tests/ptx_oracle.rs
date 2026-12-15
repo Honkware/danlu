@@ -90,6 +90,7 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
         "gdn",
         &[
             "gdn_conv4_silu",
+            "gdn_fused_frontend_bf16",
             "gdn_gating",
             "gdn_recurrent_chronostate16",
             "gdn_recurrent_fp32",

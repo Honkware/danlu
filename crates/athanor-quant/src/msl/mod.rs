@@ -1,4 +1,5 @@
 pub mod exl3;
+pub mod gguf_native;
 pub mod linear;
 pub mod qwen4;
 pub mod transformer;
@@ -282,6 +283,17 @@ pub struct MslQwen4PleConvParams {
 pub struct MslQwen4GdnConvParams {
     pub t_count: u32,
     pub d_tot: u32,
+    pub write_in_place: u32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslQwen4GdnFrontendParams {
+    pub t_count: u32,
+    pub qk_heads: u32,
+    pub v_heads: u32,
+    pub head_dim: u32,
     pub write_in_place: u32,
     pub _pad0: u32,
 }
@@ -844,6 +856,7 @@ struct MslExl3MoeParams {
 "#;
 
 pub use exl3::build_msl_exl3_module;
+pub use gguf_native::build_msl_gguf_native_module;
 pub use linear::build_msl_linear_module;
 pub use qwen4::build_msl_qwen4_module;
 pub use transformer::{build_msl_moe_lmhead_module, build_msl_transformer_module};
@@ -851,6 +864,7 @@ pub use transformer::{build_msl_moe_lmhead_module, build_msl_transformer_module}
 pub fn build_all_unified_msl_modules() -> Vec<(&'static str, String)> {
     vec![
         ("msl_linear", build_msl_linear_module()),
+        ("msl_gguf_native", build_msl_gguf_native_module()),
         ("msl_exl3", build_msl_exl3_module()),
         ("msl_transformer", build_msl_transformer_module()),
         ("msl_moe_lmhead", build_msl_moe_lmhead_module()),
@@ -860,6 +874,7 @@ pub fn build_all_unified_msl_modules() -> Vec<(&'static str, String)> {
 pub fn build_all_qwen4_msl_modules() -> Vec<(&'static str, String)> {
     vec![
         ("msl_linear", build_msl_linear_module()),
+        ("msl_gguf_native", build_msl_gguf_native_module()),
         ("msl_exl3", build_msl_exl3_module()),
         ("msl_transformer", build_msl_transformer_module()),
         ("msl_moe_lmhead", build_msl_moe_lmhead_module()),

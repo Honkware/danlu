@@ -70,6 +70,15 @@ struct MslQwen4GdnConvParams {
     uint _pad0;
 };
 
+struct MslQwen4GdnFrontendParams {
+    uint t_count;
+    uint qk_heads;
+    uint v_heads;
+    uint head_dim;
+    uint write_in_place;
+    uint _pad0;
+};
+
 struct MslQwen4GdnRecParams {
     uint t_count;
     uint qk_heads;
@@ -698,6 +707,167 @@ kernel void qwen4_gdn_recurrent_fp32(
         if (lane == 0u) {
             out_y[(ulong(t) * ulong(p.v_heads) + ulong(vh)) * ulong(p.head_dim) + ulong(dv)] =
                 f32_to_bf16(o);
+        }
+    }
+
+    if (p.write_in_place != 0u) {
+        for (uint c = 0u; c < 4u; ++c) {
+            uint dk = lane + c * 32u;
+            if (dk < p.head_dim) {
+                state[st_row + ulong(dk)] = s_reg[c];
+            }
+        }
+    }
+}
+
+// Fused GDN front-end: depthwise conv4 + state shift + SiLU + per-head L2 norm on Q (scaled) & K +
+// gating decay `exp(-exp(A_log) * softplus(a + dt_bias))` and `beta = sigmoid(b)`.
+// Grid: (2 * qk_heads + v_heads, 1, 1), Threadgroup: (256, 1, 1).
+kernel void qwen4_gdn_fused_frontend_bf16(
+    device ushort* qkv [[buffer(0)]],
+    device const float* conv_w [[buffer(1)]],
+    device ushort* conv_state [[buffer(2)]],
+    device const ushort* a_in [[buffer(3)]],
+    device const ushort* b_in [[buffer(4)]],
+    device const float* dt_bias [[buffer(5)]],
+    device const float* a_log [[buffer(6)]],
+    device float* out_decay [[buffer(7)]],
+    device float* out_beta [[buffer(8)]],
+    constant MslQwen4GdnFrontendParams& p [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint h [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm[8];
+    uint two_qk = 2u * p.qk_heads;
+    uint tot_h = two_qk + p.v_heads;
+    if (h >= tot_h || p.head_dim > 256u) {
+        return;
+    }
+
+    bool is_q = h < p.qk_heads;
+    bool is_qk = h < two_qk;
+    uint vh = is_qk ? 0u : (h - two_qk);
+    uint d_tot = tot_h * p.head_dim;
+    uint d = h * p.head_dim + tid;
+    bool act = tid < p.head_dim;
+
+    float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
+    float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+    if (act) {
+        ulong w_off = ulong(d) * 4ul;
+        w0 = conv_w[w_off];
+        w1 = conv_w[w_off + 1ul];
+        w2 = conv_w[w_off + 2ul];
+        w3 = conv_w[w_off + 3ul];
+        h0 = bf16_to_f32(conv_state[d]);
+        h1 = bf16_to_f32(conv_state[ulong(d_tot) + ulong(d)]);
+        h2 = bf16_to_f32(conv_state[2ul * ulong(d_tot) + ulong(d)]);
+    }
+
+    float q_mult = is_q ? rsqrt(float(p.head_dim)) : 1.0f;
+    float dt_b = (!is_qk && tid == 0u) ? dt_bias[vh] : 0.0f;
+    float neg_exp_a = (!is_qk && tid == 0u) ? (-exp(clamp(a_log[vh], -40.0f, 40.0f))) : 0.0f;
+
+    for (uint t = 0u; t < p.t_count; ++t) {
+        ulong td = ulong(t) * ulong(d_tot) + ulong(d);
+        float v = 0.0f;
+        if (act) {
+            float cur = bf16_to_f32(qkv[td]);
+            float conv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
+            v = silu_f32(conv);
+            h0 = h1;
+            h1 = h2;
+            h2 = cur;
+        }
+        if (is_qk) {
+            float tot_sq = block256_sum(v * v, tid, simd_id, lane, sm);
+            v *= rsqrt(tot_sq + 1e-6f) * q_mult;
+        } else if (tid == 0u) {
+            ulong tv = ulong(t) * ulong(p.v_heads) + ulong(vh);
+            float a_v = bf16_to_f32(a_in[tv]) + dt_b;
+            float sp = (a_v > 20.0f) ? a_v : log(1.0f + exp(max(a_v, -80.0f)));
+            out_decay[tv] = exp(max(neg_exp_a * sp, -80.0f));
+            out_beta[tv] = sigmoid_clamped_f32(bf16_to_f32(b_in[tv]));
+        }
+        if (act) {
+            qkv[td] = f32_to_bf16(v);
+        }
+    }
+
+    if (p.write_in_place != 0u && act) {
+        conv_state[d] = f32_to_bf16(h0);
+        conv_state[ulong(d_tot) + ulong(d)] = f32_to_bf16(h1);
+        conv_state[2ul * ulong(d_tot) + ulong(d)] = f32_to_bf16(h2);
+    }
+}
+
+// Fast FP32 delta-rule recurrence consuming pre-normalized Q/K and precomputed decay/beta.
+// Grid: (v_heads, head_dim, 1), Threadgroup: (32, 1, 1).
+kernel void qwen4_gdn_recurrent_fp32_prenorm(
+    device const ushort* qkv [[buffer(0)]],
+    device const float* decay_in [[buffer(1)]],
+    device const float* beta_in [[buffer(2)]],
+    device float* state [[buffer(3)]],
+    device ushort* out_y [[buffer(4)]],
+    constant MslQwen4GdnRecParams& p [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint vh = tg_id.x;
+    uint dv = tg_id.y;
+    if (vh >= p.v_heads || dv >= p.head_dim) {
+        return;
+    }
+
+    uint ratio = max(p.v_heads / max(p.qk_heads, 1u), 1u);
+    uint qkh = (p.tiled_heads != 0u) ? (vh % max(p.qk_heads, 1u)) : (vh / ratio);
+    uint d_tot = (2u * p.qk_heads + p.v_heads) * p.head_dim;
+    uint q_off = qkh * p.head_dim;
+    uint k_off = p.qk_heads * p.head_dim + qkh * p.head_dim;
+    uint v_off = 2u * p.qk_heads * p.head_dim + vh * p.head_dim + dv;
+
+    ulong st_row = (ulong(vh) * ulong(p.head_dim) + ulong(dv)) * ulong(p.head_dim);
+    float s_reg[4];
+    for (uint c = 0u; c < 4u; ++c) {
+        uint dk = lane + c * 32u;
+        s_reg[c] = (dk < p.head_dim) ? state[st_row + ulong(dk)] : 0.0f;
+    }
+
+    for (uint t = 0u; t < p.t_count; ++t) {
+        ulong tv = ulong(t) * ulong(p.v_heads) + ulong(vh);
+        float decay = decay_in[tv];
+        float beta = beta_in[tv];
+
+        ulong t_base = ulong(t) * ulong(d_tot);
+        float q_loc[4];
+        float k_loc[4];
+        float sk_loc = 0.0f;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint dk = lane + c * 32u;
+            if (dk < p.head_dim) {
+                q_loc[c] = bf16_to_f32(qkv[t_base + ulong(q_off + dk)]);
+                k_loc[c] = bf16_to_f32(qkv[t_base + ulong(k_off + dk)]);
+                s_reg[c] *= decay;
+                sk_loc += s_reg[c] * k_loc[c];
+            } else {
+                q_loc[c] = 0.0f;
+                k_loc[c] = 0.0f;
+            }
+        }
+        float sk = simd_sum(sk_loc);
+        float v_val = bf16_to_f32(qkv[t_base + ulong(v_off)]);
+        float delta = (v_val - sk) * beta;
+
+        float o_loc = 0.0f;
+        for (uint c = 0u; c < 4u; ++c) {
+            s_reg[c] += k_loc[c] * delta;
+            o_loc += s_reg[c] * q_loc[c];
+        }
+        float o = simd_sum(o_loc);
+        if (lane == 0u) {
+            out_y[tv * ulong(p.head_dim) + ulong(dv)] = f32_to_bf16(o);
         }
     }
 

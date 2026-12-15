@@ -1791,9 +1791,11 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
         for name in [
             "metal.shader_compile_all",
             "metal.linear_parity",
+            "metal.gguf_native_parity",
             "metal.exl3_parity",
             "metal.transformer_parity",
             "metal.tq_kv_parity",
+            "metal.gdn_fused_parity",
             "metal.qwen4_parity",
         ] {
             manifest.push(CellSpec {
@@ -2157,7 +2159,7 @@ pub fn doctor_cmd() -> Result<()> {
         },
         "msl_runtime": {
             "mode": "pure-rust-msl",
-            "modules": ["msl_linear", "msl_exl3", "msl_transformer", "msl_moe_lmhead", "msl_qwen4"],
+            "modules": ["msl_linear", "msl_gguf_native", "msl_exl3", "msl_transformer", "msl_moe_lmhead", "msl_qwen4"],
             "xcode_required": false,
         },
         "vram_ready": !hw.cards.is_empty() || !cuda_devices.is_empty() || !metal_devices.is_empty(),

@@ -4,7 +4,7 @@ use crate::qwen4::weights::{quantize_bf16_matrix_fns, quantize_staged_bf16_fns, 
 use crate::qwen4::{DenseQuantMode, GpuQuantScratch, QuantLinear};
 use crate::unified::UnifiedKernels;
 use athanor_ir::model::{DType, LayerAttentionSpec, LayerKind, ModelConfig};
-use athanor_quant::blocks::{BlockQ4K, QuantFormat, UE4M3_LUT};
+use athanor_quant::blocks::{BlockIq4Xs, BlockQ4K, QuantFormat, UE4M3_LUT};
 use athanor_quant::{
     CudaBuffer, CudaDriverContext, CudaStream, GgmlType, QuantError, TensorMeta, TensorSource,
 };
@@ -298,6 +298,11 @@ pub(crate) enum DecodedMatrix {
         cols: usize,
         bytes: Vec<u8>,
     },
+    RawIq4Xs {
+        rows: usize,
+        cols: usize,
+        bytes: Vec<u8>,
+    },
     RawExl3 {
         rows: usize,
         cols: usize,
@@ -315,6 +320,7 @@ impl DecodedMatrix {
             Self::Bf16 { rows, .. }
             | Self::PreFp8 { rows, .. }
             | Self::RawQ4K { rows, .. }
+            | Self::RawIq4Xs { rows, .. }
             | Self::RawExl3 { rows, .. } => *rows,
         }
     }
@@ -324,6 +330,7 @@ impl DecodedMatrix {
             Self::Bf16 { cols, .. }
             | Self::PreFp8 { cols, .. }
             | Self::RawQ4K { cols, .. }
+            | Self::RawIq4Xs { cols, .. }
             | Self::RawExl3 { cols, .. } => *cols,
         }
     }
@@ -352,6 +359,21 @@ impl DecodedMatrix {
                 let mut f32_blk = [0.0f32; 256];
                 for (bi, chunk) in bytes.chunks_exact(144).enumerate() {
                     let blk: BlockQ4K = bytemuck::pod_read_unaligned(chunk);
+                    if blk.dequantize_block(&mut f32_blk).is_ok() {
+                        let dst = &mut out[bi * 256..(bi + 1) * 256];
+                        for (d, &v) in dst.iter_mut().zip(&f32_blk) {
+                            *d = bf16::from_f32(v).to_bits();
+                        }
+                    }
+                }
+                out
+            }
+            Self::RawIq4Xs { rows, cols, bytes } => {
+                let n = rows * cols;
+                let mut out = vec![0u16; n];
+                let mut f32_blk = [0.0f32; 256];
+                for (bi, chunk) in bytes.chunks_exact(136).enumerate() {
+                    let blk: BlockIq4Xs = bytemuck::pod_read_unaligned(chunk);
                     if blk.dequantize_block(&mut f32_blk).is_ok() {
                         let dst = &mut out[bi * 256..(bi + 1) * 256];
                         for (d, &v) in dst.iter_mut().zip(&f32_blk) {
@@ -406,6 +428,19 @@ impl DecodedMatrix {
                 }
                 out
             }
+            Self::RawIq4Xs { rows, cols, bytes } => {
+                let mut out = vec![0.0f32; rows * cols];
+                for (bi, chunk) in bytes.chunks_exact(136).enumerate() {
+                    let blk: BlockIq4Xs = bytemuck::pod_read_unaligned(chunk);
+                    if blk
+                        .dequantize_block(&mut out[bi * 256..(bi + 1) * 256])
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                out
+            }
             Self::RawExl3 { rows, cols, .. } => vec![0.0f32; rows * cols],
         }
     }
@@ -436,6 +471,14 @@ impl DecodedMatrix {
             Self::RawQ4K { bytes, .. } => {
                 let row_bytes = (cols / 256) * 144;
                 Ok(Self::RawQ4K {
+                    rows: count,
+                    cols,
+                    bytes: bytes[start_row * row_bytes..(start_row + count) * row_bytes].to_vec(),
+                })
+            }
+            Self::RawIq4Xs { bytes, .. } => {
+                let row_bytes = (cols / 256) * 136;
+                Ok(Self::RawIq4Xs {
                     rows: count,
                     cols,
                     bytes: bytes[start_row * row_bytes..(start_row + count) * row_bytes].to_vec(),
@@ -511,6 +554,22 @@ impl DecodedMatrix {
                     Self::RawQ4K { rows: half_rows, cols, bytes: right },
                 ))
             }
+            Self::RawIq4Xs { bytes, .. } => {
+                let row_bytes = (cols / 256) * 136;
+                let head_bytes = head_dim * row_bytes;
+                let mut left = Vec::with_capacity(half_rows * row_bytes);
+                let mut right = Vec::with_capacity(half_rows * row_bytes);
+                for h in 0..num_heads {
+                    let q0 = h * 2 * head_bytes;
+                    let g0 = q0 + head_bytes;
+                    left.extend_from_slice(&bytes[q0..q0 + head_bytes]);
+                    right.extend_from_slice(&bytes[g0..g0 + head_bytes]);
+                }
+                Ok((
+                    Self::RawIq4Xs { rows: half_rows, cols, bytes: left },
+                    Self::RawIq4Xs { rows: half_rows, cols, bytes: right },
+                ))
+            }
             Self::RawExl3 { .. } => Err(RuntimeError::InvalidArgument(
                 "split_interleaved_head_halves unsupported on RawExl3 trellis tiles".into(),
             )),
@@ -536,6 +595,20 @@ pub(crate) fn decode_tensor_matrix(
         return Ok((
             meta.clone(),
             DecodedMatrix::RawQ4K {
+                rows,
+                cols,
+                bytes: bytes.into_owned(),
+            },
+        ));
+    }
+    if meta.ggml_type == Some(GgmlType::IQ4_XS)
+        && cols >= 256
+        && cols.is_multiple_of(256)
+        && bytes.len() == rows * (cols / 256) * 136
+    {
+        return Ok((
+            meta.clone(),
+            DecodedMatrix::RawIq4Xs {
                 rows,
                 cols,
                 bytes: bytes.into_owned(),
