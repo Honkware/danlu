@@ -1,8 +1,29 @@
+use std::fmt::Write as _;
+
 use super::MSL_COMMON_HEADER;
+use crate::tq::{TQ_SIGN_WORDS, TQ5_CENTROIDS, TQ6_CENTROIDS};
 
 pub fn build_msl_transformer_module() -> String {
-    let mut s = String::with_capacity(24576);
+    let mut s = String::with_capacity(32768);
     s.push_str(MSL_COMMON_HEADER);
+    s.push_str("\nconstant uint TQ_SIGN_WORDS[8] = {\n    ");
+    for (i, &w) in TQ_SIGN_WORDS.iter().enumerate() {
+        let sep = if i + 1 == TQ_SIGN_WORDS.len() { "" } else { ", " };
+        let _ = write!(s, "0x{w:08x}u{sep}");
+    }
+    s.push_str("\n};\n\nconstant float TQ5_CENTROIDS[32] = {\n");
+    for (i, &v) in TQ5_CENTROIDS.iter().enumerate() {
+        let sep = if i + 1 == TQ5_CENTROIDS.len() { "" } else { "," };
+        let nl = if i % 8 == 7 { "\n" } else { " " };
+        let _ = write!(s, "{v:.9}f{sep}{nl}");
+    }
+    s.push_str("};\n\nconstant float TQ6_CENTROIDS[64] = {\n");
+    for (i, &v) in TQ6_CENTROIDS.iter().enumerate() {
+        let sep = if i + 1 == TQ6_CENTROIDS.len() { "" } else { "," };
+        let nl = if i % 8 == 7 { "\n" } else { " " };
+        let _ = write!(s, "{v:.9}f{sep}{nl}");
+    }
+    s.push_str("};\n");
     s.push_str(
         r#"
 // Gathers `embed_w[tokens[t]] * scale` into BF16 `out[t, 0..h_dim]`.
@@ -497,6 +518,461 @@ kernel void hadamard16_bf16(
     out4[1] = ushort4(f32_to_bf16(xv[4]), f32_to_bf16(xv[5]), f32_to_bf16(xv[6]), f32_to_bf16(xv[7]));
     out4[2] = ushort4(f32_to_bf16(xv[8]), f32_to_bf16(xv[9]), f32_to_bf16(xv[10]), f32_to_bf16(xv[11]));
     out4[3] = ushort4(f32_to_bf16(xv[12]), f32_to_bf16(xv[13]), f32_to_bf16(xv[14]), f32_to_bf16(xv[15]));
+}
+
+inline float tq_sign_f32(uint dim) {
+    uint w = TQ_SIGN_WORDS[(dim >> 5u) & 7u];
+    return (((w >> (dim & 31u)) & 1u) != 0u) ? -1.0f : 1.0f;
+}
+
+inline void tq_fwht_256(threadgroup float* vec, uint tid, uint head_dim) {
+    uint half_lim = head_dim >> 1u;
+    for (uint half_s = 1u; half_s < head_dim; half_s <<= 1u) {
+        if (tid < half_lim) {
+            uint pair_block = tid / half_s;
+            uint pair_off = tid & (half_s - 1u);
+            uint i0 = (pair_block * (half_s << 1u)) + pair_off;
+            uint i1 = i0 + half_s;
+            float a = vec[i0];
+            float b = vec[i1];
+            vec[i0] = a + b;
+            vec[i1] = a - b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// TurboQuant QK-norm + RoPE + orthonormal rotation R + paged bit-plane KV append + 4-sink/128-win overlay.
+// Grid: (num_heads + 2 * num_kv_heads, t_count, 1), Threadgroup: (256, 1, 1).
+kernel void qk_norm_rope_tq_kv_append(
+    device ushort* q_buf [[buffer(0)]],
+    device const ushort* k_in [[buffer(1)]],
+    device const ushort* v_in [[buffer(2)]],
+    device const float* q_bias [[buffer(3)]],
+    device const float* k_bias [[buffer(4)]],
+    device const float* v_bias [[buffer(5)]],
+    device const float* q_norm_w [[buffer(6)]],
+    device const float* k_norm_w [[buffer(7)]],
+    device const float* inv_freq [[buffer(8)]],
+    device const uint* page_table [[buffer(9)]],
+    device uint* k_pool [[buffer(10)]],
+    device uint* v_pool [[buffer(11)]],
+    device ushort* k_scales [[buffer(12)]],
+    device ushort* v_scales [[buffer(13)]],
+    device ushort* ov_k [[buffer(14)]],
+    device ushort* ov_v [[buffer(15)]],
+    device uint* ov_tags [[buffer(16)]],
+    constant MslQkNormRopeTqParams& p [[buffer(17)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_vec[256];
+    threadgroup float sm_red[8];
+
+    uint head_slot = tg_id.x;
+    uint t_idx = tg_id.y;
+    if (t_idx >= p.t_count || head_slot >= (p.num_heads + 2u * p.num_kv_heads) || p.head_dim > 256u) {
+        return;
+    }
+
+    bool is_q = head_slot < p.num_heads;
+    bool is_k = (!is_q) && (head_slot < p.num_heads + p.num_kv_heads);
+    bool is_v = head_slot >= (p.num_heads + p.num_kv_heads);
+    uint local_h = is_q ? head_slot : (is_k ? (head_slot - p.num_heads) : (head_slot - p.num_heads - p.num_kv_heads));
+
+    ulong q_off = ulong(t_idx) * ulong(p.num_heads) + ulong(local_h);
+    ulong kv_off = ulong(t_idx) * ulong(p.num_kv_heads) + ulong(local_h);
+    bool k_eq_v = (p.flags & 4u) != 0u;
+
+    float sq = 0.0f;
+    if (tid < p.head_dim) {
+        float val = 0.0f;
+        if (is_q) {
+            val = bf16_to_f32(q_buf[q_off * ulong(p.head_dim) + ulong(tid)]);
+            if (p.has_q_bias != 0u) {
+                val += q_bias[ulong(local_h) * ulong(p.head_dim) + ulong(tid)];
+            }
+        } else if (is_k || (is_v && k_eq_v)) {
+            val = bf16_to_f32(k_in[kv_off * ulong(p.head_dim) + ulong(tid)]);
+            if (p.has_k_bias != 0u) {
+                val += k_bias[ulong(local_h) * ulong(p.head_dim) + ulong(tid)];
+            }
+        } else {
+            val = bf16_to_f32(v_in[kv_off * ulong(p.head_dim) + ulong(tid)]);
+            if (p.has_v_bias != 0u) {
+                val += v_bias[ulong(local_h) * ulong(p.head_dim) + ulong(tid)];
+            }
+        }
+        sm_vec[tid] = val;
+        sq = val * val;
+    } else {
+        sm_vec[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool apply_norm = (is_q && (p.has_q_norm != 0u))
+        || (is_k && (p.has_k_norm != 0u))
+        || (is_v && ((p.flags & 2u) != 0u));
+    if (apply_norm) {
+        float tot = block256_sum(sq, tid, simd_id, lane, sm_red);
+        float inv = rsqrt(tot / float(p.head_dim) + p.eps);
+        if (tid < p.head_dim) {
+            float w = 1.0f;
+            if (is_q && (p.has_q_norm != 0u)) {
+                w = q_norm_w[tid] + p.add_one;
+            } else if (is_k && (p.has_k_norm != 0u)) {
+                w = k_norm_w[tid] + p.add_one;
+            }
+            sm_vec[tid] = sm_vec[tid] * inv * w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint pos = p.pos_start + t_idx;
+    if (!is_v) {
+        uint half_d = p.head_dim >> 1u;
+        uint pairs = min(p.rotary_dim >> 1u, half_d);
+        uint stride_neox = ((p.flags & 8u) != 0u) ? half_d : pairs;
+        bool neox = (p.flags & 1u) != 0u;
+        if (tid < pairs) {
+            float angle = float(pos) * inv_freq[tid];
+            float sn = sin(angle);
+            float cs = cos(angle);
+            uint idx0 = neox ? tid : (2u * tid);
+            uint idx1 = neox ? (tid + stride_neox) : (2u * tid + 1u);
+            float x0 = sm_vec[idx0];
+            float x1 = sm_vec[idx1];
+            sm_vec[idx0] = x0 * cs - x1 * sn;
+            sm_vec[idx1] = x0 * sn + x1 * cs;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Apply orthonormal rotation R(x) = H_D(diag(s) * x) / sqrt(D).
+    if (tid < p.head_dim) {
+        sm_vec[tid] *= tq_sign_f32(tid);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tq_fwht_256(sm_vec, tid, p.head_dim);
+
+    float inv_sqrt_d = rsqrt(float(p.head_dim));
+    float y_rot = (tid < p.head_dim) ? (sm_vec[tid] * inv_sqrt_d) : 0.0f;
+
+    if (is_q) {
+        if (tid < p.head_dim) {
+            q_buf[q_off * ulong(p.head_dim) + ulong(tid)] = f32_to_bf16(y_rot);
+        }
+        return;
+    }
+
+    // Store exact rotated vector into sink (pos < 4) or 128-token ring overlay.
+    uint ov_slot = (pos < 4u) ? pos : (4u + (pos & 127u));
+    ulong ov_head_idx = ((ulong(p.slot_id) * 132ul + ulong(ov_slot)) * ulong(p.num_kv_heads) + ulong(local_h));
+    ulong ov_elem_base = ov_head_idx * ulong(p.head_dim);
+    device ushort* ov_dst = is_k ? ov_k : ov_v;
+    if (tid < p.head_dim) {
+        ov_dst[ov_elem_base + ulong(tid)] = as_type<ushort>(half(y_rot));
+    }
+    if (tid == 0u) {
+        ov_tags[ov_head_idx * 2ul + ulong(is_v ? 1u : 0u)] = pos;
+    }
+
+    // Norm-corrected Lloyd-Max TurboQuant quantization into paged bit-planes.
+    float norm_sq = block256_sum(y_rot * y_rot, tid, simd_id, lane, sm_red);
+    float y_norm = sqrt(norm_sq);
+    uint code = 0u;
+    float mu = 0.0f;
+    if (tid < p.head_dim) {
+        float u = (y_norm > 1e-12f) ? (y_rot * sqrt(float(p.head_dim)) / y_norm) : 0.0f;
+        if (p.tq_bits == 5u) {
+            for (uint step = 16u; step > 0u; step >>= 1u) {
+                if (u > 0.5f * (TQ5_CENTROIDS[code + step - 1u] + TQ5_CENTROIDS[code + step])) {
+                    code += step;
+                }
+            }
+            mu = TQ5_CENTROIDS[code];
+        } else {
+            for (uint step = 32u; step > 0u; step >>= 1u) {
+                if (u > 0.5f * (TQ6_CENTROIDS[code + step - 1u] + TQ6_CENTROIDS[code + step])) {
+                    code += step;
+                }
+            }
+            mu = TQ6_CENTROIDS[code];
+        }
+    }
+    float mu_sq = block256_sum(mu * mu, tid, simd_id, lane, sm_red);
+
+    uint page_idx = pos >> 6;
+    uint slot_in_page = pos & 63u;
+    uint phys_page = page_table[page_idx];
+    ulong vec_idx = ((ulong(phys_page) * ulong(p.num_kv_heads) + ulong(local_h)) << 6u) + ulong(slot_in_page);
+
+    device uint* pool_dst = is_k ? k_pool : v_pool;
+    device ushort* scale_dst = is_k ? k_scales : v_scales;
+    if (tid == 0u) {
+        float sc = (mu_sq > 1e-12f && y_norm > 1e-12f) ? (y_norm * rsqrt(mu_sq)) : 0.0f;
+        scale_dst[vec_idx] = as_type<ushort>(half(sc));
+    }
+
+    if (tid < p.head_dim) {
+        uint g = tid >> 5u;
+        uint n_groups = p.head_dim >> 5u;
+        ulong blk_base = (vec_idx * ulong(n_groups) + ulong(g)) * ulong(p.tq_bits);
+
+        uint lo4_w = (code & 0xFu) << ((lane & 7u) * 4u);
+        lo4_w |= simd_shuffle_xor(lo4_w, ushort(1u));
+        lo4_w |= simd_shuffle_xor(lo4_w, ushort(2u));
+        lo4_w |= simd_shuffle_xor(lo4_w, ushort(4u));
+        if ((lane & 7u) == 0u) {
+            pool_dst[blk_base + ulong(lane >> 3u)] = lo4_w;
+        }
+
+        uint b4_w = ((code >> 4u) & 1u) << lane;
+        for (uint m = 1u; m <= 16u; m <<= 1u) {
+            b4_w |= simd_shuffle_xor(b4_w, ushort(m));
+        }
+        if (lane == 0u) {
+            pool_dst[blk_base + 4ul] = b4_w;
+        }
+        if (p.tq_bits == 6u) {
+            uint b5_w = ((code >> 5u) & 1u) << lane;
+            for (uint m = 1u; m <= 16u; m <<= 1u) {
+                b5_w |= simd_shuffle_xor(b5_w, ushort(m));
+            }
+            if (lane == 0u) {
+                pool_dst[blk_base + 5ul] = b5_w;
+            }
+        }
+    }
+}
+
+inline void paged_gqa_tq_attn_impl(
+    device const ushort* q_buf,
+    device const uint* k_pool,
+    device const uint* v_pool,
+    device const ushort* k_scales,
+    device const ushort* v_scales,
+    device const uint* page_table,
+    device const ushort* ov_k,
+    device const ushort* ov_v,
+    device const uint* ov_tags,
+    device ushort* out_buf,
+    constant MslTqAttnParams& p,
+    threadgroup float* sm_q,
+    threadgroup float* sm_m,
+    threadgroup float* sm_l,
+    threadgroup float* sm_o,
+    uint tid,
+    uint2 tg_id,
+    uint simd_id,
+    uint lane
+) {
+    uint qh = tg_id.x;
+    uint t_idx = tg_id.y;
+    if (qh >= p.num_heads || t_idx >= p.t_count || p.head_dim > 256u) {
+        return;
+    }
+
+    uint gqa_group = p.num_heads / max(p.num_kv_heads, 1u);
+    uint kvh = qh / max(gqa_group, 1u);
+    ulong q_base = (ulong(t_idx) * ulong(p.num_heads) + ulong(qh)) * ulong(p.head_dim);
+
+    if (tid < p.head_dim) {
+        sm_q[tid] = bf16_to_f32(q_buf[q_base + ulong(tid)]);
+    } else {
+        sm_q[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint q_pos = p.pos_start + t_idx;
+    uint k_end = q_pos + 1u;
+    uint k_start = (p.sliding_window > 0u && k_end > p.sliding_window)
+        ? (k_end - p.sliding_window)
+        : 0u;
+    uint n_chunks = p.head_dim >> 5u;
+
+    float m_loc = NEG_INF_SENTINEL;
+    float l_loc = 0.0f;
+    float o_loc[8];
+    for (uint c = 0u; c < 8u; ++c) {
+        o_loc[c] = 0.0f;
+    }
+
+    for (uint k_pos = k_start + simd_id; k_pos < k_end; k_pos += 8u) {
+        uint page_idx = k_pos >> 6;
+        uint slot = k_pos & 63u;
+        uint phys = page_table[page_idx];
+        ulong vec_idx = ((ulong(phys) * ulong(p.num_kv_heads) + ulong(kvh)) << 6u) + ulong(slot);
+
+        uint ov_slot = (k_pos < 4u) ? k_pos : (4u + (k_pos & 127u));
+        ulong ov_head_idx = ((ulong(p.slot_id) * 132ul + ulong(ov_slot)) * ulong(p.num_kv_heads) + ulong(kvh));
+        bool use_ov_k = (ov_tags[ov_head_idx * 2ul] == k_pos);
+        bool use_ov_v = (ov_tags[ov_head_idx * 2ul + 1ul] == k_pos);
+
+        float dot = 0.0f;
+        if (use_ov_k) {
+            ulong ov_elem_base = ov_head_idx * ulong(p.head_dim);
+            for (uint c = 0u; c < n_chunks; ++c) {
+                uint d = c * 32u + lane;
+                dot += sm_q[d] * float(as_type<half>(ov_k[ov_elem_base + ulong(d)]));
+            }
+        } else {
+            float k_sc = float(as_type<half>(k_scales[vec_idx]));
+            for (uint c = 0u; c < n_chunks; ++c) {
+                ulong blk_base = (vec_idx * ulong(n_chunks) + ulong(c)) * ulong(p.tq_bits);
+                uint w_in = (lane < p.tq_bits) ? k_pool[blk_base + ulong(lane)] : 0u;
+                uint w_lo = simd_shuffle(w_in, ushort(lane >> 3u));
+                uint w4 = simd_shuffle(w_in, ushort(4u));
+                uint w5 = (p.tq_bits == 6u) ? simd_shuffle(w_in, ushort(5u)) : 0u;
+                uint code = ((w_lo >> ((lane & 7u) * 4u)) & 0xFu)
+                    | (((w4 >> lane) & 1u) << 4u)
+                    | (((w5 >> lane) & 1u) << 5u);
+                float kv = k_sc * ((p.tq_bits == 5u) ? TQ5_CENTROIDS[code] : TQ6_CENTROIDS[code]);
+                dot += sm_q[c * 32u + lane] * kv;
+            }
+        }
+        float score = simd_sum(dot) * p.scale;
+        if (p.softcap > 0.0f) {
+            score = p.softcap * tanh_clamped_f32(score / p.softcap);
+        }
+
+        float new_m = max(m_loc, score);
+        float alpha = (l_loc > 0.0f) ? exp(m_loc - new_m) : 0.0f;
+        float w = exp(score - new_m);
+        m_loc = new_m;
+        l_loc = l_loc * alpha + w;
+
+        if (use_ov_v) {
+            ulong ov_elem_base = ov_head_idx * ulong(p.head_dim);
+            for (uint c = 0u; c < n_chunks; ++c) {
+                uint d = c * 32u + lane;
+                float vv = float(as_type<half>(ov_v[ov_elem_base + ulong(d)]));
+                o_loc[c] = o_loc[c] * alpha + w * vv;
+            }
+        } else {
+            float v_sc = float(as_type<half>(v_scales[vec_idx]));
+            for (uint c = 0u; c < n_chunks; ++c) {
+                ulong blk_base = (vec_idx * ulong(n_chunks) + ulong(c)) * ulong(p.tq_bits);
+                uint w_in = (lane < p.tq_bits) ? v_pool[blk_base + ulong(lane)] : 0u;
+                uint w_lo = simd_shuffle(w_in, ushort(lane >> 3u));
+                uint w4 = simd_shuffle(w_in, ushort(4u));
+                uint w5 = (p.tq_bits == 6u) ? simd_shuffle(w_in, ushort(5u)) : 0u;
+                uint code = ((w_lo >> ((lane & 7u) * 4u)) & 0xFu)
+                    | (((w4 >> lane) & 1u) << 4u)
+                    | (((w5 >> lane) & 1u) << 5u);
+                float vv = v_sc * ((p.tq_bits == 5u) ? TQ5_CENTROIDS[code] : TQ6_CENTROIDS[code]);
+                o_loc[c] = o_loc[c] * alpha + w * vv;
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        sm_m[simd_id] = m_loc;
+        sm_l[simd_id] = l_loc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_glob = NEG_INF_SENTINEL;
+    for (uint st = 0u; st < 8u; ++st) {
+        if (sm_l[st] > 0.0f) {
+            m_glob = max(m_glob, sm_m[st]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float scale_s = (l_loc > 0.0f) ? exp(m_loc - m_glob) : 0.0f;
+    if (lane == 0u) {
+        sm_l[simd_id] = l_loc * scale_s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float l_glob = 0.0f;
+    for (uint st = 0u; st < 8u; ++st) {
+        l_glob += sm_l[st];
+    }
+    float inv_l = (l_glob > 0.0f) ? (1.0f / l_glob) : 0.0f;
+
+    for (uint c = 0u; c < n_chunks; ++c) {
+        sm_o[simd_id * 32u + lane] = o_loc[c] * scale_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_id == 0u) {
+            uint d = c * 32u + lane;
+            float tot_o = 0.0f;
+            for (uint st = 0u; st < 8u; ++st) {
+                tot_o += sm_o[st * 32u + lane];
+            }
+            sm_q[d] = tot_o * inv_l;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Unrotate output R^T(o_rot) = diag(s) * H_D(o_rot) / sqrt(D).
+    tq_fwht_256(sm_q, tid, p.head_dim);
+    if (tid < p.head_dim) {
+        float inv_sqrt_d = rsqrt(float(p.head_dim));
+        float out_v = sm_q[tid] * inv_sqrt_d * tq_sign_f32(tid);
+        out_buf[q_base + ulong(tid)] = f32_to_bf16(out_v);
+    }
+}
+
+kernel void paged_gqa_tq_decode(
+    device const ushort* q_buf [[buffer(0)]],
+    device const uint* k_pool [[buffer(1)]],
+    device const uint* v_pool [[buffer(2)]],
+    device const ushort* k_scales [[buffer(3)]],
+    device const ushort* v_scales [[buffer(4)]],
+    device const uint* page_table [[buffer(5)]],
+    device const ushort* ov_k [[buffer(6)]],
+    device const ushort* ov_v [[buffer(7)]],
+    device const uint* ov_tags [[buffer(8)]],
+    device ushort* out_buf [[buffer(9)]],
+    constant MslTqAttnParams& p [[buffer(10)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_q[256];
+    threadgroup float sm_m[8];
+    threadgroup float sm_l[8];
+    threadgroup float sm_o[256];
+    paged_gqa_tq_attn_impl(
+        q_buf, k_pool, v_pool, k_scales, v_scales, page_table,
+        ov_k, ov_v, ov_tags, out_buf, p,
+        sm_q, sm_m, sm_l, sm_o,
+        tid, tg_id, simd_id, lane
+    );
+}
+
+kernel void paged_gqa_tq_prefill(
+    device const ushort* q_buf [[buffer(0)]],
+    device const uint* k_pool [[buffer(1)]],
+    device const uint* v_pool [[buffer(2)]],
+    device const ushort* k_scales [[buffer(3)]],
+    device const ushort* v_scales [[buffer(4)]],
+    device const uint* page_table [[buffer(5)]],
+    device const ushort* ov_k [[buffer(6)]],
+    device const ushort* ov_v [[buffer(7)]],
+    device const uint* ov_tags [[buffer(8)]],
+    device ushort* out_buf [[buffer(9)]],
+    constant MslTqAttnParams& p [[buffer(10)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_q[256];
+    threadgroup float sm_m[8];
+    threadgroup float sm_l[8];
+    threadgroup float sm_o[256];
+    paged_gqa_tq_attn_impl(
+        q_buf, k_pool, v_pool, k_scales, v_scales, page_table,
+        ov_k, ov_v, ov_tags, out_buf, p,
+        sm_q, sm_m, sm_l, sm_o,
+        tid, tg_id, simd_id, lane
+    );
 }
 "#,
     );

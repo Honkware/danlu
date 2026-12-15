@@ -1793,6 +1793,7 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
             "metal.linear_parity",
             "metal.exl3_parity",
             "metal.transformer_parity",
+            "metal.tq_kv_parity",
             "metal.qwen4_parity",
         ] {
             manifest.push(CellSpec {

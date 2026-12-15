@@ -52,6 +52,8 @@ pub enum UnifiedKvCacheMode {
     Auto,
     Bf16,
     K8V4Hadamard,
+    Tq5,
+    Tq6,
 }
 
 impl UnifiedKvCacheMode {
@@ -60,8 +62,10 @@ impl UnifiedKvCacheMode {
             "auto" => Ok(Self::Auto),
             "bf16" => Ok(Self::Bf16),
             "k8v4" | "k8v4_hadamard" | "k8v4-hadamard" => Ok(Self::K8V4Hadamard),
+            "tq5" | "tq-5" => Ok(Self::Tq5),
+            "tq6" | "tq-6" => Ok(Self::Tq6),
             other => Err(format!(
-                "invalid unified kv cache mode '{other}': expected auto, bf16, or k8v4"
+                "invalid unified kv cache mode '{other}': expected auto, bf16, k8v4, tq5, or tq6"
             )),
         }
     }
@@ -71,11 +75,21 @@ impl UnifiedKvCacheMode {
             Self::Auto => "auto",
             Self::Bf16 => "bf16",
             Self::K8V4Hadamard => "k8v4",
+            Self::Tq5 => "tq5",
+            Self::Tq6 => "tq6",
+        }
+    }
+
+    pub const fn tq_bits(self) -> Option<u32> {
+        match self {
+            Self::Tq5 => Some(5),
+            Self::Tq6 => Some(6),
+            _ => None,
         }
     }
 
     /// Resolves effective KV cache mode for `cfg`, falling back to `Bf16` if any
-    /// attention layer uses `head_dim != 128`.
+    /// attention layer has an unsupported `head_dim`.
     pub fn resolve_for_config(self, cfg: &ModelConfig) -> Self {
         match self {
             Self::Bf16 | Self::Auto => Self::Bf16,
@@ -92,6 +106,42 @@ impl UnifiedKvCacheMode {
                     Self::Bf16
                 }
             }
+            Self::Tq5 | Self::Tq6 => {
+                let all_tq_ok = (0..cfg.num_layers as usize).all(|l| {
+                    matches!(
+                        cfg.layer_kinds.get(l),
+                        Some(athanor_ir::model::LayerKind::GatedDeltaNet { .. })
+                    ) || athanor_quant::tq_supported_head_dim(cfg.layer_attn_spec(l).head_dim as usize)
+                });
+                if all_tq_ok {
+                    self
+                } else {
+                    Self::Bf16
+                }
+            }
+        }
+    }
+
+    /// Resolves `Auto` for Metal unified memory budget: keeps `Bf16` when it fits,
+    /// otherwise promotes to `Tq6` if supported by layer head dimensions.
+    pub fn resolve_for_metal_budget(
+        self,
+        cfg: &ModelConfig,
+        desired_tokens: usize,
+        available_kv_bytes: u64,
+    ) -> Self {
+        match self {
+            Self::Auto => {
+                let bf16_bytes = estimate_kv_cache_bytes(cfg, desired_tokens);
+                if available_kv_bytes > 0 && bf16_bytes > available_kv_bytes {
+                    let tq6 = Self::Tq6.resolve_for_config(cfg);
+                    if tq6 == Self::Tq6 {
+                        return Self::Tq6;
+                    }
+                }
+                Self::Bf16
+            }
+            other => other.resolve_for_config(cfg),
         }
     }
 
@@ -104,7 +154,7 @@ impl UnifiedKvCacheMode {
     ) -> Self {
         match self {
             Self::Bf16 => Self::Bf16,
-            Self::K8V4Hadamard => Self::K8V4Hadamard.resolve_for_config(cfg),
+            Self::K8V4Hadamard | Self::Tq5 | Self::Tq6 => self.resolve_for_config(cfg),
             Self::Auto => {
                 let total_tokens = total_pages * crate::unified::kv_cache::UNIFIED_KV_PAGE_TOKENS;
                 let bf16_kv_bytes = estimate_kv_cache_bytes(cfg, total_tokens);
@@ -113,7 +163,12 @@ impl UnifiedKvCacheMode {
                     bf16_kv_bytes,
                     crate::placement::detect_wddm_or_wsl2(),
                 ) {
-                    Self::K8V4Hadamard.resolve_for_config(cfg)
+                    let k8v4 = Self::K8V4Hadamard.resolve_for_config(cfg);
+                    if k8v4 == Self::K8V4Hadamard {
+                        k8v4
+                    } else {
+                        Self::Tq6.resolve_for_config(cfg)
+                    }
                 } else {
                     Self::Bf16
                 }
@@ -214,12 +269,57 @@ pub(crate) fn estimate_model_param_count(cfg: &ModelConfig) -> u64 {
 }
 
 pub(crate) fn estimate_kv_cache_bytes(cfg: &ModelConfig, seq_tokens: usize) -> u64 {
+    estimate_kv_cache_bytes_for_mode(cfg, seq_tokens, 1, UnifiedKvCacheMode::Bf16)
+}
+
+pub(crate) fn estimate_kv_cache_bytes_for_mode(
+    cfg: &ModelConfig,
+    seq_tokens: usize,
+    max_slots: usize,
+    mode: UnifiedKvCacheMode,
+) -> u64 {
+    let eff = mode.resolve_for_config(cfg);
     let mut per_tok_bytes = 0u64;
-    for l in 0..cfg.num_layers as usize {
+    let mut overlay_bytes = 0u64;
+    let ov_slots = athanor_quant::TQ_SINK_TOKENS + athanor_quant::TQ_WINDOW_TOKENS;
+    for (l, &kind) in cfg.layer_kinds.iter().enumerate() {
+        if matches!(kind, athanor_ir::model::LayerKind::GatedDeltaNet { .. }) {
+            continue;
+        }
         let spec = cfg.layer_attn_spec(l);
-        per_tok_bytes += (spec.num_kv_heads * spec.head_dim) as u64 * 2 * 2;
+        let n_kv = spec.num_kv_heads as u64;
+        let hd = spec.head_dim as usize;
+        if let Some(bits) = eff.tq_bits() {
+            let words = (hd / 32) * (bits as usize);
+            per_tok_bytes += n_kv * ((words as u64) * 4 + 2) * 2;
+            overlay_bytes += (max_slots as u64)
+                * (ov_slots as u64)
+                * n_kv
+                * ((hd as u64) * 2 * 2 + 8);
+        } else if eff == UnifiedKvCacheMode::K8V4Hadamard {
+            per_tok_bytes += n_kv * (128 + 64 + 8);
+        } else {
+            per_tok_bytes += (spec.num_kv_heads * spec.head_dim) as u64 * 2 * 2;
+        }
     }
-    per_tok_bytes * (seq_tokens as u64)
+    if cfg.layer_kinds.is_empty() {
+        for l in 0..cfg.num_layers as usize {
+            let spec = cfg.layer_attn_spec(l);
+            let n_kv = spec.num_kv_heads as u64;
+            let hd = spec.head_dim as usize;
+            if let Some(bits) = eff.tq_bits() {
+                let words = (hd / 32) * (bits as usize);
+                per_tok_bytes += n_kv * ((words as u64) * 4 + 2) * 2;
+                overlay_bytes += (max_slots as u64)
+                    * (ov_slots as u64)
+                    * n_kv
+                    * ((hd as u64) * 2 * 2 + 8);
+            } else {
+                per_tok_bytes += (spec.num_kv_heads * spec.head_dim) as u64 * 2 * 2;
+            }
+        }
+    }
+    per_tok_bytes * (seq_tokens as u64) + overlay_bytes
 }
 
 /// Resolves runtime weight quantization format from explicit preference, target SM, and free VRAM.
@@ -316,6 +416,9 @@ pub struct UnifiedKernels {
     pub paged_gqa_flash_decode_merge_k8v4: CudaFunction,
     pub paged_gqa_prefill_causal: CudaFunction,
     pub paged_gqa_prefill_causal_k8v4: CudaFunction,
+    pub qk_norm_rope_tq_kv_append: CudaFunction,
+    pub paged_gqa_tq_decode_direct: CudaFunction,
+    pub paged_gqa_tq_prefill_causal: CudaFunction,
     pub sage2pp_prefill_causal: CudaFunction,
     pub sage2pp_prefill_causal_k8v4: CudaFunction,
     pub supports_fp8_mma: bool,
@@ -503,6 +606,9 @@ impl UnifiedKernels {
                 .function("paged_gqa_flash_decode_merge_k8v4")?,
             paged_gqa_prefill_causal: m_tr.function("paged_gqa_prefill_causal")?,
             paged_gqa_prefill_causal_k8v4: m_tr.function("paged_gqa_prefill_causal_k8v4")?,
+            qk_norm_rope_tq_kv_append: m_tr.function("qk_norm_rope_tq_kv_append")?,
+            paged_gqa_tq_decode_direct: m_tr.function("paged_gqa_tq_decode_direct")?,
+            paged_gqa_tq_prefill_causal: m_tr.function("paged_gqa_tq_prefill_causal")?,
             sage2pp_prefill_causal: m_tr.function("sage2pp_prefill_causal")?,
             sage2pp_prefill_causal_k8v4: m_tr.function("sage2pp_prefill_causal_k8v4")?,
             supports_fp8_mma: target.supports_fp8_cvt(),

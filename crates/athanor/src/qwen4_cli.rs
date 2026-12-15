@@ -71,16 +71,22 @@ impl From<CliGdnState> for GdnStateMode {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum CliKvCache {
+    Auto,
     #[default]
     Int8,
     Bf16,
     K8v4,
+    Tq5,
+    Tq6,
 }
 
 impl CliKvCache {
     pub const fn to_unified(self) -> athanor_runtime::UnifiedKvCacheMode {
         match self {
+            Self::Auto => athanor_runtime::UnifiedKvCacheMode::Auto,
             Self::K8v4 => athanor_runtime::UnifiedKvCacheMode::K8V4Hadamard,
+            Self::Tq5 => athanor_runtime::UnifiedKvCacheMode::Tq5,
+            Self::Tq6 => athanor_runtime::UnifiedKvCacheMode::Tq6,
             Self::Int8 | Self::Bf16 => athanor_runtime::UnifiedKvCacheMode::Bf16,
         }
     }
@@ -89,7 +95,7 @@ impl CliKvCache {
 impl From<CliKvCache> for KvCacheMode {
     fn from(v: CliKvCache) -> Self {
         match v {
-            CliKvCache::Int8 | CliKvCache::K8v4 => Self::Int8,
+            CliKvCache::Auto | CliKvCache::Int8 | CliKvCache::K8v4 | CliKvCache::Tq5 | CliKvCache::Tq6 => Self::Int8,
             CliKvCache::Bf16 => Self::Bf16,
         }
     }

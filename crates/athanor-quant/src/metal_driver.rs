@@ -788,6 +788,25 @@ impl MetalBuffer {
         unsafe { ptr::write_bytes(self.contents, 0, self.alloc_bytes) };
     }
 
+    pub fn fill_bytes(&self, offset: usize, len: usize, val: u8) -> Result<(), QuantError> {
+        let end = offset.checked_add(len).ok_or_else(|| {
+            QuantError::OutOfBounds(format!(
+                "MetalBuffer fill overflow: offset={offset}, len={len}"
+            ))
+        })?;
+        if end > self.bytes {
+            return Err(QuantError::OutOfBounds(format!(
+                "MetalBuffer fill out of bounds: end={end} > bytes={}",
+                self.bytes
+            )));
+        }
+        if len > 0 {
+            // SAFETY: `end <= self.bytes <= self.alloc_bytes`.
+            unsafe { ptr::write_bytes(self.contents.add(offset), val, len) };
+        }
+        Ok(())
+    }
+
     pub fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<(), QuantError> {
         let end = offset.checked_add(src.len()).ok_or_else(|| {
             QuantError::OutOfBounds(format!(

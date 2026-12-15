@@ -2098,7 +2098,12 @@ impl UnifiedEngine {
                 .resolve_with_vram(&cfg, total_pages, post_free_vram as u64);
         if let Some(budget) = opts.effective_memory_budget_bytes(total_vram as u64, 90) {
             let used_vram = (total_vram.saturating_sub(post_free_vram)) as u64;
-            let min_kv_bytes = crate::unified::estimate_kv_cache_bytes(&cfg, max_seq_len);
+            let min_kv_bytes = crate::unified::estimate_kv_cache_bytes_for_mode(
+                &cfg,
+                max_seq_len,
+                1,
+                resolved_kv_mode,
+            );
             if used_vram.saturating_add(min_kv_bytes) > budget {
                 return Err(RuntimeError::InvalidPlan(format!(
                     "CUDA memory budget exceeded: used {:.2} GiB + min KV {:.2} GiB > budget {:.2} GiB; lower --max-seq, use compressed --kv-cache, or override --memory-budget-gib 0",
@@ -2192,11 +2197,15 @@ impl UnifiedEngine {
     }
 
     pub fn reset_slot(&mut self, slot: usize) -> Result<(), RuntimeError> {
-        self.kv_mgr.reset_slot(slot)
+        self.kv_mgr.reset_slot(slot)?;
+        self.kv_pool.invalidate_slot_overlay(slot, &self.stream)?;
+        Ok(())
     }
 
     pub fn rewind_slot(&mut self, slot: usize, new_len: usize) -> Result<(), RuntimeError> {
-        self.kv_mgr.rewind_slot(slot, new_len)
+        self.kv_mgr.rewind_slot(slot, new_len)?;
+        self.kv_pool.invalidate_slot_overlay(slot, &self.stream)?;
+        Ok(())
     }
 
     pub fn set_use_graphs(&mut self, use_graphs: bool) {
@@ -2461,6 +2470,12 @@ impl UnifiedEngine {
             } else {
                 None
             };
+            let tq_ctx = kv_pool.tq_bits().and_then(|bits| {
+                let (ks, vs) = kv_pool.layer_kv_scale_ptrs(lw.kv_layer_idx)?;
+                let (ok, ov, tags) = kv_pool.layer_tq_overlay_ptrs(lw.kv_layer_idx)?;
+                let tbl = kv_pool.tq_tables_ptr()?;
+                Some((bits, ks, vs, ok, ov, tags, tbl))
+            });
             let mut pt_p = if batch_slots.is_some() {
                 kv_pool.page_table_dev.dev_ptr()
             } else {
@@ -2473,7 +2488,59 @@ impl UnifiedEngine {
             let mut hd_mut = hdim;
             let mut rd_mut = rotary_dim;
 
-            if let Some((mut bs_p, mut bp_p, _, mut mpps_u)) = batch_slots {
+            if tq_ctx.is_some() && batch_slots.is_some() {
+                return Err(RuntimeError::InvalidPlan(
+                    "TurboQuant KV cache does not support batched multi-slot CUDA decode".into(),
+                ));
+            }
+            if let Some((mut tq_bits_u, mut ks_p, mut vs_p, mut ovk_p, mut ovv_p, mut ovt_p, mut tbl_p)) =
+                tq_ctx
+            {
+                let mut slot_u = slot as u32;
+                let mut qk_params = [
+                    std::ptr::addr_of_mut!(q_p).cast(),
+                    std::ptr::addr_of_mut!(k_p).cast(),
+                    std::ptr::addr_of_mut!(v_p).cast(),
+                    std::ptr::addr_of_mut!(qb_p).cast(),
+                    std::ptr::addr_of_mut!(kb_p).cast(),
+                    std::ptr::addr_of_mut!(vb_p).cast(),
+                    std::ptr::addr_of_mut!(qn_p).cast(),
+                    std::ptr::addr_of_mut!(kn_p).cast(),
+                    std::ptr::addr_of_mut!(inv_p).cast(),
+                    std::ptr::addr_of_mut!(kp_p).cast(),
+                    std::ptr::addr_of_mut!(vp_p).cast(),
+                    std::ptr::addr_of_mut!(ks_p).cast(),
+                    std::ptr::addr_of_mut!(vs_p).cast(),
+                    std::ptr::addr_of_mut!(ovk_p).cast(),
+                    std::ptr::addr_of_mut!(ovv_p).cast(),
+                    std::ptr::addr_of_mut!(ovt_p).cast(),
+                    std::ptr::addr_of_mut!(tbl_p).cast(),
+                    std::ptr::addr_of_mut!(pt_p).cast(),
+                    std::ptr::addr_of_mut!(pp_mut).cast(),
+                    std::ptr::addr_of_mut!(pi_mut).cast(),
+                    std::ptr::addr_of_mut!(t_mut).cast(),
+                    std::ptr::addr_of_mut!(nh_mut).cast(),
+                    std::ptr::addr_of_mut!(nkv_mut).cast(),
+                    std::ptr::addr_of_mut!(hd_mut).cast(),
+                    std::ptr::addr_of_mut!(rd_mut).cast(),
+                    std::ptr::addr_of_mut!(slot_u).cast(),
+                    std::ptr::addr_of_mut!(tq_bits_u).cast(),
+                    std::ptr::addr_of_mut!(eps_mut).cast(),
+                    std::ptr::addr_of_mut!(add1_mut).cast(),
+                    std::ptr::addr_of_mut!(flags_u).cast(),
+                ];
+                // SAFETY: qk_norm_rope_tq_kv_append rotates Q/K/V, writes f16 overlay + TQ bit-planes.
+                unsafe {
+                    kernels.qk_norm_rope_tq_kv_append.launch(
+                        (n_heads + 2 * n_kv, t_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut qk_params,
+                    )?;
+                }
+            } else if let Some((mut bs_p, mut bp_p, _, mut mpps_u)) = batch_slots {
                 if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
                     let mut qk_params = [
                         std::ptr::addr_of_mut!(q_p).cast(),
@@ -2631,7 +2698,85 @@ impl UnifiedEngine {
             let mut win_mut = spec.sliding_window.unwrap_or(0);
             let mut scale_mut = cfg.attn_scale(l);
             let mut cap_mut = softcap;
-            if let Some((mut bs_p, _, mut bsl_p, mut mpps_u)) = batch_slots {
+            if let Some((mut tq_bits_u, mut ks_p, mut vs_p, mut ovk_p, mut ovv_p, mut ovt_p, mut tbl_p)) =
+                tq_ctx
+            {
+                let mut slot_u = slot as u32;
+                if t_count > 1 {
+                    let mut sp_mut = pos_imm;
+                    let mut pf_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(ks_p).cast(),
+                        std::ptr::addr_of_mut!(vs_p).cast(),
+                        std::ptr::addr_of_mut!(ovk_p).cast(),
+                        std::ptr::addr_of_mut!(ovv_p).cast(),
+                        std::ptr::addr_of_mut!(ovt_p).cast(),
+                        std::ptr::addr_of_mut!(tbl_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(sp_mut).cast(),
+                        std::ptr::addr_of_mut!(t_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(slot_u).cast(),
+                        std::ptr::addr_of_mut!(tq_bits_u).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_tq_prefill_causal attends over TQ bit-planes + f16 overlay and unrotates output.
+                    unsafe {
+                        kernels.paged_gqa_tq_prefill_causal.launch(
+                            (n_heads, t_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut pf_params,
+                        )?;
+                    }
+                } else {
+                    let mut slp_mut = seq_len_ptr;
+                    let mut sli_mut = seq_len_imm;
+                    let mut dec_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(kp_p).cast(),
+                        std::ptr::addr_of_mut!(vp_p).cast(),
+                        std::ptr::addr_of_mut!(ks_p).cast(),
+                        std::ptr::addr_of_mut!(vs_p).cast(),
+                        std::ptr::addr_of_mut!(ovk_p).cast(),
+                        std::ptr::addr_of_mut!(ovv_p).cast(),
+                        std::ptr::addr_of_mut!(ovt_p).cast(),
+                        std::ptr::addr_of_mut!(tbl_p).cast(),
+                        std::ptr::addr_of_mut!(pt_p).cast(),
+                        std::ptr::addr_of_mut!(aout_p).cast(),
+                        std::ptr::addr_of_mut!(slp_mut).cast(),
+                        std::ptr::addr_of_mut!(sli_mut).cast(),
+                        std::ptr::addr_of_mut!(nh_mut).cast(),
+                        std::ptr::addr_of_mut!(nkv_mut).cast(),
+                        std::ptr::addr_of_mut!(hd_mut).cast(),
+                        std::ptr::addr_of_mut!(win_mut).cast(),
+                        std::ptr::addr_of_mut!(slot_u).cast(),
+                        std::ptr::addr_of_mut!(tq_bits_u).cast(),
+                        std::ptr::addr_of_mut!(scale_mut).cast(),
+                        std::ptr::addr_of_mut!(cap_mut).cast(),
+                    ];
+                    // SAFETY: paged_gqa_tq_decode_direct reduces TQ bit-planes + f16 overlay with online softmax.
+                    unsafe {
+                        kernels.paged_gqa_tq_decode_direct.launch(
+                            (n_heads, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut dec_params,
+                        )?;
+                    }
+                }
+            } else if let Some((mut bs_p, _, mut bsl_p, mut mpps_u)) = batch_slots {
                 if let Some((mut ks_p, mut vs_p)) = k8v4_scales {
                     let mut dec_params = [
                         std::ptr::addr_of_mut!(q_p).cast(),
@@ -3912,6 +4057,7 @@ impl UnifiedEngine {
     ) -> Result<usize, RuntimeError> {
         self.ctx.make_current()?;
         let mut matched = self.kv_mgr.prepare_prefill(slot, tokens)?;
+        self.kv_pool.invalidate_slot_overlay(slot, &self.stream)?;
         let pages = self.kv_mgr.slot_pages(slot)?.to_vec();
         self.kv_pool
             .sync_slot_page_table(slot, &pages, &self.stream)?;

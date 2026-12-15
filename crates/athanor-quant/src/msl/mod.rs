@@ -73,6 +73,42 @@ pub struct MslAttnParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslQkNormRopeTqParams {
+    pub t_count: u32,
+    pub num_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub rotary_dim: u32,
+    pub pos_start: u32,
+    pub flags: u32,
+    pub has_q_bias: u32,
+    pub has_k_bias: u32,
+    pub has_v_bias: u32,
+    pub has_q_norm: u32,
+    pub has_k_norm: u32,
+    pub slot_id: u32,
+    pub tq_bits: u32,
+    pub eps: f32,
+    pub add_one: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslTqAttnParams {
+    pub t_count: u32,
+    pub num_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub pos_start: u32,
+    pub sliding_window: u32,
+    pub slot_id: u32,
+    pub tq_bits: u32,
+    pub scale: f32,
+    pub softcap: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
 pub struct MslSoftcapParams {
     pub n: u32,
     pub softcap: f32,
@@ -690,6 +726,38 @@ struct MslAttnParams {
     uint head_dim;
     uint pos_start;
     uint sliding_window;
+    float scale;
+    float softcap;
+};
+
+struct MslQkNormRopeTqParams {
+    uint t_count;
+    uint num_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint rotary_dim;
+    uint pos_start;
+    uint flags;
+    uint has_q_bias;
+    uint has_k_bias;
+    uint has_v_bias;
+    uint has_q_norm;
+    uint has_k_norm;
+    uint slot_id;
+    uint tq_bits;
+    float eps;
+    float add_one;
+};
+
+struct MslTqAttnParams {
+    uint t_count;
+    uint num_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint pos_start;
+    uint sliding_window;
+    uint slot_id;
+    uint tq_bits;
     float scale;
     float softcap;
 };

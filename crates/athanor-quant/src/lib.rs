@@ -8,6 +8,7 @@ pub mod msl;
 pub mod ple;
 pub mod ptx;
 pub mod tokenizer;
+pub mod tq;
 pub mod vocab_trim;
 
 pub use blocks::{
@@ -41,6 +42,11 @@ pub use metal_driver::{
 pub use ple::{HostPleStore, NgramHistory, PLE_NGRAM_HEADS, PLE_SHARDS, PLE_TOKEN_BYTES, PleParams};
 pub use ptx::{PtxTarget, pack_bf16_mma_16x32};
 pub use tokenizer::Tokenizer;
+pub use tq::{
+    TQ_SIGN_WORDS, TQ_SINK_TOKENS, TQ_WINDOW_TOKENS, TQ5_CENTROIDS, TQ6_CENTROIDS,
+    tq_dequantize_vec, tq_quantize_vec, tq_rotate_vec, tq_rotated_attention_oracle, tq_sign,
+    tq_supported_head_dim, tq_tables_u32_words, tq_unrotate_vec,
+};
 pub use vocab_trim::{
     HyperConeBounds, HyperConeIndex, LmHeadClusterCert, VocabTrimMap, build_hot_vocab_ids,
 };

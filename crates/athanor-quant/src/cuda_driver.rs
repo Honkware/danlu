@@ -801,6 +801,39 @@ impl CudaBuffer {
         check(unsafe { (self.api.cu_memset_d8_async)(self.ptr, 0, n, stream.raw) }, "cuMemsetD8Async")
     }
 
+    pub fn slice_memset_u8_async(
+        &self,
+        byte_offset: usize,
+        bytes: usize,
+        val: u8,
+        stream: &CudaStream,
+    ) -> Result<(), QuantError> {
+        let end = byte_offset
+            .checked_add(bytes)
+            .ok_or_else(|| QuantError::InvalidShape("memset offset overflow".into()))?;
+        if end > self.bytes {
+            return Err(QuantError::InvalidShape(format!(
+                "memset slice [{byte_offset}, {end}) > alloc {}",
+                self.bytes
+            )));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        // SAFETY: Allocation spans `[byte_offset, byte_offset + bytes) <= self.bytes`.
+        check(
+            unsafe {
+                (self.api.cu_memset_d8_async)(
+                    self.ptr + (byte_offset as u64),
+                    val,
+                    bytes,
+                    stream.raw,
+                )
+            },
+            "cuMemsetD8Async",
+        )
+    }
+
     pub fn htod_async<T>(&self, src: &[T], stream: &CudaStream) -> Result<(), QuantError> {
         let n = core::mem::size_of_val(src);
         if n > self.bytes {

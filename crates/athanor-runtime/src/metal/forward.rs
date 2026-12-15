@@ -12,17 +12,20 @@ use crate::sampling::{
 };
 use crate::unified::forward::decode_guard_piece;
 use crate::unified::kv_cache::{SlotPageTable, UNIFIED_KV_PAGE_TOKENS};
-use crate::unified::{UnifiedOptions, estimate_kv_cache_bytes};
+use crate::unified::{
+    UnifiedKvCacheMode, UnifiedOptions, estimate_kv_cache_bytes_for_mode,
+};
 use athanor_ir::model::{ActivationKind, LayerKind, ModelConfig};
 use athanor_quant::msl::{
     MslAttnParams, MslEmbedParams, MslExl3GatedParams, MslExl3LinearParams, MslExl3MoeParams,
     MslLinearParams, MslLmHeadParams, MslMoeFfnParams, MslMoeReduceParams, MslMoeRouteParams,
-    MslNormParams, MslQkNormRopeParams, MslQwen4GdnConvParams, MslQwen4GdnOutNormParams,
-    MslQwen4GdnRecParams, MslSoftcapParams, build_msl_qwen4_module,
+    MslNormParams, MslQkNormRopeParams, MslQkNormRopeTqParams, MslQwen4GdnConvParams,
+    MslQwen4GdnOutNormParams, MslQwen4GdnRecParams, MslSoftcapParams, MslTqAttnParams,
+    build_msl_qwen4_module,
 };
 use athanor_quant::{
     MetalBuffer, MetalComputeEncoder, MetalContext, MetalEncodeQosGuard, MetalLibrary,
-    MetalPipeline, MtlSize, QuantError, TensorSource, Tokenizer,
+    MetalPipeline, MtlSize, QuantError, TQ_SINK_TOKENS, TQ_WINDOW_TOKENS, TensorSource, Tokenizer,
 };
 use athanor_sched::spec::SplitMix64;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
@@ -39,10 +42,17 @@ pub const METAL_TOPK_PARTS_CAP: usize = 256;
 pub struct MetalPagedKvLayer {
     pub k_pool: MetalBuffer,
     pub v_pool: MetalBuffer,
+    pub k_scales: Option<MetalBuffer>,
+    pub v_scales: Option<MetalBuffer>,
+    pub ov_k: Option<MetalBuffer>,
+    pub ov_v: Option<MetalBuffer>,
+    pub ov_tags: Option<MetalBuffer>,
+    pub ov_slot_tag_bytes: usize,
 }
 
 pub struct MetalPagedKvPool {
     pub layers: Vec<MetalPagedKvLayer>,
+    pub kv_mode: UnifiedKvCacheMode,
     pub slot_page_tables: Vec<MetalBuffer>,
     pub max_pages_per_slot: usize,
     pub total_bytes: usize,
@@ -55,24 +65,65 @@ impl MetalPagedKvPool {
         total_pages: usize,
         max_slots: usize,
         max_pages_per_slot: usize,
+        kv_mode: UnifiedKvCacheMode,
     ) -> Result<Self, QuantError> {
+        let effective_mode = kv_mode.resolve_for_config(cfg);
         let mut layers = Vec::with_capacity(cfg.kv_layer_count());
         let mut total_bytes = 0usize;
+        let ov_tokens = TQ_SINK_TOKENS + TQ_WINDOW_TOKENS;
 
         for (l, &kind) in cfg.layer_kinds.iter().enumerate() {
             if matches!(kind, LayerKind::GatedDeltaNet { .. }) {
                 continue;
             }
             let spec = cfg.layer_attn_spec(l);
-            let pool_bytes = total_pages
-                * (spec.num_kv_heads as usize)
-                * UNIFIED_KV_PAGE_TOKENS
-                * (spec.head_dim as usize)
-                * 2;
-            let k_pool = ctx.alloc_zeroed(pool_bytes)?;
-            let v_pool = ctx.alloc_zeroed(pool_bytes)?;
-            total_bytes += pool_bytes * 2;
-            layers.push(MetalPagedKvLayer { k_pool, v_pool });
+            let per_page_vecs = (spec.num_kv_heads as usize) * UNIFIED_KV_PAGE_TOKENS;
+            let total_vecs = total_pages * per_page_vecs;
+            if let Some(bits) = effective_mode.tq_bits() {
+                let words = (spec.head_dim as usize / 32) * (bits as usize);
+                let pool_bytes = total_vecs * words * 4;
+                let scale_bytes = total_vecs * 2;
+                let ov_kv_bytes =
+                    max_slots * ov_tokens * (spec.num_kv_heads as usize) * (spec.head_dim as usize) * 2;
+                let ov_slot_tag_bytes = ov_tokens * (spec.num_kv_heads as usize) * 2 * 4;
+                let ov_tag_bytes = max_slots * ov_slot_tag_bytes;
+
+                let k_pool = ctx.alloc_zeroed(pool_bytes)?;
+                let v_pool = ctx.alloc_zeroed(pool_bytes)?;
+                let k_scales = ctx.alloc_zeroed(scale_bytes)?;
+                let v_scales = ctx.alloc_zeroed(scale_bytes)?;
+                let ov_k = ctx.alloc_zeroed(ov_kv_bytes)?;
+                let ov_v = ctx.alloc_zeroed(ov_kv_bytes)?;
+                let ov_tags = ctx.alloc(ov_tag_bytes)?;
+                ov_tags.fill_bytes(0, ov_tag_bytes, 0xFF)?;
+
+                total_bytes += pool_bytes * 2 + scale_bytes * 2 + ov_kv_bytes * 2 + ov_tag_bytes;
+                layers.push(MetalPagedKvLayer {
+                    k_pool,
+                    v_pool,
+                    k_scales: Some(k_scales),
+                    v_scales: Some(v_scales),
+                    ov_k: Some(ov_k),
+                    ov_v: Some(ov_v),
+                    ov_tags: Some(ov_tags),
+                    ov_slot_tag_bytes,
+                });
+            } else {
+                let pool_bytes = total_vecs * (spec.head_dim as usize) * 2;
+                let k_pool = ctx.alloc_zeroed(pool_bytes)?;
+                let v_pool = ctx.alloc_zeroed(pool_bytes)?;
+                total_bytes += pool_bytes * 2;
+                layers.push(MetalPagedKvLayer {
+                    k_pool,
+                    v_pool,
+                    k_scales: None,
+                    v_scales: None,
+                    ov_k: None,
+                    ov_v: None,
+                    ov_tags: None,
+                    ov_slot_tag_bytes: 0,
+                });
+            }
         }
 
         let pt_bytes = (max_pages_per_slot * 4).max(16);
@@ -85,10 +136,21 @@ impl MetalPagedKvPool {
 
         Ok(Self {
             layers,
+            kv_mode: effective_mode,
             slot_page_tables,
             max_pages_per_slot,
             total_bytes,
         })
+    }
+
+    pub fn invalidate_slot_overlay(&self, slot: usize) -> Result<(), QuantError> {
+        for lay in &self.layers {
+            if let Some(ref tags) = lay.ov_tags {
+                let off = slot * lay.ov_slot_tag_bytes;
+                tags.fill_bytes(off, lay.ov_slot_tag_bytes, 0xFF)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn sync_slot_page_table(&self, slot: usize, pages: &[u32]) -> Result<(), QuantError> {
@@ -1470,34 +1532,56 @@ impl UnifiedMetalEngine {
         let desired_pages = max_slots * max_pages_per_slot;
 
         let gdn_state_bytes = MetalGdnStatePool::estimate_total_bytes(&cfg, max_slots);
-        let per_page_bytes = estimate_kv_cache_bytes(&cfg, UNIFIED_KV_PAGE_TOKENS).max(1) as usize;
-        let min_kv_bytes = max_pages_per_slot * per_page_bytes;
-        let min_required_bytes =
-            weights.total_bytes + scratch.total_bytes + gdn_state_bytes + min_kv_bytes;
         let budget_bytes = opts.effective_memory_budget_bytes(working_set, 88);
-        if let Some(budget) = budget_bytes
-            && (min_required_bytes as u64) > budget
-        {
-            return Err(RuntimeError::InvalidPlan(format!(
-                "Metal memory budget exceeded: minimum footprint {:.2} GiB (weights {:.2} GiB + min KV {:.2} GiB for max_seq={}) > budget {:.2} GiB; lower --max-seq, use compressed --kv-cache, or override --memory-budget-gib 0",
-                (min_required_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
-                (weights.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
-                (min_kv_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
-                opts.max_seq_len,
-                (budget as f64) / (1024.0 * 1024.0 * 1024.0),
-            )));
-        }
         let headroom = if budget_bytes.is_some() {
             0usize
         } else {
             (working_set as usize / 8).max(256 << 20)
         };
         let cap_bytes = budget_bytes.unwrap_or(working_set) as usize;
-        let avail_kv = cap_bytes.saturating_sub(
+        let avail_kv_budget = cap_bytes.saturating_sub(
             weights.total_bytes + scratch.total_bytes + gdn_state_bytes + headroom,
         );
+        let resolved_kv_mode = opts.kv_cache.resolve_for_metal_budget(
+            &cfg,
+            desired_pages * UNIFIED_KV_PAGE_TOKENS,
+            avail_kv_budget as u64,
+        );
+
+        let per_page_bytes = estimate_kv_cache_bytes_for_mode(
+            &cfg,
+            UNIFIED_KV_PAGE_TOKENS,
+            max_slots,
+            resolved_kv_mode,
+        )
+        .saturating_sub(estimate_kv_cache_bytes_for_mode(&cfg, 0, max_slots, resolved_kv_mode))
+        .max(1) as usize;
+        let min_kv_bytes = estimate_kv_cache_bytes_for_mode(
+            &cfg,
+            max_pages_per_slot * UNIFIED_KV_PAGE_TOKENS,
+            max_slots,
+            resolved_kv_mode,
+        ) as usize;
+        let min_required_bytes =
+            weights.total_bytes + scratch.total_bytes + gdn_state_bytes + min_kv_bytes;
+        if let Some(budget) = budget_bytes
+            && (min_required_bytes as u64) > budget
+        {
+            return Err(RuntimeError::InvalidPlan(format!(
+                "Metal memory budget exceeded: minimum footprint {:.2} GiB (weights {:.2} GiB + min KV {:.2} GiB for max_seq={}, kv={}) > budget {:.2} GiB; lower --max-seq, use compressed --kv-cache, or override --memory-budget-gib 0",
+                (min_required_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                (weights.total_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                (min_kv_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                opts.max_seq_len,
+                resolved_kv_mode.as_str(),
+                (budget as f64) / (1024.0 * 1024.0 * 1024.0),
+            )));
+        }
+        let overlay_fixed_bytes =
+            estimate_kv_cache_bytes_for_mode(&cfg, 0, max_slots, resolved_kv_mode) as usize;
+        let avail_for_pages = avail_kv_budget.saturating_sub(overlay_fixed_bytes);
         let max_by_mem = if cap_bytes > 0 {
-            avail_kv / per_page_bytes
+            avail_for_pages / per_page_bytes
         } else {
             desired_pages
         };
@@ -1512,6 +1596,7 @@ impl UnifiedMetalEngine {
             total_pages,
             max_slots,
             max_pages_per_slot,
+            resolved_kv_mode,
         )?;
         let gdn_pool = MetalGdnStatePool::allocate(&ctx, &cfg, max_slots)?;
         let kv_mgr = SlotPageTable::new(max_slots, total_pages, max_pages_per_slot)?;
@@ -1557,11 +1642,13 @@ impl UnifiedMetalEngine {
 
     pub fn reset_slot(&mut self, slot: usize) -> Result<(), RuntimeError> {
         self.kv_mgr.reset_slot(slot)?;
+        self.kv_pool.invalidate_slot_overlay(slot)?;
         self.gdn_pool.reset_slot(slot)?;
         Ok(())
     }
 
     pub fn rewind_slot(&mut self, slot: usize, new_len: usize) -> Result<(), RuntimeError> {
+        self.kv_pool.invalidate_slot_overlay(slot)?;
         self.kv_mgr.rewind_slot(slot, new_len)
     }
 
@@ -2103,6 +2190,7 @@ impl UnifiedMetalEngine {
 
     fn run_prefill_sequence(&mut self, slot: usize, tokens: &[u32]) -> Result<usize, RuntimeError> {
         let matched = self.kv_mgr.prepare_prefill(slot, tokens)?;
+        self.kv_pool.invalidate_slot_overlay(slot)?;
         let pages = self.kv_mgr.slot_pages(slot)?;
         self.kv_pool.sync_slot_page_table(slot, pages)?;
 
@@ -2511,68 +2599,152 @@ impl UnifiedMetalEngine {
                         .clamp(2, spec.head_dim)
                         & !1;
                     let kv_layer = &self.kv_pool.layers[*kv_layer_idx];
-                    let qk_params = MslQkNormRopeParams {
-                        t_count: t_count as u32,
-                        num_heads: spec.num_heads,
-                        num_kv_heads: spec.num_kv_heads,
-                        head_dim: spec.head_dim,
-                        rotary_dim,
-                        pos_start: start_pos as u32,
-                        flags,
-                        has_q_bias: u32::from(q_bias.is_some()),
-                        has_k_bias: u32::from(k_bias.is_some()),
-                        has_v_bias: u32::from(v_bias.is_some()),
-                        has_q_norm: u32::from(q_norm.is_some()),
-                        has_k_norm: u32::from(k_norm.is_some()),
-                        eps,
-                        add_one,
-                    };
-                    enc.set_pipeline(&self.kernels.qk_norm_rope_paged_kv_append);
-                    enc.set_buffer(0, &self.scratch.q_buf, 0);
-                    enc.set_buffer(1, &self.scratch.k_buf, 0);
-                    enc.set_buffer(2, &self.scratch.v_buf, 0);
-                    enc.set_buffer(3, q_bias.as_ref().unwrap_or(&self.scratch.dummy), 0);
-                    enc.set_buffer(4, k_bias.as_ref().unwrap_or(&self.scratch.dummy), 0);
-                    enc.set_buffer(5, v_bias.as_ref().unwrap_or(&self.scratch.dummy), 0);
-                    enc.set_buffer(6, q_norm.as_ref().unwrap_or(&self.scratch.dummy), 0);
-                    enc.set_buffer(7, k_norm.as_ref().unwrap_or(&self.scratch.dummy), 0);
-                    enc.set_buffer(8, inv_freq_dev, 0);
-                    enc.set_buffer(9, pt_buf, 0);
-                    enc.set_buffer(10, &kv_layer.k_pool, 0);
-                    enc.set_buffer(11, &kv_layer.v_pool, 0);
-                    enc.set_bytes(12, &qk_params);
                     let total_qk_heads = (spec.num_heads + 2 * spec.num_kv_heads) as usize;
-                    enc.dispatch_threadgroups(
-                        MtlSize::grid_2d(total_qk_heads, t_count),
-                        tg_1d(256),
-                    );
+                    if let Some(tq_bits) = self.kv_pool.kv_mode.tq_bits() {
+                        let k_scales = kv_layer.k_scales.as_ref().expect("tq k_scales");
+                        let v_scales = kv_layer.v_scales.as_ref().expect("tq v_scales");
+                        let ov_k = kv_layer.ov_k.as_ref().expect("tq ov_k");
+                        let ov_v = kv_layer.ov_v.as_ref().expect("tq ov_v");
+                        let ov_tags = kv_layer.ov_tags.as_ref().expect("tq ov_tags");
 
-                    let attn_params = MslAttnParams {
-                        t_count: t_count as u32,
-                        num_heads: spec.num_heads,
-                        num_kv_heads: spec.num_kv_heads,
-                        head_dim: spec.head_dim,
-                        pos_start: start_pos as u32,
-                        sliding_window: spec.sliding_window.unwrap_or(0),
-                        scale: self.config.attn_scale(l),
-                        softcap: self.config.attn_logit_softcapping.unwrap_or(0.0),
-                    };
-                    let attn_pso = if t_count == 1 {
-                        &self.kernels.paged_gqa_flash_decode
+                        let qk_params = MslQkNormRopeTqParams {
+                            t_count: t_count as u32,
+                            num_heads: spec.num_heads,
+                            num_kv_heads: spec.num_kv_heads,
+                            head_dim: spec.head_dim,
+                            rotary_dim,
+                            pos_start: start_pos as u32,
+                            flags,
+                            has_q_bias: u32::from(q_bias.is_some()),
+                            has_k_bias: u32::from(k_bias.is_some()),
+                            has_v_bias: u32::from(v_bias.is_some()),
+                            has_q_norm: u32::from(q_norm.is_some()),
+                            has_k_norm: u32::from(k_norm.is_some()),
+                            slot_id: slot as u32,
+                            tq_bits,
+                            eps,
+                            add_one,
+                        };
+                        enc.set_pipeline(&self.kernels.qk_norm_rope_tq_kv_append);
+                        enc.set_buffer(0, &self.scratch.q_buf, 0);
+                        enc.set_buffer(1, &self.scratch.k_buf, 0);
+                        enc.set_buffer(2, &self.scratch.v_buf, 0);
+                        enc.set_buffer(3, q_bias.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                        enc.set_buffer(4, k_bias.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                        enc.set_buffer(5, v_bias.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                        enc.set_buffer(6, q_norm.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                        enc.set_buffer(7, k_norm.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                        enc.set_buffer(8, inv_freq_dev, 0);
+                        enc.set_buffer(9, pt_buf, 0);
+                        enc.set_buffer(10, &kv_layer.k_pool, 0);
+                        enc.set_buffer(11, &kv_layer.v_pool, 0);
+                        enc.set_buffer(12, k_scales, 0);
+                        enc.set_buffer(13, v_scales, 0);
+                        enc.set_buffer(14, ov_k, 0);
+                        enc.set_buffer(15, ov_v, 0);
+                        enc.set_buffer(16, ov_tags, 0);
+                        enc.set_bytes(17, &qk_params);
+                        enc.dispatch_threadgroups(
+                            MtlSize::grid_2d(total_qk_heads, t_count),
+                            tg_1d(256),
+                        );
+
+                        let attn_params = MslTqAttnParams {
+                            t_count: t_count as u32,
+                            num_heads: spec.num_heads,
+                            num_kv_heads: spec.num_kv_heads,
+                            head_dim: spec.head_dim,
+                            pos_start: start_pos as u32,
+                            sliding_window: spec.sliding_window.unwrap_or(0),
+                            slot_id: slot as u32,
+                            tq_bits,
+                            scale: self.config.attn_scale(l),
+                            softcap: self.config.attn_logit_softcapping.unwrap_or(0.0),
+                        };
+                        let attn_pso = if t_count == 1 {
+                            &self.kernels.paged_gqa_tq_decode
+                        } else {
+                            &self.kernels.paged_gqa_tq_prefill
+                        };
+                        enc.set_pipeline(attn_pso);
+                        enc.set_buffer(0, &self.scratch.q_buf, 0);
+                        enc.set_buffer(1, &kv_layer.k_pool, 0);
+                        enc.set_buffer(2, &kv_layer.v_pool, 0);
+                        enc.set_buffer(3, k_scales, 0);
+                        enc.set_buffer(4, v_scales, 0);
+                        enc.set_buffer(5, pt_buf, 0);
+                        enc.set_buffer(6, ov_k, 0);
+                        enc.set_buffer(7, ov_v, 0);
+                        enc.set_buffer(8, ov_tags, 0);
+                        enc.set_buffer(9, &self.scratch.attn_out, 0);
+                        enc.set_bytes(10, &attn_params);
+                        enc.dispatch_threadgroups(
+                            MtlSize::grid_2d(spec.num_heads as usize, t_count),
+                            tg_1d(256),
+                        );
                     } else {
-                        &self.kernels.paged_gqa_prefill_causal
-                    };
-                    enc.set_pipeline(attn_pso);
-                    enc.set_buffer(0, &self.scratch.q_buf, 0);
-                    enc.set_buffer(1, &kv_layer.k_pool, 0);
-                    enc.set_buffer(2, &kv_layer.v_pool, 0);
-                    enc.set_buffer(3, pt_buf, 0);
-                    enc.set_buffer(4, &self.scratch.attn_out, 0);
-                    enc.set_bytes(5, &attn_params);
-                    enc.dispatch_threadgroups(
-                        MtlSize::grid_2d(spec.num_heads as usize, t_count),
-                        tg_1d(256),
-                    );
+                        let qk_params = MslQkNormRopeParams {
+                            t_count: t_count as u32,
+                            num_heads: spec.num_heads,
+                            num_kv_heads: spec.num_kv_heads,
+                            head_dim: spec.head_dim,
+                            rotary_dim,
+                            pos_start: start_pos as u32,
+                            flags,
+                            has_q_bias: u32::from(q_bias.is_some()),
+                            has_k_bias: u32::from(k_bias.is_some()),
+                            has_v_bias: u32::from(v_bias.is_some()),
+                            has_q_norm: u32::from(q_norm.is_some()),
+                            has_k_norm: u32::from(k_norm.is_some()),
+                            eps,
+                            add_one,
+                        };
+                        enc.set_pipeline(&self.kernels.qk_norm_rope_paged_kv_append);
+                        enc.set_buffer(0, &self.scratch.q_buf, 0);
+                        enc.set_buffer(1, &self.scratch.k_buf, 0);
+                        enc.set_buffer(2, &self.scratch.v_buf, 0);
+                        enc.set_buffer(3, q_bias.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                        enc.set_buffer(4, k_bias.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                        enc.set_buffer(5, v_bias.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                        enc.set_buffer(6, q_norm.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                        enc.set_buffer(7, k_norm.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                        enc.set_buffer(8, inv_freq_dev, 0);
+                        enc.set_buffer(9, pt_buf, 0);
+                        enc.set_buffer(10, &kv_layer.k_pool, 0);
+                        enc.set_buffer(11, &kv_layer.v_pool, 0);
+                        enc.set_bytes(12, &qk_params);
+                        enc.dispatch_threadgroups(
+                            MtlSize::grid_2d(total_qk_heads, t_count),
+                            tg_1d(256),
+                        );
+
+                        let attn_params = MslAttnParams {
+                            t_count: t_count as u32,
+                            num_heads: spec.num_heads,
+                            num_kv_heads: spec.num_kv_heads,
+                            head_dim: spec.head_dim,
+                            pos_start: start_pos as u32,
+                            sliding_window: spec.sliding_window.unwrap_or(0),
+                            scale: self.config.attn_scale(l),
+                            softcap: self.config.attn_logit_softcapping.unwrap_or(0.0),
+                        };
+                        let attn_pso = if t_count == 1 {
+                            &self.kernels.paged_gqa_flash_decode
+                        } else {
+                            &self.kernels.paged_gqa_prefill_causal
+                        };
+                        enc.set_pipeline(attn_pso);
+                        enc.set_buffer(0, &self.scratch.q_buf, 0);
+                        enc.set_buffer(1, &kv_layer.k_pool, 0);
+                        enc.set_buffer(2, &kv_layer.v_pool, 0);
+                        enc.set_buffer(3, pt_buf, 0);
+                        enc.set_buffer(4, &self.scratch.attn_out, 0);
+                        enc.set_bytes(5, &attn_params);
+                        enc.dispatch_threadgroups(
+                            MtlSize::grid_2d(spec.num_heads as usize, t_count),
+                            tg_1d(256),
+                        );
+                    }
 
                     if q_gate_proj.is_some() {
                         let q_elems = t_count * ((spec.num_heads * spec.head_dim) as usize);
