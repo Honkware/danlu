@@ -1707,6 +1707,7 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
             "ptx.gdn_chronostate_parity",
             "ptx.qsa_sparse_parity",
             "ptx.moe_dedup_parity",
+            "ptx.exl3_moe_parity",
             "ptx.hypercone_exact_parity",
             "ptx.dflash2_block_parity",
             "ptx.transformer_parity",

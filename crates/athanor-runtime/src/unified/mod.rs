@@ -292,6 +292,10 @@ pub struct UnifiedKernels {
     pub gemv_exl3_4bit_batch_bf16: CudaFunction,
     pub exl3_4bit_splitk_part_f32: CudaFunction,
     pub exl3_splitk_wht128_svh_bf16: CudaFunction,
+    pub moe_up_act_exl3_t1: CudaFunction,
+    pub moe_down_combine_exl3_t1: CudaFunction,
+    pub moe_up_act_exl3_dedup: CudaFunction,
+    pub moe_down_combine_exl3_dedup: CudaFunction,
 }
 
 impl UnifiedKernels {
@@ -474,6 +478,10 @@ impl UnifiedKernels {
             gemv_exl3_4bit_batch_bf16: m_exl3.function("gemv_exl3_4bit_batch_bf16")?,
             exl3_4bit_splitk_part_f32: m_exl3.function("exl3_4bit_splitk_part_f32")?,
             exl3_splitk_wht128_svh_bf16: m_exl3.function("exl3_splitk_wht128_svh_bf16")?,
+            moe_up_act_exl3_t1: m_exl3.function("moe_up_act_exl3_t1")?,
+            moe_down_combine_exl3_t1: m_exl3.function("moe_down_combine_exl3_t1")?,
+            moe_up_act_exl3_dedup: m_exl3.function("moe_up_act_exl3_dedup")?,
+            moe_down_combine_exl3_dedup: m_exl3.function("moe_down_combine_exl3_dedup")?,
             _modules: vec![m_lin, m_moe, m_df, m_tr, m_gguf, m_exl3],
         })
     }

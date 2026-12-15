@@ -1494,6 +1494,78 @@ fn launch_moe_ffn(
                     )?;
                 }
             }
+            UnifiedExperts::Exl3 {
+                gate_trellis,
+                gate_suh,
+                gate_svh,
+                up_trellis,
+                up_suh,
+                up_svh,
+                down_trellis,
+                down_suh,
+                down_svh,
+                cb_id,
+            } => {
+                let mut gtr_p = gate_trellis.dev_ptr();
+                let mut gsu_p = gate_suh.dev_ptr();
+                let mut gsv_p = gate_svh.dev_ptr();
+                let mut utr_p = up_trellis.dev_ptr();
+                let mut usu_p = up_suh.dev_ptr();
+                let mut usv_p = up_svh.dev_ptr();
+                let mut cb_u = *cb_id;
+                let mut up_params = [
+                    std::ptr::addr_of_mut!(x_p).cast(),
+                    std::ptr::addr_of_mut!(tids_p).cast(),
+                    std::ptr::addr_of_mut!(gtr_p).cast(),
+                    std::ptr::addr_of_mut!(gsu_p).cast(),
+                    std::ptr::addr_of_mut!(gsv_p).cast(),
+                    std::ptr::addr_of_mut!(utr_p).cast(),
+                    std::ptr::addr_of_mut!(usu_p).cast(),
+                    std::ptr::addr_of_mut!(usv_p).cast(),
+                    std::ptr::addr_of_mut!(moeh_p).cast(),
+                    std::ptr::addr_of_mut!(h_u_mut).cast(),
+                    std::ptr::addr_of_mut!(inter_u_mut).cast(),
+                    std::ptr::addr_of_mut!(act_u).cast(),
+                    std::ptr::addr_of_mut!(cb_u).cast(),
+                ];
+                // SAFETY: moe_up_act_exl3_t1 processes 128 rows/CTA with 3072 B static SMEM.
+                unsafe {
+                    kernels.moe_up_act_exl3_t1.launch(
+                        (inter_u.div_ceil(128), tk_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut up_params,
+                    )?;
+                }
+                let mut dtr_p = down_trellis.dev_ptr();
+                let mut dsu_p = down_suh.dev_ptr();
+                let mut dsv_p = down_svh.dev_ptr();
+                let mut dn_params = [
+                    std::ptr::addr_of_mut!(moeh_p).cast(),
+                    std::ptr::addr_of_mut!(tids_p).cast(),
+                    std::ptr::addr_of_mut!(tw_p).cast(),
+                    std::ptr::addr_of_mut!(dtr_p).cast(),
+                    std::ptr::addr_of_mut!(dsu_p).cast(),
+                    std::ptr::addr_of_mut!(dsv_p).cast(),
+                    std::ptr::addr_of_mut!(yacc_p).cast(),
+                    std::ptr::addr_of_mut!(h_u_mut).cast(),
+                    std::ptr::addr_of_mut!(inter_u_mut).cast(),
+                    std::ptr::addr_of_mut!(cb_u).cast(),
+                ];
+                // SAFETY: moe_down_combine_exl3_t1 processes 128 rows/CTA with 2560 B static SMEM.
+                unsafe {
+                    kernels.moe_down_combine_exl3_t1.launch(
+                        (h_u.div_ceil(128), tk_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut dn_params,
+                    )?;
+                }
+            }
         }
     } else if t_count > UNIFIED_MOE_T_CHUNK {
         let UnifiedExperts::Nvfp4 {
@@ -1806,6 +1878,86 @@ fn launch_moe_ffn(
                     )?;
                 }
             }
+            UnifiedExperts::Exl3 {
+                gate_trellis,
+                gate_suh,
+                gate_svh,
+                up_trellis,
+                up_suh,
+                up_svh,
+                down_trellis,
+                down_suh,
+                down_svh,
+                cb_id,
+            } => {
+                let mut gtr_p = gate_trellis.dev_ptr();
+                let mut gsu_p = gate_suh.dev_ptr();
+                let mut gsv_p = gate_svh.dev_ptr();
+                let mut utr_p = up_trellis.dev_ptr();
+                let mut usu_p = up_suh.dev_ptr();
+                let mut usv_p = up_svh.dev_ptr();
+                let mut cb_u = *cb_id;
+                let mut up_params = [
+                    std::ptr::addr_of_mut!(x_p).cast(),
+                    std::ptr::addr_of_mut!(uid_p).cast(),
+                    std::ptr::addr_of_mut!(tmask_p).cast(),
+                    std::ptr::addr_of_mut!(ucnt_p).cast(),
+                    std::ptr::addr_of_mut!(gtr_p).cast(),
+                    std::ptr::addr_of_mut!(gsu_p).cast(),
+                    std::ptr::addr_of_mut!(gsv_p).cast(),
+                    std::ptr::addr_of_mut!(utr_p).cast(),
+                    std::ptr::addr_of_mut!(usu_p).cast(),
+                    std::ptr::addr_of_mut!(usv_p).cast(),
+                    std::ptr::addr_of_mut!(moeh_p).cast(),
+                    std::ptr::addr_of_mut!(t_u_mut).cast(),
+                    std::ptr::addr_of_mut!(h_u_mut).cast(),
+                    std::ptr::addr_of_mut!(inter_u_mut).cast(),
+                    std::ptr::addr_of_mut!(act_u).cast(),
+                    std::ptr::addr_of_mut!(cb_u).cast(),
+                ];
+                // SAFETY: moe_up_act_exl3_dedup processes 128 rows/CTA with 3072 B static SMEM.
+                unsafe {
+                    kernels.moe_up_act_exl3_dedup.launch(
+                        (inter_u.div_ceil(128), max_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut up_params,
+                    )?;
+                }
+                let mut dtr_p = down_trellis.dev_ptr();
+                let mut dsu_p = down_suh.dev_ptr();
+                let mut dsv_p = down_svh.dev_ptr();
+                let mut dn_params = [
+                    std::ptr::addr_of_mut!(moeh_p).cast(),
+                    std::ptr::addr_of_mut!(uid_p).cast(),
+                    std::ptr::addr_of_mut!(tmask_p).cast(),
+                    std::ptr::addr_of_mut!(uwt_p).cast(),
+                    std::ptr::addr_of_mut!(uks_p).cast(),
+                    std::ptr::addr_of_mut!(ucnt_p).cast(),
+                    std::ptr::addr_of_mut!(dtr_p).cast(),
+                    std::ptr::addr_of_mut!(dsu_p).cast(),
+                    std::ptr::addr_of_mut!(dsv_p).cast(),
+                    std::ptr::addr_of_mut!(yacc_p).cast(),
+                    std::ptr::addr_of_mut!(t_u_mut).cast(),
+                    std::ptr::addr_of_mut!(h_u_mut).cast(),
+                    std::ptr::addr_of_mut!(inter_u_mut).cast(),
+                    std::ptr::addr_of_mut!(tk_u_mut).cast(),
+                    std::ptr::addr_of_mut!(cb_u).cast(),
+                ];
+                // SAFETY: moe_down_combine_exl3_dedup processes 128 rows/CTA with 2560 B static SMEM.
+                unsafe {
+                    kernels.moe_down_combine_exl3_dedup.launch(
+                        (h_u.div_ceil(128), max_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut dn_params,
+                    )?;
+                }
+            }
         }
     }
 
@@ -1916,7 +2068,14 @@ impl UnifiedEngine {
             max_pages_per_slot,
             opts.kv_cache,
         )?;
-        let can_use_csr_moe = cfg.moe.as_ref().is_some_and(|m| m.num_experts <= 256)
+        let has_exl3_moe = weights.layers.iter().any(|lw| {
+            matches!(
+                lw.ffn,
+                UnifiedFfnWeights::Moe(ref m) if matches!(m.experts, UnifiedExperts::Exl3 { .. })
+            )
+        });
+        let can_use_csr_moe = !has_exl3_moe
+            && cfg.moe.as_ref().is_some_and(|m| m.num_experts <= 256)
             && cfg.activation == athanor_ir::model::ActivationKind::SiLu
             && matches!(
                 weights.quant_mode,

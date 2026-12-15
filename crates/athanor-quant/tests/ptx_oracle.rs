@@ -219,6 +219,10 @@ const EXPECTED_EXL3_KERNELS: &[&str] = &[
     "gemv_exl3_4bit_batch_bf16",
     "exl3_4bit_splitk_part_f32",
     "exl3_splitk_wht128_svh_bf16",
+    "moe_up_act_exl3_t1",
+    "moe_down_combine_exl3_t1",
+    "moe_up_act_exl3_dedup",
+    "moe_down_combine_exl3_dedup",
 ];
 
 struct PtxEntry<'a> {

@@ -2923,17 +2923,28 @@ impl Qwen4Engine {
         };
 
         let mut inter_u = dims.moe_inter as u32;
-        let mut gup_p = moe.gate_up_packed.dev_ptr();
-        let mut gus_p = moe.gate_up_scales.dev_ptr();
-        let mut gs2_p = moe.gate_scale2.dev_ptr();
-        let mut us2_p = moe.up_scale2.dev_ptr();
-        let mut dnp_p = moe.down_packed.dev_ptr();
-        let mut dns_p = moe.down_scales.dev_ptr();
-        let mut ds2_p = moe.down_scale2.dev_ptr();
         let mut moeh_p = state.moe_h.dev_ptr();
         let mut yacc_p = state.y_accum.dev_ptr();
 
-        if t_count == 1 {
+        match &moe.experts {
+            super::weights::Qwen4MoeExperts::Nvfp4 {
+                gate_up_packed,
+                gate_up_scales,
+                gate_scale2,
+                up_scale2,
+                down_packed,
+                down_scales,
+                down_scale2,
+            } => {
+                let mut gup_p = gate_up_packed.dev_ptr();
+                let mut gus_p = gate_up_scales.dev_ptr();
+                let mut gs2_p = gate_scale2.dev_ptr();
+                let mut us2_p = up_scale2.dev_ptr();
+                let mut dnp_p = down_packed.dev_ptr();
+                let mut dns_p = down_scales.dev_ptr();
+                let mut ds2_p = down_scale2.dev_ptr();
+
+                if t_count == 1 {
             let mut up_params = [
                 std::ptr::addr_of_mut!(x_p).cast(),
                 std::ptr::addr_of_mut!(tids_p).cast(),
@@ -3131,6 +3142,173 @@ impl Qwen4Engine {
                     pdl,
                     &mut dn_params,
                 )?;
+            }
+        }
+            }
+            super::weights::Qwen4MoeExperts::Exl3 {
+                gate_trellis,
+                gate_suh,
+                gate_svh,
+                up_trellis,
+                up_suh,
+                up_svh,
+                down_trellis,
+                down_suh,
+                down_svh,
+                cb_id,
+            } => {
+                let mut gtr_p = gate_trellis.dev_ptr();
+                let mut gsu_p = gate_suh.dev_ptr();
+                let mut gsv_p = gate_svh.dev_ptr();
+                let mut utr_p = up_trellis.dev_ptr();
+                let mut usu_p = up_suh.dev_ptr();
+                let mut usv_p = up_svh.dev_ptr();
+                let mut dtr_p = down_trellis.dev_ptr();
+                let mut dsu_p = down_suh.dev_ptr();
+                let mut dsv_p = down_svh.dev_ptr();
+                let mut act_u = 0u32;
+                let mut cb_u = *cb_id;
+
+                if t_count == 1 {
+                    let mut up_params = [
+                        std::ptr::addr_of_mut!(x_p).cast(),
+                        std::ptr::addr_of_mut!(tids_p).cast(),
+                        std::ptr::addr_of_mut!(gtr_p).cast(),
+                        std::ptr::addr_of_mut!(gsu_p).cast(),
+                        std::ptr::addr_of_mut!(gsv_p).cast(),
+                        std::ptr::addr_of_mut!(utr_p).cast(),
+                        std::ptr::addr_of_mut!(usu_p).cast(),
+                        std::ptr::addr_of_mut!(usv_p).cast(),
+                        std::ptr::addr_of_mut!(moeh_p).cast(),
+                        std::ptr::addr_of_mut!(h_u).cast(),
+                        std::ptr::addr_of_mut!(inter_u).cast(),
+                        std::ptr::addr_of_mut!(act_u).cast(),
+                        std::ptr::addr_of_mut!(cb_u).cast(),
+                    ];
+                    // SAFETY: moe_up_act_exl3_t1 processes 128 rows/CTA with 3072 B static SMEM.
+                    unsafe {
+                        kernels.moe_up_act_exl3_t1.launch(
+                            (inter_u.div_ceil(128), tk_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut up_params,
+                        )?;
+                    }
+                    let mut dn_params = [
+                        std::ptr::addr_of_mut!(moeh_p).cast(),
+                        std::ptr::addr_of_mut!(tids_p).cast(),
+                        std::ptr::addr_of_mut!(tw_p).cast(),
+                        std::ptr::addr_of_mut!(dtr_p).cast(),
+                        std::ptr::addr_of_mut!(dsu_p).cast(),
+                        std::ptr::addr_of_mut!(dsv_p).cast(),
+                        std::ptr::addr_of_mut!(yacc_p).cast(),
+                        std::ptr::addr_of_mut!(h_u).cast(),
+                        std::ptr::addr_of_mut!(inter_u).cast(),
+                        std::ptr::addr_of_mut!(cb_u).cast(),
+                    ];
+                    // SAFETY: moe_down_combine_exl3_t1 processes 128 rows/CTA with 2560 B static SMEM.
+                    unsafe {
+                        kernels.moe_down_combine_exl3_t1.launch(
+                            (h_u.div_ceil(128), tk_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut dn_params,
+                        )?;
+                    }
+                } else {
+                    let mut uid_p = state.uniq_ids.dev_ptr();
+                    let mut tmask_p = state.tok_mask.dev_ptr();
+                    let mut uwt_p = state.tok_weights.dev_ptr();
+                    let mut uks_p = state.tok_kslots.dev_ptr();
+                    let mut ucnt_p = state.uniq_count.dev_ptr();
+                    if !used_fused_router {
+                        let mut cmp_params = [
+                            std::ptr::addr_of_mut!(tids_p).cast(),
+                            std::ptr::addr_of_mut!(tw_p).cast(),
+                            std::ptr::addr_of_mut!(uid_p).cast(),
+                            std::ptr::addr_of_mut!(tmask_p).cast(),
+                            std::ptr::addr_of_mut!(uwt_p).cast(),
+                            std::ptr::addr_of_mut!(uks_p).cast(),
+                            std::ptr::addr_of_mut!(ucnt_p).cast(),
+                            std::ptr::addr_of_mut!(t_u).cast(),
+                            std::ptr::addr_of_mut!(tk_u).cast(),
+                            std::ptr::addr_of_mut!(ne_u).cast(),
+                        ];
+                        // SAFETY: moe_compact_unique reduces [t_u, top_k] into deduplicated expert tables.
+                        unsafe {
+                            kernels.moe_compact_unique.launch(
+                                (1, 1, 1),
+                                (256, 1, 1),
+                                0,
+                                stream,
+                                pdl,
+                                &mut cmp_params,
+                            )?;
+                        }
+                    }
+                    let max_u = t_u * tk_u;
+                    let mut up_params = [
+                        std::ptr::addr_of_mut!(x_p).cast(),
+                        std::ptr::addr_of_mut!(uid_p).cast(),
+                        std::ptr::addr_of_mut!(tmask_p).cast(),
+                        std::ptr::addr_of_mut!(ucnt_p).cast(),
+                        std::ptr::addr_of_mut!(gtr_p).cast(),
+                        std::ptr::addr_of_mut!(gsu_p).cast(),
+                        std::ptr::addr_of_mut!(gsv_p).cast(),
+                        std::ptr::addr_of_mut!(utr_p).cast(),
+                        std::ptr::addr_of_mut!(usu_p).cast(),
+                        std::ptr::addr_of_mut!(usv_p).cast(),
+                        std::ptr::addr_of_mut!(moeh_p).cast(),
+                        std::ptr::addr_of_mut!(t_u).cast(),
+                        std::ptr::addr_of_mut!(h_u).cast(),
+                        std::ptr::addr_of_mut!(inter_u).cast(),
+                        std::ptr::addr_of_mut!(act_u).cast(),
+                        std::ptr::addr_of_mut!(cb_u).cast(),
+                    ];
+                    // SAFETY: moe_up_act_exl3_dedup processes 128 rows/CTA with 3072 B static SMEM.
+                    unsafe {
+                        kernels.moe_up_act_exl3_dedup.launch(
+                            (inter_u.div_ceil(128), max_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut up_params,
+                        )?;
+                    }
+                    let mut dn_params = [
+                        std::ptr::addr_of_mut!(moeh_p).cast(),
+                        std::ptr::addr_of_mut!(uid_p).cast(),
+                        std::ptr::addr_of_mut!(tmask_p).cast(),
+                        std::ptr::addr_of_mut!(uwt_p).cast(),
+                        std::ptr::addr_of_mut!(uks_p).cast(),
+                        std::ptr::addr_of_mut!(ucnt_p).cast(),
+                        std::ptr::addr_of_mut!(dtr_p).cast(),
+                        std::ptr::addr_of_mut!(dsu_p).cast(),
+                        std::ptr::addr_of_mut!(dsv_p).cast(),
+                        std::ptr::addr_of_mut!(yacc_p).cast(),
+                        std::ptr::addr_of_mut!(t_u).cast(),
+                        std::ptr::addr_of_mut!(h_u).cast(),
+                        std::ptr::addr_of_mut!(inter_u).cast(),
+                        std::ptr::addr_of_mut!(tk_u).cast(),
+                        std::ptr::addr_of_mut!(cb_u).cast(),
+                    ];
+                    // SAFETY: moe_down_combine_exl3_dedup processes 128 rows/CTA with 2560 B static SMEM.
+                    unsafe {
+                        kernels.moe_down_combine_exl3_dedup.launch(
+                            (h_u.div_ceil(128), max_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut dn_params,
+                        )?;
+                    }
+                }
             }
         }
 
@@ -3737,7 +3915,17 @@ impl Qwen4Engine {
 
         let last_pred;
         let bulk_end = prompt_ids.len().saturating_sub(1);
-        for chunk in prompt_ids[..bulk_end].chunks(QWEN4_PREFILL_T_MAX) {
+        let prefill_chunk = if self
+            .weights
+            .layers
+            .iter()
+            .any(|l| matches!(l.moe.experts, super::weights::Qwen4MoeExperts::Exl3 { .. }))
+        {
+            QWEN4_T_MAX
+        } else {
+            QWEN4_PREFILL_T_MAX
+        };
+        for chunk in prompt_ids[..bulk_end].chunks(prefill_chunk) {
             self.gather_ple_to_pinned(chunk, true)?;
             if self.ple_store.is_some() {
                 // SAFETY: ple_pinned holds at least chunk.len() * PLE_TOKEN_BYTES bytes.

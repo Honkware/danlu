@@ -144,6 +144,10 @@ pub struct Qwen4Kernels {
     pub exl3_wht128_rows_suh_bf16: CudaFunction,
     pub exl3_wht128_cols_svh_bf16: CudaFunction,
     pub gemv_exl3_4bit_batch_bf16: CudaFunction,
+    pub moe_up_act_exl3_t1: CudaFunction,
+    pub moe_down_combine_exl3_t1: CudaFunction,
+    pub moe_up_act_exl3_dedup: CudaFunction,
+    pub moe_down_combine_exl3_dedup: CudaFunction,
 }
 
 impl Qwen4Kernels {
@@ -330,6 +334,10 @@ impl Qwen4Kernels {
             exl3_wht128_rows_suh_bf16: m_exl3.function("exl3_wht128_rows_suh_bf16")?,
             exl3_wht128_cols_svh_bf16: m_exl3.function("exl3_wht128_cols_svh_bf16")?,
             gemv_exl3_4bit_batch_bf16: m_exl3.function("gemv_exl3_4bit_batch_bf16")?,
+            moe_up_act_exl3_t1: m_exl3.function("moe_up_act_exl3_t1")?,
+            moe_down_combine_exl3_t1: m_exl3.function("moe_down_combine_exl3_t1")?,
+            moe_up_act_exl3_dedup: m_exl3.function("moe_up_act_exl3_dedup")?,
+            moe_down_combine_exl3_dedup: m_exl3.function("moe_down_combine_exl3_dedup")?,
             _modules: vec![m_lin, m_gr, m_gdn, m_qsa, m_moe, m_df, m_exl3],
         };
         Ok(out)
@@ -500,18 +508,36 @@ pub enum AttnBranchWeights {
     Qsa(QsaLayerWeights),
 }
 
+pub enum Qwen4MoeExperts {
+    Nvfp4 {
+        gate_up_packed: CudaBuffer,
+        gate_up_scales: CudaBuffer,
+        gate_scale2: CudaBuffer,
+        up_scale2: CudaBuffer,
+        down_packed: CudaBuffer,
+        down_scales: CudaBuffer,
+        down_scale2: CudaBuffer,
+    },
+    Exl3 {
+        gate_trellis: CudaBuffer,
+        gate_suh: CudaBuffer,
+        gate_svh: CudaBuffer,
+        up_trellis: CudaBuffer,
+        up_suh: CudaBuffer,
+        up_svh: CudaBuffer,
+        down_trellis: CudaBuffer,
+        down_suh: CudaBuffer,
+        down_svh: CudaBuffer,
+        cb_id: u32,
+    },
+}
+
 pub struct MoeLayerWeights {
     pub router_gate: QuantLinear,
     pub shared_gate_w: CudaBuffer,
     pub shared_gate_up: QuantSwiGlu,
     pub shared_down: QuantLinear,
-    pub gate_up_packed: CudaBuffer,
-    pub gate_up_scales: CudaBuffer,
-    pub gate_scale2: CudaBuffer,
-    pub up_scale2: CudaBuffer,
-    pub down_packed: CudaBuffer,
-    pub down_scales: CudaBuffer,
-    pub down_scale2: CudaBuffer,
+    pub experts: Qwen4MoeExperts,
 }
 
 pub struct Qwen4LayerWeights {
@@ -599,10 +625,16 @@ impl Qwen4Weights {
                 + l.moe.shared_gate_up.byte_len()
                 + l.moe.shared_down.byte_len()) as u64;
             // top_k active experts read once per step.
-            let expert_gu_bytes = dims.top_k
-                * (2 * dims.moe_inter * (dims.hidden_size / 2 + dims.hidden_size / 16));
-            let expert_dn_bytes =
-                dims.top_k * (dims.hidden_size * (dims.moe_inter / 2 + dims.moe_inter / 16));
+            let (expert_gu_bytes, expert_dn_bytes) = match &l.moe.experts {
+                Qwen4MoeExperts::Nvfp4 { .. } => (
+                    dims.top_k * (2 * dims.moe_inter * (dims.hidden_size / 2 + dims.hidden_size / 16)),
+                    dims.top_k * (dims.hidden_size * (dims.moe_inter / 2 + dims.moe_inter / 16)),
+                ),
+                Qwen4MoeExperts::Exl3 { .. } => (
+                    dims.top_k * (2 * dims.moe_inter * (dims.hidden_size / 2)),
+                    dims.top_k * (dims.hidden_size * (dims.moe_inter / 2)),
+                ),
+            };
             bytes += (expert_gu_bytes + expert_dn_bytes) as u64;
         }
         bytes += (self.final_mixer.down_w.byte_len() + self.final_mixer.up_perm.byte_len()) as u64;
@@ -1843,6 +1875,101 @@ pub fn load_qwen4_and_dflash(
         let experts_are_exl3 = archive
             .tensor_meta(&format!("{lp}.mlp.experts.0.gate_proj.trellis"))
             .is_some();
+        let mut native_exl3_experts: Option<Qwen4MoeExperts> = None;
+        if experts_are_exl3
+            && dims.hidden_size.is_multiple_of(128)
+            && dims.moe_inter.is_multiple_of(128)
+        {
+            let e0_meta = archive
+                .tensor_meta(&format!("{lp}.mlp.experts.0.gate_proj.trellis"))
+                .expect("checked above");
+            let is_4bit = e0_meta.shape.len() == 3 && e0_meta.shape[2] == 64;
+            if is_4bit {
+                let gu_tr_bytes = (dims.hidden_size * dims.moe_inter) / 2;
+                let dn_tr_bytes = (dims.moe_inter * dims.hidden_size) / 2;
+                let mut gate_trellis = Vec::with_capacity(dims.num_experts * gu_tr_bytes);
+                let mut gate_suh = Vec::with_capacity(dims.num_experts * dims.hidden_size * 2);
+                let mut gate_svh = Vec::with_capacity(dims.num_experts * dims.moe_inter * 2);
+                let mut up_trellis = Vec::with_capacity(dims.num_experts * gu_tr_bytes);
+                let mut up_suh = Vec::with_capacity(dims.num_experts * dims.hidden_size * 2);
+                let mut up_svh = Vec::with_capacity(dims.num_experts * dims.moe_inter * 2);
+                let mut down_trellis = Vec::with_capacity(dims.num_experts * dn_tr_bytes);
+                let mut down_suh = Vec::with_capacity(dims.num_experts * dims.moe_inter * 2);
+                let mut down_svh = Vec::with_capacity(dims.num_experts * dims.hidden_size * 2);
+                let mut cb_ref: Option<u32> = None;
+                let mut all_ok = true;
+
+                for e in 0..dims.num_experts {
+                    let ep = format!("{lp}.mlp.experts.{e}");
+                    let read_exl3_proj = |proj: &str, expect_tr: usize| -> Result<Option<(Vec<u8>, Vec<u8>, Vec<u8>, u32)>, RuntimeError> {
+                        let stem = format!("{ep}.{proj}");
+                        let tr_name = format!("{stem}.trellis");
+                        let suh_name = format!("{stem}.suh");
+                        let svh_name = format!("{stem}.svh");
+                        let Some(tm) = archive.tensor_meta(&tr_name) else {
+                            return Ok(None);
+                        };
+                        if tm.shape.len() != 3 || tm.shape[2] != 64 {
+                            return Ok(None);
+                        }
+                        let cb = if archive.tensor_meta(&format!("{stem}.mul1")).is_some() {
+                            2u32
+                        } else if archive.tensor_meta(&format!("{stem}.mcg")).is_some() {
+                            1u32
+                        } else {
+                            0u32
+                        };
+                        let tr = archive.read_tensor_cow(&tr_name)?;
+                        let su = archive.read_tensor_cow(&suh_name)?;
+                        let sv = archive.read_tensor_cow(&svh_name)?;
+                        if tr.len() != expect_tr {
+                            return Ok(None);
+                        }
+                        Ok(Some((tr.into_owned(), su.into_owned(), sv.into_owned(), cb)))
+                    };
+                    let (Some((gtr, gsu, gsv, gcb)), Some((utr, usu, usv, ucb)), Some((dtr, dsu, dsv, dcb))) = (
+                        read_exl3_proj("gate_proj", gu_tr_bytes)?,
+                        read_exl3_proj("up_proj", gu_tr_bytes)?,
+                        read_exl3_proj("down_proj", dn_tr_bytes)?,
+                    ) else {
+                        all_ok = false;
+                        break;
+                    };
+                    if gcb != ucb || gcb != dcb || cb_ref.is_some_and(|p| p != gcb) {
+                        all_ok = false;
+                        break;
+                    }
+                    cb_ref = Some(gcb);
+                    gate_trellis.extend_from_slice(&gtr);
+                    gate_suh.extend_from_slice(&gsu);
+                    gate_svh.extend_from_slice(&gsv);
+                    up_trellis.extend_from_slice(&utr);
+                    up_suh.extend_from_slice(&usu);
+                    up_svh.extend_from_slice(&usv);
+                    down_trellis.extend_from_slice(&dtr);
+                    down_suh.extend_from_slice(&dsu);
+                    down_svh.extend_from_slice(&dsv);
+                }
+                if all_ok {
+                    native_exl3_experts = Some(Qwen4MoeExperts::Exl3 {
+                        gate_trellis: upload_slice(ctx, stream, &gate_trellis)?,
+                        gate_suh: upload_slice(ctx, stream, &gate_suh)?,
+                        gate_svh: upload_slice(ctx, stream, &gate_svh)?,
+                        up_trellis: upload_slice(ctx, stream, &up_trellis)?,
+                        up_suh: upload_slice(ctx, stream, &up_suh)?,
+                        up_svh: upload_slice(ctx, stream, &up_svh)?,
+                        down_trellis: upload_slice(ctx, stream, &down_trellis)?,
+                        down_suh: upload_slice(ctx, stream, &down_suh)?,
+                        down_svh: upload_slice(ctx, stream, &down_svh)?,
+                        cb_id: cb_ref.unwrap_or(2),
+                    });
+                }
+            }
+        }
+
+        let experts = if let Some(exl3_exp) = native_exl3_experts {
+            exl3_exp
+        } else {
         for e in 0..dims.num_experts {
             let ep = format!("{lp}.mlp.experts.{e}");
             let gw_off = e * gu_w_expert;
@@ -1936,11 +2063,7 @@ pub fn load_qwen4_and_dflash(
             stg_us2[e] = read_f32_scalar(&archive, &format!("{ep}.up_proj.weight_scale_2"))?;
             stg_ds2[e] = read_f32_scalar(&archive, &format!("{ep}.down_proj.weight_scale_2"))?;
         }
-        let moe = MoeLayerWeights {
-            router_gate,
-            shared_gate_w,
-            shared_gate_up,
-            shared_down,
+        Qwen4MoeExperts::Nvfp4 {
             gate_up_packed: upload_slice(ctx, stream, &stg_gu_w)?,
             gate_up_scales: upload_slice(ctx, stream, &stg_gu_s)?,
             gate_scale2: upload_slice(ctx, stream, &stg_gs2)?,
@@ -1948,6 +2071,14 @@ pub fn load_qwen4_and_dflash(
             down_packed: upload_slice(ctx, stream, &stg_dn_w)?,
             down_scales: upload_slice(ctx, stream, &stg_dn_s)?,
             down_scale2: upload_slice(ctx, stream, &stg_ds2)?,
+        }
+        };
+        let moe = MoeLayerWeights {
+            router_gate,
+            shared_gate_w,
+            shared_gate_up,
+            shared_down,
+            experts,
         };
         stream.sync()?;
 

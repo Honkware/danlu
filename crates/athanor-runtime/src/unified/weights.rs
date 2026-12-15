@@ -67,6 +67,18 @@ pub enum UnifiedExperts {
         down_scales: CudaBuffer,
         down_scale2: CudaBuffer,
     },
+    Exl3 {
+        gate_trellis: CudaBuffer,
+        gate_suh: CudaBuffer,
+        gate_svh: CudaBuffer,
+        up_trellis: CudaBuffer,
+        up_suh: CudaBuffer,
+        up_svh: CudaBuffer,
+        down_trellis: CudaBuffer,
+        down_suh: CudaBuffer,
+        down_svh: CudaBuffer,
+        cb_id: u32,
+    },
 }
 
 impl UnifiedExperts {
@@ -95,6 +107,28 @@ impl UnifiedExperts {
                     + down_packed.bytes
                     + down_scales.bytes
                     + down_scale2.bytes
+            }
+            Self::Exl3 {
+                gate_trellis,
+                gate_suh,
+                gate_svh,
+                up_trellis,
+                up_suh,
+                up_svh,
+                down_trellis,
+                down_suh,
+                down_svh,
+                ..
+            } => {
+                gate_trellis.bytes
+                    + gate_suh.bytes
+                    + gate_svh.bytes
+                    + up_trellis.bytes
+                    + up_suh.bytes
+                    + up_svh.bytes
+                    + down_trellis.bytes
+                    + down_suh.bytes
+                    + down_svh.bytes
             }
         }
     }
@@ -1343,6 +1377,162 @@ fn load_expert_triples(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn try_upload_experts_raw_exl3(
+    ctx: &CudaDriverContext,
+    stream: &CudaStream,
+    source: &dyn TensorSource,
+    layer: usize,
+    ne: usize,
+    hidden: usize,
+    inter: usize,
+) -> Result<Option<UnifiedExperts>, RuntimeError> {
+    if !hidden.is_multiple_of(128) || !inter.is_multiple_of(128) || ne == 0 {
+        return Ok(None);
+    }
+    let e0_names = layer_candidates(
+        layer,
+        &[],
+        &[
+            "mlp.experts.0.gate_proj.weight",
+            "block_sparse_moe.experts.0.w1.weight",
+            "experts.0.gate_proj.weight",
+        ],
+    );
+    let mut matched_idx = None;
+    for (idx, name) in e0_names.iter().enumerate() {
+        if let Some((_, DecodedMatrix::RawExl3 { k_bits, .. })) =
+            try_decode_exl3_matrix(source, name)?
+            && k_bits == 4
+        {
+            matched_idx = Some(idx);
+            break;
+        }
+    }
+    let Some(pat_idx) = matched_idx else {
+        return Ok(None);
+    };
+
+    let gu_tr_bytes = (hidden * inter) / 2;
+    let dn_tr_bytes = (inter * hidden) / 2;
+    let mut gate_trellis = Vec::with_capacity(ne * gu_tr_bytes);
+    let mut gate_suh = Vec::with_capacity(ne * hidden);
+    let mut gate_svh = Vec::with_capacity(ne * inter);
+    let mut up_trellis = Vec::with_capacity(ne * gu_tr_bytes);
+    let mut up_suh = Vec::with_capacity(ne * hidden);
+    let mut up_svh = Vec::with_capacity(ne * inter);
+    let mut down_trellis = Vec::with_capacity(ne * dn_tr_bytes);
+    let mut down_suh = Vec::with_capacity(ne * inter);
+    let mut down_svh = Vec::with_capacity(ne * hidden);
+    let mut cb_ref: Option<u32> = None;
+
+    for e in 0..ne {
+        let g_hf = [
+            format!("mlp.experts.{e}.gate_proj.weight"),
+            format!("block_sparse_moe.experts.{e}.w1.weight"),
+            format!("experts.{e}.gate_proj.weight"),
+        ];
+        let u_hf = [
+            format!("mlp.experts.{e}.up_proj.weight"),
+            format!("block_sparse_moe.experts.{e}.w3.weight"),
+            format!("experts.{e}.up_proj.weight"),
+        ];
+        let d_hf = [
+            format!("mlp.experts.{e}.down_proj.weight"),
+            format!("block_sparse_moe.experts.{e}.w2.weight"),
+            format!("experts.{e}.down_proj.weight"),
+        ];
+        let g_cands = layer_candidates(layer, &[], &[&g_hf[0], &g_hf[1], &g_hf[2]]);
+        let u_cands = layer_candidates(layer, &[], &[&u_hf[0], &u_hf[1], &u_hf[2]]);
+        let d_cands = layer_candidates(layer, &[], &[&d_hf[0], &d_hf[1], &d_hf[2]]);
+
+        let Some((_, DecodedMatrix::RawExl3 {
+            rows: gr,
+            cols: gc,
+            k_bits: gkb,
+            cb_id: gcb,
+            trellis: gtr,
+            suh: gsu,
+            svh: gsv,
+        })) = try_decode_exl3_matrix(source, &g_cands[pat_idx])?
+        else {
+            return Ok(None);
+        };
+        let Some((_, DecodedMatrix::RawExl3 {
+            rows: ur,
+            cols: uc,
+            k_bits: ukb,
+            cb_id: ucb,
+            trellis: utr,
+            suh: usu,
+            svh: usv,
+        })) = try_decode_exl3_matrix(source, &u_cands[pat_idx])?
+        else {
+            return Ok(None);
+        };
+        let Some((_, DecodedMatrix::RawExl3 {
+            rows: dr,
+            cols: dc,
+            k_bits: dkb,
+            cb_id: dcb,
+            trellis: dtr,
+            suh: dsu,
+            svh: dsv,
+        })) = try_decode_exl3_matrix(source, &d_cands[pat_idx])?
+        else {
+            return Ok(None);
+        };
+
+        if gkb != 4
+            || ukb != 4
+            || dkb != 4
+            || gcb != ucb
+            || gcb != dcb
+            || gr != inter
+            || gc != hidden
+            || ur != inter
+            || uc != hidden
+            || dr != hidden
+            || dc != inter
+            || gtr.len() != gu_tr_bytes
+            || utr.len() != gu_tr_bytes
+            || dtr.len() != dn_tr_bytes
+        {
+            return Ok(None);
+        }
+        if let Some(prev) = cb_ref {
+            if prev != gcb {
+                return Ok(None);
+            }
+        } else {
+            cb_ref = Some(gcb);
+        }
+
+        gate_trellis.extend_from_slice(&gtr);
+        gate_suh.extend_from_slice(&gsu);
+        gate_svh.extend_from_slice(&gsv);
+        up_trellis.extend_from_slice(&utr);
+        up_suh.extend_from_slice(&usu);
+        up_svh.extend_from_slice(&usv);
+        down_trellis.extend_from_slice(&dtr);
+        down_suh.extend_from_slice(&dsu);
+        down_svh.extend_from_slice(&dsv);
+    }
+
+    Ok(Some(UnifiedExperts::Exl3 {
+        gate_trellis: upload_slice(ctx, stream, &gate_trellis)?,
+        gate_suh: upload_slice(ctx, stream, &gate_suh)?,
+        gate_svh: upload_slice(ctx, stream, &gate_svh)?,
+        up_trellis: upload_slice(ctx, stream, &up_trellis)?,
+        up_suh: upload_slice(ctx, stream, &up_suh)?,
+        up_svh: upload_slice(ctx, stream, &up_svh)?,
+        down_trellis: upload_slice(ctx, stream, &down_trellis)?,
+        down_suh: upload_slice(ctx, stream, &down_suh)?,
+        down_svh: upload_slice(ctx, stream, &down_svh)?,
+        cb_id: cb_ref.unwrap_or(2),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn upload_experts(
     ctx: &CudaDriverContext,
     stream: &CudaStream,
@@ -2036,7 +2226,11 @@ pub fn load_unified_weights(
 
             let ne = moe.num_experts as usize;
             let e_inter = moe.moe_intermediate_size as usize;
-            let experts = if let Some(fast) = try_upload_experts_raw_q4k(
+            let experts = if let Some(exl3_fast) = try_upload_experts_raw_exl3(
+                ctx, stream, source, l, ne, hidden, e_inter,
+            )? {
+                exl3_fast
+            } else if let Some(fast) = try_upload_experts_raw_q4k(
                 ctx,
                 stream,
                 kernels,

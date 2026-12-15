@@ -128,6 +128,10 @@ pub fn run_ptx_checks(
         tracker.run_cell("ptx.moe_dedup_parity", cell_moe_dedup)?;
     }
 
+    if matches_filter("ptx.exl3_moe_parity") {
+        tracker.run_cell("ptx.exl3_moe_parity", cell_exl3_moe_parity)?;
+    }
+
     if matches_filter("ptx.hypercone_exact_parity") {
         tracker.run_cell("ptx.hypercone_exact_parity", cell_hypercone_exact)?;
     }
@@ -8621,6 +8625,455 @@ fn check_unified_engine_parity() -> Result<(), String> {
         if verified != eager_toks {
             return Err(format!(
                 "unified parity {quant_pref:?} verify_tokens_greedy {verified:?} != decode {eager_toks:?}"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn cell_exl3_moe_parity() -> Result<(), String> {
+    let (ctx, stream, _target, kernels) = init_ptx_context()?;
+    let ne = 4usize;
+    let top_k = 2usize;
+    let hidden = 256usize;
+    let inter = 128usize;
+    let t_count = 4usize;
+
+    let mut lcg = 0x51A7_E3F1_9C2D_4B01u64;
+    let mut next_u8 = || -> u8 {
+        lcg = lcg
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (lcg >> 56) as u8
+    };
+    let gu_tr_bytes = (hidden * inter) / 2;
+    let dn_tr_bytes = (inter * hidden) / 2;
+    let gate_tr: Vec<u8> = (0..ne * gu_tr_bytes).map(|_| next_u8()).collect();
+    let up_tr: Vec<u8> = (0..ne * gu_tr_bytes).map(|_| next_u8()).collect();
+    let down_tr: Vec<u8> = (0..ne * dn_tr_bytes).map(|_| next_u8()).collect();
+    let mut next_f16_sign = || -> u16 {
+        if next_u8() & 1 == 0 {
+            0x3800u16 // +0.5 in IEEE-754 binary16
+        } else {
+            0xB800u16 // -0.5 in IEEE-754 binary16
+        }
+    };
+    let gate_suh: Vec<u16> = (0..ne * hidden).map(|_| next_f16_sign()).collect();
+    let gate_svh: Vec<u16> = (0..ne * inter).map(|_| next_f16_sign()).collect();
+    let up_suh: Vec<u16> = (0..ne * hidden).map(|_| next_f16_sign()).collect();
+    let up_svh: Vec<u16> = (0..ne * inter).map(|_| next_f16_sign()).collect();
+    let down_suh: Vec<u16> = (0..ne * inter).map(|_| next_f16_sign()).collect();
+    let down_svh: Vec<u16> = (0..ne * hidden).map(|_| next_f16_sign()).collect();
+
+    let x_bf16 = make_bf16_vec(t_count * hidden, 991, 0.35);
+    let x_f32: Vec<f32> = x_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+
+    let topk_ids_h: Vec<u32> = vec![0, 2, 2, 1, 0, 3, 1, 2];
+    let topk_wts_h: Vec<f32> = vec![0.6, 0.4, 0.55, 0.45, 0.7, 0.3, 0.35, 0.65];
+
+    let x_dev = upload_slice(&ctx, &stream, &x_bf16).map_err(|e| e.to_string())?;
+    let gtr_dev = upload_slice(&ctx, &stream, &gate_tr).map_err(|e| e.to_string())?;
+    let gsu_dev = upload_slice(&ctx, &stream, &gate_suh).map_err(|e| e.to_string())?;
+    let gsv_dev = upload_slice(&ctx, &stream, &gate_svh).map_err(|e| e.to_string())?;
+    let utr_dev = upload_slice(&ctx, &stream, &up_tr).map_err(|e| e.to_string())?;
+    let usu_dev = upload_slice(&ctx, &stream, &up_suh).map_err(|e| e.to_string())?;
+    let usv_dev = upload_slice(&ctx, &stream, &up_svh).map_err(|e| e.to_string())?;
+    let dtr_dev = upload_slice(&ctx, &stream, &down_tr).map_err(|e| e.to_string())?;
+    let dsu_dev = upload_slice(&ctx, &stream, &down_suh).map_err(|e| e.to_string())?;
+    let dsv_dev = upload_slice(&ctx, &stream, &down_svh).map_err(|e| e.to_string())?;
+    let tids_dev = upload_slice(&ctx, &stream, &topk_ids_h).map_err(|e| e.to_string())?;
+    let tw_dev = upload_slice(&ctx, &stream, &topk_wts_h).map_err(|e| e.to_string())?;
+
+    let moe_h_dev = alloc_dev_bytes(&ctx, &stream, ne * 16 * inter * 2)?;
+    let yacc_dev = alloc_dev_bytes(&ctx, &stream, t_count * top_k * hidden * 4)?;
+    let uid_dev = alloc_dev_bytes(&ctx, &stream, t_count * top_k * 4)?;
+    let tmask_dev = alloc_dev_bytes(&ctx, &stream, t_count * top_k * 4)?;
+    let uwt_dev = alloc_dev_bytes(&ctx, &stream, t_count * top_k * t_count * 4)?;
+    let uks_dev = alloc_dev_bytes(&ctx, &stream, t_count * top_k * t_count * 4)?;
+    let ucnt_dev = alloc_dev_bytes(&ctx, &stream, 4)?;
+    let w_stage = alloc_dev_bytes(&ctx, &stream, hidden * inter * 2)?;
+
+    let dequant_exl3_mat = |tr_ptr: u64,
+                            su_ptr: u64,
+                            sv_ptr: u64,
+                            rows: usize,
+                            cols: usize,
+                            cb_id: u32|
+     -> Result<Vec<f32>, String> {
+        let mut trp = tr_ptr;
+        let mut wp = w_stage.dev_ptr();
+        let mut r_u = rows as u32;
+        let mut c_u = cols as u32;
+        let mut kb_u = 4u32;
+        let mut cb_u = cb_id;
+        let mut sup = su_ptr;
+        let mut svp = sv_ptr;
+        let mut dq_params = [
+            addr_of_mut!(trp).cast(),
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(r_u).cast(),
+            addr_of_mut!(c_u).cast(),
+            addr_of_mut!(kb_u).cast(),
+            addr_of_mut!(cb_u).cast(),
+        ];
+        let mut su_params = [
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(sup).cast(),
+            addr_of_mut!(r_u).cast(),
+            addr_of_mut!(c_u).cast(),
+        ];
+        let mut sv_params = [
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(svp).cast(),
+            addr_of_mut!(r_u).cast(),
+            addr_of_mut!(c_u).cast(),
+        ];
+        let gx_tiles = (((cols / 16) * (rows / 16)) as u32).div_ceil(4);
+        let gx_suh = ((rows * (cols / 128)) as u32).div_ceil(4);
+        let gx_svh = (((rows / 128) * cols) as u32).div_ceil(4);
+        // SAFETY: dequant + row/col WHT-128 operate within w_stage[rows * cols] BF16.
+        unsafe {
+            kernels
+                .dequant_exl3_mul1_tiles_bf16
+                .launch((gx_tiles, 1, 1), (128, 1, 1), 0, &stream, false, &mut dq_params)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .exl3_wht128_rows_suh_bf16
+                .launch((gx_suh, 1, 1), (128, 1, 1), 0, &stream, false, &mut su_params)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .exl3_wht128_cols_svh_bf16
+                .launch((gx_svh, 1, 1), (128, 1, 1), 0, &stream, false, &mut sv_params)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut host_bf16 = vec![0u16; rows * cols];
+        w_stage
+            .dtoh_async(&mut host_bf16, &stream)
+            .map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+        Ok(host_bf16.into_iter().map(bf16_bits_to_f32).collect())
+    };
+
+    let apply_act = |v: f32, act_kind: u32| -> f32 {
+        match act_kind {
+            0 => v / (1.0 + (-v).exp()),
+            1 => {
+                let c = 0.7978845608f32 * (v + 0.044715f32 * v * v * v);
+                0.5 * v * (1.0 + c.tanh())
+            }
+            _ => {
+                let z = v * std::f32::consts::FRAC_1_SQRT_2;
+                let erf_approx = |x: f32| -> f32 {
+                    let s = x.signum();
+                    let a = x.abs();
+                    let t = 1.0 / (1.0 + 0.3275911 * a);
+                    let y = 1.0
+                        - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t
+                            - 0.284496736)
+                            * t
+                            + 0.254829592)
+                            * t
+                            * (-a * a).exp();
+                    s * y
+                };
+                0.5 * v * (1.0 + erf_approx(z))
+            }
+        }
+    };
+
+    for cb_id in [0u32, 1, 2] {
+        let mut wg_all = Vec::with_capacity(ne);
+        let mut wu_all = Vec::with_capacity(ne);
+        let mut wd_all = Vec::with_capacity(ne);
+        for e in 0..ne {
+            wg_all.push(dequant_exl3_mat(
+                gtr_dev.slice_ptr(e * gu_tr_bytes),
+                gsu_dev.slice_ptr(e * hidden * 2),
+                gsv_dev.slice_ptr(e * inter * 2),
+                inter,
+                hidden,
+                cb_id,
+            )?);
+            wu_all.push(dequant_exl3_mat(
+                utr_dev.slice_ptr(e * gu_tr_bytes),
+                usu_dev.slice_ptr(e * hidden * 2),
+                usv_dev.slice_ptr(e * inter * 2),
+                inter,
+                hidden,
+                cb_id,
+            )?);
+            wd_all.push(dequant_exl3_mat(
+                dtr_dev.slice_ptr(e * dn_tr_bytes),
+                dsu_dev.slice_ptr(e * inter * 2),
+                dsv_dev.slice_ptr(e * hidden * 2),
+                hidden,
+                inter,
+                cb_id,
+            )?);
+        }
+
+        for act_kind in [0u32, 1, 2] {
+            let mut x_p = x_dev.dev_ptr();
+            let mut tids_p = tids_dev.dev_ptr();
+            let mut tw_p = tw_dev.dev_ptr();
+            let mut gtr_p = gtr_dev.dev_ptr();
+            let mut gsu_p = gsu_dev.dev_ptr();
+            let mut gsv_p = gsv_dev.dev_ptr();
+            let mut utr_p = utr_dev.dev_ptr();
+            let mut usu_p = usu_dev.dev_ptr();
+            let mut usv_p = usv_dev.dev_ptr();
+            let mut dtr_p = dtr_dev.dev_ptr();
+            let mut dsu_p = dsu_dev.dev_ptr();
+            let mut dsv_p = dsv_dev.dev_ptr();
+            let mut moeh_p = moe_h_dev.dev_ptr();
+            let mut yacc_p = yacc_dev.dev_ptr();
+            let mut h_u = hidden as u32;
+            let mut inter_u = inter as u32;
+            let mut act_u = act_kind;
+            let mut cb_u = cb_id;
+            let mut up_params = [
+                addr_of_mut!(x_p).cast(),
+                addr_of_mut!(tids_p).cast(),
+                addr_of_mut!(gtr_p).cast(),
+                addr_of_mut!(gsu_p).cast(),
+                addr_of_mut!(gsv_p).cast(),
+                addr_of_mut!(utr_p).cast(),
+                addr_of_mut!(usu_p).cast(),
+                addr_of_mut!(usv_p).cast(),
+                addr_of_mut!(moeh_p).cast(),
+                addr_of_mut!(h_u).cast(),
+                addr_of_mut!(inter_u).cast(),
+                addr_of_mut!(act_u).cast(),
+                addr_of_mut!(cb_u).cast(),
+            ];
+            let mut dn_params = [
+                addr_of_mut!(moeh_p).cast(),
+                addr_of_mut!(tids_p).cast(),
+                addr_of_mut!(tw_p).cast(),
+                addr_of_mut!(dtr_p).cast(),
+                addr_of_mut!(dsu_p).cast(),
+                addr_of_mut!(dsv_p).cast(),
+                addr_of_mut!(yacc_p).cast(),
+                addr_of_mut!(h_u).cast(),
+                addr_of_mut!(inter_u).cast(),
+                addr_of_mut!(cb_u).cast(),
+            ];
+            // SAFETY: moe_{up_act,down_combine}_exl3_t1 operate within allocated device buffers.
+            unsafe {
+                kernels
+                    .moe_up_act_exl3_t1
+                    .launch(
+                        ((inter / 128) as u32, top_k as u32, 1),
+                        (128, 1, 1),
+                        0,
+                        &stream,
+                        false,
+                        &mut up_params,
+                    )
+                    .map_err(|e| e.to_string())?;
+                kernels
+                    .moe_down_combine_exl3_t1
+                    .launch(
+                        ((hidden / 128) as u32, top_k as u32, 1),
+                        (128, 1, 1),
+                        0,
+                        &stream,
+                        false,
+                        &mut dn_params,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            let mut gpu_y = vec![0.0f32; top_k * hidden];
+            yacc_dev
+                .dtoh_async(&mut gpu_y, &stream)
+                .map_err(|e| e.to_string())?;
+            stream.sync().map_err(|e| e.to_string())?;
+
+            let mut ref_y = vec![0.0f32; top_k * hidden];
+            for k in 0..top_k {
+                let e = topk_ids_h[k] as usize;
+                let w = topk_wts_h[k];
+                let mut h_mid = vec![0.0f32; inter];
+                for r in 0..inter {
+                    let mut gs = 0.0f32;
+                    let mut us = 0.0f32;
+                    for c in 0..hidden {
+                        gs += wg_all[e][r * hidden + c] * x_f32[c];
+                        us += wu_all[e][r * hidden + c] * x_f32[c];
+                    }
+                    h_mid[r] = bf16_bits_to_f32(f32_to_bf16_bits(apply_act(gs, act_kind) * us));
+                }
+                for r in 0..hidden {
+                    let mut ds = 0.0f32;
+                    for c in 0..inter {
+                        ds += wd_all[e][r * inter + c] * h_mid[c];
+                    }
+                    ref_y[k * hidden + r] = ds * w;
+                }
+            }
+            let g64: Vec<f64> = gpu_y.iter().map(|&v| v as f64).collect();
+            let r64: Vec<f64> = ref_y.iter().map(|&v| v as f64).collect();
+            let cos = cosine_f64(&g64, &r64);
+            let max_err = gpu_y
+                .iter()
+                .zip(ref_y.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            if cos < 0.999 || max_err > 5e-2 {
+                return Err(format!(
+                    "exl3_moe_t1 parity failed cb={cb_id} act={act_kind}: cos={cos:.6} max_err={max_err:.5}"
+                ));
+            }
+        }
+
+        // Dedup T=4 check with overlapping routing across all 4 tokens.
+        yacc_dev
+            .memset_zero_async(yacc_dev.bytes, &stream)
+            .map_err(|e| e.to_string())?;
+        let mut tids_p = tids_dev.dev_ptr();
+        let mut tw_p = tw_dev.dev_ptr();
+        let mut uid_p = uid_dev.dev_ptr();
+        let mut tmask_p = tmask_dev.dev_ptr();
+        let mut uwt_p = uwt_dev.dev_ptr();
+        let mut uks_p = uks_dev.dev_ptr();
+        let mut ucnt_p = ucnt_dev.dev_ptr();
+        let mut t_u = t_count as u32;
+        let mut tk_u = top_k as u32;
+        let mut ne_u = ne as u32;
+        let mut cmp_params = [
+            addr_of_mut!(tids_p).cast(),
+            addr_of_mut!(tw_p).cast(),
+            addr_of_mut!(uid_p).cast(),
+            addr_of_mut!(tmask_p).cast(),
+            addr_of_mut!(uwt_p).cast(),
+            addr_of_mut!(uks_p).cast(),
+            addr_of_mut!(ucnt_p).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(tk_u).cast(),
+            addr_of_mut!(ne_u).cast(),
+        ];
+        let mut x_p = x_dev.dev_ptr();
+        let mut gtr_p = gtr_dev.dev_ptr();
+        let mut gsu_p = gsu_dev.dev_ptr();
+        let mut gsv_p = gsv_dev.dev_ptr();
+        let mut utr_p = utr_dev.dev_ptr();
+        let mut usu_p = usu_dev.dev_ptr();
+        let mut usv_p = usv_dev.dev_ptr();
+        let mut dtr_p = dtr_dev.dev_ptr();
+        let mut dsu_p = dsu_dev.dev_ptr();
+        let mut dsv_p = dsv_dev.dev_ptr();
+        let mut moeh_p = moe_h_dev.dev_ptr();
+        let mut yacc_p = yacc_dev.dev_ptr();
+        let mut h_u = hidden as u32;
+        let mut inter_u = inter as u32;
+        let mut act_u = 0u32;
+        let mut cb_u = cb_id;
+        let mut up_params = [
+            addr_of_mut!(x_p).cast(),
+            addr_of_mut!(uid_p).cast(),
+            addr_of_mut!(tmask_p).cast(),
+            addr_of_mut!(ucnt_p).cast(),
+            addr_of_mut!(gtr_p).cast(),
+            addr_of_mut!(gsu_p).cast(),
+            addr_of_mut!(gsv_p).cast(),
+            addr_of_mut!(utr_p).cast(),
+            addr_of_mut!(usu_p).cast(),
+            addr_of_mut!(usv_p).cast(),
+            addr_of_mut!(moeh_p).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(h_u).cast(),
+            addr_of_mut!(inter_u).cast(),
+            addr_of_mut!(act_u).cast(),
+            addr_of_mut!(cb_u).cast(),
+        ];
+        let mut dn_params = [
+            addr_of_mut!(moeh_p).cast(),
+            addr_of_mut!(uid_p).cast(),
+            addr_of_mut!(tmask_p).cast(),
+            addr_of_mut!(uwt_p).cast(),
+            addr_of_mut!(uks_p).cast(),
+            addr_of_mut!(ucnt_p).cast(),
+            addr_of_mut!(dtr_p).cast(),
+            addr_of_mut!(dsu_p).cast(),
+            addr_of_mut!(dsv_p).cast(),
+            addr_of_mut!(yacc_p).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(h_u).cast(),
+            addr_of_mut!(inter_u).cast(),
+            addr_of_mut!(tk_u).cast(),
+            addr_of_mut!(cb_u).cast(),
+        ];
+        // SAFETY: moe_compact_unique + moe_{up_act,down_combine}_exl3_dedup operate within allocated buffers.
+        unsafe {
+            kernels
+                .moe_compact_unique
+                .launch((1, 1, 1), (256, 1, 1), 0, &stream, false, &mut cmp_params)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .moe_up_act_exl3_dedup
+                .launch(
+                    ((inter / 128) as u32, (t_count * top_k) as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    &stream,
+                    false,
+                    &mut up_params,
+                )
+                .map_err(|e| e.to_string())?;
+            kernels
+                .moe_down_combine_exl3_dedup
+                .launch(
+                    ((hidden / 128) as u32, (t_count * top_k) as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    &stream,
+                    false,
+                    &mut dn_params,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let mut gpu_y = vec![0.0f32; t_count * top_k * hidden];
+        yacc_dev
+            .dtoh_async(&mut gpu_y, &stream)
+            .map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        let mut ref_y = vec![0.0f32; t_count * top_k * hidden];
+        for t in 0..t_count {
+            for k in 0..top_k {
+                let e = topk_ids_h[t * top_k + k] as usize;
+                let w = topk_wts_h[t * top_k + k];
+                let mut h_mid = vec![0.0f32; inter];
+                for r in 0..inter {
+                    let mut gs = 0.0f32;
+                    let mut us = 0.0f32;
+                    for c in 0..hidden {
+                        gs += wg_all[e][r * hidden + c] * x_f32[t * hidden + c];
+                        us += wu_all[e][r * hidden + c] * x_f32[t * hidden + c];
+                    }
+                    h_mid[r] = bf16_bits_to_f32(f32_to_bf16_bits(apply_act(gs, 0) * us));
+                }
+                for r in 0..hidden {
+                    let mut ds = 0.0f32;
+                    for c in 0..inter {
+                        ds += wd_all[e][r * inter + c] * h_mid[c];
+                    }
+                    ref_y[(t * top_k + k) * hidden + r] = ds * w;
+                }
+            }
+        }
+        let g64: Vec<f64> = gpu_y.iter().map(|&v| v as f64).collect();
+        let r64: Vec<f64> = ref_y.iter().map(|&v| v as f64).collect();
+        let cos = cosine_f64(&g64, &r64);
+        let max_err = gpu_y
+            .iter()
+            .zip(ref_y.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        if cos < 0.999 || max_err > 5e-2 {
+            return Err(format!(
+                "exl3_moe_dedup parity failed cb={cb_id}: cos={cos:.6} max_err={max_err:.5}"
             ));
         }
     }
