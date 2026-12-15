@@ -16,6 +16,7 @@ use crate::sampling::{
     SamplingParams, TopKAdjustedOutcome, sample_logits_with_bias, sample_topk_candidates,
     sample_topk_candidates_with_adjustments,
 };
+use crate::suffix_spec::SuffixDrafter;
 use crate::unified::forward::decode_guard_piece;
 use crate::unified::weights::{DecodedMatrix, load_expert_triples, try_decode_exl3_matrix};
 use crate::engine::RuntimeError;
@@ -1244,6 +1245,83 @@ impl Qwen4MetalState {
         self.total_bytes = self.compute_total_bytes();
         Ok(())
     }
+
+    pub fn alloc_spec_snapshot(
+        &self,
+        ctx: &MetalContext,
+    ) -> Result<Qwen4MetalSpecSnapshot, RuntimeError> {
+        let ple_conv_state = ctx.alloc_zeroed(self.ple_conv_state.bytes)?;
+        let mut gdn_conv_states = Vec::with_capacity(self.gdn_conv_states.len());
+        for b in &self.gdn_conv_states {
+            gdn_conv_states.push(ctx.alloc_zeroed(b.bytes)?);
+        }
+        let mut gdn_states = Vec::with_capacity(self.gdn_states.len());
+        for b in &self.gdn_states {
+            gdn_states.push(ctx.alloc_zeroed(b.bytes)?);
+        }
+        let mut qsa_pooled_k = Vec::with_capacity(self.qsa_pooled_k.len());
+        for b in &self.qsa_pooled_k {
+            qsa_pooled_k.push(ctx.alloc_zeroed(b.bytes)?);
+        }
+        Ok(Qwen4MetalSpecSnapshot {
+            seq_pos: 0,
+            ple_history: self.ple_history,
+            ple_conv_state,
+            gdn_conv_states,
+            gdn_states,
+            qsa_pooled_k,
+        })
+    }
+
+    pub fn snapshot_into(
+        &self,
+        seq_pos: usize,
+        dst: &mut Qwen4MetalSpecSnapshot,
+    ) -> Result<(), RuntimeError> {
+        dst.seq_pos = seq_pos;
+        dst.ple_history = self.ple_history;
+        dst.ple_conv_state.copy_from(&self.ple_conv_state)?;
+        copy_buffer_slices(&dst.gdn_conv_states, &self.gdn_conv_states, "gdn_conv_states")?;
+        copy_buffer_slices(&dst.gdn_states, &self.gdn_states, "gdn_states")?;
+        copy_buffer_slices(&dst.qsa_pooled_k, &self.qsa_pooled_k, "qsa_pooled_k")?;
+        Ok(())
+    }
+
+    pub fn restore_from(&mut self, src: &Qwen4MetalSpecSnapshot) -> Result<usize, RuntimeError> {
+        self.ple_history = src.ple_history;
+        self.ple_conv_state.copy_from(&src.ple_conv_state)?;
+        copy_buffer_slices(&self.gdn_conv_states, &src.gdn_conv_states, "gdn_conv_states")?;
+        copy_buffer_slices(&self.gdn_states, &src.gdn_states, "gdn_states")?;
+        copy_buffer_slices(&self.qsa_pooled_k, &src.qsa_pooled_k, "qsa_pooled_k")?;
+        Ok(src.seq_pos)
+    }
+}
+
+pub struct Qwen4MetalSpecSnapshot {
+    pub seq_pos: usize,
+    pub ple_history: NgramHistory,
+    pub ple_conv_state: MetalBuffer,
+    pub gdn_conv_states: Vec<MetalBuffer>,
+    pub gdn_states: Vec<MetalBuffer>,
+    pub qsa_pooled_k: Vec<MetalBuffer>,
+}
+
+fn copy_buffer_slices(
+    dst: &[MetalBuffer],
+    src: &[MetalBuffer],
+    label: &str,
+) -> Result<(), RuntimeError> {
+    if dst.len() != src.len() {
+        return Err(RuntimeError::StateError(format!(
+            "Qwen4MetalSpecSnapshot {label} count mismatch: dst={} != src={}",
+            dst.len(),
+            src.len()
+        )));
+    }
+    for (d, s) in dst.iter().zip(src.iter()) {
+        d.copy_from(s)?;
+    }
+    Ok(())
 }
 
 pub struct Qwen4MetalEngine {
@@ -1256,6 +1334,8 @@ pub struct Qwen4MetalEngine {
     pub state: Qwen4MetalState,
     pub ple_store: Option<HostPleStore>,
     pub tokenizer: Tokenizer,
+    pub spec_enabled: bool,
+    pub spec_snapshot: Option<Qwen4MetalSpecSnapshot>,
     pub seq_pos: usize,
     pub last_row: usize,
 }
@@ -1276,6 +1356,10 @@ impl Qwen4MetalEngine {
         let (weights, ple_store) =
             load_qwen4_metal_weights(dir, &ctx, &kernels.unified, &dims, &opts)?;
         let state = Qwen4MetalState::allocate(&ctx, &dims, &opts)?;
+        let spec_enabled = !matches!(
+            std::env::var("ATHANOR_METAL_SPEC").as_deref().map(str::trim),
+            Ok("0" | "false" | "FALSE" | "off" | "OFF")
+        );
 
         Ok(Self {
             ctx,
@@ -1287,9 +1371,15 @@ impl Qwen4MetalEngine {
             state,
             ple_store,
             tokenizer,
+            spec_enabled,
+            spec_snapshot: None,
             seq_pos: 0,
             last_row: 0,
         })
+    }
+
+    pub fn set_spec_enabled(&mut self, enabled: bool) {
+        self.spec_enabled = enabled;
     }
 
     pub fn config(&self) -> &ModelConfig {
@@ -2828,24 +2918,20 @@ impl Qwen4MetalEngine {
         let mut repetition_stopped = false;
         let mut ttft_ms: Option<f64> = None;
         let mut decode_start: Option<Instant> = None;
+        let mut suffix_drafter = SuffixDrafter::new(prompt_ids, 6);
 
         if max_new_tokens > 0 {
             let mut last_row = self.run_prefill_chunks(prompt_ids, prof.as_mut())?;
 
-            for step in 0..max_new_tokens {
+            while generated.len() < max_new_tokens {
+                let step = generated.len();
                 if let Some(c) = cancel
                     && c.load(Ordering::Relaxed)
                 {
                     break;
                 }
-                if step > 0 {
-                    if self.seq_pos + 1 > self.opts.max_seq_len {
-                        break;
-                    }
-                    let prev_tok = *generated
-                        .last()
-                        .ok_or_else(|| RuntimeError::StateError("missing previous token".into()))?;
-                    last_row = self.run_hidden_forward_chunk(&[prev_tok], prof.as_mut())?;
+                if step > 0 && self.seq_pos + 1 > self.opts.max_seq_len {
+                    break;
                 }
 
                 let guard_action = guard.as_deref().map(LoopGuard::next_action);
@@ -2857,6 +2943,176 @@ impl Qwen4MetalEngine {
                 let schema_active = automaton.is_some()
                     && (!defer_schema_until_answer
                         || !guard.as_deref().is_some_and(LoopGuard::in_thinking));
+
+                let logit_bias = match guard_action {
+                    Some(GuardAction::BiasToken { token, bias }) => Some((token, bias)),
+                    _ => None,
+                };
+                let needs_full = sampling.needs_full_logits(&history, logit_bias);
+                let is_greedy = !sampling.temperature.is_finite()
+                    || sampling.temperature <= 0.0
+                    || sampling.top_k == 1;
+
+                if step > 0
+                    && self.spec_enabled
+                    && is_greedy
+                    && !needs_full
+                    && !schema_active
+                    && matches!(guard_action, None | Some(GuardAction::Continue))
+                {
+                    let remaining = max_new_tokens - generated.len();
+                    let avail_seq = self.opts.max_seq_len.saturating_sub(self.seq_pos + 1);
+                    let draft =
+                        suffix_drafter.propose(remaining.saturating_sub(1).min(avail_seq).min(6));
+                    if draft.len() >= 2 {
+                        let ptok = *generated
+                            .last()
+                            .ok_or_else(|| RuntimeError::StateError("missing previous token".into()))?;
+                        if self.spec_snapshot.is_none() {
+                            self.spec_snapshot = Some(self.state.alloc_spec_snapshot(&self.ctx)?);
+                        }
+                        let snap = self.spec_snapshot.as_mut().ok_or_else(|| {
+                            RuntimeError::StateError("missing Qwen4 spec snapshot".into())
+                        })?;
+                        self.state.snapshot_into(self.seq_pos, snap)?;
+
+                        let mut verify_batch = Vec::with_capacity(draft.len() + 1);
+                        verify_batch.push(ptok);
+                        verify_batch.extend_from_slice(&draft);
+                        let targets = self.verify_tokens_greedy(&verify_batch)?;
+                        let mut accepted = 0usize;
+                        let mut stopped = false;
+                        let mut bonus_emitted = false;
+                        for (i, &d_tok) in draft.iter().enumerate() {
+                            let t_tok = targets[i];
+                            let matched = t_tok == d_tok;
+                            let is_eos_stop = stop_on_eos
+                                && (self.config.eos_token_ids.contains(&t_tok)
+                                    || self.tokenizer.eos_id() == Some(t_tok)
+                                    || guard_tokenizer.is_some_and(|t| t.eos_id() == Some(t_tok)));
+                            generated.push(t_tok);
+                            suffix_drafter.push(t_tok);
+                            if track_history {
+                                history.push(t_tok);
+                            }
+                            if let Some(ref mut p) = prof {
+                                p.steps += 1;
+                            }
+                            let cont = on_token(t_tok);
+                            if matched {
+                                accepted += 1;
+                            }
+                            let mut guard_stop = false;
+                            let mut guard_break = false;
+                            if let Some(g) = guard.as_deref_mut() {
+                                let tok_ref = guard_tokenizer.unwrap_or(&self.tokenizer);
+                                let piece = decode_guard_piece(
+                                    t_tok,
+                                    Some(tok_ref),
+                                    &mut utf8_tail,
+                                    &mut utf8_len,
+                                    &mut piece_scratch,
+                                );
+                                match g.observe_token(t_tok, piece, false) {
+                                    GuardAction::StopRepetition => {
+                                        repetition_stopped = true;
+                                        guard_stop = true;
+                                    }
+                                    GuardAction::Continue => {}
+                                    GuardAction::ForceToken(_)
+                                    | GuardAction::BiasToken { .. } => {
+                                        guard_break = true;
+                                    }
+                                }
+                            }
+                            if !cont
+                                || is_eos_stop
+                                || guard_stop
+                                || generated.len() >= max_new_tokens
+                            {
+                                stopped = true;
+                                break;
+                            }
+                            if !matched || guard_break {
+                                break;
+                            }
+                        }
+                        if !stopped
+                            && accepted == draft.len()
+                            && generated.len() < max_new_tokens
+                            && matches!(
+                                guard.as_deref().map(LoopGuard::next_action),
+                                None | Some(GuardAction::Continue)
+                            )
+                        {
+                            bonus_emitted = true;
+                            let bonus = targets[draft.len()];
+                            let is_eos_stop = stop_on_eos
+                                && (self.config.eos_token_ids.contains(&bonus)
+                                    || self.tokenizer.eos_id() == Some(bonus)
+                                    || guard_tokenizer.is_some_and(|t| t.eos_id() == Some(bonus)));
+                            generated.push(bonus);
+                            suffix_drafter.push(bonus);
+                            if track_history {
+                                history.push(bonus);
+                            }
+                            if let Some(ref mut p) = prof {
+                                p.steps += 1;
+                            }
+                            let cont = on_token(bonus);
+                            if let Some(g) = guard.as_deref_mut() {
+                                let tok_ref = guard_tokenizer.unwrap_or(&self.tokenizer);
+                                let piece = decode_guard_piece(
+                                    bonus,
+                                    Some(tok_ref),
+                                    &mut utf8_tail,
+                                    &mut utf8_len,
+                                    &mut piece_scratch,
+                                );
+                                if g.observe_token(bonus, piece, false)
+                                    == GuardAction::StopRepetition
+                                {
+                                    repetition_stopped = true;
+                                    stopped = true;
+                                }
+                            }
+                            if !cont || is_eos_stop {
+                                stopped = true;
+                            }
+                        }
+                        if accepted == draft.len() && !stopped && bonus_emitted {
+                            last_row = accepted.min(verify_batch.len().saturating_sub(1));
+                        } else {
+                            let snap = self.spec_snapshot.as_ref().ok_or_else(|| {
+                                RuntimeError::StateError("missing Qwen4 spec snapshot".into())
+                            })?;
+                            self.seq_pos = self.state.restore_from(snap)?;
+                            if !stopped {
+                                let replay_len = if accepted == draft.len() {
+                                    accepted
+                                } else {
+                                    1 + accepted
+                                };
+                                last_row = self.run_hidden_forward_chunk(
+                                    &verify_batch[..replay_len],
+                                    prof.as_mut(),
+                                )?;
+                            }
+                        }
+                        suffix_drafter.record_outcome(draft.len(), accepted);
+                        if stopped {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                if step > 0 {
+                    let prev_tok = *generated
+                        .last()
+                        .ok_or_else(|| RuntimeError::StateError("missing previous token".into()))?;
+                    last_row = self.run_hidden_forward_chunk(&[prev_tok], prof.as_mut())?;
+                }
 
                 let picked = if schema_active
                     && let Some(aut) = automaton.as_deref_mut()
@@ -3053,6 +3309,7 @@ impl Qwen4MetalEngine {
                         || self.tokenizer.eos_id() == Some(tok)
                         || guard_tokenizer.is_some_and(|t| t.eos_id() == Some(tok)));
                 generated.push(tok);
+                suffix_drafter.push(tok);
                 if track_history {
                     history.push(tok);
                 }
@@ -3583,5 +3840,57 @@ mod tests {
         );
         assert!(stats_i8.profile.is_some());
         assert!(stats_i8.vram_used_bytes > 0);
+    }
+
+    #[test]
+    fn qwen4_metal_suffix_spec_matches_plain_greedy_exact_tokens() {
+        if athanor_quant::probe_metal_device(0).is_none() {
+            return;
+        }
+        let model_dir = build_mini_qwen4_dir("suffix_spec");
+        let opts = Qwen4Options {
+            device_ordinal: 0,
+            max_seq_len: 128,
+            dense_quant: DenseQuantMode::Nvfp4,
+            draft_quant: DenseQuantMode::Bf16,
+            gr_quant: DenseQuantMode::Fp8,
+            lm_head_quant: DenseQuantMode::Bf16,
+            kv_cache: KvCacheMode::Bf16,
+            profile: false,
+            ..Qwen4Options::default()
+        };
+        let mut engine = Qwen4MetalEngine::open(&model_dir.0, opts).expect("Qwen4MetalEngine::open");
+
+        let prompt = [3u32, 4, 5, 6, 3, 4, 5, 6, 3, 4, 5, 6];
+        let greedy = SamplingParams::default();
+
+        engine.reset().unwrap();
+        engine.set_spec_enabled(false);
+        let (plain_toks, _) = engine
+            .generate_stream(&prompt, 20, false, &greedy, None, None, |_| true)
+            .expect("generate_stream plain greedy");
+
+        engine.reset().unwrap();
+        engine.set_spec_enabled(true);
+        let (spec_toks, _) = engine
+            .generate_stream(&prompt, 20, false, &greedy, None, None, |_| true)
+            .expect("generate_stream suffix spec");
+
+        assert_eq!(plain_toks.len(), 20);
+        assert_eq!(spec_toks, plain_toks);
+
+        // Explicitly verify batched verify + spec snapshot/restore rollback parity.
+        let verify_batch = [3u32, 7, 8, 9, 10, 11];
+        engine.reset().unwrap();
+        let mut snap = engine.state.alloc_spec_snapshot(&engine.ctx).unwrap();
+        engine.state.snapshot_into(engine.seq_pos, &mut snap).unwrap();
+        let batched = engine.verify_tokens_greedy(&verify_batch).unwrap();
+        engine.seq_pos = engine.state.restore_from(&snap).unwrap();
+
+        let mut step_by_step = Vec::with_capacity(verify_batch.len());
+        for &tok in &verify_batch {
+            step_by_step.push(engine.decode_step_greedy(tok).unwrap());
+        }
+        assert_eq!(batched, step_by_step);
     }
 }
