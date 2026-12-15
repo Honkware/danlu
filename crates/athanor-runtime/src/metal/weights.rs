@@ -10,7 +10,7 @@ use crate::unified::weights::{
     split_hf_mla_kv_b_proj_bf16, transpose_bf16_rows_cols, try_decode_exl3_matrix,
     try_load_f32_candidates, try_load_matrix_candidates,
 };
-use athanor_ir::model::{LayerKind, ModelConfig};
+use athanor_ir::model::{LayerKind, ModelConfig, MoeConfig};
 use athanor_ir::quant::SmartQuantPolicy;
 use athanor_quant::blocks::UE4M3_LUT;
 use athanor_quant::msl::MslExl3LinearParams;
@@ -339,6 +339,8 @@ pub struct MetalMoeWeights {
     pub routed_scaling_factor: f32,
     pub router_w: MetalLinear,
     pub router_bias: Option<MetalBuffer>,
+    pub router_norm_w: Option<MetalBuffer>,
+    pub expert_out_scale: Option<MetalBuffer>,
     pub experts: MetalExperts,
     pub shared_gate_up: Option<MetalGatedPair>,
     pub shared_down: Option<MetalLinear>,
@@ -349,6 +351,8 @@ impl MetalMoeWeights {
     pub fn byte_len(&self) -> usize {
         self.router_w.byte_len()
             + self.router_bias.as_ref().map_or(0, |b| b.bytes)
+            + self.router_norm_w.as_ref().map_or(0, |b| b.bytes)
+            + self.expert_out_scale.as_ref().map_or(0, |b| b.bytes)
             + self.experts.byte_len()
             + self.shared_gate_up.as_ref().map_or(0, MetalGatedPair::byte_len)
             + self.shared_down.as_ref().map_or(0, MetalLinear::byte_len)
@@ -363,6 +367,14 @@ pub enum MetalFfnWeights {
         down: MetalLinear,
     },
     Moe(MetalMoeWeights),
+    ParallelDenseAndMoe {
+        gate_up: MetalGatedPair,
+        down: MetalLinear,
+        post_ffn_norm_1: MetalBuffer,
+        pre_ffn_norm_2: MetalBuffer,
+        moe: MetalMoeWeights,
+        post_ffn_norm_2: MetalBuffer,
+    },
 }
 
 impl MetalFfnWeights {
@@ -370,6 +382,21 @@ impl MetalFfnWeights {
         match self {
             Self::Dense { gate_up, down } => gate_up.byte_len() + down.byte_len(),
             Self::Moe(moe) => moe.byte_len(),
+            Self::ParallelDenseAndMoe {
+                gate_up,
+                down,
+                post_ffn_norm_1,
+                pre_ffn_norm_2,
+                moe,
+                post_ffn_norm_2,
+            } => {
+                gate_up.byte_len()
+                    + down.byte_len()
+                    + post_ffn_norm_1.bytes
+                    + pre_ffn_norm_2.bytes
+                    + moe.byte_len()
+                    + post_ffn_norm_2.bytes
+            }
         }
     }
 }
@@ -1651,7 +1678,311 @@ fn load_expert_triples_metal(
         }
         return Ok(out);
     }
+    let fused_gguf = format!("blk.{layer}.ffn_gate_up_exps.weight");
+    if let Some((_, gu_all)) = try_load_matrix_candidates(source, &[fused_gguf])? {
+        let (_, d_all) = load_matrix_candidates(
+            source,
+            &[format!("blk.{layer}.ffn_down_exps.weight")],
+        )?;
+        let mut out = Vec::with_capacity(ne);
+        for e in 0..ne {
+            let gu_e = gu_all.slice_rows(e * 2 * inter, 2 * inter)?;
+            let g = gu_e.slice_rows(0, inter)?.into_bf16();
+            let u = gu_e.slice_rows(inter, inter)?.into_bf16();
+            let d = d_all.slice_rows(e * hidden, hidden)?.into_bf16();
+            out.push((g, u, d));
+        }
+        return Ok(out);
+    }
     load_expert_triples(source, layer, ne, hidden, inter)
+}
+
+struct LayerQuantEnv<'a> {
+    ctx: &'a MetalContext,
+    kernels: &'a MetalKernels,
+    source: &'a dyn TensorSource,
+    cfg: &'a ModelConfig,
+    smart_policy: Option<&'a SmartQuantPolicy>,
+    mode: DenseQuantMode,
+    ffn_mode: DenseQuantMode,
+    preserve_native_gguf: bool,
+    layer: usize,
+    num_layers: usize,
+    hidden: usize,
+    max_ffn_cols: &'a mut usize,
+}
+
+impl LayerQuantEnv<'_> {
+    fn select_ffn_mode(&self, tensor_name: &str) -> DenseQuantMode {
+        match self.smart_policy {
+            Some(policy) => resolve_smart_tensor_mode(
+                policy,
+                tensor_name,
+                Some(self.layer),
+                self.num_layers,
+                self.mode,
+            ),
+            None => self.ffn_mode,
+        }
+    }
+}
+
+fn load_dense_ffn_metal(
+    env: &mut LayerQuantEnv<'_>,
+) -> Result<(MetalGatedPair, MetalLinear), RuntimeError> {
+    let l = env.layer;
+    let (gate_mat, up_mat) = if let Some((_, gm)) = try_load_matrix_candidates(
+        env.source,
+        &layer_candidates(l, &["ffn_gate.weight"], &["mlp.gate_proj.weight"]),
+    )? {
+        let (_, um) = load_matrix_candidates(
+            env.source,
+            &layer_candidates(l, &["ffn_up.weight"], &["mlp.up_proj.weight"]),
+        )?;
+        (gm, um)
+    } else {
+        let (_, fused_raw) = load_matrix_candidates(
+            env.source,
+            &layer_candidates(l, &["ffn_gate_up.weight"], &["mlp.gate_up_proj.weight"]),
+        )?;
+        let fused = materialize_matrix_bf16_if_exl3(env.ctx, env.kernels, fused_raw)?;
+        let half = fused.rows() / 2;
+        (fused.slice_rows(0, half)?, fused.slice_rows(half, half)?)
+    };
+    let (_, dn_mat) = load_matrix_candidates(
+        env.source,
+        &layer_candidates(l, &["ffn_down.weight"], &["mlp.down_proj.weight"]),
+    )?;
+    let gu_mode = env.select_ffn_mode("ffn_gate.weight");
+    let mut dn_mode = env.select_ffn_mode("ffn_down.weight");
+    if env.smart_policy.is_some()
+        && l < 8
+        && dn_mode != DenseQuantMode::Bf16
+        && matrix_has_super_weight_spike(&dn_mat, 24.0)
+    {
+        dn_mode = DenseQuantMode::Bf16;
+    }
+    let gate_up = upload_metal_gated_pair_with_gguf(
+        env.ctx,
+        env.kernels,
+        gate_mat,
+        up_mat,
+        gu_mode,
+        env.preserve_native_gguf,
+    )?;
+    let down = upload_metal_linear_with_gguf(
+        env.ctx,
+        env.kernels,
+        dn_mat,
+        dn_mode,
+        true,
+        env.preserve_native_gguf,
+    )?;
+    *env.max_ffn_cols = (*env.max_ffn_cols).max(down.cols() as usize);
+    Ok((gate_up, down))
+}
+
+fn load_moe_ffn_metal(
+    env: &mut LayerQuantEnv<'_>,
+    moe: &MoeConfig,
+) -> Result<MetalMoeWeights, RuntimeError> {
+    let l = env.layer;
+    let ne = moe.num_experts as usize;
+    let moe_inter = moe.moe_intermediate_size as usize;
+    let (_, router_mat) = load_matrix_candidates(
+        env.source,
+        &layer_candidates(
+            l,
+            &["ffn_gate_inp.weight"],
+            &[
+                "mlp.gate.weight",
+                "block_sparse_moe.gate.weight",
+                "router.proj.weight",
+                "mlp.router.proj.weight",
+            ],
+        ),
+    )?;
+    let router_w = upload_metal_linear_with_gguf(
+        env.ctx,
+        env.kernels,
+        router_mat,
+        DenseQuantMode::Bf16,
+        false,
+        false,
+    )?;
+
+    let exp_mode = env.select_ffn_mode("ffn_gate_exps.weight");
+    let experts = if let Some(exl3_exp) = try_upload_metal_experts_raw_exl3(
+        env.ctx,
+        env.source,
+        l,
+        ne,
+        env.hidden,
+        moe_inter,
+    )? {
+        exl3_exp
+    } else {
+        let triples = load_expert_triples_metal(
+            env.ctx,
+            env.kernels,
+            env.source,
+            l,
+            ne,
+            env.hidden,
+            moe_inter,
+        )?;
+        upload_metal_experts(env.ctx, triples, env.hidden, moe_inter, exp_mode)?
+    };
+
+    let shared_mats = if let Some((_, sg)) = try_load_matrix_candidates(
+        env.source,
+        &layer_candidates(
+            l,
+            &["ffn_gate_shexp.weight"],
+            &["mlp.shared_expert.gate_proj.weight"],
+        ),
+    )? {
+        let (_, su) = load_matrix_candidates(
+            env.source,
+            &layer_candidates(
+                l,
+                &["ffn_up_shexp.weight"],
+                &["mlp.shared_expert.up_proj.weight"],
+            ),
+        )?;
+        let (_, sd) = load_matrix_candidates(
+            env.source,
+            &layer_candidates(
+                l,
+                &["ffn_down_shexp.weight"],
+                &["mlp.shared_expert.down_proj.weight"],
+            ),
+        )?;
+        Some(("ffn_gate_shexp.weight", "ffn_down_shexp.weight", sg, su, sd))
+    } else if !env.cfg.parallel_dense_and_moe
+        && let Some((_, sg)) = try_load_matrix_candidates(
+            env.source,
+            &layer_candidates(l, &["ffn_gate.weight"], &["mlp.gate_proj.weight"]),
+        )?
+    {
+        let (_, su) = load_matrix_candidates(
+            env.source,
+            &layer_candidates(l, &["ffn_up.weight"], &["mlp.up_proj.weight"]),
+        )?;
+        let (_, sd) = load_matrix_candidates(
+            env.source,
+            &layer_candidates(l, &["ffn_down.weight"], &["mlp.down_proj.weight"]),
+        )?;
+        Some(("ffn_gate.weight", "ffn_down.weight", sg, su, sd))
+    } else {
+        None
+    };
+    let (shared_gate_up, shared_down) = match shared_mats {
+        Some((sg_name, sd_name, sg, su, sd)) => {
+            let sg_mode = env.select_ffn_mode(sg_name);
+            let mut sd_mode = env.select_ffn_mode(sd_name);
+            if env.smart_policy.is_some()
+                && l < 8
+                && sd_mode != DenseQuantMode::Bf16
+                && matrix_has_super_weight_spike(&sd, 24.0)
+            {
+                sd_mode = DenseQuantMode::Bf16;
+            }
+            (
+                Some(upload_metal_gated_pair_with_gguf(
+                    env.ctx,
+                    env.kernels,
+                    sg,
+                    su,
+                    sg_mode,
+                    env.preserve_native_gguf,
+                )?),
+                Some(upload_metal_linear_with_gguf(
+                    env.ctx,
+                    env.kernels,
+                    sd,
+                    sd_mode,
+                    true,
+                    env.preserve_native_gguf,
+                )?),
+            )
+        }
+        None => (None, None),
+    };
+
+    let router_bias = try_load_f32_candidates(
+        env.source,
+        &layer_candidates(
+            l,
+            &["exp_probs_b.bias"],
+            &[
+                "mlp.gate.e_score_correction_bias",
+                "gate.e_score_correction_bias",
+            ],
+        ),
+    )?
+    .map(|v| env.ctx.upload_pod(&v))
+    .transpose()?;
+
+    let add_one_off = if env.cfg.rms_norm_add_one { 1.0f32 } else { 0.0f32 };
+    let router_norm_w = try_load_f32_candidates(
+        env.source,
+        &layer_candidates(
+            l,
+            &["ffn_gate_inp.scale"],
+            &["router.scale", "mlp.router.scale"],
+        ),
+    )?
+    .map(|mut v| {
+        let inv_sqrt_h = 1.0f32 / (env.hidden.max(1) as f32).sqrt();
+        for x in &mut v {
+            *x = (*x * inv_sqrt_h) - add_one_off;
+        }
+        env.ctx.upload_pod(&v)
+    })
+    .transpose()?;
+
+    let expert_out_scale = try_load_f32_candidates(
+        env.source,
+        &layer_candidates(
+            l,
+            &["ffn_down_exps.scale"],
+            &["experts.per_expert_scale", "mlp.experts.per_expert_scale"],
+        ),
+    )?
+    .map(|v| env.ctx.upload_pod(&v))
+    .transpose()?;
+
+    let shared_gate_w = try_load_f32_candidates(
+        env.source,
+        &layer_candidates(
+            l,
+            &["ffn_gate_inp_shexp.weight"],
+            &["mlp.shared_expert_gate.weight"],
+        ),
+    )?
+    .map(|v| crate::unified::weights::f32_slice_to_bf16_bits(&v))
+    .map(|bits| env.ctx.upload_pod(&bits))
+    .transpose()?;
+
+    *env.max_ffn_cols = (*env.max_ffn_cols).max(env.hidden).max(moe_inter);
+
+    Ok(MetalMoeWeights {
+        num_experts: moe.num_experts,
+        top_k: moe.num_experts_per_tok,
+        expert_inter: moe.moe_intermediate_size,
+        norm_topk_prob: moe.norm_topk_prob,
+        sigmoid_router: env.cfg.moe_sigmoid_router,
+        routed_scaling_factor: env.cfg.moe_routed_scaling_factor,
+        router_w,
+        router_bias,
+        router_norm_w,
+        expert_out_scale,
+        experts,
+        shared_gate_up,
+        shared_down,
+        shared_gate_w,
+    })
 }
 
 fn transpose_head_slices_bf16(
@@ -1764,6 +2095,11 @@ pub fn load_metal_unified_weights_with_policy(
             ));
         }
     };
+
+    let global_rope_freqs = try_load_f32_candidates(
+        source,
+        &["rope_freqs.weight".into(), "model.rope_freqs.weight".into()],
+    )?;
 
     let mut max_ffn_cols = embed_mat.cols().max(lm_head.cols() as usize);
     let mut layers = Vec::with_capacity(num_layers);
@@ -2037,7 +2373,19 @@ pub fn load_metal_unified_weights_with_policy(
             })
         } else if let Some(mla) = &cfg.mla {
             let spec = cfg.layer_attn_spec(l);
-            let inv_freq = cfg.compute_rope_inv_freq(l);
+            let mut inv_freq = cfg.compute_rope_inv_freq(l);
+            if let Some(ref rf) = global_rope_freqs
+                && !matches!(kind, LayerKind::SlidingWindowAttention { .. })
+                && rf.len() == inv_freq.len()
+            {
+                for (freq, &factor) in inv_freq.iter_mut().zip(rf.iter()) {
+                    *freq = if factor >= 1e20 || factor <= 0.0 || !factor.is_finite() {
+                        0.0
+                    } else {
+                        *freq / factor
+                    };
+                }
+            }
             let inv_freq_dev = ctx.upload_pod(&inv_freq)?;
 
             let (q_proj, q_a_proj, q_a_norm, q_b_proj) = if mla.q_lora_rank.is_some() {
@@ -2216,7 +2564,19 @@ pub fn load_metal_unified_weights_with_policy(
             let q_dim = (spec.num_heads * spec.head_dim) as usize;
             let kv_dim = (spec.num_kv_heads * spec.head_dim) as usize;
 
-            let inv_freq = cfg.compute_rope_inv_freq(l);
+            let mut inv_freq = cfg.compute_rope_inv_freq(l);
+            if let Some(ref rf) = global_rope_freqs
+                && !matches!(kind, LayerKind::SlidingWindowAttention { .. })
+                && rf.len() == inv_freq.len()
+            {
+                for (freq, &factor) in inv_freq.iter_mut().zip(rf.iter()) {
+                    *freq = if factor >= 1e20 || factor <= 0.0 || !factor.is_finite() {
+                        0.0
+                    } else {
+                        *freq / factor
+                    };
+                }
+            }
             let inv_freq_dev = ctx.upload_pod(&inv_freq)?;
 
             let (q_mat_raw, k_mat_opt, v_mat) = if let Some((_, qm)) = try_load_matrix_candidates(
@@ -2412,209 +2772,63 @@ pub fn load_metal_unified_weights_with_policy(
             }
         };
 
-        let ffn = if let Some(moe) = &cfg.moe
+        let mut ffn_env = LayerQuantEnv {
+            ctx,
+            kernels,
+            source,
+            cfg,
+            smart_policy,
+            mode,
+            ffn_mode,
+            preserve_native_gguf,
+            layer: l,
+            num_layers,
+            hidden,
+            max_ffn_cols: &mut max_ffn_cols,
+        };
+        let ffn = if cfg.parallel_dense_and_moe
+            && let Some(moe_cfg) = &cfg.moe
+        {
+            let (gate_up, down) = load_dense_ffn_metal(&mut ffn_env)?;
+            let post_ffn_1_v = load_f32_candidates(
+                source,
+                &layer_candidates(
+                    l,
+                    &["post_ffw_norm_1.weight"],
+                    &["post_feedforward_layernorm_1.weight"],
+                ),
+            )?;
+            let pre_ffn_2_v = load_f32_candidates(
+                source,
+                &layer_candidates(
+                    l,
+                    &["pre_ffw_norm_2.weight"],
+                    &["pre_feedforward_layernorm_2.weight"],
+                ),
+            )?;
+            let moe = load_moe_ffn_metal(&mut ffn_env, moe_cfg)?;
+            let post_ffn_2_v = load_f32_candidates(
+                source,
+                &layer_candidates(
+                    l,
+                    &["post_ffw_norm_2.weight"],
+                    &["post_feedforward_layernorm_2.weight"],
+                ),
+            )?;
+            MetalFfnWeights::ParallelDenseAndMoe {
+                gate_up,
+                down,
+                post_ffn_norm_1: ctx.upload_pod(&post_ffn_1_v)?,
+                pre_ffn_norm_2: ctx.upload_pod(&pre_ffn_2_v)?,
+                moe,
+                post_ffn_norm_2: ctx.upload_pod(&post_ffn_2_v)?,
+            }
+        } else if let Some(moe_cfg) = &cfg.moe
             && l >= cfg.leading_dense_layers as usize
         {
-            let ne = moe.num_experts as usize;
-            let moe_inter = moe.moe_intermediate_size as usize;
-            let (_, router_mat) = load_matrix_candidates(
-                source,
-                &layer_candidates(
-                    l,
-                    &["ffn_gate_inp.weight"],
-                    &[
-                        "mlp.gate.weight",
-                        "block_sparse_moe.gate.weight",
-                        "router.proj.weight",
-                        "mlp.router.proj.weight",
-                    ],
-                ),
-            )?;
-            let router_w = upload_metal_linear_with_gguf(
-                ctx,
-                kernels,
-                router_mat,
-                DenseQuantMode::Bf16,
-                false,
-                false,
-            )?;
-
-            let exp_mode = select_mode("ffn_gate_exps.weight", ffn_mode);
-            let experts = if let Some(exl3_exp) =
-                try_upload_metal_experts_raw_exl3(ctx, source, l, ne, hidden, moe_inter)?
-            {
-                exl3_exp
-            } else {
-                let triples =
-                    load_expert_triples_metal(ctx, kernels, source, l, ne, hidden, moe_inter)?;
-                upload_metal_experts(ctx, triples, hidden, moe_inter, exp_mode)?
-            };
-
-            let shared_mats = if let Some((_, sg)) = try_load_matrix_candidates(
-                source,
-                &layer_candidates(
-                    l,
-                    &["ffn_gate_shexp.weight"],
-                    &["mlp.shared_expert.gate_proj.weight"],
-                ),
-            )? {
-                let (_, su) = load_matrix_candidates(
-                    source,
-                    &layer_candidates(
-                        l,
-                        &["ffn_up_shexp.weight"],
-                        &["mlp.shared_expert.up_proj.weight"],
-                    ),
-                )?;
-                let (_, sd) = load_matrix_candidates(
-                    source,
-                    &layer_candidates(
-                        l,
-                        &["ffn_down_shexp.weight"],
-                        &["mlp.shared_expert.down_proj.weight"],
-                    ),
-                )?;
-                Some(("ffn_gate_shexp.weight", "ffn_down_shexp.weight", sg, su, sd))
-            } else if let Some((_, sg)) = try_load_matrix_candidates(
-                source,
-                &layer_candidates(l, &["ffn_gate.weight"], &["mlp.gate_proj.weight"]),
-            )? {
-                let (_, su) = load_matrix_candidates(
-                    source,
-                    &layer_candidates(l, &["ffn_up.weight"], &["mlp.up_proj.weight"]),
-                )?;
-                let (_, sd) = load_matrix_candidates(
-                    source,
-                    &layer_candidates(l, &["ffn_down.weight"], &["mlp.down_proj.weight"]),
-                )?;
-                Some(("ffn_gate.weight", "ffn_down.weight", sg, su, sd))
-            } else {
-                None
-            };
-            let (shared_gate_up, shared_down) = match shared_mats {
-                Some((sg_name, sd_name, sg, su, sd)) => {
-                    let sg_mode = select_mode(sg_name, ffn_mode);
-                    let mut sd_mode = select_mode(sd_name, ffn_mode);
-                    if smart_policy.is_some()
-                        && l < 8
-                        && sd_mode != DenseQuantMode::Bf16
-                        && matrix_has_super_weight_spike(&sd, 24.0)
-                    {
-                        sd_mode = DenseQuantMode::Bf16;
-                    }
-                    (
-                        Some(upload_metal_gated_pair_with_gguf(
-                            ctx,
-                            kernels,
-                            sg,
-                            su,
-                            sg_mode,
-                            preserve_native_gguf,
-                        )?),
-                        Some(upload_metal_linear_with_gguf(
-                            ctx,
-                            kernels,
-                            sd,
-                            sd_mode,
-                            true,
-                            preserve_native_gguf,
-                        )?),
-                    )
-                }
-                None => (None, None),
-            };
-
-            let router_bias = try_load_f32_candidates(
-                source,
-                &layer_candidates(
-                    l,
-                    &["exp_probs_b.bias"],
-                    &[
-                        "mlp.gate.e_score_correction_bias",
-                        "gate.e_score_correction_bias",
-                    ],
-                ),
-            )?
-            .map(|v| ctx.upload_pod(&v))
-            .transpose()?;
-
-            let shared_gate_w = try_load_f32_candidates(
-                source,
-                &layer_candidates(
-                    l,
-                    &["ffn_gate_inp_shexp.weight"],
-                    &["mlp.shared_expert_gate.weight"],
-                ),
-            )?
-            .map(|v| crate::unified::weights::f32_slice_to_bf16_bits(&v))
-            .map(|bits| ctx.upload_pod(&bits))
-            .transpose()?;
-
-            max_ffn_cols = max_ffn_cols.max(hidden).max(moe_inter);
-
-            MetalFfnWeights::Moe(MetalMoeWeights {
-                num_experts: moe.num_experts,
-                top_k: moe.num_experts_per_tok,
-                expert_inter: moe.moe_intermediate_size,
-                norm_topk_prob: moe.norm_topk_prob,
-                sigmoid_router: cfg.moe_sigmoid_router,
-                routed_scaling_factor: cfg.moe_routed_scaling_factor,
-                router_w,
-                router_bias,
-                experts,
-                shared_gate_up,
-                shared_down,
-                shared_gate_w,
-            })
+            MetalFfnWeights::Moe(load_moe_ffn_metal(&mut ffn_env, moe_cfg)?)
         } else {
-            let (gate_mat, up_mat) = if let Some((_, gm)) = try_load_matrix_candidates(
-                source,
-                &layer_candidates(l, &["ffn_gate.weight"], &["mlp.gate_proj.weight"]),
-            )? {
-                let (_, um) = load_matrix_candidates(
-                    source,
-                    &layer_candidates(l, &["ffn_up.weight"], &["mlp.up_proj.weight"]),
-                )?;
-                (gm, um)
-            } else {
-                let (_, fused_raw) = load_matrix_candidates(
-                    source,
-                    &layer_candidates(l, &["ffn_gate_up.weight"], &["mlp.gate_up_proj.weight"]),
-                )?;
-                let fused = materialize_matrix_bf16_if_exl3(ctx, kernels, fused_raw)?;
-                let half = fused.rows() / 2;
-                (fused.slice_rows(0, half)?, fused.slice_rows(half, half)?)
-            };
-            let (_, dn_mat) = load_matrix_candidates(
-                source,
-                &layer_candidates(l, &["ffn_down.weight"], &["mlp.down_proj.weight"]),
-            )?;
-            let gu_mode = select_mode("ffn_gate.weight", ffn_mode);
-            let mut dn_mode = select_mode("ffn_down.weight", ffn_mode);
-            if smart_policy.is_some()
-                && l < 8
-                && dn_mode != DenseQuantMode::Bf16
-                && matrix_has_super_weight_spike(&dn_mat, 24.0)
-            {
-                dn_mode = DenseQuantMode::Bf16;
-            }
-            let gate_up = upload_metal_gated_pair_with_gguf(
-                ctx,
-                kernels,
-                gate_mat,
-                up_mat,
-                gu_mode,
-                preserve_native_gguf,
-            )?;
-            let down = upload_metal_linear_with_gguf(
-                ctx,
-                kernels,
-                dn_mat,
-                dn_mode,
-                true,
-                preserve_native_gguf,
-            )?;
-            max_ffn_cols = max_ffn_cols.max(down.cols() as usize);
+            let (gate_up, down) = load_dense_ffn_metal(&mut ffn_env)?;
             MetalFfnWeights::Dense { gate_up, down }
         };
 

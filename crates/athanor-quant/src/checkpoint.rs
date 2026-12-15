@@ -959,6 +959,22 @@ pub fn write_gguf_file_with_arrays(
                     buf.extend_from_slice(&i.to_le_bytes());
                 }
             }
+            GgufMetaValue::U32Array(vals) => {
+                buf.extend_from_slice(&9u32.to_le_bytes());
+                buf.extend_from_slice(&4u32.to_le_bytes());
+                buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+                for &v in vals {
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            GgufMetaValue::BoolArray(vals) => {
+                buf.extend_from_slice(&9u32.to_le_bytes());
+                buf.extend_from_slice(&7u32.to_le_bytes());
+                buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+                for &b in vals {
+                    buf.push(u8::from(b));
+                }
+            }
         }
     }
 
@@ -1363,6 +1379,28 @@ fn read_gguf_kv_value(
                     items.push(cur.read_string()?);
                 }
                 *captured_strings = Some(items);
+            } else if elem_ty == 7 && depth == 0 && count <= 1024 {
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let mut nested = None;
+                    let v = read_gguf_kv_value(cur, elem_ty, depth + 1, &mut nested)?;
+                    items.push(v.as_bool().unwrap_or(false));
+                }
+                return Ok(GgufMetaValue::BoolArray(items));
+            } else if matches!(elem_ty, 0 | 2 | 4 | 5 | 10) && depth == 0 && count <= 1024 {
+                let mut items = Vec::with_capacity(count);
+                let mut all_u32 = true;
+                for _ in 0..count {
+                    let mut nested = None;
+                    let v = read_gguf_kv_value(cur, elem_ty, depth + 1, &mut nested)?;
+                    match v.as_u32() {
+                        Some(u) if all_u32 => items.push(u),
+                        _ => all_u32 = false,
+                    }
+                }
+                if all_u32 {
+                    return Ok(GgufMetaValue::U32Array(items));
+                }
             } else {
                 for _ in 0..count {
                     let mut nested = None;

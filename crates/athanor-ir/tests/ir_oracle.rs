@@ -382,6 +382,7 @@ fn oracle_hf_and_gguf_gemma2_gemma3_gemma4_and_proportional_rope() {
     assert!(g4.has_qk_norm);
     assert!(g4.has_v_norm);
     assert!(g4.global_k_eq_v);
+    assert!(g4.parallel_dense_and_moe);
     assert_eq!(g4.attn_logit_softcapping, None);
     assert_eq!(g4.final_logit_softcapping, Some(30.0));
     assert!((g4.attn_scale(0) - 1.0).abs() < 1e-6);
@@ -429,6 +430,8 @@ fn oracle_hf_and_gguf_gemma2_gemma3_gemma4_and_proportional_rope() {
     let g4_gguf = ModelConfig::from_gguf_kv(&kv).unwrap();
     assert!(!g4_gguf.rms_norm_add_one);
     assert!(g4_gguf.has_v_norm);
+    assert!(!g4_gguf.parallel_dense_and_moe);
+    assert!(g4_gguf.tie_word_embeddings);
     assert_eq!(g4_gguf.layer_attn_spec(0).head_dim, 256);
     assert_eq!(g4_gguf.layer_attn_spec(5).head_dim, 512);
     assert_eq!(g4_gguf.layer_attn_spec(5).num_kv_heads, 2);
@@ -1065,4 +1068,70 @@ fn oracle_smart_quant_policy_tiers() {
             codebook: Exl3Codebook::Mul1,
         }
     );
+}
+
+#[test]
+fn oracle_gemma4_26b_a4b_gguf_array_kv_schema() {
+    let mut kv = HashMap::new();
+    let mut head_count_kv = Vec::with_capacity(30);
+    let mut swa_pattern = Vec::with_capacity(30);
+    for l in 0..30usize {
+        let is_swa = (l + 1) % 6 != 0;
+        swa_pattern.push(is_swa);
+        head_count_kv.push(if is_swa { 8 } else { 2 });
+    }
+    kv.insert("general.architecture".into(), GgufMetaValue::String("gemma4".into()));
+    kv.insert("gemma4.block_count".into(), GgufMetaValue::U32(30));
+    kv.insert("gemma4.context_length".into(), GgufMetaValue::U32(262_144));
+    kv.insert("gemma4.embedding_length".into(), GgufMetaValue::U32(2816));
+    kv.insert("gemma4.feed_forward_length".into(), GgufMetaValue::U32(2112));
+    kv.insert("gemma4.attention.head_count".into(), GgufMetaValue::U32(16));
+    kv.insert("gemma4.attention.head_count_kv".into(), GgufMetaValue::U32Array(head_count_kv));
+    kv.insert("gemma4.attention.key_length".into(), GgufMetaValue::U32(512));
+    kv.insert("gemma4.attention.value_length".into(), GgufMetaValue::U32(512));
+    kv.insert("gemma4.attention.key_length_swa".into(), GgufMetaValue::U32(256));
+    kv.insert("gemma4.attention.value_length_swa".into(), GgufMetaValue::U32(256));
+    kv.insert("gemma4.attention.sliding_window".into(), GgufMetaValue::U32(1024));
+    kv.insert("gemma4.attention.sliding_window_pattern".into(), GgufMetaValue::BoolArray(swa_pattern));
+    kv.insert("gemma4.attention.shared_kv_layers".into(), GgufMetaValue::U32(0));
+    kv.insert("gemma4.rope.dimension_count".into(), GgufMetaValue::U32(512));
+    kv.insert("gemma4.rope.dimension_count_swa".into(), GgufMetaValue::U32(256));
+    kv.insert("gemma4.rope.freq_base".into(), GgufMetaValue::F32(1_000_000.0));
+    kv.insert("gemma4.rope.freq_base_swa".into(), GgufMetaValue::F32(10_000.0));
+    kv.insert("gemma4.attention.layer_norm_rms_epsilon".into(), GgufMetaValue::F32(1e-6));
+    kv.insert("gemma4.expert_count".into(), GgufMetaValue::U32(128));
+    kv.insert("gemma4.expert_used_count".into(), GgufMetaValue::U32(8));
+    kv.insert("gemma4.expert_feed_forward_length".into(), GgufMetaValue::U32(704));
+    kv.insert("gemma4.final_logit_softcapping".into(), GgufMetaValue::F32(30.0));
+    kv.insert("tokenizer.ggml.tokens".into(), GgufMetaValue::ArrayLen(262_144));
+
+    let cfg = ModelConfig::from_gguf_kv(&kv).unwrap();
+    assert_eq!(cfg.num_layers, 30);
+    assert_eq!(cfg.hidden_size, 2816);
+    assert_eq!(cfg.intermediate_size, 2112);
+    assert_eq!(cfg.vocab_size, 262_144);
+    assert!(cfg.parallel_dense_and_moe);
+    assert!(cfg.tie_word_embeddings);
+    assert!(!cfg.rms_norm_add_one);
+    assert_eq!(cfg.shared_kv_layers, 0);
+    assert_eq!(cfg.final_logit_softcapping, Some(30.0));
+    assert_eq!(cfg.moe.as_ref().unwrap().num_experts, 128);
+    assert_eq!(cfg.moe.as_ref().unwrap().num_experts_per_tok, 8);
+    assert_eq!(cfg.moe.as_ref().unwrap().moe_intermediate_size, 704);
+
+    let swa = cfg.layer_attn_spec(0);
+    assert_eq!(swa.num_kv_heads, 8);
+    assert_eq!(swa.head_dim, 256);
+    assert_eq!(swa.sliding_window, Some(1024));
+    assert!(!swa.k_eq_v);
+    assert!((swa.rope_theta - 10_000.0).abs() < 1e-3);
+    assert!((swa.partial_rotary_factor - 1.0).abs() < 1e-6);
+
+    let glob = cfg.layer_attn_spec(5);
+    assert_eq!(glob.num_kv_heads, 2);
+    assert_eq!(glob.head_dim, 512);
+    assert_eq!(glob.sliding_window, None);
+    assert!(glob.k_eq_v);
+    assert!((glob.rope_theta - 1_000_000.0).abs() < 1e-1);
+    assert_eq!(cfg.compute_rope_inv_freq(5).len(), 256);
 }

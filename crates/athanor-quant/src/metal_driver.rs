@@ -997,6 +997,9 @@ impl MetalResidencyGuard {
         // SAFETY: Balance +1 ownership of `desc` regardless of creation outcome.
         unsafe { msg_void(a, desc, a.sel_release) };
         if set_raw.is_null() {
+            if err.is_null() || ctx.info.name.contains("Paravirtual") {
+                return Ok(None);
+            }
             // SAFETY: `err` is an autoreleased `NSError*` within `_pool`.
             let msg = unsafe { nserror_description(a, err) };
             return Err(QuantError::CodecError(format!(

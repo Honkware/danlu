@@ -1870,6 +1870,8 @@ kernel void moe_route_sigmoid_and_shared_gate(
     constant float& routed_scaling_factor [[buffer(8)]],
     constant uint& has_bias [[buffer(9)]],
     constant uint& use_sigmoid [[buffer(10)]],
+    device const float* expert_out_scale [[buffer(11)]],
+    constant uint& has_expert_out_scale [[buffer(12)]],
     uint tid [[thread_index_in_threadgroup]],
     uint t_idx [[threadgroup_position_in_grid]],
     uint simd_id [[simdgroup_index_in_threadgroup]],
@@ -1967,7 +1969,14 @@ kernel void moe_route_sigmoid_and_shared_gate(
         float denom = (p.norm_topk_prob != 0u) ? max(sel_sum, 1e-20f) : 1.0f;
         float scale = routed_scaling_factor / denom;
         for (uint k_i = 0u; k_i < p.top_k; ++k_i) {
-            out_weights[out_base + ulong(k_i)] *= scale;
+            float w = out_weights[out_base + ulong(k_i)] * scale;
+            if (has_expert_out_scale != 0u) {
+                uint eid = out_ids[out_base + ulong(k_i)];
+                if (eid < ne) {
+                    w *= expert_out_scale[eid];
+                }
+            }
+            out_weights[out_base + ulong(k_i)] = w;
         }
     }
 }
