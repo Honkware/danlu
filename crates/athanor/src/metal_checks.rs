@@ -1,11 +1,12 @@
+use athanor_quant::blocks::had_128_inplace;
 use athanor_quant::msl::{
-    MslAttnParams, MslEmbedParams, MslLinearParams, MslLmHeadParams, MslNormParams,
-    MslQkNormRopeParams, MslQwen4EmbedParams, MslQwen4GdnConvParams, MslQwen4GdnOutNormParams,
-    MslQwen4GdnRecParams, MslQwen4GrDownParams, MslQwen4GrInjectParams, MslQwen4GrNormParams,
-    MslQwen4GrUpParams, MslQwen4PleConvParams, MslQwen4PleDequantParams, MslQwen4PleGateParams,
-    MslQwen4QsaAttnParams, MslQwen4QsaIdxParams, MslQwen4QsaMergeParams, MslQwen4QsaPrepParams,
-    MslQwen4QsaTopkParams, MslSoftcapParams, build_all_qwen4_msl_modules,
-    build_all_unified_msl_modules,
+    MslAttnParams, MslEmbedParams, MslExl3GatedParams, MslExl3LinearParams, MslExl3MoeParams,
+    MslLinearParams, MslLmHeadParams, MslNormParams, MslQkNormRopeParams, MslQwen4EmbedParams,
+    MslQwen4GdnConvParams, MslQwen4GdnOutNormParams, MslQwen4GdnRecParams, MslQwen4GrDownParams,
+    MslQwen4GrInjectParams, MslQwen4GrNormParams, MslQwen4GrUpParams, MslQwen4PleConvParams,
+    MslQwen4PleDequantParams, MslQwen4PleGateParams, MslQwen4QsaAttnParams, MslQwen4QsaIdxParams,
+    MslQwen4QsaMergeParams, MslQwen4QsaPrepParams, MslQwen4QsaTopkParams, MslSoftcapParams,
+    build_all_qwen4_msl_modules, build_all_unified_msl_modules,
 };
 use athanor_quant::{MetalContext, MtlSize};
 use athanor_runtime::metal::{
@@ -133,6 +134,9 @@ pub fn run_metal_checks(
         if matches_filter("metal.linear_parity") {
             tracker.run_cell("metal.linear_parity", cell_linear_parity)?;
         }
+        if matches_filter("metal.exl3_parity") {
+            tracker.run_cell("metal.exl3_parity", cell_exl3_parity)?;
+        }
         if matches_filter("metal.transformer_parity") {
             tracker.run_cell("metal.transformer_parity", cell_transformer_parity)?;
         }
@@ -146,8 +150,8 @@ pub fn run_metal_checks(
 
 fn cell_msl_static_oracle() -> Result<(), String> {
     let modules = build_all_unified_msl_modules();
-    if modules.len() != 3 {
-        return Err(format!("expected 3 unified MSL modules, got {}", modules.len()));
+    if modules.len() != 4 {
+        return Err(format!("expected 4 unified MSL modules, got {}", modules.len()));
     }
     let expected = [
         (
@@ -160,6 +164,37 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "gemv_nvfp4",
                 "gemv_nvfp4_had",
                 "linear_nvfp4",
+            ]
+            .as_slice(),
+        ),
+        (
+            "msl_exl3",
+            [
+                "dequant_exl3_tiles_bf16",
+                "exl3_wht128_rows_suh_bf16",
+                "exl3_wht128_cols_svh_bf16",
+                "exl3_prep_wht128_bf16",
+                "exl3_finish_wht128_svh",
+                "exl3_finish_gated_wht128_svh",
+                "exl3_v12_gemv_k2_m0",
+                "exl3_v12_gemv_k2_m1",
+                "exl3_v12_gemv_k3_m0",
+                "exl3_v12_gemv_k3_m1",
+                "exl3_v12_gemv_k4_m0",
+                "exl3_v12_gemv_k4_m1",
+                "exl3_v12_gemv_k5_m0",
+                "exl3_v12_gemv_k5_m1",
+                "exl3_v12_gemv_k6_m0",
+                "exl3_v12_gemv_k6_m1",
+                "exl3_v12_gemv_k8_m0",
+                "exl3_v12_gemv_k8_m1",
+                "exl3_v12_gemv_generic",
+                "exl3_gemm_mt8",
+                "exl3_moe_prep_wht128",
+                "moe_up_exl3_a2",
+                "moe_down_combine_exl3_b2",
+                "exl3_moe_glu_prep_down",
+                "moe_down_combine_exl3_wide",
             ]
             .as_slice(),
         ),
@@ -227,13 +262,13 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             total_kernels += 1;
         }
     }
-    if total_kernels != 32 {
-        return Err(format!("expected 32 MSL kernels, verified {total_kernels}"));
+    if total_kernels != 57 {
+        return Err(format!("expected 57 MSL kernels, verified {total_kernels}"));
     }
 
     let qwen4_modules = build_all_qwen4_msl_modules();
-    if qwen4_modules.len() != 4 {
-        return Err(format!("expected 4 Qwen4 MSL modules, got {}", qwen4_modules.len()));
+    if qwen4_modules.len() != 5 {
+        return Err(format!("expected 5 Qwen4 MSL modules, got {}", qwen4_modules.len()));
     }
     let mut qwen4_total_kernels = 0usize;
     for (name, src) in &qwen4_modules {
@@ -245,9 +280,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
         }
         qwen4_total_kernels += src.matches("kernel void ").count();
     }
-    if qwen4_total_kernels != 51 {
+    if qwen4_total_kernels != 76 {
         return Err(format!(
-            "expected 51 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
+            "expected 76 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
         ));
     }
     Ok(())
@@ -2174,5 +2209,793 @@ fn cell_qwen4_parity() -> Result<(), String> {
     check_qwen4_ple_parity(&ctx, &kernels)?;
     check_qwen4_gdn_parity(&ctx, &kernels)?;
     check_qwen4_qsa_parity(&ctx, &kernels)?;
+    Ok(())
+}
+
+#[inline]
+fn f16_bits_to_f32_ref(bits: u16) -> f32 {
+    let sign = ((bits as u32) & 0x8000) << 16;
+    let exp = (bits >> 10) & 0x1F;
+    let mant = (bits & 0x3FF) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let val = (mant as f32) * (1.0f32 / ((1u32 << 24) as f32));
+        return if sign != 0 { -val } else { val };
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+    }
+    f32::from_bits(sign | (((exp as u32) + 112) << 23) | (mant << 13))
+}
+
+#[inline]
+fn cpu_exl3_codebook_value(state_u16: u16, cb_id: u32) -> f32 {
+    let m = state_u16 as u32;
+    if cb_id == 2 {
+        let x = m.wrapping_mul(0x83DC_D12D);
+        let bsum = (x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + (x >> 24);
+        let s = f16_bits_to_f32_ref((0x6400u32 + bsum) as u16);
+        let ki = f16_bits_to_f32_ref(0x1eee);
+        let kb = f16_bits_to_f32_ref(0xc931);
+        return s.mul_add(ki, kb);
+    }
+    let (mul_c, add_c) = if cb_id == 1 {
+        (0xCBAC_1FEDu32, 0u32)
+    } else {
+        (89_226_354u32, 64_248_484u32)
+    };
+    let x = (m.wrapping_mul(mul_c).wrapping_add(add_c) & 0x8fff_8fff) ^ 0x3b60_3b60;
+    f16_bits_to_f32_ref((x & 0xFFFF) as u16) + f16_bits_to_f32_ref((x >> 16) as u16)
+}
+
+fn cpu_dequant_exl3_matrix(
+    trellis: &[u8],
+    suh_f16: &[u16],
+    svh_f16: &[u16],
+    rows: usize,
+    cols: usize,
+    k_bits: u32,
+    cb_id: u32,
+) -> Vec<f32> {
+    let n_tiles = rows / 16;
+    let k_tiles = cols / 16;
+    let tile_words = (8 * k_bits) as usize;
+    let total_bits = 256 * k_bits;
+    let mut w = vec![0.0f32; rows * cols];
+
+    for tk in 0..k_tiles {
+        for tn in 0..n_tiles {
+            let tile_idx = tk * n_tiles + tn;
+            let byte_off = tile_idx * tile_words * 4;
+            let words: Vec<u32> = (0..tile_words)
+                .map(|i| {
+                    let b = &trellis[byte_off + i * 4..byte_off + i * 4 + 4];
+                    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                })
+                .collect();
+            for lane in 0..32u32 {
+                let c_base = total_bits - (lane + 1) * (tile_words as u32);
+                let mut vals = [0.0f32; 8];
+                for p in 0..8u32 {
+                    let c = c_base + k_bits * p;
+                    let rev_w = (c >> 5) as usize;
+                    let b_off = c & 31;
+                    let w_lo_idx = tile_words - 1 - rev_w;
+                    let w_hi_idx = if w_lo_idx == 0 {
+                        tile_words - 1
+                    } else {
+                        w_lo_idx - 1
+                    };
+                    let word = if b_off == 0 {
+                        words[w_lo_idx]
+                    } else {
+                        (words[w_lo_idx] >> b_off) | (words[w_hi_idx] << (32 - b_off))
+                    };
+                    vals[(7 - p) as usize] = cpu_exl3_codebook_value((word & 0xFFFF) as u16, cb_id);
+                }
+                let g = (lane >> 2) as usize;
+                let t4 = (lane & 3) as usize;
+                let n0 = tn * 16 + g;
+                let n1 = n0 + 8;
+                let k0 = tk * 16 + t4 * 2;
+                let k1 = k0 + 8;
+                w[n0 * cols + k0] = vals[0];
+                w[n0 * cols + k0 + 1] = vals[1];
+                w[n0 * cols + k1] = vals[2];
+                w[n0 * cols + k1 + 1] = vals[3];
+                w[n1 * cols + k0] = vals[4];
+                w[n1 * cols + k0 + 1] = vals[5];
+                w[n1 * cols + k1] = vals[6];
+                w[n1 * cols + k1 + 1] = vals[7];
+            }
+        }
+    }
+
+    // Apply rowwise WHT-128 + suh.
+    let mut blk = [0.0f32; 128];
+    for r in 0..rows {
+        for cb in 0..(cols / 128) {
+            let c_base = cb * 128;
+            blk.copy_from_slice(&w[r * cols + c_base..r * cols + c_base + 128]);
+            had_128_inplace(&mut blk);
+            for i in 0..128 {
+                w[r * cols + c_base + i] = blk[i] * f16_bits_to_f32_ref(suh_f16[c_base + i]);
+            }
+        }
+    }
+
+    // Apply colwise WHT-128 + svh.
+    for rb in 0..(rows / 128) {
+        let r_base = rb * 128;
+        for c in 0..cols {
+            for i in 0..128 {
+                blk[i] = w[(r_base + i) * cols + c];
+            }
+            had_128_inplace(&mut blk);
+            for i in 0..128 {
+                w[(r_base + i) * cols + c] = blk[i] * f16_bits_to_f32_ref(svh_f16[r_base + i]);
+            }
+        }
+    }
+    w
+}
+
+fn make_exl3_fixture(
+    rows: usize,
+    cols: usize,
+    k_bits: u32,
+    seed: u64,
+) -> (Vec<u8>, Vec<u16>, Vec<u16>) {
+    let mut st = seed ^ 0x4558_4C33_9E37_79B9;
+    let mut next_u8 = || -> u8 {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (st >> 56) as u8
+    };
+    let trellis_bytes = (rows * cols * k_bits as usize) / 8;
+    let trellis: Vec<u8> = (0..trellis_bytes).map(|_| next_u8()).collect();
+    let suh: Vec<u16> = (0..cols)
+        .map(|_| if next_u8() & 1 == 0 { 0x3800u16 } else { 0xB800u16 })
+        .collect();
+    let svh: Vec<u16> = (0..rows)
+        .map(|_| if next_u8() & 1 == 0 { 0x3C00u16 } else { 0xBC00u16 })
+        .collect();
+    (trellis, suh, svh)
+}
+
+fn cell_exl3_parity() -> Result<(), String> {
+    let ctx = MetalContext::open(0).map_err(|e| e.to_string())?;
+    let kernels = MetalKernels::compile_and_load(&ctx).map_err(|e| e.to_string())?;
+    let dummy = ctx.alloc_zeroed(16).map_err(|e| e.to_string())?;
+
+    // Subchecks A & B: Dequant+WHT128 and barrier-free v12 GEMV across ALL k_bits 2..=8 and codebooks 0..=2.
+    {
+        let rows = 128usize;
+        let cols = 512usize;
+        let x_bf16 = make_bf16_vec(cols, 8101, 0.35);
+        let x_f32: Vec<f32> = x_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        let x_dev = ctx.upload_pod(&x_bf16).map_err(|e| e.to_string())?;
+        let x_rot_dev = ctx.alloc_zeroed(cols * 4).map_err(|e| e.to_string())?;
+        let dst_w_dev = ctx.alloc_zeroed(rows * cols * 2).map_err(|e| e.to_string())?;
+        let part_dev = ctx.alloc_zeroed(4 * rows * 4).map_err(|e| e.to_string())?;
+        let y_bf16_dev = ctx.alloc_zeroed(rows * 2).map_err(|e| e.to_string())?;
+        let y_f32_dev = ctx.alloc_zeroed(rows * 4).map_err(|e| e.to_string())?;
+
+        for k_bits in 2u32..=8 {
+            for cb_id in [0u32, 1u32, 2u32] {
+                let seed = (k_bits as u64) * 131 + (cb_id as u64) * 37 + 7001;
+                let (trellis, suh, svh) = make_exl3_fixture(rows, cols, k_bits, seed);
+                let w_cpu = cpu_dequant_exl3_matrix(&trellis, &suh, &svh, rows, cols, k_bits, cb_id);
+                let y_ref = cpu_linear_ref(&x_f32, &w_cpu, 1, rows, cols);
+
+                let tr_dev = ctx.upload_bytes(&trellis).map_err(|e| e.to_string())?;
+                let suh_dev = ctx.upload_pod(&suh).map_err(|e| e.to_string())?;
+                let svh_dev = ctx.upload_pod(&svh).map_err(|e| e.to_string())?;
+
+                for k_splits in [1u32, 4u32] {
+                    let p_bf16 = MslExl3LinearParams {
+                        t_count: 1,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                        k_bits,
+                        cb_id,
+                        epilogue: 0,
+                        k_splits,
+                        _pad0: 0,
+                    };
+                    let p_f32 = MslExl3LinearParams {
+                        epilogue: 1,
+                        ..p_bf16
+                    };
+
+                    let tot_tiles = (rows / 16) * (cols / 16);
+                    let suh_items = rows * (cols / 128);
+                    let svh_items = (rows / 128) * cols;
+
+                    let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+                    {
+                        let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                        if k_splits == 1 {
+                            enc.set_pipeline(&kernels.dequant_exl3_tiles_bf16);
+                            enc.set_buffer(0, &tr_dev, 0);
+                            enc.set_buffer(1, &dst_w_dev, 0);
+                            enc.set_bytes(2, &p_bf16);
+                            enc.dispatch_threadgroups(MtlSize::grid_1d(tot_tiles.div_ceil(4)), MtlSize::grid_1d(128));
+
+                            enc.set_pipeline(&kernels.exl3_wht128_rows_suh_bf16);
+                            enc.set_buffer(0, &dst_w_dev, 0);
+                            enc.set_buffer(1, &suh_dev, 0);
+                            enc.set_bytes(2, &p_bf16);
+                            enc.dispatch_threadgroups(MtlSize::grid_1d(suh_items.div_ceil(4)), MtlSize::grid_1d(128));
+
+                            enc.set_pipeline(&kernels.exl3_wht128_cols_svh_bf16);
+                            enc.set_buffer(0, &dst_w_dev, 0);
+                            enc.set_buffer(1, &svh_dev, 0);
+                            enc.set_bytes(2, &p_bf16);
+                            enc.dispatch_threadgroups(MtlSize::grid_1d(svh_items.div_ceil(4)), MtlSize::grid_1d(128));
+                        }
+
+                        enc.set_pipeline(&kernels.exl3_prep_wht128_bf16);
+                        enc.set_buffer(0, &x_dev, 0);
+                        enc.set_buffer(1, &suh_dev, 0);
+                        enc.set_buffer(2, &x_rot_dev, 0);
+                        enc.set_bytes(3, &p_bf16);
+                        enc.dispatch_threadgroups(
+                            MtlSize::grid_2d((cols / 128).div_ceil(4), 1),
+                            MtlSize::grid_1d(128),
+                        );
+
+                        enc.set_pipeline(kernels.exl3_v12_pipeline(k_bits, cb_id));
+                        enc.set_buffer(0, &x_rot_dev, 0);
+                        enc.set_buffer(1, &tr_dev, 0);
+                        enc.set_buffer(2, &part_dev, 0);
+                        enc.set_bytes(3, &p_bf16);
+                        enc.dispatch_threadgroups(
+                            MtlSize::grid_2d(rows / 16, k_splits as usize),
+                            MtlSize::grid_1d(128),
+                        );
+
+                        enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
+                        enc.set_buffer(0, &part_dev, 0);
+                        enc.set_buffer(1, &svh_dev, 0);
+                        enc.set_buffer(2, &y_bf16_dev, 0);
+                        enc.set_buffer(3, &dummy, 0);
+                        enc.set_bytes(4, &p_bf16);
+                        enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(32));
+
+                        enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
+                        enc.set_buffer(0, &part_dev, 0);
+                        enc.set_buffer(1, &svh_dev, 0);
+                        enc.set_buffer(2, &dummy, 0);
+                        enc.set_buffer(3, &y_f32_dev, 0);
+                        enc.set_bytes(4, &p_f32);
+                        enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(32));
+
+                        enc.end();
+                    }
+                    cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+                    if k_splits == 1 {
+                        let mut w_gpu_u16 = vec![0u16; rows * cols];
+                        dst_w_dev.read_pod(0, &mut w_gpu_u16).map_err(|e| e.to_string())?;
+                        let w_gpu: Vec<f32> = w_gpu_u16.into_iter().map(bf16_bits_to_f32).collect();
+                        compare_vectors(
+                            &format!("exl3_dequant_wht128(k={k_bits},cb={cb_id})"),
+                            &w_gpu,
+                            &w_cpu,
+                            0.9995,
+                            Some(0.03),
+                        )?;
+                    }
+
+                    let mut y_bf16_u16 = vec![0u16; rows];
+                    y_bf16_dev.read_pod(0, &mut y_bf16_u16).map_err(|e| e.to_string())?;
+                    let y_bf16_got: Vec<f32> = y_bf16_u16.into_iter().map(bf16_bits_to_f32).collect();
+                    let mut y_f32_got = vec![0.0f32; rows];
+                    y_f32_dev.read_pod(0, &mut y_f32_got).map_err(|e| e.to_string())?;
+
+                    compare_vectors(
+                        &format!("exl3_v12_gemv_bf16(k={k_bits},cb={cb_id},ks={k_splits})"),
+                        &y_bf16_got,
+                        &y_ref,
+                        0.999,
+                        Some(0.05),
+                    )?;
+                    compare_vectors(
+                        &format!("exl3_v12_gemv_f32(k={k_bits},cb={cb_id},ks={k_splits})"),
+                        &y_f32_got,
+                        &y_ref,
+                        0.9995,
+                        Some(0.04),
+                    )?;
+                }
+            }
+        }
+    }
+
+    // Subcheck C: Multi-token exl3_gemm_mt8 vs CPU reference across partial/full tiles & codebooks.
+    {
+        let rows = 128usize;
+        let cols = 512usize;
+        for &(k_bits, cb_id) in &[(4u32, 2u32), (5u32, 1u32), (6u32, 0u32), (7u32, 2u32)] {
+            let (trellis, suh, svh) = make_exl3_fixture(rows, cols, k_bits, 8200 + k_bits as u64);
+            let w_cpu = cpu_dequant_exl3_matrix(&trellis, &suh, &svh, rows, cols, k_bits, cb_id);
+            let tr_dev = ctx.upload_bytes(&trellis).map_err(|e| e.to_string())?;
+            let suh_dev = ctx.upload_pod(&suh).map_err(|e| e.to_string())?;
+            let svh_dev = ctx.upload_pod(&svh).map_err(|e| e.to_string())?;
+
+            for t_count in [3usize, 8usize, 13usize] {
+                let x_bf16 = make_bf16_vec(t_count * cols, 8250 + t_count as u64, 0.25);
+                let x_f32: Vec<f32> = x_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+                let y_ref = cpu_linear_ref(&x_f32, &w_cpu, t_count, rows, cols);
+
+                let x_dev = ctx.upload_pod(&x_bf16).map_err(|e| e.to_string())?;
+                let x_rot_dev = ctx.alloc_zeroed(t_count * cols * 4).map_err(|e| e.to_string())?;
+                let y_raw_dev = ctx.alloc_zeroed(t_count * rows * 4).map_err(|e| e.to_string())?;
+                let out_bf16_dev = ctx.alloc_zeroed(t_count * rows * 2).map_err(|e| e.to_string())?;
+                let out_f32_dev = ctx.alloc_zeroed(t_count * rows * 4).map_err(|e| e.to_string())?;
+
+                let p_bf16 = MslExl3LinearParams {
+                    t_count: t_count as u32,
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    k_bits,
+                    cb_id,
+                    epilogue: 0,
+                    k_splits: 1,
+                    _pad0: 0,
+                };
+                let p_f32 = MslExl3LinearParams {
+                    epilogue: 1,
+                    ..p_bf16
+                };
+
+                let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+                {
+                    let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                    enc.set_pipeline(&kernels.exl3_prep_wht128_bf16);
+                    enc.set_buffer(0, &x_dev, 0);
+                    enc.set_buffer(1, &suh_dev, 0);
+                    enc.set_buffer(2, &x_rot_dev, 0);
+                    enc.set_bytes(3, &p_bf16);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d((cols / 128).div_ceil(4), t_count),
+                        MtlSize::grid_1d(128),
+                    );
+
+                    enc.set_pipeline(&kernels.exl3_gemm_mt8);
+                    enc.set_buffer(0, &x_rot_dev, 0);
+                    enc.set_buffer(1, &tr_dev, 0);
+                    enc.set_buffer(2, &y_raw_dev, 0);
+                    enc.set_bytes(3, &p_bf16);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d(rows / 16, t_count.div_ceil(8)),
+                        MtlSize::grid_1d(128),
+                    );
+
+                    enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
+                    enc.set_buffer(0, &y_raw_dev, 0);
+                    enc.set_buffer(1, &svh_dev, 0);
+                    enc.set_buffer(2, &out_bf16_dev, 0);
+                    enc.set_buffer(3, &dummy, 0);
+                    enc.set_bytes(4, &p_bf16);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, t_count), MtlSize::grid_1d(32));
+
+                    enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
+                    enc.set_buffer(0, &y_raw_dev, 0);
+                    enc.set_buffer(1, &svh_dev, 0);
+                    enc.set_buffer(2, &dummy, 0);
+                    enc.set_buffer(3, &out_f32_dev, 0);
+                    enc.set_bytes(4, &p_f32);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, t_count), MtlSize::grid_1d(32));
+                    enc.end();
+                }
+                cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+                let mut got_b = vec![0u16; t_count * rows];
+                out_bf16_dev.read_pod(0, &mut got_b).map_err(|e| e.to_string())?;
+                let got_bf16: Vec<f32> = got_b.into_iter().map(bf16_bits_to_f32).collect();
+                let mut got_f32 = vec![0.0f32; t_count * rows];
+                out_f32_dev.read_pod(0, &mut got_f32).map_err(|e| e.to_string())?;
+
+                compare_vectors(
+                    &format!("exl3_gemm_mt8_bf16(t={t_count},k={k_bits},cb={cb_id})"),
+                    &got_bf16,
+                    &y_ref,
+                    0.999,
+                    None,
+                )?;
+                compare_vectors(
+                    &format!("exl3_gemm_mt8_f32(t={t_count},k={k_bits},cb={cb_id})"),
+                    &got_f32,
+                    &y_ref,
+                    0.9995,
+                    None,
+                )?;
+            }
+        }
+    }
+
+    // Subcheck D: Decoupled v12/mt8 gated FFN + exl3_finish_gated_wht128_svh across SiLU & GeLU-tanh.
+    {
+        let inter = 128usize;
+        let cols = 512usize;
+        let (g_tr, g_suh, g_svh) = make_exl3_fixture(inter, cols, 4, 8301);
+        let (u_tr, u_suh, u_svh) = make_exl3_fixture(inter, cols, 5, 8302);
+        let g_w = cpu_dequant_exl3_matrix(&g_tr, &g_suh, &g_svh, inter, cols, 4, 2);
+        let u_w = cpu_dequant_exl3_matrix(&u_tr, &u_suh, &u_svh, inter, cols, 5, 1);
+
+        let g_tr_dev = ctx.upload_bytes(&g_tr).map_err(|e| e.to_string())?;
+        let g_suh_dev = ctx.upload_pod(&g_suh).map_err(|e| e.to_string())?;
+        let g_svh_dev = ctx.upload_pod(&g_svh).map_err(|e| e.to_string())?;
+        let u_tr_dev = ctx.upload_bytes(&u_tr).map_err(|e| e.to_string())?;
+        let u_suh_dev = ctx.upload_pod(&u_suh).map_err(|e| e.to_string())?;
+        let u_svh_dev = ctx.upload_pod(&u_svh).map_err(|e| e.to_string())?;
+
+        for t_count in [1usize, 3usize, 9usize] {
+            let x_bf16 = make_bf16_vec(t_count * cols, 8310 + t_count as u64, 0.35);
+            let x_f32: Vec<f32> = x_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+            let g_ref = cpu_linear_ref(&x_f32, &g_w, t_count, inter, cols);
+            let u_ref = cpu_linear_ref(&x_f32, &u_w, t_count, inter, cols);
+
+            let k_splits = if t_count == 1 { 4u32 } else { 1u32 };
+            let x_dev = ctx.upload_pod(&x_bf16).map_err(|e| e.to_string())?;
+            let x_rot_dev = ctx.alloc_zeroed(t_count * cols * 4).map_err(|e| e.to_string())?;
+            let part_g_dev = ctx.alloc_zeroed(t_count.max(k_splits as usize) * inter * 4).map_err(|e| e.to_string())?;
+            let part_u_dev = ctx.alloc_zeroed(t_count.max(k_splits as usize) * inter * 4).map_err(|e| e.to_string())?;
+            let out_dev = ctx.alloc_zeroed(t_count * inter * 2).map_err(|e| e.to_string())?;
+
+            for epilogue in [2u32, 3u32] {
+                let p_gate = MslExl3LinearParams {
+                    t_count: t_count as u32,
+                    rows: inter as u32,
+                    cols: cols as u32,
+                    k_bits: 4,
+                    cb_id: 2,
+                    epilogue: 0,
+                    k_splits,
+                    _pad0: 0,
+                };
+                let p_up = MslExl3LinearParams {
+                    k_bits: 5,
+                    cb_id: 1,
+                    ..p_gate
+                };
+                let gp = MslExl3GatedParams {
+                    t_count: t_count as u32,
+                    inter: inter as u32,
+                    cols: cols as u32,
+                    gate_k_bits: 4,
+                    gate_cb_id: 2,
+                    up_k_bits: 5,
+                    up_cb_id: 1,
+                    epilogue,
+                    _pad0: k_splits,
+                    _pad1: 0,
+                };
+                let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+                {
+                    let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                    enc.set_pipeline(&kernels.exl3_prep_wht128_bf16);
+                    enc.set_buffer(0, &x_dev, 0);
+                    enc.set_buffer(1, &g_suh_dev, 0);
+                    enc.set_buffer(2, &x_rot_dev, 0);
+                    enc.set_bytes(3, &p_gate);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d((cols / 128).div_ceil(4), t_count),
+                        MtlSize::grid_1d(128),
+                    );
+                    if t_count == 1 {
+                        enc.set_pipeline(kernels.exl3_v12_pipeline(4, 2));
+                        enc.set_buffer(0, &x_rot_dev, 0);
+                        enc.set_buffer(1, &g_tr_dev, 0);
+                        enc.set_buffer(2, &part_g_dev, 0);
+                        enc.set_bytes(3, &p_gate);
+                        enc.dispatch_threadgroups(
+                            MtlSize::grid_2d(inter / 16, k_splits as usize),
+                            MtlSize::grid_1d(128),
+                        );
+                    } else {
+                        enc.set_pipeline(&kernels.exl3_gemm_mt8);
+                        enc.set_buffer(0, &x_rot_dev, 0);
+                        enc.set_buffer(1, &g_tr_dev, 0);
+                        enc.set_buffer(2, &part_g_dev, 0);
+                        enc.set_bytes(3, &p_gate);
+                        enc.dispatch_threadgroups(
+                            MtlSize::grid_2d(inter / 16, t_count.div_ceil(8)),
+                            MtlSize::grid_1d(128),
+                        );
+                    }
+
+                    enc.set_pipeline(&kernels.exl3_prep_wht128_bf16);
+                    enc.set_buffer(0, &x_dev, 0);
+                    enc.set_buffer(1, &u_suh_dev, 0);
+                    enc.set_buffer(2, &x_rot_dev, 0);
+                    enc.set_bytes(3, &p_up);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d((cols / 128).div_ceil(4), t_count),
+                        MtlSize::grid_1d(128),
+                    );
+                    if t_count == 1 {
+                        enc.set_pipeline(kernels.exl3_v12_pipeline(5, 1));
+                        enc.set_buffer(0, &x_rot_dev, 0);
+                        enc.set_buffer(1, &u_tr_dev, 0);
+                        enc.set_buffer(2, &part_u_dev, 0);
+                        enc.set_bytes(3, &p_up);
+                        enc.dispatch_threadgroups(
+                            MtlSize::grid_2d(inter / 16, k_splits as usize),
+                            MtlSize::grid_1d(128),
+                        );
+                    } else {
+                        enc.set_pipeline(&kernels.exl3_gemm_mt8);
+                        enc.set_buffer(0, &x_rot_dev, 0);
+                        enc.set_buffer(1, &u_tr_dev, 0);
+                        enc.set_buffer(2, &part_u_dev, 0);
+                        enc.set_bytes(3, &p_up);
+                        enc.dispatch_threadgroups(
+                            MtlSize::grid_2d(inter / 16, t_count.div_ceil(8)),
+                            MtlSize::grid_1d(128),
+                        );
+                    }
+
+                    enc.set_pipeline(&kernels.exl3_finish_gated_wht128_svh);
+                    enc.set_buffer(0, &part_g_dev, 0);
+                    enc.set_buffer(1, &part_u_dev, 0);
+                    enc.set_buffer(2, &g_svh_dev, 0);
+                    enc.set_buffer(3, &u_svh_dev, 0);
+                    enc.set_buffer(4, &out_dev, 0);
+                    enc.set_bytes(5, &gp);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(inter / 128, t_count), MtlSize::grid_1d(32));
+                    enc.end();
+                }
+                cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+                let mut out_b = vec![0u16; t_count * inter];
+                out_dev.read_pod(0, &mut out_b).map_err(|e| e.to_string())?;
+                let got: Vec<f32> = out_b.into_iter().map(bf16_bits_to_f32).collect();
+                let exp: Vec<f32> = g_ref
+                    .iter()
+                    .zip(u_ref.iter())
+                    .map(|(&gv, &uv)| {
+                        let act = if epilogue == 2 {
+                            gv / (1.0 + (-gv).exp())
+                        } else {
+                            let inner = 0.79788456f32 * (gv + 0.044715f32 * gv * gv * gv);
+                            0.5 * gv * (1.0 + inner.tanh())
+                        };
+                        act * uv
+                    })
+                    .collect();
+                compare_vectors(
+                    &format!("gated_exl3_v12_mt8(t={t_count},epi={epilogue})"),
+                    &got,
+                    &exp,
+                    0.9985,
+                    None,
+                )?;
+            }
+        }
+    }
+
+    // Subcheck E: MoE A2/B2 (inter=256) AND wide-expert fallback (exl3_moe_glu_prep_down + wide).
+    {
+        let ne = 4usize;
+        let top_k = 2usize;
+        let hidden = 128usize;
+        let inter = 256usize;
+        let (gate_k, gate_cb) = (4u32, 2u32);
+        let (up_k, up_cb) = (6u32, 1u32);
+        let (dn_k, dn_cb) = (3u32, 0u32);
+
+        let mut g_tr = Vec::new();
+        let mut g_suh = Vec::new();
+        let mut g_svh = Vec::new();
+        let mut u_tr = Vec::new();
+        let mut u_suh = Vec::new();
+        let mut u_svh = Vec::new();
+        let mut d_tr = Vec::new();
+        let mut d_suh = Vec::new();
+        let mut d_svh = Vec::new();
+        let mut g_w_all = Vec::with_capacity(ne);
+        let mut u_w_all = Vec::with_capacity(ne);
+        let mut d_w_all = Vec::with_capacity(ne);
+
+        for e in 0..ne {
+            let (gt, gsu, gsv) = make_exl3_fixture(inter, hidden, gate_k, 8400 + e as u64);
+            let (ut, usu, usv) = make_exl3_fixture(inter, hidden, up_k, 8500 + e as u64);
+            let (dt, dsu, dsv) = make_exl3_fixture(hidden, inter, dn_k, 8600 + e as u64);
+            g_w_all.push(cpu_dequant_exl3_matrix(&gt, &gsu, &gsv, inter, hidden, gate_k, gate_cb));
+            u_w_all.push(cpu_dequant_exl3_matrix(&ut, &usu, &usv, inter, hidden, up_k, up_cb));
+            d_w_all.push(cpu_dequant_exl3_matrix(&dt, &dsu, &dsv, hidden, inter, dn_k, dn_cb));
+            g_tr.extend_from_slice(&gt);
+            g_suh.extend_from_slice(&gsu);
+            g_svh.extend_from_slice(&gsv);
+            u_tr.extend_from_slice(&ut);
+            u_suh.extend_from_slice(&usu);
+            u_svh.extend_from_slice(&usv);
+            d_tr.extend_from_slice(&dt);
+            d_suh.extend_from_slice(&dsu);
+            d_svh.extend_from_slice(&dsv);
+        }
+
+        let g_tr_dev = ctx.upload_bytes(&g_tr).map_err(|e| e.to_string())?;
+        let g_su_dev = ctx.upload_pod(&g_suh).map_err(|e| e.to_string())?;
+        let g_sv_dev = ctx.upload_pod(&g_svh).map_err(|e| e.to_string())?;
+        let u_tr_dev = ctx.upload_bytes(&u_tr).map_err(|e| e.to_string())?;
+        let u_su_dev = ctx.upload_pod(&u_suh).map_err(|e| e.to_string())?;
+        let u_sv_dev = ctx.upload_pod(&u_svh).map_err(|e| e.to_string())?;
+        let d_tr_dev = ctx.upload_bytes(&d_tr).map_err(|e| e.to_string())?;
+        let d_su_dev = ctx.upload_pod(&d_suh).map_err(|e| e.to_string())?;
+        let d_sv_dev = ctx.upload_pod(&d_svh).map_err(|e| e.to_string())?;
+
+        for t_count in [1usize, 3usize] {
+            let tk_total = t_count * top_k;
+            let topk_ids: Vec<u32> = (0..tk_total).map(|i| ((i * 3 + 1) % ne) as u32).collect();
+            let topk_wts: Vec<f32> = (0..tk_total).map(|i| if i % 2 == 0 { 0.65 } else { 0.35 }).collect();
+            let x_bf16 = make_bf16_vec(t_count * hidden, 8700 + t_count as u64, 0.35);
+            let x_f32: Vec<f32> = x_bf16.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+
+            let x_dev = ctx.upload_pod(&x_bf16).map_err(|e| e.to_string())?;
+            let tids_dev = ctx.upload_pod(&topk_ids).map_err(|e| e.to_string())?;
+            let tw_dev = ctx.upload_pod(&topk_wts).map_err(|e| e.to_string())?;
+            let moe_x_rot_dev = ctx.alloc_zeroed(tk_total * 2 * hidden.max(inter) * 4).map_err(|e| e.to_string())?;
+            let moe_raw_dev = ctx.alloc_zeroed(tk_total * 2 * inter * 4).map_err(|e| e.to_string())?;
+            let y_b2_dev = ctx.alloc_zeroed(tk_total * hidden * 4).map_err(|e| e.to_string())?;
+            let y_wide_dev = ctx.alloc_zeroed(tk_total * hidden * 4).map_err(|e| e.to_string())?;
+
+            for act_kind in [0u32, 1u32, 2u32] {
+                let up_p = MslExl3MoeParams {
+                    t_count: t_count as u32,
+                    top_k: top_k as u32,
+                    h_dim: hidden as u32,
+                    inter_dim: inter as u32,
+                    act_kind,
+                    gate_k_bits: gate_k,
+                    gate_cb_id: gate_cb,
+                    up_k_bits: up_k,
+                    up_cb_id: up_cb,
+                    _pad0: 0,
+                };
+                let dn_p = MslExl3MoeParams {
+                    t_count: t_count as u32,
+                    top_k: top_k as u32,
+                    h_dim: hidden as u32,
+                    inter_dim: inter as u32,
+                    act_kind,
+                    gate_k_bits: dn_k,
+                    gate_cb_id: dn_cb,
+                    up_k_bits: 0,
+                    up_cb_id: 0,
+                    _pad0: 0,
+                };
+
+                let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+                {
+                    let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                    enc.set_pipeline(&kernels.exl3_moe_prep_wht128);
+                    enc.set_buffer(0, &x_dev, 0);
+                    enc.set_buffer(1, &tids_dev, 0);
+                    enc.set_buffer(2, &g_su_dev, 0);
+                    enc.set_buffer(3, &u_su_dev, 0);
+                    enc.set_buffer(4, &moe_x_rot_dev, 0);
+                    enc.set_bytes(5, &up_p);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d((hidden / 128).div_ceil(4), tk_total * 2),
+                        MtlSize::grid_1d(128),
+                    );
+
+                    enc.set_pipeline(&kernels.moe_up_exl3_a2);
+                    enc.set_buffer(0, &moe_x_rot_dev, 0);
+                    enc.set_buffer(1, &tids_dev, 0);
+                    enc.set_buffer(2, &g_tr_dev, 0);
+                    enc.set_buffer(3, &u_tr_dev, 0);
+                    enc.set_buffer(4, &moe_raw_dev, 0);
+                    enc.set_bytes(5, &up_p);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d(2 * (inter / 16), tk_total),
+                        MtlSize::grid_1d(128),
+                    );
+
+                    enc.set_pipeline(&kernels.moe_down_combine_exl3_b2);
+                    enc.set_buffer(0, &moe_raw_dev, 0);
+                    enc.set_buffer(1, &tids_dev, 0);
+                    enc.set_buffer(2, &tw_dev, 0);
+                    enc.set_buffer(3, &g_sv_dev, 0);
+                    enc.set_buffer(4, &u_sv_dev, 0);
+                    enc.set_buffer(5, &d_tr_dev, 0);
+                    enc.set_buffer(6, &d_su_dev, 0);
+                    enc.set_buffer(7, &d_sv_dev, 0);
+                    enc.set_buffer(8, &y_b2_dev, 0);
+                    enc.set_bytes(9, &dn_p);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(hidden / 128, tk_total), MtlSize::grid_1d(128));
+
+                    enc.set_pipeline(&kernels.exl3_moe_glu_prep_down);
+                    enc.set_buffer(0, &moe_raw_dev, 0);
+                    enc.set_buffer(1, &tids_dev, 0);
+                    enc.set_buffer(2, &g_sv_dev, 0);
+                    enc.set_buffer(3, &u_sv_dev, 0);
+                    enc.set_buffer(4, &d_su_dev, 0);
+                    enc.set_buffer(5, &moe_x_rot_dev, 0);
+                    enc.set_bytes(6, &dn_p);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d((inter / 128).div_ceil(4), tk_total),
+                        MtlSize::grid_1d(128),
+                    );
+
+                    enc.set_pipeline(&kernels.moe_down_combine_exl3_wide);
+                    enc.set_buffer(0, &moe_x_rot_dev, 0);
+                    enc.set_buffer(1, &tids_dev, 0);
+                    enc.set_buffer(2, &tw_dev, 0);
+                    enc.set_buffer(3, &d_tr_dev, 0);
+                    enc.set_buffer(4, &d_sv_dev, 0);
+                    enc.set_buffer(5, &y_wide_dev, 0);
+                    enc.set_bytes(6, &dn_p);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(hidden / 128, tk_total), MtlSize::grid_1d(128));
+                    enc.end();
+                }
+                cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+                let mut got_b2 = vec![0.0f32; tk_total * hidden];
+                y_b2_dev.read_pod(0, &mut got_b2).map_err(|e| e.to_string())?;
+                let mut got_wide = vec![0.0f32; tk_total * hidden];
+                y_wide_dev.read_pod(0, &mut got_wide).map_err(|e| e.to_string())?;
+
+                let mut exp_y = vec![0.0f32; tk_total * hidden];
+                for slot in 0..tk_total {
+                    let t = slot / top_k;
+                    let eid = topk_ids[slot] as usize;
+                    let rw = topk_wts[slot];
+                    let xt = &x_f32[t * hidden..(t + 1) * hidden];
+                    let g_lin = cpu_linear_ref(xt, &g_w_all[eid], 1, inter, hidden);
+                    let u_lin = cpu_linear_ref(xt, &u_w_all[eid], 1, inter, hidden);
+                    let mut h_slot = vec![0.0f32; inter];
+                    for i in 0..inter {
+                        let gv = g_lin[i];
+                        let act = match act_kind {
+                            0 => gv / (1.0 + (-gv).exp()),
+                            1 => {
+                                let inner = 0.79788456f32 * (gv + 0.044715f32 * gv * gv * gv);
+                                0.5 * gv * (1.0 + inner.tanh())
+                            }
+                            _ => {
+                                let z = gv * std::f32::consts::FRAC_1_SQRT_2;
+                                let az = z.abs();
+                                let tv = 1.0 / (1.0 + 0.3275911 * az);
+                                let pv = (((((1.0614054 * tv - 1.4531520) * tv) + 1.4214137) * tv
+                                    - 0.28449674)
+                                    * tv
+                                    + 0.2548296)
+                                    * tv;
+                                let erf_abs = 1.0 - pv * (-(az * az).min(80.0)).exp();
+                                let erf_v = if z < 0.0 { -erf_abs } else { erf_abs };
+                                0.5 * gv * (1.0 + erf_v)
+                            }
+                        };
+                        h_slot[i] = act * u_lin[i];
+                    }
+                    let d_lin = cpu_linear_ref(&h_slot, &d_w_all[eid], 1, hidden, inter);
+                    for i in 0..hidden {
+                        exp_y[slot * hidden + i] = d_lin[i] * rw;
+                    }
+                }
+                compare_vectors(
+                    &format!("moe_exl3_a2_b2(t={t_count},act={act_kind})"),
+                    &got_b2,
+                    &exp_y,
+                    0.9985,
+                    None,
+                )?;
+                compare_vectors(
+                    &format!("moe_exl3_a2_wide(t={t_count},act={act_kind})"),
+                    &got_wide,
+                    &exp_y,
+                    0.9985,
+                    None,
+                )?;
+            }
+        }
+    }
+
     Ok(())
 }

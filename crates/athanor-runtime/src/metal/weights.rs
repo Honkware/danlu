@@ -1,15 +1,17 @@
 use crate::backend::layer_candidates;
 use crate::engine::RuntimeError;
 use crate::hybrid_state::GdnLayerShape;
+use crate::metal::MetalKernels;
 use crate::qwen4::DenseQuantMode;
 use crate::unified::weights::{
     DecodedMatrix, effective_quant_mode, load_expert_triples, load_f32_candidates,
-    load_matrix_candidates, nvfp4_layer_modes, nvfp4_lm_head_mode, try_load_f32_candidates,
-    try_load_matrix_candidates,
+    load_matrix_candidates, nvfp4_layer_modes, nvfp4_lm_head_mode, try_decode_exl3_matrix,
+    try_load_f32_candidates, try_load_matrix_candidates,
 };
 use athanor_ir::model::{LayerKind, ModelConfig};
 use athanor_quant::blocks::UE4M3_LUT;
-use athanor_quant::{MetalBuffer, MetalContext, TensorSource, encode_ue4m3};
+use athanor_quant::msl::MslExl3LinearParams;
+use athanor_quant::{MetalBuffer, MetalContext, MtlSize, TensorSource, encode_ue4m3};
 use half::bf16;
 
 const E2M1_POSITIVE: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
@@ -35,18 +37,33 @@ pub enum MetalLinear {
         cols: u32,
         use_hadamard: u32,
     },
+    Exl3 {
+        trellis: MetalBuffer,
+        suh: MetalBuffer,
+        svh: MetalBuffer,
+        rows: u32,
+        cols: u32,
+        k_bits: u32,
+        cb_id: u32,
+    },
 }
 
 impl MetalLinear {
     pub fn rows(&self) -> u32 {
         match self {
-            Self::Bf16 { rows, .. } | Self::Fp8 { rows, .. } | Self::Nvfp4 { rows, .. } => *rows,
+            Self::Bf16 { rows, .. }
+            | Self::Fp8 { rows, .. }
+            | Self::Nvfp4 { rows, .. }
+            | Self::Exl3 { rows, .. } => *rows,
         }
     }
 
     pub fn cols(&self) -> u32 {
         match self {
-            Self::Bf16 { cols, .. } | Self::Fp8 { cols, .. } | Self::Nvfp4 { cols, .. } => *cols,
+            Self::Bf16 { cols, .. }
+            | Self::Fp8 { cols, .. }
+            | Self::Nvfp4 { cols, .. }
+            | Self::Exl3 { cols, .. } => *cols,
         }
     }
 
@@ -60,6 +77,9 @@ impl MetalLinear {
                 scale2,
                 ..
             } => packed.bytes + scales.bytes + scale2.bytes,
+            Self::Exl3 {
+                trellis, suh, svh, ..
+            } => trellis.bytes + suh.bytes + svh.bytes,
         }
     }
 }
@@ -84,6 +104,20 @@ pub enum MetalGatedPair {
         cols: u32,
         use_hadamard: u32,
     },
+    Exl3 {
+        gate_trellis: MetalBuffer,
+        gate_suh: MetalBuffer,
+        gate_svh: MetalBuffer,
+        up_trellis: MetalBuffer,
+        up_suh: MetalBuffer,
+        up_svh: MetalBuffer,
+        inter: u32,
+        cols: u32,
+        gate_k_bits: u32,
+        gate_cb_id: u32,
+        up_k_bits: u32,
+        up_cb_id: u32,
+    },
 }
 
 impl MetalGatedPair {
@@ -97,6 +131,22 @@ impl MetalGatedPair {
                 scale2,
                 ..
             } => packed.bytes + scales.bytes + scale2.bytes,
+            Self::Exl3 {
+                gate_trellis,
+                gate_suh,
+                gate_svh,
+                up_trellis,
+                up_suh,
+                up_svh,
+                ..
+            } => {
+                gate_trellis.bytes
+                    + gate_suh.bytes
+                    + gate_svh.bytes
+                    + up_trellis.bytes
+                    + up_suh.bytes
+                    + up_svh.bytes
+            }
         }
     }
 }
@@ -120,6 +170,23 @@ pub enum MetalExperts {
         down_packed: MetalBuffer,
         down_scales: MetalBuffer,
         down_scale2: MetalBuffer,
+    },
+    Exl3 {
+        gate_trellis: MetalBuffer,
+        gate_suh: MetalBuffer,
+        gate_svh: MetalBuffer,
+        up_trellis: MetalBuffer,
+        up_suh: MetalBuffer,
+        up_svh: MetalBuffer,
+        down_trellis: MetalBuffer,
+        down_suh: MetalBuffer,
+        down_svh: MetalBuffer,
+        gate_k_bits: u32,
+        gate_cb_id: u32,
+        up_k_bits: u32,
+        up_cb_id: u32,
+        down_k_bits: u32,
+        down_cb_id: u32,
     },
 }
 
@@ -149,6 +216,28 @@ impl MetalExperts {
                     + down_packed.bytes
                     + down_scales.bytes
                     + down_scale2.bytes
+            }
+            Self::Exl3 {
+                gate_trellis,
+                gate_suh,
+                gate_svh,
+                up_trellis,
+                up_suh,
+                up_svh,
+                down_trellis,
+                down_suh,
+                down_svh,
+                ..
+            } => {
+                gate_trellis.bytes
+                    + gate_suh.bytes
+                    + gate_svh.bytes
+                    + up_trellis.bytes
+                    + up_suh.bytes
+                    + up_svh.bytes
+                    + down_trellis.bytes
+                    + down_suh.bytes
+                    + down_svh.bytes
             }
         }
     }
@@ -658,21 +747,134 @@ pub(crate) fn upload_bf16_linear(
     }
 }
 
-fn ensure_supported_metal_matrix(mat: &DecodedMatrix) -> Result<(), RuntimeError> {
-    if matches!(mat, DecodedMatrix::RawExl3 { .. }) {
-        return Err(RuntimeError::InvalidArgument(
-            "EXL3 native checkpoints are not yet supported on the Metal MSL backend".into(),
-        ));
+pub(crate) fn validate_exl3_dims(
+    rows: usize,
+    cols: usize,
+    k_bits: u32,
+    cb_id: u32,
+) -> Result<(), RuntimeError> {
+    if !(2..=8).contains(&k_bits) {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "EXL3 k_bits={k_bits} outside supported 2..=8"
+        )));
+    }
+    if cb_id > 2 {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "EXL3 cb_id={cb_id} outside supported 0..=2"
+        )));
+    }
+    if rows == 0 || cols == 0 || !rows.is_multiple_of(128) || !cols.is_multiple_of(128) {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "Metal EXL3 requires non-zero rows and cols divisible by 128, got {rows}x{cols}"
+        )));
     }
     Ok(())
 }
 
-fn upload_metal_linear(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dequant_exl3_to_bf16_metal(
     ctx: &MetalContext,
+    kernels: &MetalKernels,
+    trellis: &[u8],
+    suh: &[u8],
+    svh: &[u8],
+    rows: usize,
+    cols: usize,
+    k_bits: u32,
+    cb_id: u32,
+) -> Result<Vec<u16>, RuntimeError> {
+    validate_exl3_dims(rows, cols, k_bits, cb_id)?;
+    let expect_tr = (rows * cols * k_bits as usize) / 8;
+    let expect_suh = cols * 2;
+    let expect_svh = rows * 2;
+    if trellis.len() != expect_tr || suh.len() != expect_suh || svh.len() != expect_svh {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "EXL3 buffer length mismatch for {rows}x{cols} {k_bits}-bit: got tr={}, suh={}, svh={}",
+            trellis.len(),
+            suh.len(),
+            svh.len()
+        )));
+    }
+
+    let tr_dev = ctx.upload_bytes(trellis)?;
+    let suh_dev = ctx.upload_bytes(suh)?;
+    let svh_dev = ctx.upload_bytes(svh)?;
+    let dst_dev = ctx.alloc_zeroed(rows * cols * 2)?;
+
+    let params = MslExl3LinearParams {
+        t_count: 1,
+        rows: rows as u32,
+        cols: cols as u32,
+        k_bits,
+        cb_id,
+        epilogue: 0,
+        k_splits: 1,
+        _pad0: 0,
+    };
+    let tot_tiles = (rows / 16) * (cols / 16);
+    let suh_items = rows * (cols / 128);
+    let svh_items = (rows / 128) * cols;
+    let tg = MtlSize::new(128, 1, 1);
+
+    let mut cmd = ctx.command_buffer()?;
+    {
+        let mut enc = cmd.compute_encoder()?;
+        enc.set_pipeline(&kernels.dequant_exl3_tiles_bf16);
+        enc.set_buffer(0, &tr_dev, 0);
+        enc.set_buffer(1, &dst_dev, 0);
+        enc.set_bytes(2, &params);
+        enc.dispatch_threadgroups(MtlSize::grid_1d(tot_tiles.div_ceil(4)), tg);
+
+        enc.set_pipeline(&kernels.exl3_wht128_rows_suh_bf16);
+        enc.set_buffer(0, &dst_dev, 0);
+        enc.set_buffer(1, &suh_dev, 0);
+        enc.set_bytes(2, &params);
+        enc.dispatch_threadgroups(MtlSize::grid_1d(suh_items.div_ceil(4)), tg);
+
+        enc.set_pipeline(&kernels.exl3_wht128_cols_svh_bf16);
+        enc.set_buffer(0, &dst_dev, 0);
+        enc.set_buffer(1, &svh_dev, 0);
+        enc.set_bytes(2, &params);
+        enc.dispatch_threadgroups(MtlSize::grid_1d(svh_items.div_ceil(4)), tg);
+        enc.end();
+    }
+    cmd.commit_and_wait()?;
+
+    let mut out = vec![0u16; rows * cols];
+    dst_dev.read_pod(0, &mut out)?;
+    Ok(out)
+}
+
+fn materialize_matrix_bf16_if_exl3(
+    ctx: &MetalContext,
+    kernels: &MetalKernels,
+    mat: DecodedMatrix,
+) -> Result<DecodedMatrix, RuntimeError> {
+    if let DecodedMatrix::RawExl3 {
+        rows,
+        cols,
+        k_bits,
+        cb_id,
+        trellis,
+        suh,
+        svh,
+    } = mat
+    {
+        let bf16 =
+            dequant_exl3_to_bf16_metal(ctx, kernels, &trellis, &suh, &svh, rows, cols, k_bits, cb_id)?;
+        Ok(DecodedMatrix::Bf16 { bf16, rows, cols })
+    } else {
+        Ok(mat)
+    }
+}
+
+pub(crate) fn upload_metal_linear(
+    ctx: &MetalContext,
+    kernels: &MetalKernels,
     mat: DecodedMatrix,
     mode: DenseQuantMode,
+    allow_native_exl3: bool,
 ) -> Result<MetalLinear, RuntimeError> {
-    ensure_supported_metal_matrix(&mat)?;
     let rows = mat.rows();
     let cols = mat.cols();
     let eff = effective_quant_mode(mode, cols);
@@ -687,6 +889,31 @@ fn upload_metal_linear(
             rows: rows as u32,
             cols: cols as u32,
         });
+    }
+    if let DecodedMatrix::RawExl3 {
+        k_bits,
+        cb_id,
+        trellis,
+        suh,
+        svh,
+        ..
+    } = &mat
+    {
+        validate_exl3_dims(rows, cols, *k_bits, *cb_id)?;
+        if allow_native_exl3 && rows < 32768 {
+            return Ok(MetalLinear::Exl3 {
+                trellis: ctx.upload_bytes(trellis)?,
+                suh: ctx.upload_bytes(suh)?,
+                svh: ctx.upload_bytes(svh)?,
+                rows: rows as u32,
+                cols: cols as u32,
+                k_bits: *k_bits,
+                cb_id: *cb_id,
+            });
+        }
+        let bf16_vec =
+            dequant_exl3_to_bf16_metal(ctx, kernels, trellis, suh, svh, rows, cols, *k_bits, *cb_id)?;
+        return upload_bf16_linear(ctx, &bf16_vec, rows, cols, eff);
     }
     let bf16_vec = mat.into_bf16();
     upload_bf16_linear(ctx, &bf16_vec, rows, cols, eff)
@@ -748,12 +975,11 @@ pub(crate) fn upload_bf16_gated_pair(
 
 fn upload_metal_gated_pair(
     ctx: &MetalContext,
+    kernels: &MetalKernels,
     gate: DecodedMatrix,
     up: DecodedMatrix,
     mode: DenseQuantMode,
 ) -> Result<MetalGatedPair, RuntimeError> {
-    ensure_supported_metal_matrix(&gate)?;
-    ensure_supported_metal_matrix(&up)?;
     let inter = gate.rows();
     let cols = gate.cols();
     if up.rows() != inter || up.cols() != cols {
@@ -765,6 +991,44 @@ fn upload_metal_gated_pair(
             up.cols()
         )));
     }
+    if let (
+        DecodedMatrix::RawExl3 {
+            k_bits: g_kb,
+            cb_id: g_cb,
+            trellis: g_tr,
+            suh: g_su,
+            svh: g_sv,
+            ..
+        },
+        DecodedMatrix::RawExl3 {
+            k_bits: u_kb,
+            cb_id: u_cb,
+            trellis: u_tr,
+            suh: u_su,
+            svh: u_sv,
+            ..
+        },
+    ) = (&gate, &up)
+    {
+        validate_exl3_dims(inter, cols, *g_kb, *g_cb)?;
+        validate_exl3_dims(inter, cols, *u_kb, *u_cb)?;
+        return Ok(MetalGatedPair::Exl3 {
+            gate_trellis: ctx.upload_bytes(g_tr)?,
+            gate_suh: ctx.upload_bytes(g_su)?,
+            gate_svh: ctx.upload_bytes(g_sv)?,
+            up_trellis: ctx.upload_bytes(u_tr)?,
+            up_suh: ctx.upload_bytes(u_su)?,
+            up_svh: ctx.upload_bytes(u_sv)?,
+            inter: inter as u32,
+            cols: cols as u32,
+            gate_k_bits: *g_kb,
+            gate_cb_id: *g_cb,
+            up_k_bits: *u_kb,
+            up_cb_id: *u_cb,
+        });
+    }
+    let gate = materialize_matrix_bf16_if_exl3(ctx, kernels, gate)?;
+    let up = materialize_matrix_bf16_if_exl3(ctx, kernels, up)?;
     let eff = effective_quant_mode(mode, cols);
     match eff {
         DenseQuantMode::Bf16 => {
@@ -908,16 +1172,243 @@ pub(crate) fn upload_metal_experts(
     })
 }
 
+pub(crate) fn try_upload_metal_experts_raw_exl3(
+    ctx: &MetalContext,
+    source: &dyn TensorSource,
+    layer: usize,
+    ne: usize,
+    hidden: usize,
+    inter: usize,
+) -> Result<Option<MetalExperts>, RuntimeError> {
+    if !hidden.is_multiple_of(128) || !inter.is_multiple_of(128) || ne == 0 {
+        return Ok(None);
+    }
+    let e0_names = layer_candidates(
+        layer,
+        &[],
+        &[
+            "mlp.experts.0.gate_proj.weight",
+            "block_sparse_moe.experts.0.w1.weight",
+            "experts.0.gate_proj.weight",
+        ],
+    );
+    let mut matched_idx = None;
+    for (idx, name) in e0_names.iter().enumerate() {
+        if let Some((_, DecodedMatrix::RawExl3 { k_bits, cb_id, .. })) =
+            try_decode_exl3_matrix(source, name)?
+            && (2..=8).contains(&k_bits)
+            && cb_id <= 2
+        {
+            matched_idx = Some(idx);
+            break;
+        }
+    }
+    let Some(pat_idx) = matched_idx else {
+        return Ok(None);
+    };
+
+    let mut gate_trellis = Vec::new();
+    let mut gate_suh = Vec::new();
+    let mut gate_svh = Vec::new();
+    let mut up_trellis = Vec::new();
+    let mut up_suh = Vec::new();
+    let mut up_svh = Vec::new();
+    let mut down_trellis = Vec::new();
+    let mut down_suh = Vec::new();
+    let mut down_svh = Vec::new();
+    let mut spec_ref: Option<(u32, u32, u32, u32, u32, u32)> = None;
+
+    for e in 0..ne {
+        let g_hf = [
+            format!("mlp.experts.{e}.gate_proj.weight"),
+            format!("block_sparse_moe.experts.{e}.w1.weight"),
+            format!("experts.{e}.gate_proj.weight"),
+        ];
+        let u_hf = [
+            format!("mlp.experts.{e}.up_proj.weight"),
+            format!("block_sparse_moe.experts.{e}.w3.weight"),
+            format!("experts.{e}.up_proj.weight"),
+        ];
+        let d_hf = [
+            format!("mlp.experts.{e}.down_proj.weight"),
+            format!("block_sparse_moe.experts.{e}.w2.weight"),
+            format!("experts.{e}.down_proj.weight"),
+        ];
+        let g_cands = layer_candidates(layer, &[], &[&g_hf[0], &g_hf[1], &g_hf[2]]);
+        let u_cands = layer_candidates(layer, &[], &[&u_hf[0], &u_hf[1], &u_hf[2]]);
+        let d_cands = layer_candidates(layer, &[], &[&d_hf[0], &d_hf[1], &d_hf[2]]);
+
+        let Some((_, DecodedMatrix::RawExl3 {
+            rows: gr,
+            cols: gc,
+            k_bits: gkb,
+            cb_id: gcb,
+            trellis: gtr,
+            suh: gsu,
+            svh: gsv,
+        })) = try_decode_exl3_matrix(source, &g_cands[pat_idx])?
+        else {
+            return Ok(None);
+        };
+        let Some((_, DecodedMatrix::RawExl3 {
+            rows: ur,
+            cols: uc,
+            k_bits: ukb,
+            cb_id: ucb,
+            trellis: utr,
+            suh: usu,
+            svh: usv,
+        })) = try_decode_exl3_matrix(source, &u_cands[pat_idx])?
+        else {
+            return Ok(None);
+        };
+        let Some((_, DecodedMatrix::RawExl3 {
+            rows: dr,
+            cols: dc,
+            k_bits: dkb,
+            cb_id: dcb,
+            trellis: dtr,
+            suh: dsu,
+            svh: dsv,
+        })) = try_decode_exl3_matrix(source, &d_cands[pat_idx])?
+        else {
+            return Ok(None);
+        };
+
+        if validate_exl3_dims(gr, gc, gkb, gcb).is_err()
+            || validate_exl3_dims(ur, uc, ukb, ucb).is_err()
+            || validate_exl3_dims(dr, dc, dkb, dcb).is_err()
+            || gr != inter
+            || gc != hidden
+            || ur != inter
+            || uc != hidden
+            || dr != hidden
+            || dc != inter
+        {
+            return Ok(None);
+        }
+        let gu_tr_bytes = (hidden * inter * gkb as usize) / 8;
+        let up_tr_bytes = (hidden * inter * ukb as usize) / 8;
+        let dn_tr_bytes = (inter * hidden * dkb as usize) / 8;
+        if gtr.len() != gu_tr_bytes || utr.len() != up_tr_bytes || dtr.len() != dn_tr_bytes {
+            return Ok(None);
+        }
+        let cur_spec = (gkb, gcb, ukb, ucb, dkb, dcb);
+        if let Some(prev) = spec_ref {
+            if prev != cur_spec {
+                return Ok(None);
+            }
+        } else {
+            spec_ref = Some(cur_spec);
+            gate_trellis.reserve(ne * gu_tr_bytes);
+            gate_suh.reserve(ne * hidden * 2);
+            gate_svh.reserve(ne * inter * 2);
+            up_trellis.reserve(ne * up_tr_bytes);
+            up_suh.reserve(ne * hidden * 2);
+            up_svh.reserve(ne * inter * 2);
+            down_trellis.reserve(ne * dn_tr_bytes);
+            down_suh.reserve(ne * inter * 2);
+            down_svh.reserve(ne * hidden * 2);
+        }
+
+        gate_trellis.extend_from_slice(&gtr);
+        gate_suh.extend_from_slice(&gsu);
+        gate_svh.extend_from_slice(&gsv);
+        up_trellis.extend_from_slice(&utr);
+        up_suh.extend_from_slice(&usu);
+        up_svh.extend_from_slice(&usv);
+        down_trellis.extend_from_slice(&dtr);
+        down_suh.extend_from_slice(&dsu);
+        down_svh.extend_from_slice(&dsv);
+    }
+
+    let (gate_k_bits, gate_cb_id, up_k_bits, up_cb_id, down_k_bits, down_cb_id) =
+        spec_ref.unwrap_or((4, 2, 4, 2, 4, 2));
+    Ok(Some(MetalExperts::Exl3 {
+        gate_trellis: ctx.upload_bytes(&gate_trellis)?,
+        gate_suh: ctx.upload_bytes(&gate_suh)?,
+        gate_svh: ctx.upload_bytes(&gate_svh)?,
+        up_trellis: ctx.upload_bytes(&up_trellis)?,
+        up_suh: ctx.upload_bytes(&up_suh)?,
+        up_svh: ctx.upload_bytes(&up_svh)?,
+        down_trellis: ctx.upload_bytes(&down_trellis)?,
+        down_suh: ctx.upload_bytes(&down_suh)?,
+        down_svh: ctx.upload_bytes(&down_svh)?,
+        gate_k_bits,
+        gate_cb_id,
+        up_k_bits,
+        up_cb_id,
+        down_k_bits,
+        down_cb_id,
+    }))
+}
+
+fn load_expert_triples_metal(
+    ctx: &MetalContext,
+    kernels: &MetalKernels,
+    source: &dyn TensorSource,
+    layer: usize,
+    ne: usize,
+    hidden: usize,
+    inter: usize,
+) -> Result<Vec<(Vec<u16>, Vec<u16>, Vec<u16>)>, RuntimeError> {
+    let e0_gate_names = layer_candidates(
+        layer,
+        &["ffn_gate.0.weight"],
+        &[
+            "mlp.experts.0.gate_proj.weight",
+            "block_sparse_moe.experts.0.w1.weight",
+            "experts.0.gate_proj.weight",
+        ],
+    );
+    if try_load_matrix_candidates(source, &e0_gate_names)?.is_some() {
+        let mut out = Vec::with_capacity(ne);
+        for e in 0..ne {
+            let g_gguf = format!("ffn_gate.{e}.weight");
+            let u_gguf = format!("ffn_up.{e}.weight");
+            let d_gguf = format!("ffn_down.{e}.weight");
+            let g_hf0 = format!("mlp.experts.{e}.gate_proj.weight");
+            let g_hf1 = format!("block_sparse_moe.experts.{e}.w1.weight");
+            let g_hf2 = format!("experts.{e}.gate_proj.weight");
+            let u_hf0 = format!("mlp.experts.{e}.up_proj.weight");
+            let u_hf1 = format!("block_sparse_moe.experts.{e}.w3.weight");
+            let u_hf2 = format!("experts.{e}.up_proj.weight");
+            let d_hf0 = format!("mlp.experts.{e}.down_proj.weight");
+            let d_hf1 = format!("block_sparse_moe.experts.{e}.w2.weight");
+            let d_hf2 = format!("experts.{e}.down_proj.weight");
+            let (_, ge) = load_matrix_candidates(
+                source,
+                &layer_candidates(layer, &[&g_gguf], &[&g_hf0, &g_hf1, &g_hf2]),
+            )?;
+            let (_, ue) = load_matrix_candidates(
+                source,
+                &layer_candidates(layer, &[&u_gguf], &[&u_hf0, &u_hf1, &u_hf2]),
+            )?;
+            let (_, de) = load_matrix_candidates(
+                source,
+                &layer_candidates(layer, &[&d_gguf], &[&d_hf0, &d_hf1, &d_hf2]),
+            )?;
+            let g_bf16 = materialize_matrix_bf16_if_exl3(ctx, kernels, ge)?.into_bf16();
+            let u_bf16 = materialize_matrix_bf16_if_exl3(ctx, kernels, ue)?.into_bf16();
+            let d_bf16 = materialize_matrix_bf16_if_exl3(ctx, kernels, de)?.into_bf16();
+            out.push((g_bf16, u_bf16, d_bf16));
+        }
+        return Ok(out);
+    }
+    load_expert_triples(source, layer, ne, hidden, inter)
+}
+
 pub fn load_metal_unified_weights(
     source: &dyn TensorSource,
     cfg: &ModelConfig,
     ctx: &MetalContext,
+    kernels: &MetalKernels,
     mode: DenseQuantMode,
 ) -> Result<MetalUnifiedWeights, RuntimeError> {
     let hidden = cfg.hidden_size as usize;
     let num_layers = cfg.layer_kinds.len();
 
-    let (_, embed_mat) = load_matrix_candidates(
+    let (_, embed_mat_raw) = load_matrix_candidates(
         source,
         &[
             "token_embd.weight".into(),
@@ -927,7 +1418,7 @@ pub fn load_metal_unified_weights(
             "model.language_model.embed_tokens.weight".into(),
         ],
     )?;
-    ensure_supported_metal_matrix(&embed_mat)?;
+    let embed_mat = materialize_matrix_bf16_if_exl3(ctx, kernels, embed_mat_raw)?;
     let embed_bf16_host = embed_mat.to_bf16();
     let embed_bf16 = ctx.upload_pod(&embed_bf16_host)?;
 
@@ -951,7 +1442,7 @@ pub fn load_metal_unified_weights(
             "language_model.lm_head.weight".into(),
         ],
     )? {
-        Some((_, mat)) => upload_metal_linear(ctx, mat, lm_mode)?,
+        Some((_, mat)) => upload_metal_linear(ctx, kernels, mat, lm_mode, false)?,
         None if cfg.tie_word_embeddings
             || (embed_mat.rows() == cfg.vocab_size as usize
                 && embed_mat.cols() == cfg.hidden_size as usize) =>
@@ -1073,19 +1564,21 @@ pub fn load_metal_unified_weights(
                 )?;
                 (qkv, z)
             } else {
-                let (_, qkvz) = load_matrix_candidates(
+                let (_, qkvz_raw) = load_matrix_candidates(
                     source,
                     &layer_candidates(l, &[], &["linear_attn.in_proj_qkvz.weight"]),
                 )?;
+                let qkvz = materialize_matrix_bf16_if_exl3(ctx, kernels, qkvz_raw)?;
                 let qkv = qkvz.slice_rows(0, shape.conv_channels)?;
                 let z = qkvz.slice_rows(shape.conv_channels, v_dim)?;
                 (qkv, z)
             };
 
-            let (b_mat, a_mat) = if let Some((_, ba)) = try_load_matrix_candidates(
+            let (b_mat, a_mat) = if let Some((_, ba_raw)) = try_load_matrix_candidates(
                 source,
                 &layer_candidates(l, &["ssm_ba.weight"], &["linear_attn.in_proj_ba.weight"]),
             )? {
+                let ba = materialize_matrix_bf16_if_exl3(ctx, kernels, ba_raw)?;
                 (
                     ba.slice_rows(0, shape.value_heads)?,
                     ba.slice_rows(shape.value_heads, shape.value_heads)?,
@@ -1164,11 +1657,11 @@ pub fn load_metal_unified_weights(
             )?;
 
             let gate_mode = DenseQuantMode::Bf16;
-            let in_proj_qkv = upload_metal_linear(ctx, qkv_mat, attn_mode)?;
-            let in_proj_z = upload_metal_linear(ctx, z_mat, attn_mode)?;
-            let in_proj_a = upload_metal_linear(ctx, a_mat, gate_mode)?;
-            let in_proj_b = upload_metal_linear(ctx, b_mat, gate_mode)?;
-            let out_proj = upload_metal_linear(ctx, out_mat, attn_mode)?;
+            let in_proj_qkv = upload_metal_linear(ctx, kernels, qkv_mat, attn_mode, true)?;
+            let in_proj_z = upload_metal_linear(ctx, kernels, z_mat, attn_mode, true)?;
+            let in_proj_a = upload_metal_linear(ctx, kernels, a_mat, gate_mode, false)?;
+            let in_proj_b = upload_metal_linear(ctx, kernels, b_mat, gate_mode, false)?;
+            let out_proj = upload_metal_linear(ctx, kernels, out_mat, attn_mode, true)?;
 
             max_ffn_cols = max_ffn_cols
                 .max(in_proj_qkv.cols() as usize)
@@ -1225,10 +1718,11 @@ pub fn load_metal_unified_weights(
                 };
                 (qm, km, vm)
             } else {
-                let (_, fused) = load_matrix_candidates(
+                let (_, fused_raw) = load_matrix_candidates(
                     source,
                     &layer_candidates(l, &["attn_qkv.weight"], &["self_attn.qkv_proj.weight"]),
                 )?;
+                let fused = materialize_matrix_bf16_if_exl3(ctx, kernels, fused_raw)?;
                 let q_rows = if fused.rows() == q_dim * 2 + 2 * kv_dim {
                     q_dim * 2
                 } else {
@@ -1244,7 +1738,8 @@ pub fn load_metal_unified_weights(
                 (qm, km, vm)
             };
             let (q_mat, q_gate_mat) = if q_mat_raw.rows() == q_dim * 2 {
-                let (qh, gh) = q_mat_raw.split_interleaved_head_halves(
+                let q_mat_mat = materialize_matrix_bf16_if_exl3(ctx, kernels, q_mat_raw)?;
+                let (qh, gh) = q_mat_mat.split_interleaved_head_halves(
                     spec.num_heads as usize,
                     spec.head_dim as usize,
                 )?;
@@ -1257,15 +1752,15 @@ pub fn load_metal_unified_weights(
                 &layer_candidates(l, &["attn_output.weight"], &["self_attn.o_proj.weight"]),
             )?;
 
-            let q_proj = upload_metal_linear(ctx, q_mat, attn_mode)?;
+            let q_proj = upload_metal_linear(ctx, kernels, q_mat, attn_mode, true)?;
             let q_gate_proj = q_gate_mat
-                .map(|gm| upload_metal_linear(ctx, gm, attn_mode))
+                .map(|gm| upload_metal_linear(ctx, kernels, gm, attn_mode, true))
                 .transpose()?;
-            let k_proj = upload_metal_linear(ctx, k_mat, attn_mode)?;
+            let k_proj = upload_metal_linear(ctx, kernels, k_mat, attn_mode, true)?;
             let v_proj = v_mat
-                .map(|vm| upload_metal_linear(ctx, vm, attn_mode))
+                .map(|vm| upload_metal_linear(ctx, kernels, vm, attn_mode, true))
                 .transpose()?;
-            let o_proj = upload_metal_linear(ctx, o_mat, attn_mode)?;
+            let o_proj = upload_metal_linear(ctx, kernels, o_mat, attn_mode, true)?;
 
             max_ffn_cols = max_ffn_cols
                 .max(q_proj.cols() as usize)
@@ -1338,10 +1833,18 @@ pub fn load_metal_unified_weights(
                     ],
                 ),
             )?;
-            let router_w = upload_metal_linear(ctx, router_mat, DenseQuantMode::Bf16)?;
+            let router_w =
+                upload_metal_linear(ctx, kernels, router_mat, DenseQuantMode::Bf16, false)?;
 
-            let triples = load_expert_triples(source, l, ne, hidden, moe_inter)?;
-            let experts = upload_metal_experts(ctx, triples, hidden, moe_inter, ffn_mode)?;
+            let experts = if let Some(exl3_exp) =
+                try_upload_metal_experts_raw_exl3(ctx, source, l, ne, hidden, moe_inter)?
+            {
+                exl3_exp
+            } else {
+                let triples =
+                    load_expert_triples_metal(ctx, kernels, source, l, ne, hidden, moe_inter)?;
+                upload_metal_experts(ctx, triples, hidden, moe_inter, ffn_mode)?
+            };
 
             let (shared_gate_up, shared_down) = if let Some((_, sg)) = try_load_matrix_candidates(
                 source,
@@ -1368,8 +1871,8 @@ pub fn load_metal_unified_weights(
                     ),
                 )?;
                 (
-                    Some(upload_metal_gated_pair(ctx, sg, su, ffn_mode)?),
-                    Some(upload_metal_linear(ctx, sd, ffn_mode)?),
+                    Some(upload_metal_gated_pair(ctx, kernels, sg, su, ffn_mode)?),
+                    Some(upload_metal_linear(ctx, kernels, sd, ffn_mode, true)?),
                 )
             } else {
                 (None, None)
@@ -1411,10 +1914,11 @@ pub fn load_metal_unified_weights(
                 )?;
                 (gm, um)
             } else {
-                let (_, fused) = load_matrix_candidates(
+                let (_, fused_raw) = load_matrix_candidates(
                     source,
                     &layer_candidates(l, &["ffn_gate_up.weight"], &["mlp.gate_up_proj.weight"]),
                 )?;
+                let fused = materialize_matrix_bf16_if_exl3(ctx, kernels, fused_raw)?;
                 let half = fused.rows() / 2;
                 (fused.slice_rows(0, half)?, fused.slice_rows(half, half)?)
             };
@@ -1422,8 +1926,8 @@ pub fn load_metal_unified_weights(
                 source,
                 &layer_candidates(l, &["ffn_down.weight"], &["mlp.down_proj.weight"]),
             )?;
-            let gate_up = upload_metal_gated_pair(ctx, gate_mat, up_mat, ffn_mode)?;
-            let down = upload_metal_linear(ctx, dn_mat, ffn_mode)?;
+            let gate_up = upload_metal_gated_pair(ctx, kernels, gate_mat, up_mat, ffn_mode)?;
+            let down = upload_metal_linear(ctx, kernels, dn_mat, ffn_mode, true)?;
             max_ffn_cols = max_ffn_cols.max(down.cols() as usize);
             MetalFfnWeights::Dense { gate_up, down }
         };
@@ -1535,17 +2039,25 @@ mod tests {
     }
 
     #[test]
-    fn raw_exl3_matrix_fails_closed_for_metal() {
-        let exl3 = DecodedMatrix::RawExl3 {
-            rows: 16,
-            cols: 16,
-            k_bits: 4,
-            cb_id: 0,
-            trellis: vec![0u8; 32],
-            suh: vec![0u8; 32],
-            svh: vec![0u8; 32],
-        };
-        let err = ensure_supported_metal_matrix(&exl3).unwrap_err();
-        assert!(matches!(err, RuntimeError::InvalidArgument(_)));
+    fn validate_exl3_dims_checks_alignment_bits_and_codebook() {
+        validate_exl3_dims(128, 256, 4, 2).unwrap();
+        validate_exl3_dims(256, 128, 2, 0).unwrap();
+        validate_exl3_dims(128, 128, 8, 1).unwrap();
+        assert!(matches!(
+            validate_exl3_dims(16, 16, 4, 0).unwrap_err(),
+            RuntimeError::InvalidArgument(_)
+        ));
+        assert!(matches!(
+            validate_exl3_dims(128, 256, 1, 0).unwrap_err(),
+            RuntimeError::InvalidArgument(_)
+        ));
+        assert!(matches!(
+            validate_exl3_dims(128, 256, 9, 0).unwrap_err(),
+            RuntimeError::InvalidArgument(_)
+        ));
+        assert!(matches!(
+            validate_exl3_dims(128, 256, 4, 3).unwrap_err(),
+            RuntimeError::InvalidArgument(_)
+        ));
     }
 }

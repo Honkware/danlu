@@ -1787,6 +1787,7 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
         for name in [
             "metal.shader_compile_all",
             "metal.linear_parity",
+            "metal.exl3_parity",
             "metal.transformer_parity",
             "metal.qwen4_parity",
         ] {
