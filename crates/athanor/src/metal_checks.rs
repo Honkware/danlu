@@ -174,6 +174,8 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "exl3_wht128_rows_suh_bf16",
                 "exl3_wht128_cols_svh_bf16",
                 "exl3_prep_wht128_bf16",
+                "exl3_prep_wht128_pair_bf16",
+                "exl3_prep_wht128_triple_bf16",
                 "exl3_finish_wht128_svh",
                 "exl3_finish_gated_wht128_svh",
                 "exl3_v12_gemv_k2_m0",
@@ -190,6 +192,7 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "exl3_v12_gemv_k8_m1",
                 "exl3_v12_gemv_generic",
                 "exl3_gemm_mt8",
+                "exl3_mma_gemm_8x8",
                 "exl3_moe_prep_wht128",
                 "moe_up_exl3_a2",
                 "moe_down_combine_exl3_b2",
@@ -262,8 +265,8 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             total_kernels += 1;
         }
     }
-    if total_kernels != 57 {
-        return Err(format!("expected 57 MSL kernels, verified {total_kernels}"));
+    if total_kernels != 60 {
+        return Err(format!("expected 60 MSL kernels, verified {total_kernels}"));
     }
 
     let qwen4_modules = build_all_qwen4_msl_modules();
@@ -280,9 +283,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
         }
         qwen4_total_kernels += src.matches("kernel void ").count();
     }
-    if qwen4_total_kernels != 76 {
+    if qwen4_total_kernels != 79 {
         return Err(format!(
-            "expected 76 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
+            "expected 79 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
         ));
     }
     Ok(())
@@ -2551,6 +2554,10 @@ fn cell_exl3_parity() -> Result<(), String> {
                     ..p_bf16
                 };
 
+                let y_raw_mma_dev = ctx.alloc_zeroed(t_count * rows * 4).map_err(|e| e.to_string())?;
+                let out_mma_bf16_dev = ctx.alloc_zeroed(t_count * rows * 2).map_err(|e| e.to_string())?;
+                let out_mma_f32_dev = ctx.alloc_zeroed(t_count * rows * 4).map_err(|e| e.to_string())?;
+
                 let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
                 {
                     let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
@@ -2574,6 +2581,16 @@ fn cell_exl3_parity() -> Result<(), String> {
                         MtlSize::grid_1d(128),
                     );
 
+                    enc.set_pipeline(&kernels.exl3_mma_gemm_8x8);
+                    enc.set_buffer(0, &x_rot_dev, 0);
+                    enc.set_buffer(1, &tr_dev, 0);
+                    enc.set_buffer(2, &y_raw_mma_dev, 0);
+                    enc.set_bytes(3, &p_bf16);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d(rows / 16, t_count.div_ceil(8)),
+                        MtlSize::grid_1d(128),
+                    );
+
                     enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
                     enc.set_buffer(0, &y_raw_dev, 0);
                     enc.set_buffer(1, &svh_dev, 0);
@@ -2589,6 +2606,22 @@ fn cell_exl3_parity() -> Result<(), String> {
                     enc.set_buffer(3, &out_f32_dev, 0);
                     enc.set_bytes(4, &p_f32);
                     enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, t_count), MtlSize::grid_1d(32));
+
+                    enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
+                    enc.set_buffer(0, &y_raw_mma_dev, 0);
+                    enc.set_buffer(1, &svh_dev, 0);
+                    enc.set_buffer(2, &out_mma_bf16_dev, 0);
+                    enc.set_buffer(3, &dummy, 0);
+                    enc.set_bytes(4, &p_bf16);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, t_count), MtlSize::grid_1d(32));
+
+                    enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
+                    enc.set_buffer(0, &y_raw_mma_dev, 0);
+                    enc.set_buffer(1, &svh_dev, 0);
+                    enc.set_buffer(2, &dummy, 0);
+                    enc.set_buffer(3, &out_mma_f32_dev, 0);
+                    enc.set_bytes(4, &p_f32);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, t_count), MtlSize::grid_1d(32));
                     enc.end();
                 }
                 cmd.commit_and_wait().map_err(|e| e.to_string())?;
@@ -2598,6 +2631,12 @@ fn cell_exl3_parity() -> Result<(), String> {
                 let got_bf16: Vec<f32> = got_b.into_iter().map(bf16_bits_to_f32).collect();
                 let mut got_f32 = vec![0.0f32; t_count * rows];
                 out_f32_dev.read_pod(0, &mut got_f32).map_err(|e| e.to_string())?;
+
+                let mut got_mma_b = vec![0u16; t_count * rows];
+                out_mma_bf16_dev.read_pod(0, &mut got_mma_b).map_err(|e| e.to_string())?;
+                let got_mma_bf16: Vec<f32> = got_mma_b.into_iter().map(bf16_bits_to_f32).collect();
+                let mut got_mma_f32 = vec![0.0f32; t_count * rows];
+                out_mma_f32_dev.read_pod(0, &mut got_mma_f32).map_err(|e| e.to_string())?;
 
                 compare_vectors(
                     &format!("exl3_gemm_mt8_bf16(t={t_count},k={k_bits},cb={cb_id})"),
@@ -2611,6 +2650,20 @@ fn cell_exl3_parity() -> Result<(), String> {
                     &got_f32,
                     &y_ref,
                     0.9995,
+                    None,
+                )?;
+                compare_vectors(
+                    &format!("exl3_mma_gemm_8x8_bf16(t={t_count},k={k_bits},cb={cb_id})"),
+                    &got_mma_bf16,
+                    &y_ref,
+                    0.9985,
+                    None,
+                )?;
+                compare_vectors(
+                    &format!("exl3_mma_gemm_8x8_f32(t={t_count},k={k_bits},cb={cb_id})"),
+                    &got_mma_f32,
+                    &y_ref,
+                    0.9985,
                     None,
                 )?;
             }
@@ -2642,6 +2695,9 @@ fn cell_exl3_parity() -> Result<(), String> {
             let k_splits = if t_count == 1 { 4u32 } else { 1u32 };
             let x_dev = ctx.upload_pod(&x_bf16).map_err(|e| e.to_string())?;
             let x_rot_dev = ctx.alloc_zeroed(t_count * cols * 4).map_err(|e| e.to_string())?;
+            let x_rot_b_dev = ctx.alloc_zeroed(t_count * cols * 4).map_err(|e| e.to_string())?;
+            let x_rot_c_dev = ctx.alloc_zeroed(t_count * cols * 4).map_err(|e| e.to_string())?;
+            let x_rot_ref_dev = ctx.alloc_zeroed(t_count * cols * 4).map_err(|e| e.to_string())?;
             let part_g_dev = ctx.alloc_zeroed(t_count.max(k_splits as usize) * inter * 4).map_err(|e| e.to_string())?;
             let part_u_dev = ctx.alloc_zeroed(t_count.max(k_splits as usize) * inter * 4).map_err(|e| e.to_string())?;
             let out_dev = ctx.alloc_zeroed(t_count * inter * 2).map_err(|e| e.to_string())?;
@@ -2677,11 +2733,13 @@ fn cell_exl3_parity() -> Result<(), String> {
                 let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
                 {
                     let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
-                    enc.set_pipeline(&kernels.exl3_prep_wht128_bf16);
+                    enc.set_pipeline(&kernels.exl3_prep_wht128_pair_bf16);
                     enc.set_buffer(0, &x_dev, 0);
                     enc.set_buffer(1, &g_suh_dev, 0);
-                    enc.set_buffer(2, &x_rot_dev, 0);
-                    enc.set_bytes(3, &p_gate);
+                    enc.set_buffer(2, &u_suh_dev, 0);
+                    enc.set_buffer(3, &x_rot_dev, 0);
+                    enc.set_buffer(4, &x_rot_b_dev, 0);
+                    enc.set_bytes(5, &p_gate);
                     enc.dispatch_threadgroups(
                         MtlSize::grid_2d((cols / 128).div_ceil(4), t_count),
                         MtlSize::grid_1d(128),
@@ -2697,7 +2755,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                             MtlSize::grid_1d(128),
                         );
                     } else {
-                        enc.set_pipeline(&kernels.exl3_gemm_mt8);
+                        enc.set_pipeline(&kernels.exl3_mma_gemm_8x8);
                         enc.set_buffer(0, &x_rot_dev, 0);
                         enc.set_buffer(1, &g_tr_dev, 0);
                         enc.set_buffer(2, &part_g_dev, 0);
@@ -2708,18 +2766,9 @@ fn cell_exl3_parity() -> Result<(), String> {
                         );
                     }
 
-                    enc.set_pipeline(&kernels.exl3_prep_wht128_bf16);
-                    enc.set_buffer(0, &x_dev, 0);
-                    enc.set_buffer(1, &u_suh_dev, 0);
-                    enc.set_buffer(2, &x_rot_dev, 0);
-                    enc.set_bytes(3, &p_up);
-                    enc.dispatch_threadgroups(
-                        MtlSize::grid_2d((cols / 128).div_ceil(4), t_count),
-                        MtlSize::grid_1d(128),
-                    );
                     if t_count == 1 {
                         enc.set_pipeline(kernels.exl3_v12_pipeline(5, 1));
-                        enc.set_buffer(0, &x_rot_dev, 0);
+                        enc.set_buffer(0, &x_rot_b_dev, 0);
                         enc.set_buffer(1, &u_tr_dev, 0);
                         enc.set_buffer(2, &part_u_dev, 0);
                         enc.set_bytes(3, &p_up);
@@ -2728,13 +2777,40 @@ fn cell_exl3_parity() -> Result<(), String> {
                             MtlSize::grid_1d(128),
                         );
                     } else {
-                        enc.set_pipeline(&kernels.exl3_gemm_mt8);
-                        enc.set_buffer(0, &x_rot_dev, 0);
+                        enc.set_pipeline(&kernels.exl3_mma_gemm_8x8);
+                        enc.set_buffer(0, &x_rot_b_dev, 0);
                         enc.set_buffer(1, &u_tr_dev, 0);
                         enc.set_buffer(2, &part_u_dev, 0);
                         enc.set_bytes(3, &p_up);
                         enc.dispatch_threadgroups(
                             MtlSize::grid_2d(inter / 16, t_count.div_ceil(8)),
+                            MtlSize::grid_1d(128),
+                        );
+                    }
+
+                    // Also exercise exl3_prep_wht128_triple_bf16 parity on third suh against single prep.
+                    if epilogue == 2 {
+                        enc.set_pipeline(&kernels.exl3_prep_wht128_triple_bf16);
+                        enc.set_buffer(0, &x_dev, 0);
+                        enc.set_buffer(1, &g_suh_dev, 0);
+                        enc.set_buffer(2, &u_suh_dev, 0);
+                        enc.set_buffer(3, &u_suh_dev, 0);
+                        enc.set_buffer(4, &x_rot_dev, 0);
+                        enc.set_buffer(5, &x_rot_b_dev, 0);
+                        enc.set_buffer(6, &x_rot_c_dev, 0);
+                        enc.set_bytes(7, &p_gate);
+                        enc.dispatch_threadgroups(
+                            MtlSize::grid_2d((cols / 128).div_ceil(4), t_count),
+                            MtlSize::grid_1d(128),
+                        );
+
+                        enc.set_pipeline(&kernels.exl3_prep_wht128_bf16);
+                        enc.set_buffer(0, &x_dev, 0);
+                        enc.set_buffer(1, &u_suh_dev, 0);
+                        enc.set_buffer(2, &x_rot_ref_dev, 0);
+                        enc.set_bytes(3, &p_up);
+                        enc.dispatch_threadgroups(
+                            MtlSize::grid_2d((cols / 128).div_ceil(4), t_count),
                             MtlSize::grid_1d(128),
                         );
                     }
@@ -2750,6 +2826,28 @@ fn cell_exl3_parity() -> Result<(), String> {
                     enc.end();
                 }
                 cmd.commit_and_wait().map_err(|e| e.to_string())?;
+                if epilogue == 2 {
+                    let mut rot_b_got = vec![0.0f32; t_count * cols];
+                    let mut rot_c_got = vec![0.0f32; t_count * cols];
+                    let mut rot_ref = vec![0.0f32; t_count * cols];
+                    x_rot_b_dev.read_pod(0, &mut rot_b_got).map_err(|e| e.to_string())?;
+                    x_rot_c_dev.read_pod(0, &mut rot_c_got).map_err(|e| e.to_string())?;
+                    x_rot_ref_dev.read_pod(0, &mut rot_ref).map_err(|e| e.to_string())?;
+                    compare_vectors(
+                        &format!("exl3_prep_wht128_triple_b(t={t_count})"),
+                        &rot_b_got,
+                        &rot_ref,
+                        0.99999,
+                        Some(1e-5),
+                    )?;
+                    compare_vectors(
+                        &format!("exl3_prep_wht128_triple_c(t={t_count})"),
+                        &rot_c_got,
+                        &rot_ref,
+                        0.99999,
+                        Some(1e-5),
+                    )?;
+                }
 
                 let mut out_b = vec![0u16; t_count * inter];
                 out_dev.read_pod(0, &mut out_b).map_err(|e| e.to_string())?;

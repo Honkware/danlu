@@ -58,6 +58,8 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
                 "exl3_wht128_rows_suh_bf16",
                 "exl3_wht128_cols_svh_bf16",
                 "exl3_prep_wht128_bf16",
+                "exl3_prep_wht128_pair_bf16",
+                "exl3_prep_wht128_triple_bf16",
                 "exl3_finish_wht128_svh",
                 "exl3_finish_gated_wht128_svh",
                 "exl3_v12_gemv_k2_m0",
@@ -74,6 +76,7 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
                 "exl3_v12_gemv_k8_m1",
                 "exl3_v12_gemv_generic",
                 "exl3_gemm_mt8",
+                "exl3_mma_gemm_8x8",
                 "exl3_moe_prep_wht128",
                 "moe_up_exl3_a2",
                 "moe_down_combine_exl3_b2",
@@ -244,7 +247,7 @@ fn qwen4_msl_module_matches_static_oracle_and_exports_all_kernels() {
         assert_eq!(src.matches('(').count(), src.matches(')').count(), "{mod_name} unbalanced parens");
         total_kernels += src.matches("kernel void ").count();
     }
-    assert_eq!(total_kernels, 76);
+    assert_eq!(total_kernels, 79);
 }
 
 #[test]
