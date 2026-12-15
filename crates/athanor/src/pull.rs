@@ -1749,7 +1749,7 @@ pub fn is_mtp_gguf_path(path: &str) -> bool {
     for comp in Path::new(&lower).components() {
         if let Component::Normal(seg) = comp {
             let s = seg.to_string_lossy();
-            if s.as_ref() == "mtp" {
+            if matches!(s.as_ref(), "mtp" | "dflash" | "dflash2") {
                 return true;
             }
         }
@@ -1765,6 +1765,12 @@ pub fn is_mtp_gguf_path(path: &str) -> bool {
         || stem.contains("_mtp_")
         || stem.ends_with("-mtp")
         || stem.ends_with("_mtp")
+        || stem.starts_with("dflash-")
+        || stem.starts_with("dflash_")
+        || stem.contains("-dflash-")
+        || stem.contains("_dflash_")
+        || stem.ends_with("-dflash")
+        || stem.ends_with("_dflash")
 }
 
 fn is_auxiliary_gguf_path(path: &str) -> bool {
@@ -1795,7 +1801,7 @@ fn is_auxiliary_gguf_path(path: &str) -> bool {
 }
 
 fn want_auxiliary_gguf(quant_tag_lower: &str) -> bool {
-    ["mmproj", "mtp", "engram", "ple"]
+    ["mmproj", "mtp", "dflash", "engram", "ple"]
         .iter()
         .any(|tok| quant_tag_lower.contains(tok))
 }

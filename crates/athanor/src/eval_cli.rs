@@ -834,9 +834,12 @@ pub fn run_ceiling_benchmark(
     let reps = reps.clamp(1, 5);
     let max_gen = max_gen_tokens.clamp(8, 128);
     let orig_spec = model.spec_enabled();
-    let active_bytes = model
-        .active_bytes_per_token()
-        .max(model.vram_plan().estimated_weight_bytes);
+    let reported_active = model.active_bytes_per_token();
+    let active_bytes = if reported_active > 0 {
+        reported_active
+    } else {
+        model.vram_plan().estimated_weight_bytes
+    };
     let active_gib = (active_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
     let theoretical_t1_tps = if active_bytes > 0 {
         (M2_MAX_ROOFLINE_GBPS * 1e9) / (active_bytes as f64)

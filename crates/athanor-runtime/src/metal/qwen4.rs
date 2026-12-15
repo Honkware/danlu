@@ -1,5 +1,8 @@
 use crate::loop_guard::{GuardAction, LoopGuard};
-use crate::metal::dflash2::{MetalDFlash2Module, load_metal_dflash2_if_present};
+use crate::metal::dflash2::{
+    MetalDFlash2Module, MetalDFlashSourcePaths, load_metal_dflash2_if_present,
+    resolve_metal_dflash_paths,
+};
 use crate::metal::forward::{
     Exl3ScratchRefs, METAL_TOPK_CANDIDATES, METAL_TOPK_PARTS_CAP, encode_exl3_moe_experts,
     encode_gated_pair, encode_linear, encode_lm_head_logits, encode_lm_head_topk,
@@ -30,11 +33,12 @@ use crate::unified::weights::{
 use crate::engine::RuntimeError;
 use athanor_ir::model::ModelConfig;
 use athanor_quant::msl::{
-    MslMoeFfnParams, MslMoeRouteParams, MslQwen4EmbedParams, MslQwen4GdnConvParams,
-    MslQwen4GdnFrontendParams, MslQwen4GdnOutNormParams, MslQwen4GdnRecParams, MslQwen4GrDownParams,
-    MslQwen4GrInjectParams, MslQwen4GrNormParams, MslQwen4GrUpParams, MslQwen4PleConvParams,
-    MslQwen4PleDequantParams, MslQwen4PleGateParams, MslQwen4QsaAttnParams, MslQwen4QsaIdxParams,
-    MslQwen4QsaMergeParams, MslQwen4QsaPrepParams, MslQwen4QsaTopkParams, build_msl_qwen4_module,
+    MslGgufGroupedMoeParams, MslMoeFfnParams, MslMoeRouteParams, MslQwen4EmbedParams,
+    MslQwen4GdnConvParams, MslQwen4GdnFrontendParams, MslQwen4GdnOutNormParams, MslQwen4GdnRecParams,
+    MslQwen4GrDownParams, MslQwen4GrInjectParams, MslQwen4GrNormParams, MslQwen4GrUpParams,
+    MslQwen4PleConvParams, MslQwen4PleDequantParams, MslQwen4PleGateParams, MslQwen4QsaAttnParams,
+    MslQwen4QsaIdxParams, MslQwen4QsaMergeParams, MslQwen4QsaPrepParams, MslQwen4QsaTopkParams,
+    build_msl_qwen4_module,
 };
 use athanor_quant::ple::{
     ExternalPleReader, PLE_INT4_ROW_BYTES, PLE_ROW_BYTES, PleInt4Row, PleIoMode, PleParams,
@@ -1626,7 +1630,24 @@ fn try_load_nextn_mtp_weights(
     }))
 }
 
-pub fn load_qwen4_metal_weights(
+pub fn is_dflash_gguf_path(path: &Path) -> bool {
+    if !path.is_file()
+        || !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+    {
+        return false;
+    }
+    GgufArchive::open(path).is_ok_and(|ar| {
+        ar.kv_metadata()
+            .get("general.architecture")
+            .and_then(athanor_ir::model::GgufMetaValue::as_str)
+            == Some("dflash")
+    })
+}
+
+fn load_qwen4_metal_weights(
     dir: &Path,
     ctx: &MetalContext,
     kernels: &MetalKernels,
@@ -2045,6 +2066,7 @@ pub fn load_qwen4_metal_weights_from_source(
     if nextn.is_none()
         && let Some(ref comp_path) = opts.companion_mtp_path
         && comp_path.is_file()
+        && !is_dflash_gguf_path(comp_path)
     {
         let comp_gguf = GgufArchive::open(comp_path)?;
         nextn = try_load_nextn_mtp_weights(
@@ -2165,6 +2187,9 @@ pub struct Qwen4MetalState {
     pub shared_y: MetalBuffer,
     pub moe_h: MetalBuffer,
     pub y_accum: MetalBuffer,
+    pub moe_grp_expert_ids: MetalBuffer,
+    pub moe_grp_pair_offsets: MetalBuffer,
+    pub moe_grp_pair_slots: MetalBuffer,
     pub exl3_x_rot: MetalBuffer,
     pub exl3_x_rot_b: MetalBuffer,
     pub exl3_part_a: MetalBuffer,
@@ -2266,6 +2291,9 @@ impl Qwen4MetalState {
         let shared_y = ctx.alloc_zeroed(t * h * 2)?;
         let moe_h = ctx.alloc_zeroed(t * dims.top_k * dims.moe_inter * 2)?;
         let y_accum = ctx.alloc_zeroed(t * dims.top_k * h * 4)?;
+        let moe_grp_expert_ids = ctx.alloc_zeroed(dims.num_experts.max(1) * 4)?;
+        let moe_grp_pair_offsets = ctx.alloc_zeroed((dims.num_experts + 1).max(2) * 4)?;
+        let moe_grp_pair_slots = ctx.alloc_zeroed((t * dims.top_k).max(1) * 4)?;
         let max_exl3_cols = (dims.gdn_v_heads * dims.gdn_head_dim)
             .max(dims.num_heads * dims.head_dim)
             .max(dims.shared_inter)
@@ -2377,6 +2405,9 @@ impl Qwen4MetalState {
             shared_y,
             moe_h,
             y_accum,
+            moe_grp_expert_ids,
+            moe_grp_pair_offsets,
+            moe_grp_pair_slots,
             exl3_x_rot,
             exl3_x_rot_b,
             exl3_part_a,
@@ -2464,6 +2495,9 @@ impl Qwen4MetalState {
             + self.shared_y.bytes
             + self.moe_h.bytes
             + self.y_accum.bytes
+            + self.moe_grp_expert_ids.bytes
+            + self.moe_grp_pair_offsets.bytes
+            + self.moe_grp_pair_slots.bytes
             + self.exl3_x_rot.bytes
             + self.exl3_x_rot_b.bytes
             + self.exl3_part_a.bytes
@@ -2846,14 +2880,23 @@ impl Qwen4MetalEngine {
                 (config, dims, tokenizer, weights, ple_store, None)
             };
 
+        let companion_dflash = opts
+            .companion_mtp_path
+            .as_deref()
+            .filter(|p| is_dflash_gguf_path(p));
+        let explicit_dflash = opts.dflash_dir.as_deref().or(companion_dflash);
+        let preserve_dflash_gguf = matches!(
+            resolve_metal_dflash_paths(path, explicit_dflash)?,
+            Some(MetalDFlashSourcePaths::Gguf(_))
+        );
         let dflash = load_metal_dflash2_if_present(
             path,
-            opts.dflash_dir.as_deref(),
+            explicit_dflash,
             &ctx,
             &kernels.unified,
             &config,
             opts.draft_quant,
-            false,
+            preserve_dflash_gguf,
         )?;
         let mut state = Qwen4MetalState::allocate(&ctx, &dims, &opts)?;
         if let Some(ple_eos) = external_ple_store
@@ -3229,11 +3272,16 @@ impl Qwen4MetalEngine {
         let sh_u = (dims.hc_count * dims.hidden_size) as u32;
         let lr_u = dims.hc_lowrank as u32;
 
+        let w_stride = if hc.hc_norm.bytes >= dims.hc_count * dims.hidden_size * 4 {
+            h_u
+        } else {
+            0
+        };
         let norm_p = MslQwen4GrNormParams {
             t_count: t_u,
             h_dim: h_u,
             s_streams: s_u,
-            w_stride: h_u,
+            w_stride,
             eps: dims.rms_norm_eps,
             add_one: hc.hc_norm_add_one,
         };
@@ -3243,6 +3291,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(2, &state.xn, 0);
         enc.set_bytes(3, &norm_p);
         enc.dispatch_threadgroups(MtlSize::grid_1d(t_count * dims.hc_count), tg_1d(256));
+        enc.memory_barrier_buffers();
 
         let down_rows = dims.hc_lowrank + if with_inject { dims.hc_count } else { 0 };
         let sh_vec = (dims.hc_count * dims.hidden_size).is_multiple_of(4);
@@ -3292,6 +3341,7 @@ impl Qwen4MetalEngine {
                 enc.dispatch_threadgroups(down_grid, tg_1d(256));
             }
         }
+        enc.memory_barrier_buffers();
 
         let up_p = MslQwen4GrUpParams {
             t_count: t_u,
@@ -3329,6 +3379,7 @@ impl Qwen4MetalEngine {
                 enc.dispatch_threadgroups(up_grid, tg_1d(256));
             }
         }
+        enc.memory_barrier_buffers();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3352,6 +3403,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(1, &state.ple_bf16_dev, 0);
         enc.set_bytes(2, &dq_p);
         enc.dispatch_threadgroups(MtlSize::grid_1d(total_elems.div_ceil(256)), tg_1d(256));
+        enc.memory_barrier_buffers();
 
         encode_linear(
             enc,
@@ -3397,6 +3449,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(7, &state.ple_c_dev, 0);
         enc.set_bytes(8, &gate_p);
         enc.dispatch_threadgroups(MtlSize::grid_1d(t_count * dims.hc_count), tg_1d(256));
+        enc.memory_barrier_buffers();
 
         let sh_dim = dims.hc_count * dims.hidden_size;
         let conv_p = MslQwen4PleConvParams {
@@ -3413,6 +3466,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(4, &state.ple_conv_state, 0);
         enc.set_bytes(5, &conv_p);
         enc.dispatch_threadgroups(MtlSize::grid_1d(sh_dim.div_ceil(256)), tg_1d(256));
+        enc.memory_barrier_buffers();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3479,6 +3533,7 @@ impl Qwen4MetalEngine {
             t_count,
             0,
         );
+        enc.memory_barrier_buffers();
 
         if dims.gdn_head_dim <= 256 {
             let fe_p = MslQwen4GdnFrontendParams {
@@ -3504,6 +3559,7 @@ impl Qwen4MetalEngine {
                 MtlSize::grid_1d(2 * dims.gdn_qk_heads + dims.gdn_v_heads),
                 tg_1d(256),
             );
+            enc.memory_barrier_buffers();
 
             let rec_p = MslQwen4GdnRecParams {
                 t_count: t_count as u32,
@@ -3554,6 +3610,7 @@ impl Qwen4MetalEngine {
                 MtlSize::grid_1d(dims.gdn_d_tot.div_ceil(256)),
                 tg_1d(256),
             );
+            enc.memory_barrier_buffers();
 
             let rec_p = MslQwen4GdnRecParams {
                 t_count: t_count as u32,
@@ -3584,6 +3641,7 @@ impl Qwen4MetalEngine {
             head_dim: dims.gdn_head_dim as u32,
             eps: dims.rms_norm_eps,
         };
+        enc.memory_barrier_buffers();
         enc.set_pipeline(&kernels.gdn_out_norm_sigmoid);
         enc.set_buffer(0, &state.gdn_y, 0);
         enc.set_buffer(1, &state.z, 0);
@@ -3591,6 +3649,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(3, &state.gdn_y, 0);
         enc.set_bytes(4, &norm_p);
         enc.dispatch_threadgroups(MtlSize::grid_1d(t_count * dims.gdn_v_heads), tg_1d(256));
+        enc.memory_barrier_buffers();
 
         encode_linear(
             enc,
@@ -3621,6 +3680,7 @@ impl Qwen4MetalEngine {
             MtlSize::grid_2d(dims.hidden_size.div_ceil(256), t_count),
             tg_1d(256),
         );
+        enc.memory_barrier_buffers();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3729,6 +3789,7 @@ impl Qwen4MetalEngine {
         );
 
         let kv_is_int8 = u32::from(opts.kv_cache.is_int8());
+        enc.memory_barrier_buffers();
         let prep_p = MslQwen4QsaPrepParams {
             t_count: t_count as u32,
             start_pos,
@@ -3761,6 +3822,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(15, raw_ik, 0);
         enc.set_bytes(16, &prep_p);
         enc.dispatch_threadgroups(MtlSize::grid_2d(qk_gx, t_count), tg_1d(256));
+        enc.memory_barrier_buffers();
 
         let max_end_blocks = (((start_pos as usize) + t_count) / 4).max(1);
         let idx_gx = max_end_blocks.div_ceil(4);
@@ -3783,6 +3845,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(5, &state.qsa_scores, 0);
         enc.set_bytes(6, &idx_p);
         enc.dispatch_threadgroups(MtlSize::grid_2d(idx_gx, t_count), tg_1d(128));
+        enc.memory_barrier_buffers();
 
         let top_p = MslQwen4QsaTopkParams {
             t_count: t_count as u32,
@@ -3796,6 +3859,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(2, &state.qsa_sel_counts, 0);
         enc.set_bytes(3, &top_p);
         enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+        enc.memory_barrier_buffers();
 
         let attn_p = MslQwen4QsaAttnParams {
             t_count: t_count as u32,
@@ -3825,6 +3889,7 @@ impl Qwen4MetalEngine {
             MtlSize::grid_3d(QWEN4_METAL_QSA_SPLITS, dims.num_heads, t_count),
             tg_1d(256),
         );
+        enc.memory_barrier_buffers();
 
         let merge_p = MslQwen4QsaMergeParams {
             t_count: t_count as u32,
@@ -3840,6 +3905,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(4, &state.qsa_y, 0);
         enc.set_bytes(5, &merge_p);
         enc.dispatch_threadgroups(MtlSize::grid_2d(dims.num_heads, t_count), tg_1d(256));
+        enc.memory_barrier_buffers();
 
         encode_linear(
             enc,
@@ -3893,6 +3959,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(1, &state.ple_bf16_dev, 0);
         enc.set_bytes(2, &dq_p);
         enc.dispatch_threadgroups(MtlSize::grid_1d(total_elems.div_ceil(256)), tg_1d(256));
+        enc.memory_barrier_buffers();
 
         encode_linear(
             enc,
@@ -3938,6 +4005,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(7, &state.ple_c_dev, 0);
         enc.set_bytes(8, &gate_p);
         enc.dispatch_threadgroups(MtlSize::grid_1d(t_count * dims.hc_count), tg_1d(256));
+        enc.memory_barrier_buffers();
 
         let sh_dim = dims.hc_count * dims.hidden_size;
         let tree_p = MslQwen4TreePleConvParams {
@@ -3957,6 +4025,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(5, &state.ple_tree_c_ring, 0);
         enc.set_bytes(6, &tree_p);
         enc.dispatch_threadgroups(MtlSize::grid_1d(sh_dim.div_ceil(256)), tg_1d(256));
+        enc.memory_barrier_buffers();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4050,6 +4119,7 @@ impl Qwen4MetalEngine {
             MtlSize::grid_1d(dims.gdn_d_tot.div_ceil(256)),
             tg_1d(256),
         );
+        enc.memory_barrier_buffers();
 
         enc.set_pipeline(&kernels.gdn_tree_verify_fp32);
         enc.set_buffer(0, &state.qkv, 0);
@@ -4074,6 +4144,7 @@ impl Qwen4MetalEngine {
             head_dim: dims.gdn_head_dim as u32,
             eps: dims.rms_norm_eps,
         };
+        enc.memory_barrier_buffers();
         enc.set_pipeline(&kernels.gdn_out_norm_sigmoid);
         enc.set_buffer(0, &state.gdn_y, 0);
         enc.set_buffer(1, &state.z, 0);
@@ -4081,6 +4152,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(3, &state.gdn_y, 0);
         enc.set_bytes(4, &norm_p);
         enc.dispatch_threadgroups(MtlSize::grid_1d(t_count * dims.gdn_v_heads), tg_1d(256));
+        enc.memory_barrier_buffers();
 
         encode_linear(
             enc,
@@ -4111,6 +4183,7 @@ impl Qwen4MetalEngine {
             MtlSize::grid_2d(dims.hidden_size.div_ceil(256), t_count),
             tg_1d(256),
         );
+        enc.memory_barrier_buffers();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4182,6 +4255,7 @@ impl Qwen4MetalEngine {
         );
 
         let kv_is_int8 = u32::from(opts.kv_cache.is_int8());
+        enc.memory_barrier_buffers();
         let prep_p = MslQwen4TreeQsaPrepParams {
             tree_depth,
             t_count: t_count as u32,
@@ -4217,6 +4291,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(15, &state.qsa_raw_ik[q_idx], 0);
         enc.set_bytes(16, &prep_p);
         enc.dispatch_threadgroups(MtlSize::grid_2d(qk_gx, t_count), tg_1d(256));
+        enc.memory_barrier_buffers();
 
         let prefix_blocks = ((start_pos as usize) >> 2).max(1);
         let idx_gx = prefix_blocks.div_ceil(4);
@@ -4236,6 +4311,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(2, &state.qsa_scores, 0);
         enc.set_bytes(3, &idx_p);
         enc.dispatch_threadgroups(MtlSize::grid_2d(idx_gx, t_count), tg_1d(128));
+        enc.memory_barrier_buffers();
 
         let top_p = MslQwen4QsaTopkParams {
             t_count: t_count as u32,
@@ -4249,6 +4325,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(2, &state.qsa_sel_counts, 0);
         enc.set_bytes(3, &top_p);
         enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+        enc.memory_barrier_buffers();
 
         let attn_p = MslQwen4TreeQsaAttnParams {
             tree_mask,
@@ -4281,6 +4358,7 @@ impl Qwen4MetalEngine {
             MtlSize::grid_3d(QWEN4_METAL_QSA_SPLITS, dims.num_heads, t_count),
             tg_1d(256),
         );
+        enc.memory_barrier_buffers();
 
         let merge_p = MslQwen4QsaMergeParams {
             t_count: t_count as u32,
@@ -4296,6 +4374,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(4, &state.qsa_y, 0);
         enc.set_bytes(5, &merge_p);
         enc.dispatch_threadgroups(MtlSize::grid_2d(dims.num_heads, t_count), tg_1d(256));
+        enc.memory_barrier_buffers();
 
         encode_linear(
             enc,
@@ -4326,6 +4405,44 @@ impl Qwen4MetalEngine {
             MtlSize::grid_2d(dims.hidden_size.div_ceil(256), t_count),
             tg_1d(256),
         );
+        enc.memory_barrier_buffers();
+    }
+
+    fn gguf_moe_pipelines(
+        unified: &MetalKernels,
+        up_fmt: MetalGgufExpertFormat,
+        down_fmt: MetalGgufExpertFormat,
+        grouped: bool,
+    ) -> (&MetalPipeline, &MetalPipeline) {
+        let up = match (up_fmt, grouped) {
+            (MetalGgufExpertFormat::Q4K, true) => &unified.moe_up_act_q4k_grouped,
+            (MetalGgufExpertFormat::Q5K, true) => &unified.moe_up_act_q5k_grouped,
+            (MetalGgufExpertFormat::Q6K, true) => &unified.moe_up_act_q6k_grouped,
+            (MetalGgufExpertFormat::Q8_0, true) => &unified.moe_up_act_q8_0_grouped,
+            (MetalGgufExpertFormat::Iq4Xs, true) => &unified.moe_up_act_iq4xs_grouped,
+            (MetalGgufExpertFormat::Iq4Nl, true) => &unified.moe_up_act_iq4nl_grouped,
+            (MetalGgufExpertFormat::Q4K, false) => &unified.moe_up_act_q4k,
+            (MetalGgufExpertFormat::Q5K, false) => &unified.moe_up_act_q5k,
+            (MetalGgufExpertFormat::Q6K, false) => &unified.moe_up_act_q6k,
+            (MetalGgufExpertFormat::Q8_0, false) => &unified.moe_up_act_q8_0,
+            (MetalGgufExpertFormat::Iq4Xs, false) => &unified.moe_up_act_iq4xs,
+            (MetalGgufExpertFormat::Iq4Nl, false) => &unified.moe_up_act_iq4nl,
+        };
+        let down = match (down_fmt, grouped) {
+            (MetalGgufExpertFormat::Q4K, true) => &unified.moe_down_combine_q4k_grouped,
+            (MetalGgufExpertFormat::Q5K, true) => &unified.moe_down_combine_q5k_grouped,
+            (MetalGgufExpertFormat::Q6K, true) => &unified.moe_down_combine_q6k_grouped,
+            (MetalGgufExpertFormat::Q8_0, true) => &unified.moe_down_combine_q8_0_grouped,
+            (MetalGgufExpertFormat::Iq4Xs, true) => &unified.moe_down_combine_iq4xs_grouped,
+            (MetalGgufExpertFormat::Iq4Nl, true) => &unified.moe_down_combine_iq4nl_grouped,
+            (MetalGgufExpertFormat::Q4K, false) => &unified.moe_down_combine_q4k,
+            (MetalGgufExpertFormat::Q5K, false) => &unified.moe_down_combine_q5k,
+            (MetalGgufExpertFormat::Q6K, false) => &unified.moe_down_combine_q6k,
+            (MetalGgufExpertFormat::Q8_0, false) => &unified.moe_down_combine_q8_0,
+            (MetalGgufExpertFormat::Iq4Xs, false) => &unified.moe_down_combine_iq4xs,
+            (MetalGgufExpertFormat::Iq4Nl, false) => &unified.moe_down_combine_iq4nl,
+        };
+        (up, down)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4371,6 +4488,7 @@ impl Qwen4MetalEngine {
             t_count,
             1,
         );
+        enc.memory_barrier_buffers();
 
         let route_p = MslMoeRouteParams {
             t_count: t_u,
@@ -4389,6 +4507,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(5, &state.shared_scale, 0);
         enc.set_bytes(6, &route_p);
         enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+        enc.memory_barrier_buffers();
 
         encode_gated_pair(
             enc,
@@ -4401,6 +4520,7 @@ impl Qwen4MetalEngine {
             t_count,
             2,
         );
+        enc.memory_barrier_buffers();
         encode_linear(
             enc,
             &kernels.unified,
@@ -4436,6 +4556,7 @@ impl Qwen4MetalEngine {
                 enc.set_buffer(3, &state.moe_h, 0);
                 enc.set_bytes(4, &ffn_p);
                 enc.dispatch_threadgroups(up_grid, tg_1d(256));
+                enc.memory_barrier_buffers();
 
                 enc.set_pipeline(&kernels.unified.moe_down_combine_bf16);
                 enc.set_buffer(0, &state.moe_h, 0);
@@ -4460,6 +4581,7 @@ impl Qwen4MetalEngine {
                 enc.set_buffer(4, &state.moe_h, 0);
                 enc.set_bytes(5, &ffn_p);
                 enc.dispatch_threadgroups(up_grid, tg_1d(256));
+                enc.memory_barrier_buffers();
 
                 enc.set_pipeline(&kernels.unified.moe_down_combine_fp8);
                 enc.set_buffer(0, &state.moe_h, 0);
@@ -4490,6 +4612,7 @@ impl Qwen4MetalEngine {
                 enc.set_buffer(6, &state.moe_h, 0);
                 enc.set_bytes(7, &ffn_p);
                 enc.dispatch_threadgroups(up_grid, tg_1d(256));
+                enc.memory_barrier_buffers();
 
                 enc.set_pipeline(&kernels.unified.moe_down_combine_nvfp4);
                 enc.set_buffer(0, &state.moe_h, 0);
@@ -4556,41 +4679,81 @@ impl Qwen4MetalEngine {
                 down_w,
                 down_fmt,
             } => {
-                let up_pso = match gate_up_fmt {
-                    MetalGgufExpertFormat::Q4K => &kernels.unified.moe_up_act_q4k,
-                    MetalGgufExpertFormat::Q5K => &kernels.unified.moe_up_act_q5k,
-                    MetalGgufExpertFormat::Q6K => &kernels.unified.moe_up_act_q6k,
-                    MetalGgufExpertFormat::Q8_0 => &kernels.unified.moe_up_act_q8_0,
-                    MetalGgufExpertFormat::Iq4Xs => &kernels.unified.moe_up_act_iq4xs,
-                    MetalGgufExpertFormat::Iq4Nl => &kernels.unified.moe_up_act_iq4nl,
-                };
-                enc.set_pipeline(up_pso);
-                enc.set_buffer(0, &state.x, 0);
-                enc.set_buffer(1, &state.topk_ids, 0);
-                enc.set_buffer(2, gate_up_w, 0);
-                enc.set_buffer(3, &state.moe_h, 0);
-                enc.set_bytes(4, &ffn_p);
-                enc.dispatch_threadgroups(up_grid, tg_1d(256));
-
-                let dn_pso = match down_fmt {
-                    MetalGgufExpertFormat::Q4K => &kernels.unified.moe_down_combine_q4k,
-                    MetalGgufExpertFormat::Q5K => &kernels.unified.moe_down_combine_q5k,
-                    MetalGgufExpertFormat::Q6K => &kernels.unified.moe_down_combine_q6k,
-                    MetalGgufExpertFormat::Q8_0 => &kernels.unified.moe_down_combine_q8_0,
-                    MetalGgufExpertFormat::Iq4Xs => &kernels.unified.moe_down_combine_iq4xs,
-                    MetalGgufExpertFormat::Iq4Nl => &kernels.unified.moe_down_combine_iq4nl,
-                };
-                enc.set_pipeline(dn_pso);
-                enc.set_buffer(0, &state.moe_h, 0);
-                enc.set_buffer(1, &state.topk_ids, 0);
-                enc.set_buffer(2, &state.topk_weights, 0);
-                enc.set_buffer(3, down_w, 0);
-                enc.set_buffer(4, &state.y_accum, 0);
-                enc.set_bytes(5, &ffn_p);
-                enc.dispatch_threadgroups(
-                    MtlSize::grid_2d(dims.hidden_size.div_ceil(16), tk_total),
-                    tg_1d(256),
+                let use_grouped = t_count > 1 && dims.num_experts <= 512;
+                let (up_pso, dn_pso) = Self::gguf_moe_pipelines(
+                    &kernels.unified,
+                    *gate_up_fmt,
+                    *down_fmt,
+                    use_grouped,
                 );
+                if use_grouped {
+                    let max_buckets = tk_total.min(dims.num_experts).max(1);
+                    let grp_p = MslGgufGroupedMoeParams {
+                        num_active_experts: max_buckets as u32,
+                        t_count: t_u,
+                        top_k: tk_u,
+                        h_dim: h_u,
+                        inter_dim: inter_u,
+                        act_kind: 0,
+                    };
+                    enc.set_pipeline(&kernels.unified.moe_group_active_experts);
+                    enc.set_buffer(0, &state.topk_ids, 0);
+                    enc.set_buffer(1, &state.moe_grp_expert_ids, 0);
+                    enc.set_buffer(2, &state.moe_grp_pair_offsets, 0);
+                    enc.set_buffer(3, &state.moe_grp_pair_slots, 0);
+                    enc.set_bytes(4, &route_p);
+                    enc.dispatch_threadgroups(MtlSize::grid_1d(1), tg_1d(256));
+                    enc.memory_barrier_buffers();
+
+                    enc.set_pipeline(up_pso);
+                    enc.set_buffer(0, &state.x, 0);
+                    enc.set_buffer(1, &state.moe_grp_expert_ids, 0);
+                    enc.set_buffer(2, &state.moe_grp_pair_offsets, 0);
+                    enc.set_buffer(3, &state.moe_grp_pair_slots, 0);
+                    enc.set_buffer(4, gate_up_w, 0);
+                    enc.set_buffer(5, &state.moe_h, 0);
+                    enc.set_bytes(6, &grp_p);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d(dims.moe_inter.div_ceil(8), max_buckets),
+                        tg_1d(256),
+                    );
+                    enc.memory_barrier_buffers();
+
+                    enc.set_pipeline(dn_pso);
+                    enc.set_buffer(0, &state.moe_h, 0);
+                    enc.set_buffer(1, &state.moe_grp_expert_ids, 0);
+                    enc.set_buffer(2, &state.moe_grp_pair_offsets, 0);
+                    enc.set_buffer(3, &state.moe_grp_pair_slots, 0);
+                    enc.set_buffer(4, &state.topk_weights, 0);
+                    enc.set_buffer(5, down_w, 0);
+                    enc.set_buffer(6, &state.y_accum, 0);
+                    enc.set_bytes(7, &grp_p);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d(dims.hidden_size.div_ceil(16), max_buckets),
+                        tg_1d(256),
+                    );
+                } else {
+                    enc.set_pipeline(up_pso);
+                    enc.set_buffer(0, &state.x, 0);
+                    enc.set_buffer(1, &state.topk_ids, 0);
+                    enc.set_buffer(2, gate_up_w, 0);
+                    enc.set_buffer(3, &state.moe_h, 0);
+                    enc.set_bytes(4, &ffn_p);
+                    enc.dispatch_threadgroups(up_grid, tg_1d(256));
+                    enc.memory_barrier_buffers();
+
+                    enc.set_pipeline(dn_pso);
+                    enc.set_buffer(0, &state.moe_h, 0);
+                    enc.set_buffer(1, &state.topk_ids, 0);
+                    enc.set_buffer(2, &state.topk_weights, 0);
+                    enc.set_buffer(3, down_w, 0);
+                    enc.set_buffer(4, &state.y_accum, 0);
+                    enc.set_bytes(5, &ffn_p);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d(dims.hidden_size.div_ceil(16), tk_total),
+                        tg_1d(256),
+                    );
+                }
             }
         }
 
@@ -4600,6 +4763,7 @@ impl Qwen4MetalEngine {
             s_streams: dims.hc_count as u32,
             top_k: tk_u,
         };
+        enc.memory_barrier_buffers();
         enc.set_pipeline(&kernels.moe_shared_gr_finalize);
         enc.set_buffer(0, r_buf, 0);
         enc.set_buffer(1, &state.y_accum, 0);
@@ -4611,6 +4775,7 @@ impl Qwen4MetalEngine {
             MtlSize::grid_2d(dims.hidden_size.div_ceil(256), t_count),
             tg_1d(256),
         );
+        enc.memory_barrier_buffers();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4642,6 +4807,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(2, &state.r, 0);
         enc.set_bytes(3, &emb_p);
         enc.dispatch_threadgroups(emb_grid, tg_1d(256));
+        enc.memory_barrier_buffers();
 
         for l in 0..dims.num_layers {
             let lw = &weights.layers[l];
@@ -5172,6 +5338,7 @@ impl Qwen4MetalEngine {
         enc.set_buffer(2, &state.r, 0);
         enc.set_bytes(3, &emb_p);
         enc.dispatch_threadgroups(emb_grid, tg_1d(256));
+        enc.memory_barrier_buffers();
 
         for l in 0..dims.num_layers {
             let lw = &weights.layers[l];
@@ -5532,6 +5699,7 @@ impl Qwen4MetalEngine {
                 enc.set_bytes(5, &compact_p);
                 enc.dispatch_threadgroups(MtlSize::grid_1d(1), tg_1d(256));
             }
+            enc.memory_barrier_buffers();
             if need_pool_update {
                 for l in 0..self.dims.num_layers {
                     if let MetalAttnBranchWeights::Qsa(ref qsa) = self.weights.layers[l].attn {
@@ -7485,13 +7653,13 @@ mod tests {
         // GGUF type 30 = BF16, type 0 = F32, type 1 = F16.
         push_t("token_embd.weight".into(), 30, vec![h as u64, vocab as u64], mk_bf16(vocab * h, 11, 0.2));
         push_t("output.weight".into(), 30, vec![h as u64, vocab as u64], mk_bf16(vocab * h, 12, 0.15));
-        push_t("output_hc_norm.weight".into(), 0, vec![h as u64], mk_f32(h, 1.0));
+        push_t("output_hc_norm.weight".into(), 0, vec![(hc * h) as u64], mk_f32(hc * h, 1.0));
         push_t("output_hc_down.weight".into(), 30, vec![(hc * h) as u64, lr as u64], mk_bf16(lr * hc * h, 13, 0.1));
         push_t("output_hc_up.weight".into(), 30, vec![lr as u64, (hc * h) as u64], mk_bf16(hc * h * lr, 14, 0.1));
 
         for l in 0..2 {
             let blk = format!("blk.{l}");
-            push_t(format!("{blk}.hc_attn_norm.weight"), 0, vec![h as u64], mk_f32(h, 1.0));
+            push_t(format!("{blk}.hc_attn_norm.weight"), 0, vec![(hc * h) as u64], mk_f32(hc * h, 1.0));
             push_t(
                 format!("{blk}.hc_attn_down_inject.weight"),
                 30,
@@ -7504,7 +7672,7 @@ mod tests {
                 vec![lr as u64, (hc * h) as u64],
                 mk_bf16(hc * h * lr, 30 + l as u64, 0.1),
             );
-            push_t(format!("{blk}.hc_ffn_norm.weight"), 0, vec![h as u64], mk_f32(h, 1.0));
+            push_t(format!("{blk}.hc_ffn_norm.weight"), 0, vec![(hc * h) as u64], mk_f32(hc * h, 1.0));
             push_t(
                 format!("{blk}.hc_ffn_down_inject.weight"),
                 30,
@@ -7780,5 +7948,274 @@ mod tests {
             assert!((tok as usize) < vocab);
             assert!(conf.is_finite() && conf > 0.0 && conf <= 1.0);
         }
+    }
+
+    #[test]
+    fn qwen4_metal_grouped_gguf_moe_and_companion_dflash_parity() {
+        if athanor_quant::probe_metal_device(0).is_none() {
+            return;
+        }
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir_path = std::env::temp_dir().join(format!(
+            "athanor_metal_qwen4_grouped_gguf_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&dir_path); // ignore: clean pre-existing test directory
+        std::fs::create_dir_all(dir_path.join("MTP")).unwrap();
+        let dir = TempDirGuard(dir_path);
+        let gguf_path = dir.0.join("qwen4_q8moe.gguf");
+        let dflash_gguf = dir.0.join("MTP").join("dflash-Qwen4-Test-Q8_0.gguf");
+
+        let vocab = 64usize;
+        let h = 128usize;
+        let hc = 4usize;
+        let lr = 1usize;
+        let n_q = 4usize;
+        let n_kv = 2usize;
+        let hd = 64usize;
+        let n_idx_q = 2usize;
+        let n_idx_kv = 1usize;
+        let idx_hd = 64usize;
+        let gdn_qk = 2usize;
+        let gdn_v = 4usize;
+        let gdn_hd = 32usize;
+        let gdn_d_tot = (2 * gdn_qk + gdn_v) * gdn_hd;
+        let n_exp = 6usize;
+        let moe_inter = 128usize;
+        let shared_inter = 128usize;
+
+        let tok_strings: Vec<String> = (0..vocab)
+            .map(|tid| match tid {
+                0 => "<unk>".into(),
+                1 => "<bos>".into(),
+                2 => "<eos>".into(),
+                _ => format!("w_{tid}"),
+            })
+            .collect();
+
+        let mk_bf16 = |elems: usize, seed: u64, scale: f32| -> Vec<u8> {
+            let (vals, _) = bf16_bytes(elems, seed, scale);
+            let mut out = Vec::with_capacity(vals.len() * 2);
+            for v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+        let mk_f32 = |elems: usize, val: f32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(elems * 4);
+            for _ in 0..elems {
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+            out
+        };
+        let mk_q8_0 = |rows: usize, cols: usize, seed: u64| -> Vec<u8> {
+            assert_eq!(cols % 32, 0);
+            let nb = rows * (cols / 32);
+            let mut out = Vec::with_capacity(nb * 34);
+            let d_bits = half::f16::from_f32(0.025).to_le_bytes();
+            for b in 0..nb {
+                out.extend_from_slice(&d_bits);
+                for k in 0..32usize {
+                    let q = (((b * 13 + k * 7 + seed as usize) % 15) as i8) - 7;
+                    out.push(q as u8);
+                }
+            }
+            out
+        };
+
+        let mut owned: Vec<(String, u32, Vec<u64>, Vec<u8>)> = Vec::new();
+        let mut push_t = |name: String, dt: u32, ne: Vec<u64>, bytes: Vec<u8>| {
+            owned.push((name, dt, ne, bytes));
+        };
+        push_t("token_embd.weight".into(), 30, vec![h as u64, vocab as u64], mk_bf16(vocab * h, 3, 0.2));
+        push_t("output.weight".into(), 30, vec![h as u64, vocab as u64], mk_bf16(vocab * h, 4, 0.2));
+        push_t("output_hc_norm.weight".into(), 0, vec![(hc * h) as u64], mk_f32(hc * h, 1.0));
+        push_t("output_hc_down.weight".into(), 30, vec![(hc * h) as u64, lr as u64], mk_bf16(lr * hc * h, 13, 0.1));
+        push_t("output_hc_up.weight".into(), 30, vec![lr as u64, (hc * h) as u64], mk_bf16(hc * h * lr, 14, 0.1));
+        for l in 0..2usize {
+            let blk = format!("blk.{l}");
+            push_t(format!("{blk}.hc_attn_norm.weight"), 0, vec![(hc * h) as u64], mk_f32(hc * h, 1.0));
+            push_t(
+                format!("{blk}.hc_attn_down_inject.weight"),
+                30,
+                vec![(hc * h) as u64, (lr + hc) as u64],
+                mk_bf16((lr + hc) * hc * h, 10 + l as u64, 0.08),
+            );
+            push_t(
+                format!("{blk}.hc_attn_up.weight"),
+                30,
+                vec![lr as u64, (hc * h) as u64],
+                mk_bf16(hc * h * lr, 20 + l as u64, 0.08),
+            );
+            push_t(format!("{blk}.hc_ffn_norm.weight"), 0, vec![(hc * h) as u64], mk_f32(hc * h, 1.0));
+            push_t(
+                format!("{blk}.hc_ffn_down_inject.weight"),
+                30,
+                vec![(hc * h) as u64, (lr + hc) as u64],
+                mk_bf16((lr + hc) * hc * h, 30 + l as u64, 0.08),
+            );
+            push_t(
+                format!("{blk}.hc_ffn_up.weight"),
+                30,
+                vec![lr as u64, (hc * h) as u64],
+                mk_bf16(hc * h * lr, 40 + l as u64, 0.08),
+            );
+            if l == 0 {
+                push_t(
+                    format!("{blk}.attn_qkv_gate.weight"),
+                    30,
+                    vec![h as u64, (gdn_d_tot + gdn_v * gdn_hd) as u64],
+                    mk_bf16((gdn_d_tot + gdn_v * gdn_hd) * h, 50, 0.08),
+                );
+                push_t(
+                    format!("{blk}.ssm_beta_alpha.weight"),
+                    30,
+                    vec![h as u64, (2 * gdn_v) as u64],
+                    mk_bf16(2 * gdn_v * h, 51, 0.08),
+                );
+                push_t(format!("{blk}.ssm_conv1d.weight"), 0, vec![4, gdn_d_tot as u64], mk_f32(4 * gdn_d_tot, 0.1));
+                push_t(format!("{blk}.ssm_dt.bias"), 0, vec![gdn_v as u64], mk_f32(gdn_v, 0.05));
+                push_t(format!("{blk}.ssm_a"), 0, vec![gdn_v as u64], mk_f32(gdn_v, -1.0));
+                push_t(format!("{blk}.ssm_norm.weight"), 0, vec![gdn_hd as u64], mk_f32(gdn_hd, 1.0));
+                push_t(format!("{blk}.ssm_out.weight"), 30, vec![(gdn_v * gdn_hd) as u64, h as u64], mk_bf16(h * gdn_v * gdn_hd, 52, 0.08));
+            } else {
+                push_t(format!("{blk}.attn_q.weight"), 30, vec![h as u64, (n_q * hd * 2) as u64], mk_bf16(n_q * hd * 2 * h, 60, 0.08));
+                push_t(format!("{blk}.attn_k.weight"), 30, vec![h as u64, (n_kv * hd) as u64], mk_bf16(n_kv * hd * h, 61, 0.08));
+                push_t(format!("{blk}.attn_v.weight"), 30, vec![h as u64, (n_kv * hd) as u64], mk_bf16(n_kv * hd * h, 62, 0.08));
+                push_t(format!("{blk}.attn_output.weight"), 30, vec![(n_q * hd) as u64, h as u64], mk_bf16(h * n_q * hd, 63, 0.08));
+                push_t(format!("{blk}.attn_q_norm.weight"), 0, vec![hd as u64], mk_f32(hd, 1.0));
+                push_t(format!("{blk}.attn_k_norm.weight"), 0, vec![hd as u64], mk_f32(hd, 1.0));
+                push_t(format!("{blk}.attn_indexer_qk.weight"), 30, vec![h as u64, ((n_idx_q + n_idx_kv) * idx_hd) as u64], mk_bf16((n_idx_q + n_idx_kv) * idx_hd * h, 64, 0.08));
+                push_t(format!("{blk}.attn_indexer_q_norm.weight"), 0, vec![idx_hd as u64], mk_f32(idx_hd, 1.0));
+                push_t(format!("{blk}.attn_indexer_k_norm.weight"), 0, vec![idx_hd as u64], mk_f32(idx_hd, 1.0));
+            }
+            push_t(format!("{blk}.ffn_gate_inp.weight"), 30, vec![h as u64, n_exp as u64], mk_bf16(n_exp * h, 69 + l as u64, 0.15));
+            push_t(format!("{blk}.ffn_gate_inp_shexp.weight"), 30, vec![h as u64, 1], mk_bf16(h, 70 + l as u64, 0.1));
+            push_t(format!("{blk}.ffn_gate_shexp.weight"), 30, vec![h as u64, shared_inter as u64], mk_bf16(shared_inter * h, 71 + l as u64, 0.08));
+            push_t(format!("{blk}.ffn_up_shexp.weight"), 30, vec![h as u64, shared_inter as u64], mk_bf16(shared_inter * h, 72 + l as u64, 0.08));
+            push_t(format!("{blk}.ffn_down_shexp.weight"), 30, vec![shared_inter as u64, h as u64], mk_bf16(h * shared_inter, 73 + l as u64, 0.08));
+
+            // Native Q8_0 (ggml_type = 8) routed MoE experts exercising both T=1 and grouped T>1 paths.
+            push_t(format!("{blk}.ffn_gate_exps.weight"), 8, vec![h as u64, moe_inter as u64, n_exp as u64], mk_q8_0(n_exp * moe_inter, h, 80 + l as u64));
+            push_t(format!("{blk}.ffn_up_exps.weight"), 8, vec![h as u64, moe_inter as u64, n_exp as u64], mk_q8_0(n_exp * moe_inter, h, 85 + l as u64));
+            push_t(format!("{blk}.ffn_down_exps.weight"), 8, vec![moe_inter as u64, h as u64, n_exp as u64], mk_q8_0(n_exp * h, moe_inter, 90 + l as u64));
+        }
+
+        let kvs = vec![
+            TestGgufKv::Str("general.architecture", "qwen4exp"),
+            TestGgufKv::U32("qwen4exp.block_count", 2),
+            TestGgufKv::U32("qwen4exp.embedding_length", h as u32),
+            TestGgufKv::U32("qwen4exp.vocab_size", vocab as u32),
+            TestGgufKv::U32("qwen4exp.attention.head_count", n_q as u32),
+            TestGgufKv::U32("qwen4exp.attention.head_count_kv", n_kv as u32),
+            TestGgufKv::U32("qwen4exp.attention.key_length", hd as u32),
+            TestGgufKv::U32("qwen4exp.full_attention_interval", 2),
+            TestGgufKv::U32("qwen4exp.expert_count", n_exp as u32),
+            TestGgufKv::U32("qwen4exp.expert_used_count", 2),
+            TestGgufKv::U32("qwen4exp.expert_feed_forward_length", moe_inter as u32),
+            TestGgufKv::U32("qwen4exp.expert_shared_feed_forward_length", shared_inter as u32),
+            TestGgufKv::U32("qwen4exp.hyper_connection.count", hc as u32),
+            TestGgufKv::U32("qwen4exp.hyper_connection.low_rank", lr as u32),
+            TestGgufKv::U32("qwen4exp.attention.indexer.head_count", n_idx_q as u32),
+            TestGgufKv::U32("qwen4exp.attention.indexer.head_count_kv", n_idx_kv as u32),
+            TestGgufKv::U32("qwen4exp.attention.indexer.head_dim", idx_hd as u32),
+            TestGgufKv::U32("qwen4exp.attention.indexer.compress_ratios", 4),
+            TestGgufKv::U32("qwen4exp.attention.indexer.top_k", 16),
+            TestGgufKv::F32("qwen4exp.attention.indexer.partial_rotary_factor", 0.5),
+            TestGgufKv::U32("qwen4exp.ssm.conv_kernel", 4),
+            TestGgufKv::U32("qwen4exp.ssm.state_size", gdn_hd as u32),
+            TestGgufKv::U32("qwen4exp.ssm.group_count", gdn_qk as u32),
+            TestGgufKv::U32("qwen4exp.ssm.time_step_rank", gdn_v as u32),
+            TestGgufKv::U32("qwen4exp.ssm.inner_size", (gdn_v * gdn_hd) as u32),
+            TestGgufKv::Bool("qwen4exp.norm_topk_prob", true),
+            TestGgufKv::U32("tokenizer.ggml.bos_token_id", 1),
+            TestGgufKv::U32("tokenizer.ggml.eos_token_id", 2),
+            TestGgufKv::StrArray("tokenizer.ggml.tokens", &tok_strings),
+        ];
+        let tensor_refs: Vec<(&str, u32, &[u64], &[u8])> = owned
+            .iter()
+            .map(|(n, dt, ne, b)| (n.as_str(), *dt, ne.as_slice(), b.as_slice()))
+            .collect();
+        write_test_gguf_file(&gguf_path, &kvs, &tensor_refs);
+
+        // Synthetic companion DFlash Q8_0 GGUF using Unsloth tensor aliases.
+        let df_owned: Vec<(String, u32, Vec<u64>, Vec<u8>)> = vec![
+            ("fc.weight".into(), 8, vec![(2 * h) as u64, h as u64], mk_q8_0(h, 2 * h, 1)),
+            ("enc.output_norm.weight".into(), 0, vec![h as u64], mk_f32(h, 1.0)),
+            ("output_norm.weight".into(), 0, vec![h as u64], mk_f32(h, 1.0)),
+            ("blk.0.attn_norm.weight".into(), 0, vec![h as u64], mk_f32(h, 1.0)),
+            ("blk.0.ffn_norm.weight".into(), 0, vec![h as u64], mk_f32(h, 1.0)),
+            ("blk.0.attn_q.weight".into(), 8, vec![h as u64, h as u64], mk_q8_0(h, h, 2)),
+            ("blk.0.attn_k.weight".into(), 8, vec![h as u64, 64], mk_q8_0(64, h, 3)),
+            ("blk.0.attn_v.weight".into(), 8, vec![h as u64, 64], mk_q8_0(64, h, 4)),
+            ("blk.0.attn_output.weight".into(), 8, vec![h as u64, h as u64], mk_q8_0(h, h, 5)),
+            ("blk.0.attn_q_norm.weight".into(), 0, vec![32], mk_f32(32, 1.0)),
+            ("blk.0.attn_k_norm.weight".into(), 0, vec![32], mk_f32(32, 1.0)),
+            ("blk.0.ffn_gate.weight".into(), 8, vec![h as u64, h as u64], mk_q8_0(h, h, 6)),
+            ("blk.0.ffn_up.weight".into(), 8, vec![h as u64, h as u64], mk_q8_0(h, h, 7)),
+            ("blk.0.ffn_down.weight".into(), 8, vec![h as u64, h as u64], mk_q8_0(h, h, 8)),
+        ];
+        let df_layers = [0u32, 1u32];
+        let df_kvs = vec![
+            TestGgufKv::Str("general.architecture", "dflash"),
+            TestGgufKv::U32("dflash.block_count", 1),
+            TestGgufKv::U32("dflash.embedding_length", h as u32),
+            TestGgufKv::U32("dflash.feed_forward_length", h as u32),
+            TestGgufKv::U32("dflash.attention.head_count", 4),
+            TestGgufKv::U32("dflash.attention.head_count_kv", 2),
+            TestGgufKv::U32("dflash.attention.key_length", 32),
+            TestGgufKv::U32("dflash.attention.sliding_window", 64),
+            TestGgufKv::U32Array("dflash.target_layers", &df_layers),
+            TestGgufKv::U32("dflash.block_size", 4),
+            TestGgufKv::U32("tokenizer.ggml.mask_token_id", 63),
+            TestGgufKv::Bool("dflash.attention.causal", true),
+        ];
+        let df_refs: Vec<(&str, u32, &[u64], &[u8])> = df_owned
+            .iter()
+            .map(|(n, dt, ne, b)| (n.as_str(), *dt, ne.as_slice(), b.as_slice()))
+            .collect();
+        write_test_gguf_file(&dflash_gguf, &df_kvs, &df_refs);
+
+        let opts = Qwen4Options {
+            device_ordinal: 0,
+            max_seq_len: 128,
+            dense_quant: DenseQuantMode::Bf16,
+            draft_quant: DenseQuantMode::Fp8,
+            gr_quant: DenseQuantMode::Bf16,
+            lm_head_quant: DenseQuantMode::Bf16,
+            kv_cache: KvCacheMode::Bf16,
+            companion_mtp_path: Some(dflash_gguf),
+            profile: false,
+            ..Qwen4Options::default()
+        };
+        let mut seq_engine = Qwen4MetalEngine::open(&gguf_path, opts.clone()).expect("open seq");
+        let mut grp_engine = Qwen4MetalEngine::open(&gguf_path, opts).expect("open grp");
+        assert!(seq_engine.dflash.is_some());
+        assert_eq!(seq_engine.dflash.as_ref().unwrap().mask_token_id(), 63);
+
+        let t0 = seq_engine.prefill(&[3]).expect("seq prefill");
+        assert!((t0 as usize) < vocab);
+        let t1 = seq_engine.decode_step_greedy(t0).expect("seq d1");
+        let t2 = seq_engine.decode_step_greedy(t1).expect("seq d2");
+        let t3 = seq_engine.decode_step_greedy(t2).expect("seq d3");
+
+        let t0_g = grp_engine.prefill(&[3]).expect("grp prefill");
+        assert_eq!(t0_g, t0);
+        let nodes = [
+            SpecTreeNode::new(t0, -1, SpecDrafterSource::DFlash2),
+            SpecTreeNode::new(t1, 0, SpecDrafterSource::DFlash2),
+            SpecTreeNode::new(t2, 1, SpecDrafterSource::DFlash2),
+        ];
+        let plan = SpecTreePlan::from_nodes(&nodes).expect("chain plan");
+        let outcome = grp_engine
+            .verify_and_commit_tree_greedy(&plan)
+            .expect("verify grouped q8_0 moe");
+        assert_eq!(outcome.accepted_node_path, vec![0, 1, 2]);
+        assert_eq!(outcome.committed_tokens, vec![t1, t2, t3]);
+
+        let next_seq = seq_engine.decode_step_greedy(t3).expect("post seq");
+        let next_grp = grp_engine.decode_step_greedy(t3).expect("post grp");
+        assert_eq!(next_grp, next_seq);
     }
 }

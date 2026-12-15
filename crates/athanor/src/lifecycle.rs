@@ -507,8 +507,9 @@ pub fn build_tok_trie(tok: &Tokenizer, eos_ids: &[u32]) -> Result<Arc<TokTrie>, 
     Ok(Arc::new(TokTrie::from_bytes(tokens, &eos)?))
 }
 
-/// Discovers a ready companion `MTP/*.gguf` speculative head file alongside a downloaded
-/// GGUF/Safetensors snapshot or checkpoint file, skipping incomplete `.part`/`.bitmap` transfers.
+/// Discovers a ready companion `MTP/*dflash*.gguf` or `MTP/*mtp*.gguf` speculative head file
+/// alongside a downloaded GGUF/Safetensors snapshot or checkpoint file, skipping incomplete
+/// `.part`/`.bitmap` transfers.
 pub fn discover_companion_mtp_gguf(target_path: &Path) -> Option<PathBuf> {
     let base_dir = if target_path.is_file() {
         target_path.parent()?
@@ -519,22 +520,42 @@ pub fn discover_companion_mtp_gguf(target_path: &Path) -> Option<PathBuf> {
         return None;
     }
 
-    let mut search_dirs = vec![base_dir.to_path_buf()];
-    if let Ok(rd) = std::fs::read_dir(base_dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir()
-                && p.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case("mtp"))
-            {
-                search_dirs.push(p);
+    let mut scan_roots = vec![base_dir.to_path_buf()];
+    if target_path.is_file()
+        && let Some(parent_dir) = base_dir.parent()
+        && parent_dir.is_dir()
+    {
+        scan_roots.push(parent_dir.to_path_buf());
+    }
+
+    let mut seen_dirs: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    let mut scan_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for root in scan_roots {
+        if root == base_dir && seen_dirs.insert(root.clone()) {
+            scan_pairs.push((root.clone(), root.clone()));
+        }
+        if let Ok(rd) = std::fs::read_dir(&root) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir()
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| {
+                            n.eq_ignore_ascii_case("mtp")
+                                || n.eq_ignore_ascii_case("dflash")
+                                || n.eq_ignore_ascii_case("dflash2")
+                        })
+                    && seen_dirs.insert(p.clone())
+                {
+                    scan_pairs.push((root.clone(), p));
+                }
             }
         }
     }
 
+    let mut seen_files: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
     let mut candidates: Vec<PathBuf> = Vec::new();
-    for dir in search_dirs {
+    for (root, dir) in scan_pairs {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -543,13 +564,16 @@ pub fn discover_companion_mtp_gguf(target_path: &Path) -> Option<PathBuf> {
             if !p.is_file() {
                 continue;
             }
-            let Ok(rel) = p.strip_prefix(base_dir) else {
+            let Ok(rel) = p.strip_prefix(&root) else {
                 continue;
             };
             let Some(rel_str) = rel.to_str() else {
                 continue;
             };
-            if is_mtp_gguf_path(rel_str) && !part_path_for(&p).exists() && !bitmap_path_for(&p).exists()
+            if is_mtp_gguf_path(rel_str)
+                && !part_path_for(&p).exists()
+                && !bitmap_path_for(&p).exists()
+                && seen_files.insert(p.clone())
             {
                 candidates.push(p);
             }
@@ -560,8 +584,9 @@ pub fn discover_companion_mtp_gguf(target_path: &Path) -> Option<PathBuf> {
         return None;
     }
     candidates.sort_by(|a, b| {
-        let rank = |p: &Path| -> (u8, bool, String) {
+        let rank = |p: &Path| -> (u8, u8, bool, String) {
             let s = p.to_string_lossy().to_ascii_lowercase();
+            let kind_rank = if s.contains("dflash") { 0 } else { 1 };
             let q_rank = if s.contains("q8_0") {
                 0
             } else if s.contains("bf16") {
@@ -572,7 +597,7 @@ pub fn discover_companion_mtp_gguf(target_path: &Path) -> Option<PathBuf> {
                 3
             };
             let not_first_shard = s.contains("-of-") && !s.contains("-00001-of-");
-            (q_rank, not_first_shard, s)
+            (kind_rank, q_rank, not_first_shard, s)
         };
         rank(a).cmp(&rank(b))
     });
@@ -1941,6 +1966,16 @@ mod tests {
         fs::write(&ready, b"READY").unwrap();
         assert_eq!(discover_companion_mtp_gguf(&main_gguf), Some(ready.clone()));
         assert_eq!(discover_companion_mtp_gguf(&dir), Some(ready));
+
+        // Nested subdir checkpoint (e.g. UD-Q4_K_M/model.gguf alongside sibling MTP/dflash-*.gguf).
+        let nested_dir = dir.join("UD-Q4_K_M");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let nested_gguf = nested_dir.join("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf");
+        fs::write(&nested_gguf, b"NESTED").unwrap();
+        let dflash = mtp_dir.join("dflash-Qwen4-35B-A3B-Q8_0.gguf");
+        fs::write(&dflash, b"DFLASH").unwrap();
+        assert_eq!(discover_companion_mtp_gguf(&nested_gguf), Some(dflash.clone()));
+        assert_eq!(discover_companion_mtp_gguf(&dir), Some(dflash));
 
         let _ = fs::remove_dir_all(&dir); // ignore: cleanup temp companion MTP test dir.
     }

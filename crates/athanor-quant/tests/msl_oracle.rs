@@ -1,9 +1,9 @@
 use athanor_quant::msl::{
     MslAttnParams, MslEmbedParams, MslExl3GatedParams, MslExl3LinearParams, MslExl3MoeParams,
-    MslLinearParams, MslLmHeadParams, MslMlaAppendParams, MslMlaParams, MslMlaPrefillParams,
-    MslMoeFfnParams, MslMoeReduceParams, MslMoeRouteParams, MslNormParams, MslQkNormRopeParams,
-    MslQkNormRopeTqParams, MslQuestParams, MslQuestSelectParams, MslQwen4EmbedParams,
-    MslQwen4GdnConvParams, MslQwen4GdnFrontendParams, MslQwen4GdnOutNormParams,
+    MslGgufGroupedMoeParams, MslLinearParams, MslLmHeadParams, MslMlaAppendParams, MslMlaParams,
+    MslMlaPrefillParams, MslMoeFfnParams, MslMoeReduceParams, MslMoeRouteParams, MslNormParams,
+    MslQkNormRopeParams, MslQkNormRopeTqParams, MslQuestParams, MslQuestSelectParams,
+    MslQwen4EmbedParams, MslQwen4GdnConvParams, MslQwen4GdnFrontendParams, MslQwen4GdnOutNormParams,
     MslQwen4GdnRecParams, MslQwen4GdnRingCommitParams, MslQwen4GdnRingVerifyParams,
     MslQwen4GrDownParams, MslQwen4GrInjectParams, MslQwen4GrNormParams, MslQwen4GrUpParams,
     MslQwen4PleConvParams, MslQwen4PleDequantParams, MslQwen4PleGateParams, MslQwen4QsaAttnParams,
@@ -111,6 +111,19 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
                 "moe_down_combine_q8_0",
                 "moe_down_combine_iq4xs",
                 "moe_down_combine_iq4nl",
+                "gemv_q8_0_multi",
+                "moe_up_act_q4k_grouped",
+                "moe_up_act_q5k_grouped",
+                "moe_up_act_q6k_grouped",
+                "moe_up_act_q8_0_grouped",
+                "moe_up_act_iq4xs_grouped",
+                "moe_up_act_iq4nl_grouped",
+                "moe_down_combine_q4k_grouped",
+                "moe_down_combine_q5k_grouped",
+                "moe_down_combine_q6k_grouped",
+                "moe_down_combine_q8_0_grouped",
+                "moe_down_combine_iq4xs_grouped",
+                "moe_down_combine_iq4nl_grouped",
             ],
         ),
         (
@@ -194,6 +207,7 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
             vec![
                 "moe_route_and_shared_gate",
                 "moe_route_sigmoid_and_shared_gate",
+                "moe_group_active_experts",
                 "moe_up_act_bf16",
                 "moe_up_act_fp8",
                 "moe_up_act_nvfp4",
@@ -310,6 +324,8 @@ fn msl_param_structs_match_four_byte_aligned_abi() {
     assert_eq!(size_of::<MslTreeAttnParams>(), 80);
     assert_eq!(align_of::<MslSpecVerifyParams>(), 4);
     assert_eq!(size_of::<MslSpecVerifyParams>(), 16);
+    assert_eq!(align_of::<MslGgufGroupedMoeParams>(), 4);
+    assert_eq!(size_of::<MslGgufGroupedMoeParams>(), 24);
 
     assert_eq!(align_of::<MslQwen4EmbedParams>(), 4);
     assert_eq!(size_of::<MslQwen4EmbedParams>(), 16);

@@ -19,10 +19,10 @@ use crate::unified::{
 use athanor_ir::model::{ActivationKind, LayerKind, ModelConfig};
 use athanor_quant::msl::{
     MslAttnParams, MslEmbedParams, MslExl3GatedParams, MslExl3LinearParams, MslExl3MoeParams,
-    MslLinearParams, MslLmHeadParams, MslMlaAppendParams, MslMlaParams, MslMlaPrefillParams,
-    MslMoeFfnParams, MslMoeReduceParams, MslMoeRouteParams, MslNormParams, MslQkNormRopeParams,
-    MslQkNormRopeTqParams, MslQuestParams, MslQuestSelectParams, MslQwen4GdnConvParams,
-    MslQwen4GdnFrontendParams, MslQwen4GdnOutNormParams, MslQwen4GdnRecParams,
+    MslGgufGroupedMoeParams, MslLinearParams, MslLmHeadParams, MslMlaAppendParams, MslMlaParams,
+    MslMlaPrefillParams, MslMoeFfnParams, MslMoeReduceParams, MslMoeRouteParams, MslNormParams,
+    MslQkNormRopeParams, MslQkNormRopeTqParams, MslQuestParams, MslQuestSelectParams,
+    MslQwen4GdnConvParams, MslQwen4GdnFrontendParams, MslQwen4GdnOutNormParams, MslQwen4GdnRecParams,
     MslQwen4GdnRingCommitParams, MslQwen4GdnRingVerifyParams, MslSdpa2PassParams, MslSoftcapParams,
     MslSpecVerifyParams, MslSplitKReduceParams, MslTqAttnParams, MslTreeAttnParams,
     build_msl_qwen4_module,
@@ -602,6 +602,9 @@ pub struct MetalScratch {
     pub moe_h: MetalBuffer,
     pub shared_y: MetalBuffer,
     pub y_accum: MetalBuffer,
+    pub moe_group_expert_ids: MetalBuffer,
+    pub moe_group_offsets: MetalBuffer,
+    pub moe_group_slots: MetalBuffer,
     pub exl3_x_rot: MetalBuffer,
     pub exl3_x_rot_b: MetalBuffer,
     pub exl3_x_rot_c: MetalBuffer,
@@ -810,12 +813,16 @@ impl MetalScratch {
             .max(max_inter)
             .max(max_gdn_conv_ch)
             .max(128);
+        let has_moe = cfg.moe.is_some();
+        let moe_group_slots_cap = if has_moe { t * max_topk } else { 4 };
+        let moe_group_expert_ids = ctx.alloc_zeroed(moe_group_slots_cap * 4)?;
+        let moe_group_offsets = ctx.alloc_zeroed((moe_group_slots_cap + 1) * 4)?;
+        let moe_group_slots = ctx.alloc_zeroed(moe_group_slots_cap * 4)?;
         let exl3_x_rot = ctx.alloc_zeroed(t * max_exl3_cols * 4)?;
         let exl3_x_rot_b = ctx.alloc_zeroed(t * max_exl3_cols * 4)?;
         let exl3_x_rot_c = ctx.alloc_zeroed(t * max_exl3_cols * 4)?;
         let exl3_part_a = ctx.alloc_zeroed(8.max(t) * max_exl3_rows * 4)?;
         let exl3_part_b = ctx.alloc_zeroed(8.max(t) * max_inter.max(128) * 4)?;
-        let has_moe = cfg.moe.is_some();
         let exl3_moe_x_rot = ctx.alloc_zeroed(if has_moe {
             t * max_topk * 2 * hidden.max(moe_inter) * 4
         } else {
@@ -878,6 +885,9 @@ impl MetalScratch {
             + moe_h.bytes
             + shared_y.bytes
             + y_accum.bytes
+            + moe_group_expert_ids.bytes
+            + moe_group_offsets.bytes
+            + moe_group_slots.bytes
             + exl3_x_rot.bytes
             + exl3_x_rot_b.bytes
             + exl3_x_rot_c.bytes
@@ -936,6 +946,9 @@ impl MetalScratch {
             moe_h,
             shared_y,
             y_accum,
+            moe_group_expert_ids,
+            moe_group_offsets,
+            moe_group_slots,
             exl3_x_rot,
             exl3_x_rot_b,
             exl3_x_rot_c,
@@ -1508,6 +1521,78 @@ fn compute_splitk_factor(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn encode_q8_0_multi_op(
+    enc: &mut MetalComputeEncoder<'_>,
+    multi_pso: &MetalPipeline,
+    splitk_reduce_pso: &MetalPipeline,
+    splitk_part_a: &MetalBuffer,
+    allow_splitk: bool,
+    concurrent: bool,
+    x: &MetalBuffer,
+    x_offset: usize,
+    w: &MetalBuffer,
+    out_bf16: &MetalBuffer,
+    out_f32: &MetalBuffer,
+    t_count: usize,
+    rows: u32,
+    cols: u32,
+    epilogue: u32,
+) {
+    let ks = if t_count < 16 {
+        compute_splitk_factor(
+            allow_splitk,
+            epilogue,
+            t_count,
+            rows,
+            cols,
+            32,
+            splitk_part_a.bytes,
+        )
+    } else {
+        1
+    };
+    let params = MslLinearParams {
+        t_count: t_count as u32,
+        rows,
+        cols,
+        epilogue,
+        use_hadamard: 0,
+        _pad0: ks as u32,
+    };
+    let dst_f32 = if ks > 1 { splitk_part_a } else { out_f32 };
+    enc.set_pipeline(multi_pso);
+    enc.set_buffer(0, x, x_offset);
+    enc.set_buffer(1, w, 0);
+    enc.set_buffer(2, out_bf16, 0);
+    enc.set_buffer(3, dst_f32, 0);
+    enc.set_bytes(4, &params);
+    enc.dispatch_threadgroups(
+        MtlSize::new((rows as usize).div_ceil(32), t_count.div_ceil(16), ks),
+        tg_1d(128),
+    );
+    if ks > 1 {
+        if concurrent {
+            enc.memory_barrier_buffers();
+        }
+        let red_p = MslSplitKReduceParams {
+            t_count: t_count as u32,
+            rows,
+            k_splits: ks as u32,
+            epilogue,
+        };
+        enc.set_pipeline(splitk_reduce_pso);
+        enc.set_buffer(0, splitk_part_a, 0);
+        enc.set_buffer(1, out_bf16, 0);
+        enc.set_buffer(2, out_f32, 0);
+        enc.set_bytes(3, &red_p);
+        enc.dispatch_threadgroups(
+            MtlSize::grid_2d((rows as usize).div_ceil(256), t_count),
+            tg_1d(256),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn encode_gguf_native_op(
     enc: &mut MetalComputeEncoder<'_>,
     gemv_pso: &MetalPipeline,
@@ -1880,7 +1965,6 @@ fn encode_linear_prehad_opts(
                 (x, *use_hadamard)
             };
             if (2..16).contains(&t_count)
-                && had_flag == 0
                 && kernels.supports_simdgroup_matrix
                 && cols.is_multiple_of(64)
             {
@@ -1898,7 +1982,7 @@ fn encode_linear_prehad_opts(
                     rows,
                     cols,
                     epilogue,
-                    use_hadamard: 0,
+                    use_hadamard: had_flag,
                     _pad0: ks as u32,
                 };
                 let dst_f32 = if ks > 1 { exl3_scratch.part_a } else { out_f32 };
@@ -1936,21 +2020,12 @@ fn encode_linear_prehad_opts(
                 }
             } else {
                 let (pso, dispatch_grid, tg) = if t_count == 1 {
-                    if had_flag == 0 {
-                        let rpt = if epilogue >= 2 { 8 } else { 16 };
-                        (
-                            &kernels.gemv_nvfp4_vec,
-                            MtlSize::grid_1d((rows as usize).div_ceil(rpt)),
-                            tg_1d(128),
-                        )
-                    } else {
-                        let rpt = if epilogue >= 2 { 4 } else { 8 };
-                        (
-                            &kernels.gemv_nvfp4_had,
-                            MtlSize::grid_1d((rows as usize).div_ceil(rpt)),
-                            tg_1d(128),
-                        )
-                    }
+                    let rpt = if epilogue >= 2 { 8 } else { 16 };
+                    (
+                        &kernels.gemv_nvfp4_vec,
+                        MtlSize::grid_1d((rows as usize).div_ceil(rpt)),
+                        tg_1d(128),
+                    )
                 } else if t_count >= 16 && kernels.supports_simdgroup_matrix {
                     (
                         &kernels.gemm_mma_nvfp4,
@@ -2131,30 +2206,51 @@ fn encode_linear_prehad_opts(
             );
         }
         MetalLinear::Q8_0 { w, .. } => {
-            encode_gguf_native_op(
-                enc,
-                &kernels.gemv_q8_0_vec,
-                &kernels.linear_q8_0_bf16,
-                &kernels.gemm_mma_q8_0,
-                Some(&kernels.gemm_mma_few_q8_0),
-                &kernels.splitk_reduce_bf16,
-                exl3_scratch.part_a,
-                t_count >= 2 && kernels.supports_simdgroup_matrix && cols.is_multiple_of(64),
-                t_count >= 16
-                    && kernels.supports_simdgroup_matrix
-                    && cols.is_multiple_of(64)
-                    && rows.is_multiple_of(32),
-                allow_splitk,
-                x,
-                x_offset,
-                w,
-                out_bf16,
-                out_f32,
-                t_count,
-                rows,
-                cols,
-                epilogue,
-            );
+            let use_mma = t_count >= 16
+                && kernels.supports_simdgroup_matrix
+                && cols.is_multiple_of(64)
+                && rows.is_multiple_of(32);
+            if t_count >= 2 && (t_count < 16 || !use_mma) && cols.is_multiple_of(32) {
+                encode_q8_0_multi_op(
+                    enc,
+                    &kernels.gemv_q8_0_multi,
+                    &kernels.splitk_reduce_bf16,
+                    exl3_scratch.part_a,
+                    allow_splitk,
+                    concurrent,
+                    x,
+                    x_offset,
+                    w,
+                    out_bf16,
+                    out_f32,
+                    t_count,
+                    rows,
+                    cols,
+                    epilogue,
+                );
+            } else {
+                encode_gguf_native_op(
+                    enc,
+                    &kernels.gemv_q8_0_vec,
+                    &kernels.linear_q8_0_bf16,
+                    &kernels.gemm_mma_q8_0,
+                    Some(&kernels.gemm_mma_few_q8_0),
+                    &kernels.splitk_reduce_bf16,
+                    exl3_scratch.part_a,
+                    false,
+                    use_mma,
+                    allow_splitk,
+                    x,
+                    x_offset,
+                    w,
+                    out_bf16,
+                    out_f32,
+                    t_count,
+                    rows,
+                    cols,
+                    epilogue,
+                );
+            }
         }
     }
     let _ = dummy;
@@ -2337,21 +2433,12 @@ pub(crate) fn encode_gated_pair_prehad(
                 (x, *use_hadamard)
             };
             let (pso, dispatch_grid, tg) = if t_count == 1 {
-                if had_flag == 0 {
-                    (
-                        &kernels.gemv_nvfp4_vec,
-                        MtlSize::grid_1d((inter as usize).div_ceil(8)),
-                        tg_1d(128),
-                    )
-                } else {
-                    (
-                        &kernels.gemv_nvfp4_had,
-                        MtlSize::grid_1d((inter as usize).div_ceil(4)),
-                        tg_1d(128),
-                    )
-                }
+                (
+                    &kernels.gemv_nvfp4_vec,
+                    MtlSize::grid_1d((inter as usize).div_ceil(8)),
+                    tg_1d(128),
+                )
             } else if t_count < 16
-                && had_flag == 0
                 && kernels.supports_simdgroup_matrix
                 && cols.is_multiple_of(64)
             {
@@ -2570,30 +2657,51 @@ pub(crate) fn encode_gated_pair_prehad(
             );
         }
         MetalGatedPair::Q8_0 { w, .. } => {
-            encode_gguf_native_op(
-                enc,
-                &kernels.gemv_q8_0_vec,
-                &kernels.linear_q8_0_bf16,
-                &kernels.gemm_mma_q8_0,
-                Some(&kernels.gemm_mma_few_q8_0),
-                &kernels.splitk_reduce_bf16,
-                exl3_scratch.part_a,
-                t_count >= 2 && kernels.supports_simdgroup_matrix && cols.is_multiple_of(64),
-                t_count >= 16
-                    && kernels.supports_simdgroup_matrix
-                    && cols.is_multiple_of(64)
-                    && inter.is_multiple_of(32),
-                false,
-                x,
-                0,
-                w,
-                out_bf16,
-                dummy,
-                t_count,
-                inter,
-                cols,
-                epilogue,
-            );
+            let use_mma = t_count >= 16
+                && kernels.supports_simdgroup_matrix
+                && cols.is_multiple_of(64)
+                && inter.is_multiple_of(32);
+            if t_count >= 2 && (t_count < 16 || !use_mma) && cols.is_multiple_of(32) {
+                encode_q8_0_multi_op(
+                    enc,
+                    &kernels.gemv_q8_0_multi,
+                    &kernels.splitk_reduce_bf16,
+                    exl3_scratch.part_a,
+                    false,
+                    false,
+                    x,
+                    0,
+                    w,
+                    out_bf16,
+                    dummy,
+                    t_count,
+                    inter,
+                    cols,
+                    epilogue,
+                );
+            } else {
+                encode_gguf_native_op(
+                    enc,
+                    &kernels.gemv_q8_0_vec,
+                    &kernels.linear_q8_0_bf16,
+                    &kernels.gemm_mma_q8_0,
+                    Some(&kernels.gemm_mma_few_q8_0),
+                    &kernels.splitk_reduce_bf16,
+                    exl3_scratch.part_a,
+                    false,
+                    use_mma,
+                    false,
+                    x,
+                    0,
+                    w,
+                    out_bf16,
+                    dummy,
+                    t_count,
+                    inter,
+                    cols,
+                    epilogue,
+                );
+            }
         }
     }
 }
@@ -2936,42 +3044,110 @@ fn encode_moe_ffn(
             down_w,
             down_fmt,
         } => {
-            let up_pso = match gate_up_fmt {
-                MetalGgufExpertFormat::Q4K => &kernels.moe_up_act_q4k,
-                MetalGgufExpertFormat::Q5K => &kernels.moe_up_act_q5k,
-                MetalGgufExpertFormat::Q6K => &kernels.moe_up_act_q6k,
-                MetalGgufExpertFormat::Q8_0 => &kernels.moe_up_act_q8_0,
-                MetalGgufExpertFormat::Iq4Xs => &kernels.moe_up_act_iq4xs,
-                MetalGgufExpertFormat::Iq4Nl => &kernels.moe_up_act_iq4nl,
-            };
-            let dn_pso = match down_fmt {
-                MetalGgufExpertFormat::Q4K => &kernels.moe_down_combine_q4k,
-                MetalGgufExpertFormat::Q5K => &kernels.moe_down_combine_q5k,
-                MetalGgufExpertFormat::Q6K => &kernels.moe_down_combine_q6k,
-                MetalGgufExpertFormat::Q8_0 => &kernels.moe_down_combine_q8_0,
-                MetalGgufExpertFormat::Iq4Xs => &kernels.moe_down_combine_iq4xs,
-                MetalGgufExpertFormat::Iq4Nl => &kernels.moe_down_combine_iq4nl,
-            };
-            let gguf_up_grid = MtlSize::grid_2d((inter_u as usize).div_ceil(8), tk_total);
-            enc.set_pipeline(up_pso);
-            enc.set_buffer(0, &scratch.x_norm, 0);
-            enc.set_buffer(1, &scratch.topk_ids, 0);
-            enc.set_buffer(2, gate_up_w, 0);
-            enc.set_buffer(3, &scratch.moe_h, 0);
-            enc.set_bytes(4, &ffn_params);
-            enc.dispatch_threadgroups(gguf_up_grid, tg_1d(256));
-            if concurrent {
-                enc.memory_barrier_buffers();
-            }
+            if t_count > 1 && ne_u <= 512 {
+                enc.set_pipeline(&kernels.moe_group_active_experts);
+                enc.set_buffer(0, &scratch.topk_ids, 0);
+                enc.set_buffer(1, &scratch.moe_group_expert_ids, 0);
+                enc.set_buffer(2, &scratch.moe_group_offsets, 0);
+                enc.set_buffer(3, &scratch.moe_group_slots, 0);
+                enc.set_bytes(4, &route_params);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(1), tg_1d(256));
+                if concurrent {
+                    enc.memory_barrier_buffers();
+                }
 
-            enc.set_pipeline(dn_pso);
-            enc.set_buffer(0, &scratch.moe_h, 0);
-            enc.set_buffer(1, &scratch.topk_ids, 0);
-            enc.set_buffer(2, &scratch.topk_weights, 0);
-            enc.set_buffer(3, down_w, 0);
-            enc.set_buffer(4, &scratch.y_accum, 0);
-            enc.set_bytes(5, &ffn_params);
-            enc.dispatch_threadgroups(dn_grid, tg_1d(256));
+                let max_buckets = tk_total.min(ne_u as usize) as u32;
+                let grp_params = MslGgufGroupedMoeParams {
+                    num_active_experts: max_buckets,
+                    t_count: t_u,
+                    top_k: tk_u,
+                    h_dim: h_u,
+                    inter_dim: inter_u,
+                    act_kind,
+                };
+                let up_grp_pso = match gate_up_fmt {
+                    MetalGgufExpertFormat::Q4K => &kernels.moe_up_act_q4k_grouped,
+                    MetalGgufExpertFormat::Q5K => &kernels.moe_up_act_q5k_grouped,
+                    MetalGgufExpertFormat::Q6K => &kernels.moe_up_act_q6k_grouped,
+                    MetalGgufExpertFormat::Q8_0 => &kernels.moe_up_act_q8_0_grouped,
+                    MetalGgufExpertFormat::Iq4Xs => &kernels.moe_up_act_iq4xs_grouped,
+                    MetalGgufExpertFormat::Iq4Nl => &kernels.moe_up_act_iq4nl_grouped,
+                };
+                let dn_grp_pso = match down_fmt {
+                    MetalGgufExpertFormat::Q4K => &kernels.moe_down_combine_q4k_grouped,
+                    MetalGgufExpertFormat::Q5K => &kernels.moe_down_combine_q5k_grouped,
+                    MetalGgufExpertFormat::Q6K => &kernels.moe_down_combine_q6k_grouped,
+                    MetalGgufExpertFormat::Q8_0 => &kernels.moe_down_combine_q8_0_grouped,
+                    MetalGgufExpertFormat::Iq4Xs => &kernels.moe_down_combine_iq4xs_grouped,
+                    MetalGgufExpertFormat::Iq4Nl => &kernels.moe_down_combine_iq4nl_grouped,
+                };
+                enc.set_pipeline(up_grp_pso);
+                enc.set_buffer(0, &scratch.x_norm, 0);
+                enc.set_buffer(1, &scratch.moe_group_expert_ids, 0);
+                enc.set_buffer(2, &scratch.moe_group_offsets, 0);
+                enc.set_buffer(3, &scratch.moe_group_slots, 0);
+                enc.set_buffer(4, gate_up_w, 0);
+                enc.set_buffer(5, &scratch.moe_h, 0);
+                enc.set_bytes(6, &grp_params);
+                enc.dispatch_threadgroups(
+                    MtlSize::grid_2d((inter_u as usize).div_ceil(8), max_buckets as usize),
+                    tg_1d(256),
+                );
+                if concurrent {
+                    enc.memory_barrier_buffers();
+                }
+
+                enc.set_pipeline(dn_grp_pso);
+                enc.set_buffer(0, &scratch.moe_h, 0);
+                enc.set_buffer(1, &scratch.moe_group_expert_ids, 0);
+                enc.set_buffer(2, &scratch.moe_group_offsets, 0);
+                enc.set_buffer(3, &scratch.moe_group_slots, 0);
+                enc.set_buffer(4, &scratch.topk_weights, 0);
+                enc.set_buffer(5, down_w, 0);
+                enc.set_buffer(6, &scratch.y_accum, 0);
+                enc.set_bytes(7, &grp_params);
+                enc.dispatch_threadgroups(
+                    MtlSize::grid_2d((h_u as usize).div_ceil(16), max_buckets as usize),
+                    tg_1d(256),
+                );
+            } else {
+                let up_pso = match gate_up_fmt {
+                    MetalGgufExpertFormat::Q4K => &kernels.moe_up_act_q4k,
+                    MetalGgufExpertFormat::Q5K => &kernels.moe_up_act_q5k,
+                    MetalGgufExpertFormat::Q6K => &kernels.moe_up_act_q6k,
+                    MetalGgufExpertFormat::Q8_0 => &kernels.moe_up_act_q8_0,
+                    MetalGgufExpertFormat::Iq4Xs => &kernels.moe_up_act_iq4xs,
+                    MetalGgufExpertFormat::Iq4Nl => &kernels.moe_up_act_iq4nl,
+                };
+                let dn_pso = match down_fmt {
+                    MetalGgufExpertFormat::Q4K => &kernels.moe_down_combine_q4k,
+                    MetalGgufExpertFormat::Q5K => &kernels.moe_down_combine_q5k,
+                    MetalGgufExpertFormat::Q6K => &kernels.moe_down_combine_q6k,
+                    MetalGgufExpertFormat::Q8_0 => &kernels.moe_down_combine_q8_0,
+                    MetalGgufExpertFormat::Iq4Xs => &kernels.moe_down_combine_iq4xs,
+                    MetalGgufExpertFormat::Iq4Nl => &kernels.moe_down_combine_iq4nl,
+                };
+                let gguf_up_grid = MtlSize::grid_2d((inter_u as usize).div_ceil(8), tk_total);
+                enc.set_pipeline(up_pso);
+                enc.set_buffer(0, &scratch.x_norm, 0);
+                enc.set_buffer(1, &scratch.topk_ids, 0);
+                enc.set_buffer(2, gate_up_w, 0);
+                enc.set_buffer(3, &scratch.moe_h, 0);
+                enc.set_bytes(4, &ffn_params);
+                enc.dispatch_threadgroups(gguf_up_grid, tg_1d(256));
+                if concurrent {
+                    enc.memory_barrier_buffers();
+                }
+
+                enc.set_pipeline(dn_pso);
+                enc.set_buffer(0, &scratch.moe_h, 0);
+                enc.set_buffer(1, &scratch.topk_ids, 0);
+                enc.set_buffer(2, &scratch.topk_weights, 0);
+                enc.set_buffer(3, down_w, 0);
+                enc.set_buffer(4, &scratch.y_accum, 0);
+                enc.set_bytes(5, &ffn_params);
+                enc.dispatch_threadgroups(dn_grid, tg_1d(256));
+            }
         }
     }
     if concurrent {
@@ -3402,6 +3578,9 @@ fn collect_unified_residency_bufs<'a>(
         &scratch.moe_h,
         &scratch.shared_y,
         &scratch.y_accum,
+        &scratch.moe_group_expert_ids,
+        &scratch.moe_group_offsets,
+        &scratch.moe_group_slots,
         &scratch.exl3_x_rot,
         &scratch.exl3_x_rot_b,
         &scratch.exl3_x_rot_c,
@@ -4357,19 +4536,22 @@ impl UnifiedMetalEngine {
                     }
 
                     if !has_suf_strong
-                        && self.lm_head_supports_fused_topk()
                         && let Some(ref mtp) = self.mtp_head
+                        && (!mtp.uses_target_lm_head() || self.lm_head_supports_fused_topk())
                         && remaining >= 2
                         && draft_cap >= 1
                         && (!has_gdn || avail_seq >= 2)
                     {
                         let mtp_t0 = Instant::now();
-                        let mtp_pairs = mtp.draft_tokens_with_confs(
+                        let mtp_pairs = mtp.draft_tokens_with_confs_in_ctx(
                             &self.ctx,
                             &self.kernels,
                             &self.weights,
+                            Some(&self.kv_pool),
                             &self.scratch,
                             &self.config,
+                            slot,
+                            pos_before,
                             ptok,
                             last_hidden_row,
                             draft_cap.min(6),
@@ -9661,5 +9843,500 @@ mod tests {
             step_by_step.push(engine.decode_step_greedy(0, tok).unwrap());
         }
         assert_eq!(batched, step_by_step);
+    }
+
+    #[test]
+    fn gemma4_assistant_companion_mtp_loads_and_drafts_lossless_parity() {
+        use athanor_quant::blocks::quantize_row_q8_0;
+
+        if probe_metal_device(0).is_none() {
+            return;
+        }
+        let hidden = 64u64;
+        let dense_inter = 96u64;
+        let moe_inter = 48u64;
+        let n_exp = 4u64;
+        let top_k = 2u64;
+        let n_heads = 4u64;
+        let swa_kv_heads = 2u64;
+        let glob_kv_heads = 1u64;
+        let swa_hd = 32u64;
+        let glob_hd = 64u64;
+        let vocab = 192u64;
+
+        let kv = vec![
+            ("general.architecture", GgufMetaValue::String("gemma4".into())),
+            ("gemma4.embedding_length", GgufMetaValue::U32(hidden as u32)),
+            ("gemma4.feed_forward_length", GgufMetaValue::U32(dense_inter as u32)),
+            ("gemma4.block_count", GgufMetaValue::U32(2)),
+            ("gemma4.attention.head_count", GgufMetaValue::U32(n_heads as u32)),
+            (
+                "gemma4.attention.head_count_kv",
+                GgufMetaValue::U32Array(vec![swa_kv_heads as u32, glob_kv_heads as u32]),
+            ),
+            (
+                "gemma4.attention.sliding_window_pattern",
+                GgufMetaValue::BoolArray(vec![true, false]),
+            ),
+            ("gemma4.attention.sliding_window", GgufMetaValue::U32(64)),
+            ("gemma4.attention.key_length", GgufMetaValue::U32(glob_hd as u32)),
+            ("gemma4.attention.value_length", GgufMetaValue::U32(glob_hd as u32)),
+            ("gemma4.attention.key_length_swa", GgufMetaValue::U32(swa_hd as u32)),
+            ("gemma4.attention.value_length_swa", GgufMetaValue::U32(swa_hd as u32)),
+            ("gemma4.rope.dimension_count", GgufMetaValue::U32(glob_hd as u32)),
+            ("gemma4.rope.dimension_count_swa", GgufMetaValue::U32(swa_hd as u32)),
+            ("gemma4.rope.freq_base", GgufMetaValue::F32(1_000_000.0)),
+            ("gemma4.rope.freq_base_swa", GgufMetaValue::F32(10_000.0)),
+            ("gemma4.attention.layer_norm_rms_epsilon", GgufMetaValue::F32(1e-6)),
+            ("gemma4.expert_count", GgufMetaValue::U32(n_exp as u32)),
+            ("gemma4.expert_used_count", GgufMetaValue::U32(top_k as u32)),
+            ("gemma4.expert_feed_forward_length", GgufMetaValue::U32(moe_inter as u32)),
+            ("gemma4.final_logit_softcapping", GgufMetaValue::F32(30.0)),
+            ("gemma4.vocab_size", GgufMetaValue::U32(vocab as u32)),
+        ];
+
+        let mut raw_tensors: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::new();
+        let mut seed = 0x7711_3344_5566_7788u64;
+        let push_vals = |out: &mut Vec<(String, Vec<u64>, Vec<u8>)>,
+                         name: String,
+                         dims: Vec<u64>,
+                         vals: Vec<f32>| {
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            out.push((name, dims, bytes));
+        };
+        let push_f32 = |out: &mut Vec<(String, Vec<u64>, Vec<u8>)>,
+                        seed: &mut u64,
+                        name: String,
+                        dims: Vec<u64>,
+                        scale: f32,
+                        bias: f32| {
+            let len: usize = dims.iter().map(|&d| d as usize).product();
+            push_vals(out, name, dims, det_f32_vec(len, seed, scale, bias));
+        };
+
+        push_f32(&mut raw_tensors, &mut seed, "token_embd.weight".into(), vec![hidden, vocab], 0.5, 0.0);
+        push_f32(&mut raw_tensors, &mut seed, "output_norm.weight".into(), vec![hidden], 0.1, 1.0);
+        for l in 0..2usize {
+            let (kv_h, hd) = if l == 0 {
+                (swa_kv_heads, swa_hd)
+            } else {
+                (glob_kv_heads, glob_hd)
+            };
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_norm.weight"), vec![hidden], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_q.weight"), vec![hidden, n_heads * hd], 0.25, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_k.weight"), vec![hidden, kv_h * hd], 0.25, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_v.weight"), vec![hidden, kv_h * hd], 0.25, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_q_norm.weight"), vec![hd], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_k_norm.weight"), vec![hd], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_output.weight"), vec![n_heads * hd, hidden], 0.25, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.post_attention_norm.weight"), vec![hidden], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_norm.weight"), vec![hidden], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_gate.weight"), vec![hidden, dense_inter], 0.25, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_up.weight"), vec![hidden, dense_inter], 0.25, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_down.weight"), vec![dense_inter, hidden], 0.25, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.post_ffw_norm_1.weight"), vec![hidden], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.pre_ffw_norm_2.weight"), vec![hidden], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_gate_inp.weight"), vec![hidden, n_exp], 0.4, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_gate_inp.scale"), vec![hidden], 0.2, 8.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_gate_up_exps.weight"), vec![hidden, 2 * moe_inter, n_exp], 0.2, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_down_exps.weight"), vec![moe_inter, hidden, n_exp], 0.2, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_down_exps.scale"), vec![n_exp], 0.2, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.post_ffw_norm_2.weight"), vec![hidden], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.post_ffw_norm.weight"), vec![hidden], 0.1, 1.0);
+            push_vals(&mut raw_tensors, format!("blk.{l}.layer_output_scale.weight"), vec![1], vec![0.25]);
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tgt_path = std::env::temp_dir().join(format!(
+            "athanor_g4_tgt_{}_{}.gguf",
+            std::process::id(),
+            nanos
+        ));
+        let entries: Vec<(&str, GgmlType, &[u64], &[u8])> = raw_tensors
+            .iter()
+            .map(|(n, s, b)| (n.as_str(), GgmlType::F32, s.as_slice(), b.as_slice()))
+            .collect();
+        write_gguf_file(&tgt_path, &kv, &entries).unwrap();
+        let gguf = GgufArchive::open(&tgt_path).unwrap();
+        std::fs::remove_file(&tgt_path).unwrap();
+
+        let asst_h = 32u64;
+        let asst_inter = 64u64;
+        let asst_kv = vec![
+            ("general.architecture", GgufMetaValue::String("gemma4-assistant".into())),
+            ("gemma4-assistant.block_count", GgufMetaValue::U32(2)),
+            ("gemma4-assistant.nextn_predict_layers", GgufMetaValue::U32(3)),
+            ("gemma4-assistant.embedding_length", GgufMetaValue::U32(asst_h as u32)),
+            ("gemma4-assistant.embedding_length_out", GgufMetaValue::U32(hidden as u32)),
+            ("gemma4-assistant.feed_forward_length", GgufMetaValue::U32(asst_inter as u32)),
+            ("gemma4-assistant.attention.head_count", GgufMetaValue::U32(n_heads as u32)),
+            (
+                "gemma4-assistant.attention.head_count_kv",
+                GgufMetaValue::U32Array(vec![swa_kv_heads as u32, glob_kv_heads as u32]),
+            ),
+            (
+                "gemma4-assistant.attention.sliding_window_pattern",
+                GgufMetaValue::BoolArray(vec![true, false]),
+            ),
+            ("gemma4-assistant.attention.sliding_window", GgufMetaValue::U32(64)),
+            ("gemma4-assistant.attention.shared_kv_layers", GgufMetaValue::U32(2)),
+            ("gemma4-assistant.attention.key_length", GgufMetaValue::U32(glob_hd as u32)),
+            ("gemma4-assistant.attention.value_length", GgufMetaValue::U32(glob_hd as u32)),
+            ("gemma4-assistant.attention.key_length_swa", GgufMetaValue::U32(swa_hd as u32)),
+            ("gemma4-assistant.attention.value_length_swa", GgufMetaValue::U32(swa_hd as u32)),
+            ("gemma4-assistant.rope.freq_base", GgufMetaValue::F32(1_000_000.0)),
+            ("gemma4-assistant.rope.freq_base_swa", GgufMetaValue::F32(10_000.0)),
+            ("gemma4-assistant.attention.layer_norm_rms_epsilon", GgufMetaValue::F32(1e-6)),
+        ];
+
+        let mut asst_tensors: Vec<(String, GgmlType, Vec<u64>, Vec<u8>)> = Vec::new();
+        let push_q8 = |out: &mut Vec<(String, GgmlType, Vec<u64>, Vec<u8>)>,
+                       seed: &mut u64,
+                       name: String,
+                       dims: Vec<u64>,
+                       scale: f32| {
+            let cols = dims[0] as usize;
+            let rows: usize = dims[1..].iter().map(|&d| d as usize).product();
+            let vals = det_f32_vec(rows * cols, seed, scale, 0.0);
+            let mut bytes = Vec::with_capacity(rows * (cols / 32) * 34);
+            for r in 0..rows {
+                let row_blks = quantize_row_q8_0(&vals[r * cols..(r + 1) * cols]).unwrap();
+                for b in row_blks {
+                    bytes.extend_from_slice(&b.d.to_le_bytes());
+                    bytes.extend_from_slice(bytemuck::cast_slice(&b.qs));
+                }
+            }
+            out.push((name, GgmlType::Q8_0, dims, bytes));
+        };
+        let push_asst_f32 = |out: &mut Vec<(String, GgmlType, Vec<u64>, Vec<u8>)>,
+                             seed: &mut u64,
+                             name: String,
+                             dims: Vec<u64>,
+                             scale: f32,
+                             bias: f32| {
+            let len: usize = dims.iter().map(|&d| d as usize).product();
+            let vals = det_f32_vec(len, seed, scale, bias);
+            let mut bytes = Vec::with_capacity(len * 4);
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            out.push((name, GgmlType::F32, dims, bytes));
+        };
+
+        push_q8(&mut asst_tensors, &mut seed, "token_embd.weight".into(), vec![asst_h, vocab], 0.3);
+        push_q8(&mut asst_tensors, &mut seed, "nextn.pre_projection.weight".into(), vec![2 * hidden, asst_h], 0.25);
+        push_q8(&mut asst_tensors, &mut seed, "nextn.post_projection.weight".into(), vec![asst_h, hidden], 0.25);
+        push_asst_f32(&mut asst_tensors, &mut seed, "output_norm.weight".into(), vec![asst_h], 0.1, 1.0);
+        let mut rf = vec![1.0f32; (glob_hd / 2) as usize];
+        for v in rf.iter_mut().skip((glob_hd / 8) as usize) {
+            *v = 1e30;
+        }
+        let mut rf_bytes = Vec::with_capacity(rf.len() * 4);
+        for v in rf {
+            rf_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        asst_tensors.push(("rope_freqs.weight".into(), GgmlType::F32, vec![glob_hd / 2], rf_bytes));
+
+        for l in 0..2usize {
+            let hd = if l == 0 { swa_hd } else { glob_hd };
+            push_asst_f32(&mut asst_tensors, &mut seed, format!("blk.{l}.attn_norm.weight"), vec![asst_h], 0.1, 1.0);
+            push_q8(&mut asst_tensors, &mut seed, format!("blk.{l}.attn_q.weight"), vec![asst_h, n_heads * hd], 0.2);
+            push_asst_f32(&mut asst_tensors, &mut seed, format!("blk.{l}.attn_q_norm.weight"), vec![hd], 0.1, 1.0);
+            push_q8(&mut asst_tensors, &mut seed, format!("blk.{l}.attn_output.weight"), vec![n_heads * hd, asst_h], 0.2);
+            push_asst_f32(&mut asst_tensors, &mut seed, format!("blk.{l}.post_attention_norm.weight"), vec![asst_h], 0.1, 1.0);
+            push_asst_f32(&mut asst_tensors, &mut seed, format!("blk.{l}.ffn_norm.weight"), vec![asst_h], 0.1, 1.0);
+            push_q8(&mut asst_tensors, &mut seed, format!("blk.{l}.ffn_gate.weight"), vec![asst_h, asst_inter], 0.2);
+            push_q8(&mut asst_tensors, &mut seed, format!("blk.{l}.ffn_up.weight"), vec![asst_h, asst_inter], 0.2);
+            push_q8(&mut asst_tensors, &mut seed, format!("blk.{l}.ffn_down.weight"), vec![asst_inter, asst_h], 0.2);
+            push_asst_f32(&mut asst_tensors, &mut seed, format!("blk.{l}.post_ffw_norm.weight"), vec![asst_h], 0.1, 1.0);
+            push_asst_f32(&mut asst_tensors, &mut seed, format!("blk.{l}.layer_output_scale.weight"), vec![1], 0.0, 0.3);
+        }
+
+        let asst_path = std::env::temp_dir().join(format!(
+            "athanor_g4_asst_{}_{}.gguf",
+            std::process::id(),
+            nanos
+        ));
+        let asst_entries: Vec<(&str, GgmlType, &[u64], &[u8])> = asst_tensors
+            .iter()
+            .map(|(n, ty, s, b)| (n.as_str(), *ty, s.as_slice(), b.as_slice()))
+            .collect();
+        write_gguf_file(&asst_path, &asst_kv, &asst_entries).unwrap();
+
+        let cfg = gguf.model_config().expect("gemma4 config").clone();
+        let opts = UnifiedOptions {
+            quant: UnifiedQuantPref::Bf16,
+            max_slots: 1,
+            max_seq_len: 128,
+            companion_mtp_path: Some(asst_path.clone()),
+            ..UnifiedOptions::default()
+        };
+        let mut eng_spec = UnifiedMetalEngine::open_from_source(&gguf, cfg.clone(), opts.clone()).unwrap();
+        std::fs::remove_file(&asst_path).unwrap();
+        assert!(eng_spec.mtp_head.is_some());
+        assert!(!eng_spec.mtp_head.as_ref().unwrap().uses_target_lm_head());
+
+        let mut opts_plain = opts;
+        opts_plain.companion_mtp_path = None;
+        let mut eng_plain = UnifiedMetalEngine::open_from_source(&gguf, cfg, opts_plain).unwrap();
+        eng_plain.set_spec_enabled(false);
+        eng_spec.set_spec_enabled(true);
+
+        let prompt = [3u32, 11, 29, 47, 71, 89];
+        let greedy = SamplingParams::default();
+        let (plain_toks, _) = eng_plain
+            .generate_stream(0, &prompt, 12, false, &greedy, None, None, |_| true)
+            .unwrap();
+        let (spec_toks, _) = eng_spec
+            .generate_stream(0, &prompt, 12, false, &greedy, None, None, |_| true)
+            .unwrap();
+        assert_eq!(plain_toks.len(), 12);
+        assert_eq!(plain_toks, spec_toks);
+    }
+
+    #[test]
+    fn round2_nvfp4_had_q8_multi_and_grouped_gguf_moe_parity() {
+        if probe_metal_device(0).is_none() {
+            return;
+        }
+        let ctx = MetalContext::open(0).unwrap();
+        let kernels = MetalKernels::compile_and_load(&ctx).unwrap();
+        let mut seed = 0x524F_554E_4432_0001u64;
+        let f32_to_bf16_u16 = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let lsb = (bits >> 16) & 1;
+            ((bits.wrapping_add(0x7FFF).wrapping_add(lsb)) >> 16) as u16
+        };
+        let bf16_u16_to_f32 = |b: u16| -> f32 { f32::from_bits((b as u32) << 16) };
+        let to_bf16 = |v: &[f32]| -> Vec<u16> {
+            v.iter().map(|&x| f32_to_bf16_u16(x)).collect()
+        };
+        let to_f32 = |v: &[u16]| -> Vec<f32> {
+            v.iter().map(|&b| bf16_u16_to_f32(b)).collect()
+        };
+
+        let mut cfg = ModelConfig::tiny_dense();
+        cfg.hidden_size = 64;
+        cfg.intermediate_size = 64;
+        cfg.moe = Some(athanor_ir::model::MoeConfig {
+            num_experts: 8,
+            num_experts_per_tok: 2,
+            moe_intermediate_size: 64,
+            shared_expert_intermediate_size: None,
+            norm_topk_prob: true,
+        });
+        let scratch = MetalScratch::allocate(&ctx, &cfg, 64).unwrap();
+        let exl3 = scratch.exl3_refs();
+
+        // 1. NVFP4 inline WHT-16 (`use_hadamard = 1`, `x_had = None`) at T=1 & T=5.
+        let (rows_nv, cols_nv) = (64usize, 128usize);
+        let x_nv_f = det_f32_vec(5 * cols_nv, &mut seed, 0.5, 0.0);
+        let x_nv_b = to_bf16(&x_nv_f);
+        let w_nv_b = to_bf16(&det_f32_vec(rows_nv * cols_nv, &mut seed, 0.4, 0.0));
+        let w_nv_f = to_f32(&w_nv_b);
+        let (nv_packed, nv_scales, nv_s2) =
+            crate::metal::quantize_bf16_to_nvfp4_host(&w_nv_b, rows_nv, cols_nv, true);
+        let nv_mat = MetalLinear::Nvfp4 {
+            packed: ctx.upload_bytes(&nv_packed).unwrap(),
+            scales: ctx.upload_bytes(&nv_scales).unwrap(),
+            scale2: ctx.upload_pod(&[nv_s2]).unwrap(),
+            scale2_host: nv_s2,
+            rows: rows_nv as u32,
+            cols: cols_nv as u32,
+            use_hadamard: 1,
+        };
+        let x_nv_dev = ctx.upload_pod(&x_nv_b).unwrap();
+        let out_nv_dev = ctx.alloc_zeroed(5 * rows_nv * 2).unwrap();
+        for t in [1usize, 5usize] {
+            let mut cmd = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd.compute_encoder().unwrap();
+                encode_linear_prehad_opts(
+                    &mut enc,
+                    &kernels,
+                    &scratch.dummy,
+                    exl3,
+                    &nv_mat,
+                    &x_nv_dev,
+                    None,
+                    0,
+                    &out_nv_dev,
+                    &scratch.dummy,
+                    t,
+                    0,
+                    true,
+                    false,
+                );
+                enc.end();
+            }
+            cmd.commit_and_wait().unwrap();
+            let mut got_b = vec![0u16; t * rows_nv];
+            out_nv_dev.read_pod(0, &mut got_b).unwrap();
+            let got_f = to_f32(&got_b);
+            let mut ref_f = vec![0.0f32; t * rows_nv];
+            for ti in 0..t {
+                for r in 0..rows_nv {
+                    let mut acc = 0.0f32;
+                    for c in 0..cols_nv {
+                        acc += bf16_u16_to_f32(x_nv_b[ti * cols_nv + c]) * w_nv_f[r * cols_nv + c];
+                    }
+                    ref_f[ti * rows_nv + r] = acc;
+                }
+            }
+            let cos = cosine_sim(&got_f, &ref_f);
+            assert!(cos > 0.97, "NVFP4 inline hadamard T={t} cos={cos}");
+        }
+
+        // 2. Q8_0 multi-token (`gemv_q8_0_multi`, cols=96 non-64-aligned, T=6) vs T=1 `gemv_q8_0_vec`.
+        let (rows_q8, cols_q8, t_q8) = (64usize, 96usize, 6usize);
+        let q8_w_f = det_f32_vec(rows_q8 * cols_q8, &mut seed, 0.4, 0.0);
+        let mut q8_bytes = Vec::with_capacity(rows_q8 * (cols_q8 / 32) * 34);
+        for r in 0..rows_q8 {
+            let blks = athanor_quant::blocks::quantize_row_q8_0(&q8_w_f[r * cols_q8..(r + 1) * cols_q8]).unwrap();
+            q8_bytes.extend_from_slice(bytemuck::cast_slice(&blks));
+        }
+        let q8_mat = MetalLinear::Q8_0 {
+            w: ctx.upload_bytes(&q8_bytes).unwrap(),
+            rows: rows_q8 as u32,
+            cols: cols_q8 as u32,
+        };
+        let x_q8_b = to_bf16(&det_f32_vec(t_q8 * cols_q8, &mut seed, 0.5, 0.0));
+        let x_q8_dev = ctx.upload_pod(&x_q8_b).unwrap();
+        let out_q8_multi = ctx.alloc_zeroed(t_q8 * rows_q8 * 2).unwrap();
+        let out_q8_t1 = ctx.alloc_zeroed(rows_q8 * 2).unwrap();
+        {
+            let mut cmd = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd.compute_encoder().unwrap();
+                encode_linear_prehad_opts(
+                    &mut enc,
+                    &kernels,
+                    &scratch.dummy,
+                    exl3,
+                    &q8_mat,
+                    &x_q8_dev,
+                    None,
+                    0,
+                    &out_q8_multi,
+                    &scratch.dummy,
+                    t_q8,
+                    0,
+                    true,
+                    false,
+                );
+                enc.end();
+            }
+            cmd.commit_and_wait().unwrap();
+        }
+        let mut got_q8_b = vec![0u16; t_q8 * rows_q8];
+        out_q8_multi.read_pod(0, &mut got_q8_b).unwrap();
+        let got_q8_f = to_f32(&got_q8_b);
+        for ti in 0..t_q8 {
+            let mut cmd = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd.compute_encoder().unwrap();
+                encode_linear_prehad_opts(
+                    &mut enc,
+                    &kernels,
+                    &scratch.dummy,
+                    exl3,
+                    &q8_mat,
+                    &x_q8_dev,
+                    None,
+                    ti * cols_q8 * 2,
+                    &out_q8_t1,
+                    &scratch.dummy,
+                    1,
+                    0,
+                    true,
+                    false,
+                );
+                enc.end();
+            }
+            cmd.commit_and_wait().unwrap();
+            let mut ref_t1_b = vec![0u16; rows_q8];
+            out_q8_t1.read_pod(0, &mut ref_t1_b).unwrap();
+            let ref_t1_f = to_f32(&ref_t1_b);
+            let cos = cosine_sim(&got_q8_f[ti * rows_q8..(ti + 1) * rows_q8], &ref_t1_f);
+            assert!(cos > 0.9999, "gemv_q8_0_multi T={t_q8} tok={ti} cos={cos}");
+        }
+
+        // 3. Grouped multi-token GGUF Q8_0 MoE (T=6) vs T=1 per-token `encode_moe_ffn` parity.
+        let (h_moe, inter_moe, n_exp, tk, t_moe) = (64usize, 64usize, 8usize, 2usize, 6usize);
+        let router_f = det_f32_vec(n_exp * h_moe, &mut seed, 0.4, 0.0);
+        let router_b = to_bf16(&router_f);
+        let gu_f = det_f32_vec(n_exp * 2 * inter_moe * h_moe, &mut seed, 0.25, 0.0);
+        let mut gu_q8 = Vec::with_capacity(n_exp * 2 * inter_moe * (h_moe / 32) * 34);
+        for r in 0..(n_exp * 2 * inter_moe) {
+            let blks = athanor_quant::blocks::quantize_row_q8_0(&gu_f[r * h_moe..(r + 1) * h_moe]).unwrap();
+            gu_q8.extend_from_slice(bytemuck::cast_slice(&blks));
+        }
+        let dn_f = det_f32_vec(n_exp * h_moe * inter_moe, &mut seed, 0.25, 0.0);
+        let mut dn_q8 = Vec::with_capacity(n_exp * h_moe * (inter_moe / 32) * 34);
+        for r in 0..(n_exp * h_moe) {
+            let blks = athanor_quant::blocks::quantize_row_q8_0(&dn_f[r * inter_moe..(r + 1) * inter_moe]).unwrap();
+            dn_q8.extend_from_slice(bytemuck::cast_slice(&blks));
+        }
+        let moe = MetalMoeWeights {
+            router_w: MetalLinear::Bf16 {
+                w: ctx.upload_pod(&router_b).unwrap(),
+                rows: n_exp as u32,
+                cols: h_moe as u32,
+            },
+            router_bias: None,
+            router_norm_w: None,
+            expert_out_scale: None,
+            routed_scaling_factor: 1.0,
+            sigmoid_router: false,
+            experts: MetalExperts::Gguf {
+                gate_up_w: ctx.upload_bytes(&gu_q8).unwrap(),
+                gate_up_fmt: MetalGgufExpertFormat::Q8_0,
+                down_w: ctx.upload_bytes(&dn_q8).unwrap(),
+                down_fmt: MetalGgufExpertFormat::Q8_0,
+            },
+            shared_gate_up: None,
+            shared_down: None,
+            shared_gate_w: None,
+            num_experts: n_exp as u32,
+            top_k: tk as u32,
+            expert_inter: inter_moe as u32,
+            norm_topk_prob: true,
+        };
+        let x_moe_b = to_bf16(&det_f32_vec(t_moe * h_moe, &mut seed, 0.5, 0.0));
+        scratch.x_norm.write_pod(0, &x_moe_b).unwrap();
+        {
+            let mut cmd = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd.compute_encoder().unwrap();
+                encode_moe_ffn(&mut enc, &kernels, &moe, &scratch.x_norm, &scratch, h_moe, t_moe, 0, false);
+                enc.end();
+            }
+            cmd.commit_and_wait().unwrap();
+        }
+        let mut grp_b = vec![0u16; t_moe * h_moe];
+        scratch.branch_out.read_pod(0, &mut grp_b).unwrap();
+        let grp_f = to_f32(&grp_b);
+
+        for ti in 0..t_moe {
+            scratch.x_norm.write_pod(0, &x_moe_b[ti * h_moe..(ti + 1) * h_moe]).unwrap();
+            let mut cmd = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd.compute_encoder().unwrap();
+                encode_moe_ffn(&mut enc, &kernels, &moe, &scratch.x_norm, &scratch, h_moe, 1, 0, false);
+                enc.end();
+            }
+            cmd.commit_and_wait().unwrap();
+            let mut ref_b = vec![0u16; h_moe];
+            scratch.branch_out.read_pod(0, &mut ref_b).unwrap();
+            let ref_f = to_f32(&ref_b);
+            let cos = cosine_sim(&grp_f[ti * h_moe..(ti + 1) * h_moe], &ref_f);
+            assert!(cos > 0.9999, "grouped Q8_0 MoE T={t_moe} tok={ti} cos={cos}");
+        }
     }
 }

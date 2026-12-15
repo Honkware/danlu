@@ -385,8 +385,37 @@ kernel void linear_fp8(
     }
 }
 
-inline void unpack_x_blk16_nvfp4(
+inline void hadamard16_f32x4(
+    thread float4& b0,
+    thread float4& b1,
+    thread float4& b2,
+    thread float4& b3
+) {
+    b0 = float4(b0.x + b0.y, b0.x - b0.y, b0.z + b0.w, b0.z - b0.w);
+    b1 = float4(b1.x + b1.y, b1.x - b1.y, b1.z + b1.w, b1.z - b1.w);
+    b2 = float4(b2.x + b2.y, b2.x - b2.y, b2.z + b2.w, b2.z - b2.w);
+    b3 = float4(b3.x + b3.y, b3.x - b3.y, b3.z + b3.w, b3.z - b3.w);
+    b0 = float4(b0.xy + b0.zw, b0.xy - b0.zw);
+    b1 = float4(b1.xy + b1.zw, b1.xy - b1.zw);
+    b2 = float4(b2.xy + b2.zw, b2.xy - b2.zw);
+    b3 = float4(b3.xy + b3.zw, b3.xy - b3.zw);
+    float4 s0 = b0 + b1;
+    b1 = b0 - b1;
+    b0 = s0;
+    float4 s2 = b2 + b3;
+    b3 = b2 - b3;
+    b2 = s2;
+    float4 u0 = (b0 + b2) * 0.25f;
+    b2 = (b0 - b2) * 0.25f;
+    b0 = u0;
+    float4 u1 = (b1 + b3) * 0.25f;
+    b3 = (b1 - b3) * 0.25f;
+    b1 = u1;
+}
+
+inline void unpack_x_blk16_nvfp4_opt(
     device const ushort4* xt,
+    bool use_had,
     thread float2& x04_l,
     thread float2& x15_l,
     thread float2& x26_l,
@@ -400,6 +429,9 @@ inline void unpack_x_blk16_nvfp4(
     float4 fx1 = bf16x4_to_f32x4(xt[1]);
     float4 fx2 = bf16x4_to_f32x4(xt[2]);
     float4 fx3 = bf16x4_to_f32x4(xt[3]);
+    if (use_had) {
+        hadamard16_f32x4(fx0, fx1, fx2, fx3);
+    }
     x04_l = float2(fx0.x, fx1.x);
     x15_l = float2(fx0.y, fx1.y);
     x26_l = float2(fx0.z, fx1.z);
@@ -408,6 +440,22 @@ inline void unpack_x_blk16_nvfp4(
     x15_h = float2(fx2.y, fx3.y);
     x26_h = float2(fx2.z, fx3.z);
     x37_h = float2(fx2.w, fx3.w);
+}
+
+inline void unpack_x_blk16_nvfp4(
+    device const ushort4* xt,
+    thread float2& x04_l,
+    thread float2& x15_l,
+    thread float2& x26_l,
+    thread float2& x37_l,
+    thread float2& x04_h,
+    thread float2& x15_h,
+    thread float2& x26_h,
+    thread float2& x37_h
+) {
+    unpack_x_blk16_nvfp4_opt(
+        xt, false, x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h
+    );
 }
 
 // NVFP4 GEMV (t_count == 1): cols must be divisible by 16, pre-Hadamard inputs expected.
@@ -1530,7 +1578,7 @@ kernel void splitk_reduce_bf16(
 }
 
 // Multi-row coalesced NVFP4 GEMV (t_count == 1): 4 rows/simdgroup linear (16 rows/TG),
-// 2 pairs/simdgroup gated (8 pairs/TG), pre-Hadamard inputs expected.
+// 2 pairs/simdgroup gated (8 pairs/TG); supports optional inline WHT-16 (p.use_hadamard != 0).
 // 2-block packed_uint4 (16B) unrolled reads maximize x reuse and L1 cache utilization.
 // Grid: linear=(ceil(rows / 16), 1, 1), gated=(ceil(rows / 8), 1, 1), TG=(128, 1, 1).
 kernel void gemv_nvfp4_vec(
@@ -1546,6 +1594,7 @@ kernel void gemv_nvfp4_vec(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     bool gated = p.epilogue >= 2u;
+    bool use_had = p.use_hadamard != 0u;
     uint half_cols = p.cols >> 1;
     uint blk_cols = p.cols >> 4;
     uint even_blk_cols = blk_cols & ~1u;
@@ -1583,12 +1632,12 @@ kernel void gemv_nvfp4_vec(
             packed_uchar2 sc_2 = *(reinterpret_cast<device const packed_uchar2*>(s2 + gb2));
             packed_uchar2 sc_3 = *(reinterpret_cast<device const packed_uchar2*>(s3 + gb2));
             float2 x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h;
-            unpack_x_blk16_nvfp4(x4 + (gb2 << 2u), x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
+            unpack_x_blk16_nvfp4_opt(x4 + (gb2 << 2u), use_had, x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             a0 += dot_nvfp4_w04_blk(uint2(wq0[0], wq0[1]), sc_0[0], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             a1 += dot_nvfp4_w04_blk(uint2(wq1[0], wq1[1]), sc_1[0], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             a2 += dot_nvfp4_w04_blk(uint2(wq2[0], wq2[1]), sc_2[0], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             a3 += dot_nvfp4_w04_blk(uint2(wq3[0], wq3[1]), sc_3[0], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
-            unpack_x_blk16_nvfp4(x4 + ((gb2 + 1u) << 2u), x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
+            unpack_x_blk16_nvfp4_opt(x4 + ((gb2 + 1u) << 2u), use_had, x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             a0 += dot_nvfp4_w04_blk(uint2(wq0[2], wq0[3]), sc_0[1], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             a1 += dot_nvfp4_w04_blk(uint2(wq1[2], wq1[3]), sc_1[1], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             a2 += dot_nvfp4_w04_blk(uint2(wq2[2], wq2[3]), sc_2[1], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
@@ -1597,7 +1646,7 @@ kernel void gemv_nvfp4_vec(
         if (even_blk_cols < blk_cols && lane == 0u) {
             uint gb = even_blk_cols;
             float2 x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h;
-            unpack_x_blk16_nvfp4(x4 + (gb << 2u), x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
+            unpack_x_blk16_nvfp4_opt(x4 + (gb << 2u), use_had, x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             a0 += dot_nvfp4_w04_blk(wp0[gb], s0[gb], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             a1 += dot_nvfp4_w04_blk(wp1[gb], s1[gb], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             a2 += dot_nvfp4_w04_blk(wp2[gb], s2[gb], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
@@ -1642,12 +1691,12 @@ kernel void gemv_nvfp4_vec(
             packed_uchar2 sc_u0 = *(reinterpret_cast<device const packed_uchar2*>(su0 + gb2));
             packed_uchar2 sc_u1 = *(reinterpret_cast<device const packed_uchar2*>(su1 + gb2));
             float2 x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h;
-            unpack_x_blk16_nvfp4(x4 + (gb2 << 2u), x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
+            unpack_x_blk16_nvfp4_opt(x4 + (gb2 << 2u), use_had, x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             ag0 += dot_nvfp4_w04_blk(uint2(wqg0[0], wqg0[1]), sc_g0[0], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             ag1 += dot_nvfp4_w04_blk(uint2(wqg1[0], wqg1[1]), sc_g1[0], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             au0 += dot_nvfp4_w04_blk(uint2(wqu0[0], wqu0[1]), sc_u0[0], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             au1 += dot_nvfp4_w04_blk(uint2(wqu1[0], wqu1[1]), sc_u1[0], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
-            unpack_x_blk16_nvfp4(x4 + ((gb2 + 1u) << 2u), x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
+            unpack_x_blk16_nvfp4_opt(x4 + ((gb2 + 1u) << 2u), use_had, x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             ag0 += dot_nvfp4_w04_blk(uint2(wqg0[2], wqg0[3]), sc_g0[1], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             ag1 += dot_nvfp4_w04_blk(uint2(wqg1[2], wqg1[3]), sc_g1[1], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             au0 += dot_nvfp4_w04_blk(uint2(wqu0[2], wqu0[3]), sc_u0[1], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
@@ -1656,7 +1705,7 @@ kernel void gemv_nvfp4_vec(
         if (even_blk_cols < blk_cols && lane == 0u) {
             uint gb = even_blk_cols;
             float2 x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h;
-            unpack_x_blk16_nvfp4(x4 + (gb << 2u), x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
+            unpack_x_blk16_nvfp4_opt(x4 + (gb << 2u), use_had, x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             ag0 += dot_nvfp4_w04_blk(wg0[gb], sg0[gb], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             ag1 += dot_nvfp4_w04_blk(wg1[gb], sg1[gb], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
             au0 += dot_nvfp4_w04_blk(wu0[gb], su0[gb], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
@@ -1963,26 +2012,29 @@ mod tests {
         let dummy_f32 = ctx.alloc_zeroed(4 * rows * 4).unwrap();
 
         let pso_nvfp4 = lib.pipeline("gemv_nvfp4").unwrap();
+        let pso_nvfp4_had = lib.pipeline("gemv_nvfp4_had").unwrap();
         let pso_nvfp4_vec = lib.pipeline("gemv_nvfp4_vec").unwrap();
+        let pso_lin_nvfp4 = lib.pipeline("linear_nvfp4").unwrap();
         let pso_mma_nvfp4 = lib.pipeline("gemm_mma_nvfp4").unwrap();
         let pso_few_nvfp4 = lib.pipeline("gemm_mma_few_nvfp4").unwrap();
         let pso_splitk = lib.pipeline("splitk_reduce_bf16").unwrap();
 
-        for epilogue in [0u32, 2u32] {
+        for (epilogue, use_hadamard) in [(0u32, 0u32), (2u32, 0u32), (0u32, 1u32), (2u32, 1u32)] {
             let p = MslLinearParams {
                 t_count: 1,
                 rows: rows as u32,
                 cols: cols as u32,
                 epilogue,
-                use_hadamard: 0,
+                use_hadamard,
                 _pad0: 0,
             };
             let g_ref = if epilogue >= 2 { rows.div_ceil(4) } else { rows.div_ceil(8) };
             let g_vec = if epilogue >= 2 { rows.div_ceil(8) } else { rows.div_ceil(16) };
+            let ref_pso = if use_hadamard != 0 { &pso_nvfp4_had } else { &pso_nvfp4 };
             let mut cmd = ctx.command_buffer().unwrap();
             {
                 let mut enc = cmd.compute_encoder().unwrap();
-                enc.set_pipeline(&pso_nvfp4);
+                enc.set_pipeline(ref_pso);
                 enc.set_buffer(0, &x_dev, 0);
                 enc.set_buffer(1, &wp_dev, 0);
                 enc.set_buffer(2, &ws_dev, 0);
@@ -2008,7 +2060,86 @@ mod tests {
             let mut b = vec![0u16; rows];
             out_ref_dev.read_pod(0, &mut a).unwrap();
             out_vec_dev.read_pod(0, &mut b).unwrap();
-            assert_eq!(a, b, "gemv_nvfp4_vec epilogue={epilogue} mismatch vs gemv_nvfp4");
+            assert_eq!(
+                a, b,
+                "gemv_nvfp4_vec epilogue={epilogue} had={use_hadamard} mismatch"
+            );
+        }
+
+        // 2. gemm_mma_few_nvfp4 with use_hadamard=1 (linear & gated) vs gemm_mma_nvfp4 & linear_nvfp4.
+        for epilogue in [0u32, 2u32] {
+            let p_had = MslLinearParams {
+                t_count: 4,
+                rows: rows as u32,
+                cols: cols as u32,
+                epilogue,
+                use_hadamard: 1,
+                _pad0: 0,
+            };
+            let mut cmd = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd.compute_encoder().unwrap();
+                enc.set_pipeline(&pso_mma_nvfp4);
+                enc.set_buffer(0, &x_dev, 0);
+                enc.set_buffer(1, &wp_dev, 0);
+                enc.set_buffer(2, &ws_dev, 0);
+                enc.set_buffer(3, &sc2_dev, 0);
+                enc.set_buffer(4, &out_ref_dev, 0);
+                enc.set_buffer(5, &dummy_f32, 0);
+                enc.set_bytes(6, &p_had);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(rows.div_ceil(32), 1), MtlSize::grid_1d(128));
+
+                enc.set_pipeline(&pso_few_nvfp4);
+                enc.set_buffer(0, &x_dev, 0);
+                enc.set_buffer(1, &wp_dev, 0);
+                enc.set_buffer(2, &ws_dev, 0);
+                enc.set_buffer(3, &sc2_dev, 0);
+                enc.set_buffer(4, &out_vec_dev, 0);
+                enc.set_buffer(5, &dummy_f32, 0);
+                enc.set_bytes(6, &p_had);
+                enc.dispatch_threadgroups(
+                    MtlSize::grid_3d(rows.div_ceil(32), 1, 1),
+                    MtlSize::grid_1d(128),
+                );
+                enc.end();
+            }
+            cmd.commit_and_wait().unwrap();
+            let mut mma_ref = vec![0u16; 4 * rows];
+            let mut mma_few = vec![0u16; 4 * rows];
+            out_ref_dev.read_pod(0, &mut mma_ref).unwrap();
+            out_vec_dev.read_pod(0, &mut mma_few).unwrap();
+            assert_eq!(
+                mma_ref, mma_few,
+                "gemm_mma_few_nvfp4 had=1 ep={epilogue} mismatch vs gemm_mma_nvfp4"
+            );
+
+            let mut cmd2 = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd2.compute_encoder().unwrap();
+                enc.set_pipeline(&pso_lin_nvfp4);
+                enc.set_buffer(0, &x_dev, 0);
+                enc.set_buffer(1, &wp_dev, 0);
+                enc.set_buffer(2, &ws_dev, 0);
+                enc.set_buffer(3, &sc2_dev, 0);
+                enc.set_buffer(4, &out_ref_dev, 0);
+                enc.set_buffer(5, &dummy_f32, 0);
+                enc.set_bytes(6, &p_had);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(rows.div_ceil(8), 1), MtlSize::grid_1d(256));
+                enc.end();
+            }
+            cmd2.commit_and_wait().unwrap();
+            let mut lin_a = vec![0u16; 4 * rows];
+            out_ref_dev.read_pod(0, &mut lin_a).unwrap();
+            for i in 0..lin_a.len() {
+                let r_f = half::bf16::from_bits(lin_a[i]).to_f32();
+                let m_f = half::bf16::from_bits(mma_few[i]).to_f32();
+                let tol = r_f.abs() * 0.03 + 0.1;
+                let d = (r_f - m_f).abs();
+                assert!(
+                    d <= tol,
+                    "gemm_mma_few_nvfp4 vs linear_nvfp4 had=1 ep={epilogue} idx={i}: d={d} tol={tol}"
+                );
+            }
         }
 
         // 2. gemm_mma_few_nvfp4 (k_splits=1 and k_splits=2 + splitk_reduce_bf16) vs gemm_mma_nvfp4.
