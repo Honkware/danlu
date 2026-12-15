@@ -1855,6 +1855,123 @@ kernel void moe_route_and_shared_gate(
     }
 }
 
+// Sigmoid/softmax router with optional expert score bias (`exp_probs_b.bias`),
+// top-K selection (tie-break on smaller ID), routed scaling factor, and shared expert gate.
+// Grid: (t_count, 1, 1), Threadgroup: (256, 1, 1). Supports num_experts <= 512.
+kernel void moe_route_sigmoid_and_shared_gate(
+    device const float* logits [[buffer(0)]],
+    device const ushort* x [[buffer(1)]],
+    device const ushort* shared_gate_w [[buffer(2)]],
+    device const float* router_bias [[buffer(3)]],
+    device uint* out_ids [[buffer(4)]],
+    device float* out_weights [[buffer(5)]],
+    device float* out_shared_scale [[buffer(6)]],
+    constant MslMoeRouteParams& p [[buffer(7)]],
+    constant float& routed_scaling_factor [[buffer(8)]],
+    constant uint& has_bias [[buffer(9)]],
+    constant uint& use_sigmoid [[buffer(10)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint t_idx [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_probs[512];
+    threadgroup float sm_choice[512];
+    threadgroup uint sm_used[512];
+    threadgroup float sm_f[8];
+    threadgroup uint sm_u[8];
+
+    if (t_idx >= p.t_count) {
+        return;
+    }
+
+    uint ne = min(p.num_experts, 512u);
+    ulong l_base = ulong(t_idx) * ulong(p.num_experts);
+
+    if (use_sigmoid != 0u) {
+        for (uint e = tid; e < ne; e += 256u) {
+            float pv = sigmoid_clamped_f32(logits[l_base + ulong(e)]);
+            sm_probs[e] = pv;
+            sm_choice[e] = (has_bias != 0u) ? (pv + router_bias[e]) : pv;
+            sm_used[e] = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        float loc_max = NEG_INF_SENTINEL;
+        for (uint e = tid; e < ne; e += 256u) {
+            float lv = logits[l_base + ulong(e)];
+            sm_probs[e] = lv;
+            sm_used[e] = 0u;
+            loc_max = max(loc_max, lv);
+        }
+        float gmax = block256_max_f32(loc_max, tid, simd_id, lane, sm_f);
+
+        float loc_sum = 0.0f;
+        for (uint e = tid; e < ne; e += 256u) {
+            float ex = exp(sm_probs[e] - gmax);
+            sm_probs[e] = ex;
+            loc_sum += ex;
+        }
+        float gsum = block256_sum(loc_sum, tid, simd_id, lane, sm_f);
+        float inv_sum = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
+        for (uint e = tid; e < ne; e += 256u) {
+            float pv = sm_probs[e] * inv_sum;
+            sm_probs[e] = pv;
+            sm_choice[e] = (has_bias != 0u) ? (pv + router_bias[e]) : pv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (p.has_shared_gate != 0u) {
+        ulong x_base = ulong(t_idx) * ulong(p.h_dim);
+        float d_dot = 0.0f;
+        for (uint d = tid; d < p.h_dim; d += 256u) {
+            d_dot += bf16_to_f32(x[x_base + ulong(d)]) * bf16_to_f32(shared_gate_w[d]);
+        }
+        float tot_sg = block256_sum(d_dot, tid, simd_id, lane, sm_f);
+        if (tid == 0u) {
+            out_shared_scale[t_idx] = sigmoid_clamped_f32(tot_sg);
+        }
+    } else if (tid == 0u) {
+        out_shared_scale[t_idx] = 1.0f;
+    }
+
+    float sel_sum = 0.0f;
+    ulong out_base = ulong(t_idx) * ulong(p.top_k);
+    for (uint k_i = 0u; k_i < p.top_k; ++k_i) {
+        float best_p = NEG_INF_SENTINEL;
+        uint best_e = 0xFFFFFFFFu;
+        for (uint e = tid; e < ne; e += 256u) {
+            if (sm_used[e] == 0u) {
+                float cv = sm_choice[e];
+                if (best_e == 0xFFFFFFFFu || cv > best_p) {
+                    best_p = cv;
+                    best_e = e;
+                }
+            }
+        }
+        float win_c = block256_max_f32(best_p, tid, simd_id, lane, sm_f);
+        uint cand_id = (best_e != 0xFFFFFFFFu && best_p == win_c) ? best_e : 0xFFFFFFFFu;
+        uint win_e = block256_min_u32(cand_id, tid, simd_id, lane, sm_u);
+        if (tid == 0u && win_e < ne) {
+            sm_used[win_e] = 1u;
+            float raw_w = sm_probs[win_e];
+            out_ids[out_base + ulong(k_i)] = win_e;
+            out_weights[out_base + ulong(k_i)] = raw_w;
+            sel_sum += raw_w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        float denom = (p.norm_topk_prob != 0u) ? max(sel_sum, 1e-20f) : 1.0f;
+        float scale = routed_scaling_factor / denom;
+        for (uint k_i = 0u; k_i < p.top_k; ++k_i) {
+            out_weights[out_base + ulong(k_i)] *= scale;
+        }
+    }
+}
+
 // MoE gate+up activation kernel (BF16), handles arbitrary t_count >= 1 and top_k.
 // Grid: (ceil(inter_dim / 8), t_count * top_k, 1), Threadgroup: (256, 1, 1).
 kernel void moe_up_act_bf16(

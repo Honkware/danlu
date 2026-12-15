@@ -1,4 +1,4 @@
-use crate::blocks::{BlockQ4_0, BlockQ8_0, QuantFormat, UE4M3_LUT, encode_ue4m3};
+use crate::blocks::{BlockIq4Nl, BlockQ4_0, BlockQ8_0, QuantFormat, UE4M3_LUT, encode_ue4m3};
 use crate::checkpoint::{
     DEFAULT_GGUF_ALIGNMENT, GGUF_MAGIC, GgmlType, MAX_ARRAY, MAX_ARRAY_DEPTH, MAX_DIMS, MAX_KV,
     MAX_SPLITS, MAX_STRING, MAX_TENSORS, QuantError, SafetensorsArchive, TensorSource,
@@ -546,6 +546,7 @@ pub enum PleRowFormat {
     F32,
     Q8_0,
     Q4_0,
+    Iq4Nl,
 }
 
 impl PleRowFormat {
@@ -573,10 +574,10 @@ impl PleRowFormat {
                 }
                 Ok((cols / 32) * 34)
             }
-            Self::Q4_0 => {
+            Self::Q4_0 | Self::Iq4Nl => {
                 if !cols.is_multiple_of(32) {
                     return Err(QuantError::InvalidShape(format!(
-                        "Q4_0 PLE requires cols divisible by 32, got {cols}"
+                        "4-bit 32-elem PLE requires cols divisible by 32, got {cols}"
                     )));
                 }
                 Ok((cols / 32) * 18)
@@ -635,8 +636,9 @@ impl ExternalPleReader {
         io_mode: PleIoMode,
     ) -> Result<Self, QuantError> {
         let first_scan = scan_gguf_header(path, explicit_name)?;
+        let mut ple_kv = first_scan.ple_kv;
         if let Some(found) = first_scan.found {
-            return Self::open_raw_with_name(
+            let mut reader = Self::open_raw_with_name(
                 path,
                 found.name,
                 found.offset,
@@ -644,14 +646,19 @@ impl ExternalPleReader {
                 found.cols,
                 found.format,
                 io_mode,
-            );
+            )?;
+            if let Some(params) = ple_kv.into_params(reader.num_rows()) {
+                reader.set_params(params);
+            }
+            return Ok(reader);
         }
         if first_scan.split_count > 1 {
             let split_paths = discover_gguf_split_paths(path, first_scan.split_count)?;
             for shard_path in split_paths.into_iter().skip(1) {
                 let scan = scan_gguf_header(&shard_path, explicit_name)?;
+                ple_kv.merge_missing(&scan.ple_kv);
                 if let Some(found) = scan.found {
-                    return Self::open_raw_with_name(
+                    let mut reader = Self::open_raw_with_name(
                         &shard_path,
                         found.name,
                         found.offset,
@@ -659,7 +666,11 @@ impl ExternalPleReader {
                         found.cols,
                         found.format,
                         io_mode,
-                    );
+                    )?;
+                    if let Some(params) = ple_kv.into_params(reader.num_rows()) {
+                        reader.set_params(params);
+                    }
+                    return Ok(reader);
                 }
             }
         }
@@ -1071,8 +1082,49 @@ fn decode_ple_raw_row(
                 blk.dequantize_block(&mut out[b * 32..(b + 1) * 32])?;
             }
         }
+        PleRowFormat::Iq4Nl => {
+            let n_blocks = cols / 32;
+            for b in 0..n_blocks {
+                let blk = pod_read_unaligned::<BlockIq4Nl>(&raw[b * 18..(b + 1) * 18]);
+                blk.dequantize_block(&mut out[b * 32..(b + 1) * 32])?;
+            }
+        }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Default)]
+struct GgufPleKvMeta {
+    multipliers: Option<[i64; 3]>,
+    head_offsets: Option<[i64; PLE_NGRAM_HEADS]>,
+    head_sizes: Option<[i64; PLE_NGRAM_HEADS]>,
+    eos: Option<i32>,
+    tokenizer_eos: Option<i32>,
+}
+
+impl GgufPleKvMeta {
+    fn merge_missing(&mut self, other: &Self) {
+        self.multipliers = self.multipliers.or(other.multipliers);
+        self.head_offsets = self.head_offsets.or(other.head_offsets);
+        self.head_sizes = self.head_sizes.or(other.head_sizes);
+        self.eos = self.eos.or(other.eos);
+        self.tokenizer_eos = self.tokenizer_eos.or(other.tokenizer_eos);
+    }
+
+    fn into_params(self, total_rows: u64) -> Option<PleParams> {
+        let multipliers = self.multipliers?;
+        let head_offsets = self.head_offsets?;
+        let head_sizes = self.head_sizes?;
+        Some(PleParams {
+            multipliers,
+            head_sizes,
+            head_offsets,
+            weight_scale: 1.0,
+            shard_rows: (total_rows / PLE_SHARDS as u64).max(1),
+            total_rows,
+            eos: self.eos.or(self.tokenizer_eos).unwrap_or(248_044),
+        })
+    }
 }
 
 struct GgufFoundTensor {
@@ -1085,6 +1137,7 @@ struct GgufFoundTensor {
 
 struct GgufHeaderScan {
     split_count: usize,
+    ple_kv: GgufPleKvMeta,
     found: Option<GgufFoundTensor>,
 }
 
@@ -1226,6 +1279,88 @@ fn gguf_skip_or_read_kv(
     }
 }
 
+fn gguf_read_int_elem(r: &mut impl Read, elem_ty: u32) -> Result<Option<i64>, QuantError> {
+    match elem_ty {
+        0 => {
+            let mut b = [0u8; 1];
+            r.read_exact(&mut b)?;
+            Ok(Some(b[0] as i64))
+        }
+        1 => {
+            let mut b = [0u8; 1];
+            r.read_exact(&mut b)?;
+            Ok(Some((b[0] as i8) as i64))
+        }
+        2 => {
+            let mut b = [0u8; 2];
+            r.read_exact(&mut b)?;
+            Ok(Some(u16::from_le_bytes(b) as i64))
+        }
+        3 => {
+            let mut b = [0u8; 2];
+            r.read_exact(&mut b)?;
+            Ok(Some(i16::from_le_bytes(b) as i64))
+        }
+        4 => Ok(Some(gguf_read_u32(r)? as i64)),
+        5 => {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            Ok(Some(i32::from_le_bytes(b) as i64))
+        }
+        10 => {
+            let v = gguf_read_u64(r)?;
+            Ok(i64::try_from(v).ok())
+        }
+        11 => {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            Ok(Some(i64::from_le_bytes(b)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn gguf_read_i64_array(r: &mut (impl Read + Seek), expected_len: usize) -> Result<Option<Vec<i64>>, QuantError> {
+    let elem_ty = gguf_read_u32(r)?;
+    let count = gguf_read_u64(r)?;
+    if count > MAX_ARRAY {
+        return Err(QuantError::SecurityCapExceeded(format!(
+            "gguf array count {count} > MAX_ARRAY {MAX_ARRAY}"
+        )));
+    }
+    let is_int = matches!(elem_ty, 0..=5 | 10 | 11);
+    if is_int && count as usize == expected_len {
+        let mut out = Vec::with_capacity(expected_len);
+        let mut valid = true;
+        for _ in 0..expected_len {
+            match gguf_read_int_elem(r, elem_ty)? {
+                Some(v) => out.push(v),
+                None => valid = false,
+            }
+        }
+        return Ok(valid.then_some(out));
+    }
+    let fixed_elem_bytes: Option<i64> = match elem_ty {
+        0 | 1 | 7 => Some(1),
+        2 | 3 => Some(2),
+        4..=6 => Some(4),
+        10..=12 => Some(8),
+        _ => None,
+    };
+    if let Some(stride) = fixed_elem_bytes {
+        let skip = i64::try_from(count)
+            .ok()
+            .and_then(|c| c.checked_mul(stride))
+            .ok_or_else(|| QuantError::OutOfBounds("gguf array skip overflow".into()))?;
+        r.seek(SeekFrom::Current(skip))?;
+    } else {
+        for _ in 0..count {
+            gguf_skip_or_read_kv(r, elem_ty, 1, false)?;
+        }
+    }
+    Ok(None)
+}
+
 fn ggml_to_ple_format(ty: GgmlType) -> Result<PleRowFormat, QuantError> {
     match ty {
         GgmlType::F32 => Ok(PleRowFormat::F32),
@@ -1233,6 +1368,7 @@ fn ggml_to_ple_format(ty: GgmlType) -> Result<PleRowFormat, QuantError> {
         GgmlType::BF16 => Ok(PleRowFormat::Bf16),
         GgmlType::Q8_0 => Ok(PleRowFormat::Q8_0),
         GgmlType::Q4_0 => Ok(PleRowFormat::Q4_0),
+        GgmlType::IQ4_NL => Ok(PleRowFormat::Iq4Nl),
         other => Err(QuantError::UnsupportedFormat(format!(
             "unsupported GGUF PLE tensor type {other:?}"
         ))),
@@ -1271,10 +1407,35 @@ fn scan_gguf_header(path: &Path, explicit_name: Option<&str>) -> Result<GgufHead
 
     let mut alignment = DEFAULT_GGUF_ALIGNMENT as u64;
     let mut split_count = 1usize;
+    let mut ple_kv = GgufPleKvMeta::default();
     for _ in 0..kv_count {
         let key = gguf_read_string(&mut r)?;
         let ty = gguf_read_u32(&mut r)?;
-        let want = key == "general.alignment" || key == "split.count";
+        if ty == 9 && key.ends_with(".ple.layer_multipliers") {
+            if let Some(vals) = gguf_read_i64_array(&mut r, 3)? {
+                ple_kv.multipliers = Some([vals[0], vals[1], vals[2]]);
+            }
+            continue;
+        }
+        if ty == 9 && key.ends_with(".ple.head_offsets") {
+            if let Some(vals) = gguf_read_i64_array(&mut r, PLE_NGRAM_HEADS)?
+                && let Ok(arr) = vals.try_into()
+            {
+                ple_kv.head_offsets = Some(arr);
+            }
+            continue;
+        }
+        if ty == 9 && key.ends_with(".ple.head_vocab_sizes") {
+            if let Some(vals) = gguf_read_i64_array(&mut r, PLE_NGRAM_HEADS)?
+                && let Ok(arr) = vals.try_into()
+            {
+                ple_kv.head_sizes = Some(arr);
+            }
+            continue;
+        }
+        let want_eos = key.ends_with(".ple.eos_token_id");
+        let want_tok_eos = key == "tokenizer.ggml.eos_token_id";
+        let want = key == "general.alignment" || key == "split.count" || want_eos || want_tok_eos;
         let val = gguf_skip_or_read_kv(&mut r, ty, 0, want)?;
         if key == "general.alignment"
             && let Some(a) = val
@@ -1284,6 +1445,14 @@ fn scan_gguf_header(path: &Path, explicit_name: Option<&str>) -> Result<GgufHead
             && let Some(sc) = val
         {
             split_count = sc as usize;
+        } else if want_eos
+            && let Some(eos) = val.and_then(|v| i32::try_from(v).ok())
+        {
+            ple_kv.eos = Some(eos);
+        } else if want_tok_eos
+            && let Some(eos) = val.and_then(|v| i32::try_from(v).ok())
+        {
+            ple_kv.tokenizer_eos = Some(eos);
         }
     }
     if alignment == 0 || !alignment.is_power_of_two() || alignment > (1 << 20) {
@@ -1394,7 +1563,11 @@ fn scan_gguf_header(path: &Path, explicit_name: Option<&str>) -> Result<GgufHead
         None
     };
 
-    Ok(GgufHeaderScan { split_count, found })
+    Ok(GgufHeaderScan {
+        split_count,
+        ple_kv,
+        found,
+    })
 }
 
 fn discover_gguf_split_paths(first_path: &Path, split_count: usize) -> Result<Vec<PathBuf>, QuantError> {
@@ -1741,5 +1914,123 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn external_ple_reader_iq4_nl_split_gguf_kv_params() {
+        let dir = TestDir::new("iq4_nl_split");
+        let s1 = dir.path.join("qwen4exp-00001-of-00002.gguf");
+        let s2 = dir.path.join("qwen4exp-00002-of-00002.gguf");
+
+        let mut buf1 = Vec::new();
+        let write_str = |out: &mut Vec<u8>, s: &str| {
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        };
+        let write_u64_arr_kv = |out: &mut Vec<u8>, key: &str, vals: &[u64]| {
+            write_str(out, key);
+            out.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+            out.extend_from_slice(&10u32.to_le_bytes()); // U64
+            out.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        let mults = [23_703_573_157_769u64, 20_109_073_645_365, 8_052_911_324_071];
+        let mut head_offsets = [0u64; PLE_NGRAM_HEADS];
+        let mut head_sizes = [0u64; PLE_NGRAM_HEADS];
+        let num_rows = 64u64;
+        for h in 0..PLE_NGRAM_HEADS {
+            head_offsets[h] = (h as u64) * 4;
+            head_sizes[h] = 4;
+        }
+        buf1.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf1.extend_from_slice(&3u32.to_le_bytes());
+        buf1.extend_from_slice(&1u64.to_le_bytes()); // 1 tensor
+        buf1.extend_from_slice(&6u64.to_le_bytes()); // 6 KV entries
+        write_str(&mut buf1, "general.architecture");
+        buf1.extend_from_slice(&8u32.to_le_bytes());
+        write_str(&mut buf1, "qwen4exp");
+        write_str(&mut buf1, "split.count");
+        buf1.extend_from_slice(&4u32.to_le_bytes());
+        buf1.extend_from_slice(&2u32.to_le_bytes());
+        write_str(&mut buf1, "qwen4exp.ple.eos_token_id");
+        buf1.extend_from_slice(&4u32.to_le_bytes());
+        buf1.extend_from_slice(&248_044u32.to_le_bytes());
+        write_u64_arr_kv(&mut buf1, "qwen4exp.ple.layer_multipliers", &mults);
+        write_u64_arr_kv(&mut buf1, "qwen4exp.ple.head_offsets", &head_offsets);
+        write_u64_arr_kv(&mut buf1, "qwen4exp.ple.head_vocab_sizes", &head_sizes);
+        write_str(&mut buf1, "token_embd.weight");
+        buf1.extend_from_slice(&2u32.to_le_bytes());
+        buf1.extend_from_slice(&64u64.to_le_bytes());
+        buf1.extend_from_slice(&1u64.to_le_bytes());
+        buf1.extend_from_slice(&0u32.to_le_bytes()); // F32
+        buf1.extend_from_slice(&0u64.to_le_bytes());
+        while !buf1.len().is_multiple_of(DEFAULT_GGUF_ALIGNMENT) {
+            buf1.push(0);
+        }
+        buf1.resize(buf1.len() + 64 * 4, 0);
+        fs::write(&s1, &buf1).unwrap();
+
+        let blocks_per_row = PLE_ROW_BYTES / 32; // 4 blocks -> 72 B/row
+        let mut iq4_bytes = Vec::with_capacity(num_rows as usize * blocks_per_row * 18);
+        for r in 0..num_rows as usize {
+            for b in 0..blocks_per_row {
+                let d_bits = f16::from_f32(0.05 + 0.01 * ((r + b) as f32)).to_bits();
+                let mut qs = [0u8; 16];
+                for (j, byte) in qs.iter_mut().enumerate() {
+                    let lo = ((r + b + j) & 0x0F) as u8;
+                    let hi = ((r * 3 + b + j) & 0x0F) as u8;
+                    *byte = lo | (hi << 4);
+                }
+                let blk = BlockIq4Nl { d: d_bits, qs };
+                iq4_bytes.extend_from_slice(bytemuck::bytes_of(&blk));
+            }
+        }
+        let kv2 = vec![
+            ("general.architecture", GgufMetaValue::String("qwen4exp".into())),
+            ("split.count", GgufMetaValue::U32(2)),
+        ];
+        write_gguf_file(
+            &s2,
+            &kv2,
+            &[(
+                "per_layer_token_embd.weight",
+                GgmlType::IQ4_NL,
+                &[PLE_ROW_BYTES as u64, num_rows],
+                &iq4_bytes,
+            )],
+        )
+        .unwrap();
+
+        let reader = ExternalPleReader::open_gguf(&s1, PleIoMode::Mmap).unwrap();
+        assert_eq!(reader.format(), PleRowFormat::Iq4Nl);
+        assert_eq!(reader.row_bytes(), 72);
+        let params = reader.params().expect("auto-loaded qwen4exp.ple.* KV params");
+        assert_eq!(params.eos, 248_044);
+        assert_eq!(params.multipliers, [23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071]);
+
+        let mut row_ids = vec![0u64; PLE_NGRAM_HEADS];
+        let mut out_f32 = vec![0.0f32; PLE_TOKEN_BYTES];
+        reader
+            .gather_tokens_f32(&[42], NgramHistory::new(params.eos), &mut row_ids, &mut out_f32)
+            .unwrap();
+        for (h, &rid) in row_ids.iter().enumerate() {
+            let mut expected = [0.0f32; PLE_ROW_BYTES];
+            for b in 0..blocks_per_row {
+                let off = (rid as usize * blocks_per_row + b) * 18;
+                let blk = pod_read_unaligned::<BlockIq4Nl>(&iq4_bytes[off..off + 18]);
+                blk.dequantize_block(&mut expected[b * 32..(b + 1) * 32]).unwrap();
+            }
+            assert_eq!(
+                &out_f32[h * PLE_ROW_BYTES..(h + 1) * PLE_ROW_BYTES],
+                &expected[..]
+            );
+        }
+
+        let mut out_int4 = vec![0u8; PLE_NGRAM_HEADS * PLE_INT4_ROW_BYTES];
+        reader
+            .gather_tokens_int4(&[42], NgramHistory::new(params.eos), &mut row_ids, &mut out_int4)
+            .unwrap();
     }
 }

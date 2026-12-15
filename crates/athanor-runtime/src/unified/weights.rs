@@ -1278,6 +1278,38 @@ pub(crate) fn split_hf_mla_kv_b_proj_bf16(
     Ok((w_uk, w_uv))
 }
 
+fn transpose_mla_uk_bf16(
+    src: &[u16],
+    num_heads: usize,
+    d_kv_lora: usize,
+    d_nope: usize,
+) -> Result<Vec<u16>, RuntimeError> {
+    let expect = num_heads
+        .checked_mul(d_kv_lora)
+        .and_then(|v| v.checked_mul(d_nope))
+        .ok_or_else(|| RuntimeError::InvalidArgument("MLA w_uk size overflow".into()))?;
+    if src.len() != expect {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "MLA w_uk len {} != expected {} ([{}, {}, {}])",
+            src.len(),
+            expect,
+            num_heads,
+            d_kv_lora,
+            d_nope
+        )));
+    }
+    let mut dst = vec![0u16; expect];
+    for h in 0..num_heads {
+        let head_off = h * d_kv_lora * d_nope;
+        for r in 0..d_kv_lora {
+            for d in 0..d_nope {
+                dst[head_off + d * d_kv_lora + r] = src[head_off + r * d_nope + d];
+            }
+        }
+    }
+    Ok(dst)
+}
+
 fn empty_bf16_linear(ctx: &CudaDriverContext, stream: &CudaStream) -> Result<QuantLinear, RuntimeError> {
     let w = upload_slice(ctx, stream, &[0u16])?;
     Ok(QuantLinear::Bf16 { w, rows: 0, cols: 0 })
@@ -2698,7 +2730,7 @@ pub fn load_unified_weights_with_policy(
             )?;
             let kv_a_norm = upload_slice(ctx, stream, &kv_a_norm_v)?;
 
-            let (w_uk_bf16, w_uv_bf16) = if let (Some((_, kb_mat)), Some((_, vb_mat))) = (
+            let (w_uk_raw_bf16, w_uv_bf16) = if let (Some((_, kb_mat)), Some((_, vb_mat))) = (
                 try_load_matrix_candidates(
                     source,
                     &layer_candidates(l, &["attn_k_b.weight"], &["self_attn.k_b_proj.weight"]),
@@ -2722,6 +2754,12 @@ pub fn load_unified_weights_with_policy(
                     mla.kv_lora_rank as usize,
                 )?
             };
+            let w_uk_bf16 = transpose_mla_uk_bf16(
+                &w_uk_raw_bf16,
+                spec.num_heads as usize,
+                mla.kv_lora_rank as usize,
+                mla.qk_nope_head_dim as usize,
+            )?;
             let w_uk = upload_slice(ctx, stream, &w_uk_bf16)?;
             let w_uv = upload_slice(ctx, stream, &w_uv_bf16)?;
 
@@ -2926,7 +2964,9 @@ pub fn load_unified_weights_with_policy(
         .and_then(|v| v.first().copied())
         .unwrap_or(1.0);
 
-        let ffn = if let Some(moe) = &cfg.moe {
+        let ffn = if let Some(moe) = &cfg.moe
+            && l >= cfg.leading_dense_layers as usize
+        {
             let (_, router_mat) = load_matrix_candidates(
                 source,
                 &layer_candidates(

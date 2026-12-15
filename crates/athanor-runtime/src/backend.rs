@@ -683,6 +683,7 @@ enum FfnWeights {
     Dense(MlpExpert),
     Moe {
         router: WeightMatrix,
+        router_bias: Option<Vec<f32>>,
         experts: Vec<MlpExpert>,
         shared: Option<MlpExpert>,
         shared_gate: Option<Vec<f32>>,
@@ -1068,7 +1069,9 @@ fn load_model_weights(
             }
         };
 
-        let ffn = if let Some(moe) = &cfg.moe {
+        let ffn = if let Some(moe) = &cfg.moe
+            && l >= cfg.leading_dense_layers as usize
+        {
             let (_, router) = load_tensor_candidates(
                 source,
                 &layer_candidates(
@@ -1235,9 +1238,14 @@ fn load_model_weights(
                     &["mlp.shared_expert_gate.weight"],
                 ),
             )?;
+            let router_bias = try_load_f32_vec_candidates(
+                source,
+                &layer_candidates(l, &["exp_probs_b.bias"], &["mlp.gate.e_score_correction_bias"]),
+            )?;
             max_cols = max_cols.max(router.cols());
             FfnWeights::Moe {
                 router,
+                router_bias,
                 experts,
                 shared,
                 shared_gate,
@@ -2004,6 +2012,7 @@ fn run_token_forward(
             }
             FfnWeights::Moe {
                 router,
+                router_bias,
                 experts,
                 shared,
                 shared_gate,
@@ -2019,34 +2028,45 @@ fn run_token_forward(
                     &mut work.router_logits[..ne],
                     &mut work.mm_scratch,
                 )?;
-                let max_r = work.router_logits[..ne]
-                    .iter()
-                    .copied()
-                    .fold(f32::NEG_INFINITY, f32::max);
-                let mut sum_e = 0.0f64;
-                for i in 0..ne {
-                    let e = ((work.router_logits[i] - max_r) as f64).exp();
-                    work.router_probs[i] = e as f32;
-                    sum_e += e;
-                }
-                let inv_r = (1.0 / sum_e.max(1e-30)) as f32;
-                for p in &mut work.router_probs[..ne] {
-                    *p *= inv_r;
+                if cfg.moe_sigmoid_router {
+                    for i in 0..ne {
+                        work.router_probs[i] = 1.0f32 / (1.0f32 + (-work.router_logits[i]).exp());
+                    }
+                } else {
+                    let max_r = work.router_logits[..ne]
+                        .iter()
+                        .copied()
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let mut sum_e = 0.0f64;
+                    for i in 0..ne {
+                        let e = ((work.router_logits[i] - max_r) as f64).exp();
+                        work.router_probs[i] = e as f32;
+                        sum_e += e;
+                    }
+                    let inv_r = (1.0 / sum_e.max(1e-30)) as f32;
+                    for p in &mut work.router_probs[..ne] {
+                        *p *= inv_r;
+                    }
                 }
 
                 for k_slot in 0..topk {
                     let mut best_idx = 0usize;
-                    let mut best_p = f32::NEG_INFINITY;
+                    let mut best_score = f32::NEG_INFINITY;
                     for (cand, &p) in work.router_probs[..ne].iter().enumerate() {
                         let already = work.topk_experts[..k_slot]
                             .iter()
                             .any(|&(picked, _)| picked == cand);
-                        if !already && p > best_p {
-                            best_p = p;
+                        let score = p + router_bias
+                            .as_deref()
+                            .and_then(|b| b.get(cand))
+                            .copied()
+                            .unwrap_or(0.0);
+                        if !already && score > best_score {
+                            best_score = score;
                             best_idx = cand;
                         }
                     }
-                    work.topk_experts[k_slot] = (best_idx, best_p);
+                    work.topk_experts[k_slot] = (best_idx, work.router_probs[best_idx]);
                 }
 
                 if moe_cfg.norm_topk_prob && topk > 0 {
@@ -2056,6 +2076,11 @@ fn run_token_forward(
                         for entry in &mut work.topk_experts[..topk] {
                             entry.1 *= inv_top;
                         }
+                    }
+                }
+                if cfg.moe_routed_scaling_factor != 1.0 {
+                    for entry in &mut work.topk_experts[..topk] {
+                        entry.1 *= cfg.moe_routed_scaling_factor;
                     }
                 }
 

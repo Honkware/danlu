@@ -2444,18 +2444,42 @@ fn encode_moe_ffn(
         norm_topk_prob: u32::from(moe.norm_topk_prob),
         has_shared_gate: u32::from(moe.shared_gate_w.is_some()),
     };
-    enc.set_pipeline(&kernels.moe_route_and_shared_gate);
-    enc.set_buffer(0, &scratch.router_logits, 0);
-    enc.set_buffer(1, &scratch.x_norm, 0);
-    enc.set_buffer(
-        2,
-        moe.shared_gate_w.as_ref().unwrap_or(&scratch.dummy),
-        0,
-    );
-    enc.set_buffer(3, &scratch.topk_ids, 0);
-    enc.set_buffer(4, &scratch.topk_weights, 0);
-    enc.set_buffer(5, &scratch.shared_scale, 0);
-    enc.set_bytes(6, &route_params);
+    if moe.sigmoid_router
+        || moe.router_bias.is_some()
+        || (moe.routed_scaling_factor - 1.0).abs() > 1e-6
+    {
+        let has_bias = u32::from(moe.router_bias.is_some());
+        let use_sigmoid = u32::from(moe.sigmoid_router);
+        enc.set_pipeline(&kernels.moe_route_sigmoid_and_shared_gate);
+        enc.set_buffer(0, &scratch.router_logits, 0);
+        enc.set_buffer(1, &scratch.x_norm, 0);
+        enc.set_buffer(
+            2,
+            moe.shared_gate_w.as_ref().unwrap_or(&scratch.dummy),
+            0,
+        );
+        enc.set_buffer(3, moe.router_bias.as_ref().unwrap_or(&scratch.dummy), 0);
+        enc.set_buffer(4, &scratch.topk_ids, 0);
+        enc.set_buffer(5, &scratch.topk_weights, 0);
+        enc.set_buffer(6, &scratch.shared_scale, 0);
+        enc.set_bytes(7, &route_params);
+        enc.set_bytes(8, &moe.routed_scaling_factor);
+        enc.set_bytes(9, &has_bias);
+        enc.set_bytes(10, &use_sigmoid);
+    } else {
+        enc.set_pipeline(&kernels.moe_route_and_shared_gate);
+        enc.set_buffer(0, &scratch.router_logits, 0);
+        enc.set_buffer(1, &scratch.x_norm, 0);
+        enc.set_buffer(
+            2,
+            moe.shared_gate_w.as_ref().unwrap_or(&scratch.dummy),
+            0,
+        );
+        enc.set_buffer(3, &scratch.topk_ids, 0);
+        enc.set_buffer(4, &scratch.topk_weights, 0);
+        enc.set_buffer(5, &scratch.shared_scale, 0);
+        enc.set_bytes(6, &route_params);
+    }
     enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
     if concurrent {
         enc.memory_barrier_buffers();
@@ -2910,6 +2934,9 @@ fn collect_unified_residency_bufs<'a>(
             }
             MetalFfnWeights::Moe(moe) => {
                 push_metal_linear_bufs(&moe.router_w, &mut bufs);
+                if let Some(ref rb) = moe.router_bias {
+                    bufs.push(rb);
+                }
                 push_metal_experts_bufs(&moe.experts, &mut bufs);
                 if let Some(ref gu) = moe.shared_gate_up {
                     push_metal_gated_pair_bufs(gu, &mut bufs);
@@ -2944,6 +2971,9 @@ fn collect_unified_residency_bufs<'a>(
             }
             MetalFfnWeights::Moe(moe) => {
                 push_metal_linear_bufs(&moe.router_w, &mut bufs);
+                if let Some(ref rb) = moe.router_bias {
+                    bufs.push(rb);
+                }
                 push_metal_experts_bufs(&moe.experts, &mut bufs);
             }
         }
@@ -5763,7 +5793,13 @@ impl UnifiedMetalEngine {
                     let d_kv_lora = mla_cfg.kv_lora_rank;
                     let d_v = mla_cfg.v_head_dim;
                     let rotary_dim = d_rope & !1;
-                    let scale = self.config.attn_scale(l);
+                    let scale = if let Some(scalar) =
+                        self.config.query_pre_attn_scalar.filter(|&s| s > 0.0)
+                    {
+                        1.0 / scalar.sqrt()
+                    } else {
+                        1.0 / ((d_nope + d_rope).max(1) as f32).sqrt()
+                    } * self.config.yarn_attention_factor(l);
                     let kv_layer = &self.kv_pool.layers[mla.kv_layer_idx];
                     let latent_kv = kv_layer.mla_latent.as_ref().expect("mla_latent");
 
@@ -7416,6 +7452,9 @@ mod tests {
 
     #[test]
     fn suffix_spec_matches_plain_greedy_exact_tokens() {
+        if probe_metal_device(0).is_none() {
+            return;
+        }
         let cfg = ModelConfig::tiny_dense();
         let dir = std::env::temp_dir().join(format!(
             "athanor_metal_suffix_spec_{}",
@@ -7469,6 +7508,9 @@ mod tests {
 
     #[test]
     fn suffix_spec_nvfp4_matches_plain_greedy_exact_tokens() {
+        if probe_metal_device(0).is_none() {
+            return;
+        }
         let cfg = ModelConfig::tiny_dense();
         let dir = std::env::temp_dir().join(format!(
             "athanor_metal_nvfp4_suffix_{}",
@@ -7522,6 +7564,9 @@ mod tests {
 
     #[test]
     fn metal_mtp_eagle_head_draft_and_verify_lossless_parity() {
+        if probe_metal_device(0).is_none() {
+            return;
+        }
         let cfg = ModelConfig::tiny_dense();
         let dir = std::env::temp_dir().join(format!(
             "athanor_metal_mtp_head_{}",
@@ -7990,6 +8035,232 @@ mod tests {
         engine.gdn_pool.restore_slot(0, &snap).unwrap();
         engine.rewind_slot(0, 0).unwrap();
 
+        let mut step_by_step = Vec::with_capacity(verify_batch.len());
+        for &tok in &verify_batch {
+            step_by_step.push(engine.decode_step_greedy(0, tok).unwrap());
+        }
+        assert_eq!(batched, step_by_step);
+    }
+
+    #[test]
+    fn moe_route_sigmoid_bias_scale_matches_cpu_oracle() {
+        if probe_metal_device(0).is_none() {
+            return;
+        }
+        let ctx = MetalContext::open(0).unwrap();
+        let kernels = MetalKernels::compile_and_load(&ctx).unwrap();
+        let t_count = 3usize;
+        let ne = 16usize;
+        let top_k = 4usize;
+        let h_dim = 8usize;
+        let scale_factor = 1.8f32;
+        let mut seed = 0xD33B_516A_0001u64;
+        let logits = det_f32_vec(t_count * ne, &mut seed, 4.0, 0.0);
+        let bias = det_f32_vec(ne, &mut seed, 0.8, 9.0);
+        let x_bf16 = vec![half::bf16::from_f32(0.0).to_bits(); t_count * h_dim];
+
+        let mut exp_ids = Vec::with_capacity(t_count * top_k);
+        let mut exp_weights = Vec::with_capacity(t_count * top_k);
+        for t in 0..t_count {
+            let row = &logits[t * ne..(t + 1) * ne];
+            let probs: Vec<f32> = row.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
+            let mut order: Vec<(usize, f32)> = probs
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| (i, p + bias[i]))
+                .collect();
+            order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let picked = &order[..top_k];
+            let sum_p: f32 = picked.iter().map(|&(i, _)| probs[i]).sum();
+            let scale = scale_factor / sum_p.max(1e-20);
+            for &(idx, _) in picked {
+                exp_ids.push(idx as u32);
+                exp_weights.push(probs[idx] * scale);
+            }
+        }
+
+        let logits_dev = ctx.upload_pod(&logits).unwrap();
+        let x_dev = ctx.upload_pod(&x_bf16).unwrap();
+        let dummy = ctx.alloc_zeroed(16).unwrap();
+        let bias_dev = ctx.upload_pod(&bias).unwrap();
+        let out_ids_dev = ctx.alloc_zeroed(t_count * top_k * 4).unwrap();
+        let out_weights_dev = ctx.alloc_zeroed(t_count * top_k * 4).unwrap();
+        let out_shared_dev = ctx.alloc_zeroed(t_count * 4).unwrap();
+        let params = MslMoeRouteParams {
+            t_count: t_count as u32,
+            num_experts: ne as u32,
+            top_k: top_k as u32,
+            h_dim: h_dim as u32,
+            norm_topk_prob: 1,
+            has_shared_gate: 0,
+        };
+        let has_bias = 1u32;
+        let use_sigmoid = 1u32;
+
+        let mut cmd = ctx.command_buffer().unwrap();
+        {
+            let mut enc = cmd.compute_encoder().unwrap();
+            enc.set_pipeline(&kernels.moe_route_sigmoid_and_shared_gate);
+            enc.set_buffer(0, &logits_dev, 0);
+            enc.set_buffer(1, &x_dev, 0);
+            enc.set_buffer(2, &dummy, 0);
+            enc.set_buffer(3, &bias_dev, 0);
+            enc.set_buffer(4, &out_ids_dev, 0);
+            enc.set_buffer(5, &out_weights_dev, 0);
+            enc.set_buffer(6, &out_shared_dev, 0);
+            enc.set_bytes(7, &params);
+            enc.set_bytes(8, &scale_factor);
+            enc.set_bytes(9, &has_bias);
+            enc.set_bytes(10, &use_sigmoid);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+            enc.end();
+        }
+        cmd.commit_and_wait().unwrap();
+
+        let mut got_ids = vec![0u32; t_count * top_k];
+        let mut got_weights = vec![0.0f32; t_count * top_k];
+        out_ids_dev.read_pod(0, &mut got_ids).unwrap();
+        out_weights_dev.read_pod(0, &mut got_weights).unwrap();
+        assert_eq!(got_ids, exp_ids);
+        for (i, (&got, &exp)) in got_weights.iter().zip(exp_weights.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() < 1e-5,
+                "weight[{i}] got={got} != exp={exp}"
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek2_leading_dense_mla_kb_transpose_and_sigmoid_moe_parity() {
+        if probe_metal_device(0).is_none() {
+            return;
+        }
+        let hidden = 64u64;
+        let dense_inter = 128u64;
+        let moe_inter = 48u64;
+        let n_exp = 4u64;
+        let top_k = 2u64;
+        let n_heads = 2u64;
+        let kv_lora = 64u64;
+        let q_lora = 32u64;
+        let d_nope = 32u64;
+        let d_rope = 32u64;
+        let d_v = 64u64;
+        let vocab = 192u64;
+
+        let kv = vec![
+            ("general.architecture", GgufMetaValue::String("deepseek2".into())),
+            ("deepseek2.embedding_length", GgufMetaValue::U32(hidden as u32)),
+            ("deepseek2.feed_forward_length", GgufMetaValue::U32(dense_inter as u32)),
+            ("deepseek2.block_count", GgufMetaValue::U32(2)),
+            ("deepseek2.leading_dense_block_count", GgufMetaValue::U32(1)),
+            ("deepseek2.attention.head_count", GgufMetaValue::U32(n_heads as u32)),
+            ("deepseek2.attention.head_count_kv", GgufMetaValue::U32(1)),
+            ("deepseek2.attention.key_length", GgufMetaValue::U32((kv_lora + d_rope) as u32)),
+            ("deepseek2.attention.value_length", GgufMetaValue::U32(kv_lora as u32)),
+            ("deepseek2.attention.q_lora_rank", GgufMetaValue::U32(q_lora as u32)),
+            ("deepseek2.attention.kv_lora_rank", GgufMetaValue::U32(kv_lora as u32)),
+            ("deepseek2.attention.key_length_mla", GgufMetaValue::U32((d_nope + d_rope) as u32)),
+            ("deepseek2.attention.value_length_mla", GgufMetaValue::U32(d_v as u32)),
+            ("deepseek2.rope.dimension_count", GgufMetaValue::U32(d_rope as u32)),
+            ("deepseek2.rope.freq_base", GgufMetaValue::F32(1_000_000.0)),
+            ("deepseek2.attention.layer_norm_rms_epsilon", GgufMetaValue::F32(1e-5)),
+            ("deepseek2.expert_count", GgufMetaValue::U32(n_exp as u32)),
+            ("deepseek2.expert_used_count", GgufMetaValue::U32(top_k as u32)),
+            ("deepseek2.expert_feed_forward_length", GgufMetaValue::U32(moe_inter as u32)),
+            ("deepseek2.expert_shared_count", GgufMetaValue::U32(1)),
+            ("deepseek2.expert_gating_func", GgufMetaValue::U32(2)),
+            ("deepseek2.expert_weights_scale", GgufMetaValue::F32(1.8)),
+            ("deepseek2.expert_weights_norm", GgufMetaValue::Bool(true)),
+            ("deepseek2.vocab_size", GgufMetaValue::U32(vocab as u32)),
+        ];
+
+        let mut raw_tensors: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::new();
+        let mut seed = 0xD5_4700_0001u64;
+        let push_f32 = |out: &mut Vec<(String, Vec<u64>, Vec<u8>)>,
+                        seed: &mut u64,
+                        name: String,
+                        dims: Vec<u64>,
+                        scale: f32,
+                        bias: f32| {
+            let n: usize = dims.iter().map(|&d| d as usize).product();
+            let vals = det_f32_vec(n, seed, scale, bias);
+            let mut bytes = Vec::with_capacity(n * 4);
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            out.push((name, dims, bytes));
+        };
+
+        push_f32(&mut raw_tensors, &mut seed, "token_embd.weight".into(), vec![hidden, vocab], 0.25, 0.0);
+        push_f32(&mut raw_tensors, &mut seed, "output_norm.weight".into(), vec![hidden], 0.1, 1.0);
+        push_f32(&mut raw_tensors, &mut seed, "output.weight".into(), vec![hidden, vocab], 0.25, 0.0);
+
+        for l in 0..2 {
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_norm.weight"), vec![hidden], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_norm.weight"), vec![hidden], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_q_a.weight"), vec![hidden, q_lora], 0.2, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_q_a_norm.weight"), vec![q_lora], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_q_b.weight"), vec![q_lora, n_heads * (d_nope + d_rope)], 0.2, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_kv_a_mqa.weight"), vec![hidden, kv_lora + d_rope], 0.2, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_kv_a_norm.weight"), vec![kv_lora], 0.1, 1.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_k_b.weight"), vec![d_nope, kv_lora, n_heads], 0.2, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_v_b.weight"), vec![kv_lora, d_v, n_heads], 0.2, 0.0);
+            push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.attn_output.weight"), vec![n_heads * d_v, hidden], 0.2, 0.0);
+
+            if l == 0 {
+                push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_gate.weight"), vec![hidden, dense_inter], 0.2, 0.0);
+                push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_up.weight"), vec![hidden, dense_inter], 0.2, 0.0);
+                push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_down.weight"), vec![dense_inter, hidden], 0.2, 0.0);
+            } else {
+                push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_gate_inp.weight"), vec![hidden, n_exp], 0.3, 0.0);
+                push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.exp_probs_b.bias"), vec![n_exp], 0.4, 9.0);
+                push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_gate_exps.weight"), vec![hidden, moe_inter, n_exp], 0.2, 0.0);
+                push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_up_exps.weight"), vec![hidden, moe_inter, n_exp], 0.2, 0.0);
+                push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_down_exps.weight"), vec![moe_inter, hidden, n_exp], 0.2, 0.0);
+                push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_gate_shexp.weight"), vec![hidden, moe_inter], 0.2, 0.0);
+                push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_up_shexp.weight"), vec![hidden, moe_inter], 0.2, 0.0);
+                push_f32(&mut raw_tensors, &mut seed, format!("blk.{l}.ffn_down_shexp.weight"), vec![moe_inter, hidden], 0.2, 0.0);
+            }
+        }
+
+        let entries: Vec<(&str, GgmlType, &[u64], &[u8])> = raw_tensors
+            .iter()
+            .map(|(n, s, b)| (n.as_str(), GgmlType::F32, s.as_slice(), b.as_slice()))
+            .collect();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "athanor_ds2_parity_{}_{}.gguf",
+            std::process::id(),
+            nanos
+        ));
+        write_gguf_file(&tmp_path, &kv, &entries).unwrap();
+        let gguf = GgufArchive::open(&tmp_path).unwrap();
+        std::fs::remove_file(&tmp_path).unwrap();
+
+        let cfg = gguf.model_config().expect("deepseek2 config").clone();
+        assert_eq!(cfg.leading_dense_layers, 1);
+        assert!(cfg.moe_sigmoid_router);
+        assert!((cfg.moe_routed_scaling_factor - 1.8).abs() < 1e-6);
+        assert_eq!(cfg.mla.as_ref().unwrap().qk_nope_head_dim, 32);
+
+        let opts = UnifiedOptions {
+            quant: UnifiedQuantPref::Bf16,
+            max_slots: 1,
+            max_seq_len: 128,
+            ..UnifiedOptions::default()
+        };
+        let mut engine = UnifiedMetalEngine::open_from_source(&gguf, cfg, opts).unwrap();
+        assert!(matches!(engine.weights.layers[0].ffn, MetalFfnWeights::Dense { .. }));
+        assert!(matches!(engine.weights.layers[1].ffn, MetalFfnWeights::Moe(_)));
+
+        let verify_batch = [5u32, 19, 37, 83, 121];
+        engine.reset_slot(0).unwrap();
+        let batched = engine.verify_tokens_greedy(0, &verify_batch).unwrap();
+        engine.reset_slot(0).unwrap();
         let mut step_by_step = Vec::with_capacity(verify_batch.len());
         for &tok in &verify_batch {
             step_by_step.push(engine.decode_step_greedy(0, tok).unwrap());

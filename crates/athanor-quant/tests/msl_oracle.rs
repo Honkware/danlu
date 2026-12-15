@@ -154,6 +154,7 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
             "msl_moe_lmhead",
             vec![
                 "moe_route_and_shared_gate",
+                "moe_route_sigmoid_and_shared_gate",
                 "moe_up_act_bf16",
                 "moe_up_act_fp8",
                 "moe_up_act_nvfp4",
@@ -219,7 +220,7 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
             total_kernels += 1;
         }
     }
-    assert_eq!(total_kernels, 121);
+    assert_eq!(total_kernels, 122);
 
     let nax_src = build_msl_nax_module();
     assert!(nax_src.contains("#include <metal_stdlib>"));
@@ -366,7 +367,7 @@ fn qwen4_msl_module_matches_static_oracle_and_exports_all_kernels() {
         assert_eq!(src.matches('(').count(), src.matches(')').count(), "{mod_name} unbalanced parens");
         total_kernels += src.matches("kernel void ").count();
     }
-    assert_eq!(total_kernels, 147);
+    assert_eq!(total_kernels, 148);
 }
 
 #[test]

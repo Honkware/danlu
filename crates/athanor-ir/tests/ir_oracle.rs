@@ -956,13 +956,28 @@ fn oracle_deepseek2_glm4_moe_lite_mla_metadata() {
         "n_routed_experts": 64,
         "num_experts_per_tok": 4,
         "moe_intermediate_size": 1536,
-        "n_shared_experts": 1
+        "n_shared_experts": 1,
+        "scoring_func": "sigmoid",
+        "routed_scaling_factor": 1.8
     }"#;
     let hf_cfg = ModelConfig::from_hf_config_json(hf_json).unwrap();
     assert!(!hf_cfg.rope_neox);
     assert_eq!(hf_cfg.leading_dense_layers, 1);
     assert_eq!(hf_cfg.mla, cfg.mla);
     assert_eq!(hf_cfg.moe.as_ref().unwrap().shared_expert_intermediate_size, Some(1536));
+    assert!(hf_cfg.moe_sigmoid_router);
+    assert!((hf_cfg.moe_routed_scaling_factor - 1.8).abs() < 1e-6);
+
+    // Real llama.cpp GLM-4.7-Flash GGUF sets key_length_mla = qk_nope + qk_rope (= 256).
+    let mut kv_glm = kv.clone();
+    kv_glm.insert("deepseek2.attention.key_length_mla".into(), GgufMetaValue::U32(256));
+    kv_glm.insert("deepseek2.expert_gating_func".into(), GgufMetaValue::U32(2));
+    kv_glm.insert("deepseek2.expert_weights_scale".into(), GgufMetaValue::F32(1.8));
+    let glm_cfg = ModelConfig::from_gguf_kv(&kv_glm).unwrap();
+    assert_eq!(glm_cfg.mla, cfg.mla);
+    assert_eq!(glm_cfg.leading_dense_layers, 1);
+    assert!(glm_cfg.moe_sigmoid_router);
+    assert!((glm_cfg.moe_routed_scaling_factor - 1.8).abs() < 1e-6);
 }
 
 #[test]
