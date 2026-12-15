@@ -998,6 +998,86 @@ pub(crate) fn transpose_exl3_trellis_tk_to_tn(
     Ok(out)
 }
 
+pub(crate) fn try_split_raw_exl3_interleaved_head_halves(
+    mat: &DecodedMatrix,
+    num_heads: usize,
+    head_dim: usize,
+) -> Result<Option<(DecodedMatrix, DecodedMatrix)>, RuntimeError> {
+    let DecodedMatrix::RawExl3 {
+        rows,
+        cols,
+        k_bits,
+        cb_id,
+        trellis,
+        suh,
+        svh,
+    } = mat
+    else {
+        return Ok(None);
+    };
+    let q_dim = num_heads.checked_mul(head_dim).unwrap_or(0);
+    if num_heads == 0
+        || q_dim == 0
+        || *rows != q_dim * 2
+        || !head_dim.is_multiple_of(128)
+        || !cols.is_multiple_of(128)
+        || !(2..=8).contains(k_bits)
+        || *cb_id > 2
+    {
+        return Ok(None);
+    }
+    let n_tiles_total = *rows / 16;
+    let k_tiles = *cols / 16;
+    let tile_bytes = (*k_bits as usize) * 8 * 4;
+    if trellis.len() != n_tiles_total * k_tiles * tile_bytes
+        || svh.len() != *rows * 2
+        || suh.len() != *cols * 2
+    {
+        return Ok(None);
+    }
+    let tiles_per_head = head_dim / 16;
+    let q_tiles = q_dim / 16;
+    let head_tr_bytes = tiles_per_head * tile_bytes;
+    let mut q_trellis = Vec::with_capacity(k_tiles * q_tiles * tile_bytes);
+    let mut g_trellis = Vec::with_capacity(k_tiles * q_tiles * tile_bytes);
+    for tk in 0..k_tiles {
+        let tk_base = tk * n_tiles_total * tile_bytes;
+        for h in 0..num_heads {
+            let off = tk_base + h * 2 * head_tr_bytes;
+            q_trellis.extend_from_slice(&trellis[off..off + head_tr_bytes]);
+            g_trellis.extend_from_slice(&trellis[off + head_tr_bytes..off + 2 * head_tr_bytes]);
+        }
+    }
+    let head_svh_bytes = head_dim * 2;
+    let mut q_svh = Vec::with_capacity(q_dim * 2);
+    let mut g_svh = Vec::with_capacity(q_dim * 2);
+    for h in 0..num_heads {
+        let off = h * 2 * head_svh_bytes;
+        q_svh.extend_from_slice(&svh[off..off + head_svh_bytes]);
+        g_svh.extend_from_slice(&svh[off + head_svh_bytes..off + 2 * head_svh_bytes]);
+    }
+    Ok(Some((
+        DecodedMatrix::RawExl3 {
+            rows: q_dim,
+            cols: *cols,
+            k_bits: *k_bits,
+            cb_id: *cb_id,
+            trellis: q_trellis,
+            suh: suh.clone(),
+            svh: q_svh,
+        },
+        DecodedMatrix::RawExl3 {
+            rows: q_dim,
+            cols: *cols,
+            k_bits: *k_bits,
+            cb_id: *cb_id,
+            trellis: g_trellis,
+            suh: suh.clone(),
+            svh: g_svh,
+        },
+    )))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dequant_exl3_to_bf16_metal(
     ctx: &MetalContext,
@@ -2360,7 +2440,39 @@ pub fn load_metal_unified_weights_with_policy(
         ],
     )? {
         Some((_, mat)) => {
-            upload_metal_linear_with_gguf(ctx, kernels, mat, lm_mode, false, preserve_native_gguf)?
+            if lm_mode == DenseQuantMode::Bf16
+                && let DecodedMatrix::RawExl3 {
+                    rows,
+                    cols,
+                    k_bits,
+                    cb_id,
+                    trellis,
+                    suh,
+                    svh,
+                } = &mat
+                && validate_exl3_dims(*rows, *cols, *k_bits, *cb_id).is_ok()
+            {
+                let trellis_tn =
+                    transpose_exl3_trellis_tk_to_tn(trellis, *rows, *cols, *k_bits)?;
+                MetalLinear::Exl3 {
+                    trellis: ctx.upload_bytes(&trellis_tn)?,
+                    suh: ctx.upload_bytes(suh)?,
+                    svh: ctx.upload_bytes(svh)?,
+                    rows: *rows as u32,
+                    cols: *cols as u32,
+                    k_bits: *k_bits,
+                    cb_id: *cb_id,
+                }
+            } else {
+                upload_metal_linear_with_gguf(
+                    ctx,
+                    kernels,
+                    mat,
+                    lm_mode,
+                    false,
+                    preserve_native_gguf,
+                )?
+            }
         }
         None if cfg.tie_word_embeddings
             || (embed_mat.rows() == cfg.vocab_size as usize
@@ -2915,12 +3027,20 @@ pub fn load_metal_unified_weights_with_policy(
                 (qm, Some(km), vm)
             };
             let (q_mat, q_gate_mat) = if q_mat_raw.rows() == q_dim * 2 {
-                let q_mat_mat = materialize_matrix_bf16_if_exl3(ctx, kernels, q_mat_raw)?;
-                let (qh, gh) = q_mat_mat.split_interleaved_head_halves(
+                if let Some((qh, gh)) = try_split_raw_exl3_interleaved_head_halves(
+                    &q_mat_raw,
                     spec.num_heads as usize,
                     spec.head_dim as usize,
-                )?;
-                (qh, Some(gh))
+                )? {
+                    (qh, Some(gh))
+                } else {
+                    let q_mat_mat = materialize_matrix_bf16_if_exl3(ctx, kernels, q_mat_raw)?;
+                    let (qh, gh) = q_mat_mat.split_interleaved_head_halves(
+                        spec.num_heads as usize,
+                        spec.head_dim as usize,
+                    )?;
+                    (qh, Some(gh))
+                }
             } else {
                 (q_mat_raw, None)
             };

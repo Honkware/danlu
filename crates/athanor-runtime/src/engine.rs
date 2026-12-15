@@ -1872,6 +1872,37 @@ fn dir_has_safetensors(dir: &Path) -> bool {
     false
 }
 
+fn is_auxiliary_gguf_rel_path(rel: &Path) -> bool {
+    let mut iter = rel.components().peekable();
+    while let Some(comp) = iter.next() {
+        let s = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
+        let is_last = iter.peek().is_none();
+        if !is_last {
+            if matches!(
+                s.as_str(),
+                "mtp" | "dflash" | "dflash2" | "engram" | "ple" | "mmproj"
+            ) {
+                return true;
+            }
+        } else {
+            if s.ends_with(".part") || s.contains(".part.") || s.ends_with(".bitmap") {
+                return true;
+            }
+            if s.contains("mmproj")
+                || s.contains("mtp")
+                || s.contains("dflash")
+                || s.contains("engram")
+                || s.starts_with("ple-")
+                || s.contains("-ple")
+                || s == "ple.gguf"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn find_gguf_in_dir(dir: &Path) -> Option<PathBuf> {
     let mut ggufs = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -1890,12 +1921,20 @@ fn find_gguf_in_dir(dir: &Path) -> Option<PathBuf> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if lower.ends_with(".gguf") {
+            if !lower.ends_with(".gguf") {
+                continue;
+            }
+            let rel = p.strip_prefix(dir).unwrap_or(&p);
+            if !is_auxiliary_gguf_rel_path(rel) {
                 ggufs.push(p);
             }
         }
     }
-    ggufs.sort();
+    ggufs.sort_by(|a, b| {
+        let da = a.strip_prefix(dir).map_or(usize::MAX, |r| r.components().count());
+        let db = b.strip_prefix(dir).map_or(usize::MAX, |r| r.components().count());
+        da.cmp(&db).then_with(|| a.cmp(b))
+    });
     ggufs
         .iter()
         .find(|p| {
@@ -3086,6 +3125,27 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dense_dir); // ignore: best-effort temp test directory cleanup
         let _ = fs::remove_dir_all(&qwen4_dir); // ignore: best-effort temp test directory cleanup
+    }
+
+    #[test]
+    fn find_gguf_in_dir_excludes_auxiliary_mtp_and_dflash_sidecars() {
+        let dir = unique_tmp_dir("find_gguf_primary");
+        fs::create_dir_all(dir.join("MTP")).unwrap();
+        fs::create_dir_all(dir.join("dflash")).unwrap();
+        fs::write(dir.join("MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf"), b"aux").unwrap();
+        fs::write(dir.join("dflash/dflash-Qwen4.gguf"), b"aux").unwrap();
+        fs::write(dir.join("mmproj-model-f16.gguf"), b"aux").unwrap();
+        fs::write(dir.join("gemma-4-26B-A4B-it-Q8_0.gguf.part"), b"part").unwrap();
+        fs::write(dir.join("gemma-4-26B-A4B-it-Q8_0.gguf.part.bitmap"), b"bmp").unwrap();
+        fs::write(dir.join("gemma-4-26B-A4B-it-Q8_0.gguf"), b"main").unwrap();
+
+        let found = find_gguf_in_dir(&dir).expect("primary gguf should be selected");
+        assert_eq!(
+            found.file_name().and_then(|s| s.to_str()),
+            Some("gemma-4-26B-A4B-it-Q8_0.gguf")
+        );
+
+        let _ = fs::remove_dir_all(&dir); // ignore: best-effort temp test directory cleanup
     }
 }
 

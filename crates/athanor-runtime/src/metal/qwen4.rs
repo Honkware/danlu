@@ -183,6 +183,14 @@ pub struct Qwen4MetalKernels {
     pub gr_up_mix_reduce_fp8: MetalPipeline,
     pub gr_up_mix_reduce_bf16_vec: MetalPipeline,
     pub gr_up_mix_reduce_fp8_vec: MetalPipeline,
+    pub gr_down_silu_inject_bf16_t1: MetalPipeline,
+    pub gr_down_silu_inject_fp8_t1: MetalPipeline,
+    pub gr_down_silu_inject_bf16_multi: MetalPipeline,
+    pub gr_down_silu_inject_fp8_multi: MetalPipeline,
+    pub gr_up_mix_reduce_bf16_multi: MetalPipeline,
+    pub gr_up_mix_reduce_fp8_multi: MetalPipeline,
+    pub moe_up_act_nvfp4_grouped: MetalPipeline,
+    pub moe_down_combine_nvfp4_grouped: MetalPipeline,
     pub gr_residual_inject: MetalPipeline,
     pub moe_shared_gr_finalize: MetalPipeline,
     pub ple_dequant_fp8: MetalPipeline,
@@ -232,6 +240,19 @@ impl Qwen4MetalKernels {
             gr_up_mix_reduce_fp8: qwen4_lib.pipeline("qwen4_gr_up_mix_reduce_fp8")?,
             gr_up_mix_reduce_bf16_vec: qwen4_lib.pipeline("qwen4_gr_up_mix_reduce_bf16_vec")?,
             gr_up_mix_reduce_fp8_vec: qwen4_lib.pipeline("qwen4_gr_up_mix_reduce_fp8_vec")?,
+            gr_down_silu_inject_bf16_t1: qwen4_lib
+                .pipeline("qwen4_gr_down_silu_inject_bf16_t1")?,
+            gr_down_silu_inject_fp8_t1: qwen4_lib.pipeline("qwen4_gr_down_silu_inject_fp8_t1")?,
+            gr_down_silu_inject_bf16_multi: qwen4_lib
+                .pipeline("qwen4_gr_down_silu_inject_bf16_multi")?,
+            gr_down_silu_inject_fp8_multi: qwen4_lib
+                .pipeline("qwen4_gr_down_silu_inject_fp8_multi")?,
+            gr_up_mix_reduce_bf16_multi: qwen4_lib
+                .pipeline("qwen4_gr_up_mix_reduce_bf16_multi")?,
+            gr_up_mix_reduce_fp8_multi: qwen4_lib.pipeline("qwen4_gr_up_mix_reduce_fp8_multi")?,
+            moe_up_act_nvfp4_grouped: qwen4_lib.pipeline("qwen4_moe_up_act_nvfp4_grouped")?,
+            moe_down_combine_nvfp4_grouped: qwen4_lib
+                .pipeline("qwen4_moe_down_combine_nvfp4_grouped")?,
             gr_residual_inject: qwen4_lib.pipeline("qwen4_gr_residual_inject")?,
             moe_shared_gr_finalize: qwen4_lib.pipeline("qwen4_moe_shared_gr_finalize")?,
             ple_dequant_fp8: qwen4_lib.pipeline("qwen4_ple_dequant_fp8")?,
@@ -3296,6 +3317,7 @@ impl Qwen4MetalEngine {
         let down_rows = dims.hc_lowrank + if with_inject { dims.hc_count } else { 0 };
         let sh_vec = (dims.hc_count * dims.hidden_size).is_multiple_of(4);
         let h_vec = dims.hidden_size.is_multiple_of(4) && dims.hc_lowrank.is_multiple_of(4);
+        let use_multi = (2..=16).contains(&t_count);
         let down_p = MslQwen4GrDownParams {
             t_count: t_u,
             sh_dim: sh_u,
@@ -3305,14 +3327,22 @@ impl Qwen4MetalEngine {
             _pad0: 0,
         };
         let inj_buf = hc.inj_w.as_ref().unwrap_or(&state.dummy);
-        let down_grid = if sh_vec {
+        let down_grid = if use_multi {
+            MtlSize::grid_1d(down_rows.div_ceil(2))
+        } else if t_count == 1 {
+            MtlSize::grid_2d(down_rows.div_ceil(2), 1)
+        } else if sh_vec {
             MtlSize::grid_2d(down_rows.div_ceil(8), t_count)
         } else {
             MtlSize::grid_2d(down_rows, t_count)
         };
         match &hc.down_w {
             MetalGrMatrix::Bf16(dw) => {
-                enc.set_pipeline(if sh_vec {
+                enc.set_pipeline(if use_multi {
+                    &kernels.gr_down_silu_inject_bf16_multi
+                } else if t_count == 1 {
+                    &kernels.gr_down_silu_inject_bf16_t1
+                } else if sh_vec {
                     &kernels.gr_down_silu_inject_bf16_vec
                 } else {
                     &kernels.gr_down_silu_inject_bf16
@@ -3326,7 +3356,11 @@ impl Qwen4MetalEngine {
                 enc.dispatch_threadgroups(down_grid, tg_1d(256));
             }
             MetalGrMatrix::Fp8 { w, scales } => {
-                enc.set_pipeline(if sh_vec {
+                enc.set_pipeline(if use_multi {
+                    &kernels.gr_down_silu_inject_fp8_multi
+                } else if t_count == 1 {
+                    &kernels.gr_down_silu_inject_fp8_t1
+                } else if sh_vec {
                     &kernels.gr_down_silu_inject_fp8_vec
                 } else {
                     &kernels.gr_down_silu_inject_fp8
@@ -3349,10 +3383,16 @@ impl Qwen4MetalEngine {
             lowrank: lr_u,
             s_streams: s_u,
         };
-        let up_grid = MtlSize::grid_2d(dims.hidden_size.div_ceil(8), t_count);
+        let up_grid = if use_multi {
+            MtlSize::grid_1d(dims.hidden_size.div_ceil(8))
+        } else {
+            MtlSize::grid_2d(dims.hidden_size.div_ceil(8), t_count)
+        };
         match &hc.up_perm {
             MetalGrMatrix::Bf16(up) => {
-                enc.set_pipeline(if h_vec {
+                enc.set_pipeline(if use_multi {
+                    &kernels.gr_up_mix_reduce_bf16_multi
+                } else if h_vec {
                     &kernels.gr_up_mix_reduce_bf16_vec
                 } else {
                     &kernels.gr_up_mix_reduce_bf16
@@ -3365,7 +3405,9 @@ impl Qwen4MetalEngine {
                 enc.dispatch_threadgroups(up_grid, tg_1d(256));
             }
             MetalGrMatrix::Fp8 { w, scales } => {
-                enc.set_pipeline(if h_vec {
+                enc.set_pipeline(if use_multi {
+                    &kernels.gr_up_mix_reduce_fp8_multi
+                } else if h_vec {
                     &kernels.gr_up_mix_reduce_fp8_vec
                 } else {
                     &kernels.gr_up_mix_reduce_fp8
@@ -4602,28 +4644,83 @@ impl Qwen4MetalEngine {
                 down_scales,
                 down_scale2,
             } => {
-                enc.set_pipeline(&kernels.unified.moe_up_act_nvfp4);
-                enc.set_buffer(0, &state.x, 0);
-                enc.set_buffer(1, &state.topk_ids, 0);
-                enc.set_buffer(2, gate_up_packed, 0);
-                enc.set_buffer(3, gate_up_scales, 0);
-                enc.set_buffer(4, gate_scale2, 0);
-                enc.set_buffer(5, up_scale2, 0);
-                enc.set_buffer(6, &state.moe_h, 0);
-                enc.set_bytes(7, &ffn_p);
-                enc.dispatch_threadgroups(up_grid, tg_1d(256));
-                enc.memory_barrier_buffers();
+                if t_count > 1 && dims.num_experts <= 512 {
+                    let max_buckets = tk_total.min(dims.num_experts).max(1);
+                    let grp_p = MslGgufGroupedMoeParams {
+                        num_active_experts: max_buckets as u32,
+                        t_count: t_u,
+                        top_k: tk_u,
+                        h_dim: h_u,
+                        inter_dim: inter_u,
+                        act_kind: 0,
+                    };
+                    enc.set_pipeline(&kernels.unified.moe_group_active_experts);
+                    enc.set_buffer(0, &state.topk_ids, 0);
+                    enc.set_buffer(1, &state.moe_grp_expert_ids, 0);
+                    enc.set_buffer(2, &state.moe_grp_pair_offsets, 0);
+                    enc.set_buffer(3, &state.moe_grp_pair_slots, 0);
+                    enc.set_bytes(4, &route_p);
+                    enc.dispatch_threadgroups(MtlSize::grid_1d(1), tg_1d(256));
+                    enc.memory_barrier_buffers();
 
-                enc.set_pipeline(&kernels.unified.moe_down_combine_nvfp4);
-                enc.set_buffer(0, &state.moe_h, 0);
-                enc.set_buffer(1, &state.topk_ids, 0);
-                enc.set_buffer(2, &state.topk_weights, 0);
-                enc.set_buffer(3, down_packed, 0);
-                enc.set_buffer(4, down_scales, 0);
-                enc.set_buffer(5, down_scale2, 0);
-                enc.set_buffer(6, &state.y_accum, 0);
-                enc.set_bytes(7, &ffn_p);
-                enc.dispatch_threadgroups(dn_grid, tg_1d(256));
+                    enc.set_pipeline(&kernels.moe_up_act_nvfp4_grouped);
+                    enc.set_buffer(0, &state.x, 0);
+                    enc.set_buffer(1, &state.moe_grp_expert_ids, 0);
+                    enc.set_buffer(2, &state.moe_grp_pair_offsets, 0);
+                    enc.set_buffer(3, &state.moe_grp_pair_slots, 0);
+                    enc.set_buffer(4, gate_up_packed, 0);
+                    enc.set_buffer(5, gate_up_scales, 0);
+                    enc.set_buffer(6, gate_scale2, 0);
+                    enc.set_buffer(7, up_scale2, 0);
+                    enc.set_buffer(8, &state.moe_h, 0);
+                    enc.set_bytes(9, &grp_p);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d(dims.moe_inter.div_ceil(8), max_buckets),
+                        tg_1d(256),
+                    );
+                    enc.memory_barrier_buffers();
+
+                    enc.set_pipeline(&kernels.moe_down_combine_nvfp4_grouped);
+                    enc.set_buffer(0, &state.moe_h, 0);
+                    enc.set_buffer(1, &state.moe_grp_expert_ids, 0);
+                    enc.set_buffer(2, &state.moe_grp_pair_offsets, 0);
+                    enc.set_buffer(3, &state.moe_grp_pair_slots, 0);
+                    enc.set_buffer(4, &state.topk_weights, 0);
+                    enc.set_buffer(5, down_packed, 0);
+                    enc.set_buffer(6, down_scales, 0);
+                    enc.set_buffer(7, down_scale2, 0);
+                    enc.set_buffer(8, &state.y_accum, 0);
+                    enc.set_bytes(9, &grp_p);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d(dims.hidden_size.div_ceil(16), max_buckets),
+                        tg_1d(256),
+                    );
+                } else {
+                    let up_nr16_grid = MtlSize::grid_2d(dims.moe_inter.div_ceil(16), tk_total);
+                    let dn_nr16_grid = MtlSize::grid_2d(dims.hidden_size.div_ceil(16), tk_total);
+                    enc.set_pipeline(&kernels.unified.moe_up_act_nvfp4_nr16);
+                    enc.set_buffer(0, &state.x, 0);
+                    enc.set_buffer(1, &state.topk_ids, 0);
+                    enc.set_buffer(2, gate_up_packed, 0);
+                    enc.set_buffer(3, gate_up_scales, 0);
+                    enc.set_buffer(4, gate_scale2, 0);
+                    enc.set_buffer(5, up_scale2, 0);
+                    enc.set_buffer(6, &state.moe_h, 0);
+                    enc.set_bytes(7, &ffn_p);
+                    enc.dispatch_threadgroups(up_nr16_grid, tg_1d(256));
+                    enc.memory_barrier_buffers();
+
+                    enc.set_pipeline(&kernels.unified.moe_down_combine_nvfp4_nr16);
+                    enc.set_buffer(0, &state.moe_h, 0);
+                    enc.set_buffer(1, &state.topk_ids, 0);
+                    enc.set_buffer(2, &state.topk_weights, 0);
+                    enc.set_buffer(3, down_packed, 0);
+                    enc.set_buffer(4, down_scales, 0);
+                    enc.set_buffer(5, down_scale2, 0);
+                    enc.set_buffer(6, &state.y_accum, 0);
+                    enc.set_bytes(7, &ffn_p);
+                    enc.dispatch_threadgroups(dn_nr16_grid, tg_1d(256));
+                }
             }
             MetalExperts::Exl3 {
                 gate_trellis,
@@ -8217,5 +8314,437 @@ mod tests {
         let next_seq = seq_engine.decode_step_greedy(t3).expect("post seq");
         let next_grp = grp_engine.decode_step_greedy(t3).expect("post grp");
         assert_eq!(next_grp, next_seq);
+    }
+
+    #[test]
+    fn qwen4_round3_hyperconn_multi_and_nvfp4_grouped_parity() {
+        let Ok(ctx) = MetalContext::open(0) else {
+            return;
+        };
+        let kernels = Qwen4MetalKernels::compile_and_load(&ctx).expect("compile qwen4 kernels");
+
+        // Verify HyperConn T=1 high-occupancy and T=6 weight-shared kernels (BF16 and FP8).
+        let t_cnt = 6usize;
+        let h_dim = 128usize;
+        let s_streams = 4usize;
+        let sh_dim = s_streams * h_dim;
+        let lowrank = 64usize;
+        let with_inject = 1u32;
+        let tot_rows = lowrank + s_streams;
+
+        let xn_bf16: Vec<u16> = (0..(t_cnt * sh_dim))
+            .map(|i| half::bf16::from_f32(((i % 19) as f32 - 9.0) * 0.1).to_bits())
+            .collect();
+        let dw_bf16: Vec<u16> = (0..(lowrank * sh_dim))
+            .map(|i| half::bf16::from_f32(((i % 13) as f32 - 6.0) * 0.08).to_bits())
+            .collect();
+        let inj_bf16: Vec<u16> = (0..(s_streams * sh_dim))
+            .map(|i| half::bf16::from_f32(((i % 11) as f32 - 5.0) * 0.07).to_bits())
+            .collect();
+        let up_bf16: Vec<u16> = (0..(h_dim * s_streams * lowrank))
+            .map(|i| half::bf16::from_f32(((i % 17) as f32 - 8.0) * 0.06).to_bits())
+            .collect();
+
+        let (dw_fp8, ds_fp8) = quantize_bf16_to_fp8_host(&dw_bf16, lowrank, sh_dim);
+        let (up_fp8, us_fp8) = quantize_bf16_to_fp8_host(&up_bf16, h_dim * s_streams, lowrank);
+
+        let xn_buf = ctx.upload_pod(&xn_bf16).unwrap();
+        let dw_bf_buf = ctx.upload_pod(&dw_bf16).unwrap();
+        let inj_buf = ctx.upload_pod(&inj_bf16).unwrap();
+        let up_bf_buf = ctx.upload_pod(&up_bf16).unwrap();
+        let dw_fp8_buf = ctx.upload_pod(&dw_fp8).unwrap();
+        let ds_fp8_buf = ctx.upload_pod(&ds_fp8).unwrap();
+        let up_fp8_buf = ctx.upload_pod(&up_fp8).unwrap();
+        let us_fp8_buf = ctx.upload_pod(&us_fp8).unwrap();
+
+        let r_ref_buf = ctx.alloc_zeroed(t_cnt * lowrank * 2).unwrap();
+        let inj_ref_buf = ctx.alloc_zeroed(t_cnt * s_streams * 4).unwrap();
+        let x_ref_buf = ctx.alloc_zeroed(t_cnt * h_dim * 2).unwrap();
+        let r_multi_buf = ctx.alloc_zeroed(t_cnt * lowrank * 2).unwrap();
+        let inj_multi_buf = ctx.alloc_zeroed(t_cnt * s_streams * 4).unwrap();
+        let x_multi_buf = ctx.alloc_zeroed(t_cnt * h_dim * 2).unwrap();
+        let r_t1_buf = ctx.alloc_zeroed(lowrank * 2).unwrap();
+        let inj_t1_buf = ctx.alloc_zeroed(s_streams * 4).unwrap();
+
+        for is_fp8 in [false, true] {
+            let down_p_multi = MslQwen4GrDownParams {
+                t_count: t_cnt as u32,
+                sh_dim: sh_dim as u32,
+                lowrank: lowrank as u32,
+                s_streams: s_streams as u32,
+                with_inject,
+                _pad0: 0,
+            };
+            let up_p = MslQwen4GrUpParams {
+                t_count: t_cnt as u32,
+                h_dim: h_dim as u32,
+                lowrank: lowrank as u32,
+                s_streams: s_streams as u32,
+            };
+            let down_p_t1 = MslQwen4GrDownParams {
+                t_count: 1,
+                sh_dim: sh_dim as u32,
+                lowrank: lowrank as u32,
+                s_streams: s_streams as u32,
+                with_inject,
+                _pad0: 0,
+            };
+
+            let mut cmd = ctx.command_buffer_unretained().unwrap();
+            let mut enc = cmd.compute_encoder().unwrap();
+            if is_fp8 {
+                enc.set_pipeline(&kernels.gr_down_silu_inject_fp8_vec);
+                enc.set_buffer(0, &xn_buf, 0);
+                enc.set_buffer(1, &dw_fp8_buf, 0);
+                enc.set_buffer(2, &ds_fp8_buf, 0);
+                enc.set_buffer(3, &inj_buf, 0);
+                enc.set_buffer(4, &r_ref_buf, 0);
+                enc.set_buffer(5, &inj_ref_buf, 0);
+                enc.set_bytes(6, &down_p_multi);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(tot_rows.div_ceil(8), t_cnt), tg_1d(256));
+
+                enc.set_pipeline(&kernels.gr_down_silu_inject_fp8_multi);
+                enc.set_buffer(0, &xn_buf, 0);
+                enc.set_buffer(1, &dw_fp8_buf, 0);
+                enc.set_buffer(2, &ds_fp8_buf, 0);
+                enc.set_buffer(3, &inj_buf, 0);
+                enc.set_buffer(4, &r_multi_buf, 0);
+                enc.set_buffer(5, &inj_multi_buf, 0);
+                enc.set_bytes(6, &down_p_multi);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(tot_rows.div_ceil(2)), tg_1d(256));
+
+                enc.set_pipeline(&kernels.gr_down_silu_inject_fp8_t1);
+                enc.set_buffer(0, &xn_buf, 0);
+                enc.set_buffer(1, &dw_fp8_buf, 0);
+                enc.set_buffer(2, &ds_fp8_buf, 0);
+                enc.set_buffer(3, &inj_buf, 0);
+                enc.set_buffer(4, &r_t1_buf, 0);
+                enc.set_buffer(5, &inj_t1_buf, 0);
+                enc.set_bytes(6, &down_p_t1);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(tot_rows.div_ceil(2), 1), tg_1d(256));
+                enc.memory_barrier_buffers();
+
+                enc.set_pipeline(&kernels.gr_up_mix_reduce_fp8_vec);
+                enc.set_buffer(0, &xn_buf, 0);
+                enc.set_buffer(1, &r_ref_buf, 0);
+                enc.set_buffer(2, &up_fp8_buf, 0);
+                enc.set_buffer(3, &us_fp8_buf, 0);
+                enc.set_buffer(4, &x_ref_buf, 0);
+                enc.set_bytes(5, &up_p);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(h_dim.div_ceil(8), t_cnt), tg_1d(256));
+
+                enc.set_pipeline(&kernels.gr_up_mix_reduce_fp8_multi);
+                enc.set_buffer(0, &xn_buf, 0);
+                enc.set_buffer(1, &r_multi_buf, 0);
+                enc.set_buffer(2, &up_fp8_buf, 0);
+                enc.set_buffer(3, &us_fp8_buf, 0);
+                enc.set_buffer(4, &x_multi_buf, 0);
+                enc.set_bytes(5, &up_p);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(h_dim.div_ceil(8)), tg_1d(256));
+            } else {
+                enc.set_pipeline(&kernels.gr_down_silu_inject_bf16_vec);
+                enc.set_buffer(0, &xn_buf, 0);
+                enc.set_buffer(1, &dw_bf_buf, 0);
+                enc.set_buffer(2, &inj_buf, 0);
+                enc.set_buffer(3, &r_ref_buf, 0);
+                enc.set_buffer(4, &inj_ref_buf, 0);
+                enc.set_bytes(5, &down_p_multi);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(tot_rows.div_ceil(8), t_cnt), tg_1d(256));
+
+                enc.set_pipeline(&kernels.gr_down_silu_inject_bf16_multi);
+                enc.set_buffer(0, &xn_buf, 0);
+                enc.set_buffer(1, &dw_bf_buf, 0);
+                enc.set_buffer(2, &inj_buf, 0);
+                enc.set_buffer(3, &r_multi_buf, 0);
+                enc.set_buffer(4, &inj_multi_buf, 0);
+                enc.set_bytes(5, &down_p_multi);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(tot_rows.div_ceil(2)), tg_1d(256));
+
+                enc.set_pipeline(&kernels.gr_down_silu_inject_bf16_t1);
+                enc.set_buffer(0, &xn_buf, 0);
+                enc.set_buffer(1, &dw_bf_buf, 0);
+                enc.set_buffer(2, &inj_buf, 0);
+                enc.set_buffer(3, &r_t1_buf, 0);
+                enc.set_buffer(4, &inj_t1_buf, 0);
+                enc.set_bytes(5, &down_p_t1);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(tot_rows.div_ceil(2), 1), tg_1d(256));
+                enc.memory_barrier_buffers();
+
+                enc.set_pipeline(&kernels.gr_up_mix_reduce_bf16_vec);
+                enc.set_buffer(0, &xn_buf, 0);
+                enc.set_buffer(1, &r_ref_buf, 0);
+                enc.set_buffer(2, &up_bf_buf, 0);
+                enc.set_buffer(3, &x_ref_buf, 0);
+                enc.set_bytes(4, &up_p);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(h_dim.div_ceil(8), t_cnt), tg_1d(256));
+
+                enc.set_pipeline(&kernels.gr_up_mix_reduce_bf16_multi);
+                enc.set_buffer(0, &xn_buf, 0);
+                enc.set_buffer(1, &r_multi_buf, 0);
+                enc.set_buffer(2, &up_bf_buf, 0);
+                enc.set_buffer(3, &x_multi_buf, 0);
+                enc.set_bytes(4, &up_p);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(h_dim.div_ceil(8)), tg_1d(256));
+            }
+            enc.end();
+            cmd.commit_and_wait().unwrap();
+
+            let mut r_ref = vec![0u16; t_cnt * lowrank];
+            let mut r_mul = vec![0u16; t_cnt * lowrank];
+            let mut r_t1 = vec![0u16; lowrank];
+            let mut inj_ref = vec![0.0f32; t_cnt * s_streams];
+            let mut inj_mul = vec![0.0f32; t_cnt * s_streams];
+            let mut inj_t1 = vec![0.0f32; s_streams];
+            let mut x_ref = vec![0u16; t_cnt * h_dim];
+            let mut x_mul = vec![0u16; t_cnt * h_dim];
+            r_ref_buf.read_pod(0, &mut r_ref).unwrap();
+            r_multi_buf.read_pod(0, &mut r_mul).unwrap();
+            r_t1_buf.read_pod(0, &mut r_t1).unwrap();
+            inj_ref_buf.read_pod(0, &mut inj_ref).unwrap();
+            inj_multi_buf.read_pod(0, &mut inj_mul).unwrap();
+            inj_t1_buf.read_pod(0, &mut inj_t1).unwrap();
+            x_ref_buf.read_pod(0, &mut x_ref).unwrap();
+            x_multi_buf.read_pod(0, &mut x_mul).unwrap();
+
+            for i in 0..r_ref.len() {
+                let d = (half::bf16::from_bits(r_ref[i]).to_f32()
+                    - half::bf16::from_bits(r_mul[i]).to_f32())
+                .abs();
+                assert!(d < 1e-3, "gr_down multi mismatch idx {i} (fp8={is_fp8}): {d}");
+            }
+            for i in 0..lowrank {
+                let d = (half::bf16::from_bits(r_ref[i]).to_f32()
+                    - half::bf16::from_bits(r_t1[i]).to_f32())
+                .abs();
+                assert!(d < 1e-3, "gr_down t1 mismatch idx {i} (fp8={is_fp8}): {d}");
+            }
+            for i in 0..inj_ref.len() {
+                assert!((inj_ref[i] - inj_mul[i]).abs() < 1e-4);
+            }
+            for i in 0..s_streams {
+                assert!((inj_ref[i] - inj_t1[i]).abs() < 1e-4);
+            }
+            for i in 0..x_ref.len() {
+                let d = (half::bf16::from_bits(x_ref[i]).to_f32()
+                    - half::bf16::from_bits(x_mul[i]).to_f32())
+                .abs();
+                assert!(d < 1e-3, "gr_up multi mismatch idx {i} (fp8={is_fp8}): {d}");
+            }
+        }
+
+        // Verify grouped NVFP4 MoE (T=6, overlapping active experts) against ungrouped baseline + T=1 nr16.
+        let num_exp = 4usize;
+        let top_k = 2usize;
+        let tk_total = t_cnt * top_k;
+        let h_moe = 64usize;
+        let inter_moe = 48usize;
+        let x_moe: Vec<u16> = (0..(t_cnt * h_moe))
+            .map(|i| half::bf16::from_f32(((i % 15) as f32 - 7.0) * 0.12).to_bits())
+            .collect();
+        let topk_ids: Vec<u32> = vec![0, 2, 2, 1, 0, 3, 1, 2, 0, 1, 3, 0];
+        let topk_weights: Vec<f32> = (0..tk_total).map(|i| 0.35 + (i % 3) as f32 * 0.2).collect();
+
+        let half_h = h_moe / 2;
+        let blk_h = h_moe / 16;
+        let half_i = inter_moe / 2;
+        let blk_i = inter_moe / 16;
+        let mut gu_packed = vec![0u8; num_exp * 2 * inter_moe * half_h];
+        let mut gu_scales = vec![0u8; num_exp * 2 * inter_moe * blk_h];
+        let mut g_sc2 = vec![0.0f32; num_exp];
+        let mut u_sc2 = vec![0.0f32; num_exp];
+        let mut dn_packed = vec![0u8; num_exp * h_moe * half_i];
+        let mut dn_scales = vec![0u8; num_exp * h_moe * blk_i];
+        let mut d_sc2 = vec![0.0f32; num_exp];
+        for e in 0..num_exp {
+            let gu_raw: Vec<u16> = (0..(2 * inter_moe * h_moe))
+                .map(|i| half::bf16::from_f32((((e * 17 + i) % 13) as f32 - 6.0) * 0.1).to_bits())
+                .collect();
+            let (g_p, g_s, gs2) = quantize_bf16_to_nvfp4_host(
+                &gu_raw[0..inter_moe * h_moe],
+                inter_moe,
+                h_moe,
+                false,
+            );
+            let (u_p, u_s, us2) = quantize_bf16_to_nvfp4_host(
+                &gu_raw[inter_moe * h_moe..],
+                inter_moe,
+                h_moe,
+                false,
+            );
+            let p_off = e * 2 * inter_moe * half_h;
+            let s_off = e * 2 * inter_moe * blk_h;
+            gu_packed[p_off..p_off + inter_moe * half_h].copy_from_slice(&g_p);
+            gu_packed[p_off + inter_moe * half_h..p_off + 2 * inter_moe * half_h]
+                .copy_from_slice(&u_p);
+            gu_scales[s_off..s_off + inter_moe * blk_h].copy_from_slice(&g_s);
+            gu_scales[s_off + inter_moe * blk_h..s_off + 2 * inter_moe * blk_h]
+                .copy_from_slice(&u_s);
+            g_sc2[e] = gs2;
+            u_sc2[e] = us2;
+
+            let dn_raw: Vec<u16> = (0..(h_moe * inter_moe))
+                .map(|i| half::bf16::from_f32((((e * 23 + i) % 11) as f32 - 5.0) * 0.1).to_bits())
+                .collect();
+            let (dp, ds, ds2) = quantize_bf16_to_nvfp4_host(&dn_raw, h_moe, inter_moe, false);
+            dn_packed[e * h_moe * half_i..(e + 1) * h_moe * half_i].copy_from_slice(&dp);
+            dn_scales[e * h_moe * blk_i..(e + 1) * h_moe * blk_i].copy_from_slice(&ds);
+            d_sc2[e] = ds2;
+        }
+
+        let x_moe_buf = ctx.upload_pod(&x_moe).unwrap();
+        let ids_buf = ctx.upload_pod(&topk_ids).unwrap();
+        let wts_buf = ctx.upload_pod(&topk_weights).unwrap();
+        let gu_p_buf = ctx.upload_pod(&gu_packed).unwrap();
+        let gu_s_buf = ctx.upload_pod(&gu_scales).unwrap();
+        let g2_buf = ctx.upload_pod(&g_sc2).unwrap();
+        let u2_buf = ctx.upload_pod(&u_sc2).unwrap();
+        let dn_p_buf = ctx.upload_pod(&dn_packed).unwrap();
+        let dn_s_buf = ctx.upload_pod(&dn_scales).unwrap();
+        let d2_buf = ctx.upload_pod(&d_sc2).unwrap();
+
+        let grp_eids = ctx.alloc_zeroed(num_exp * 4).unwrap();
+        let grp_offs = ctx.alloc_zeroed((num_exp + 1) * 4).unwrap();
+        let grp_slots = ctx.alloc_zeroed(tk_total * 4).unwrap();
+        let moe_h_ref = ctx.alloc_zeroed(tk_total * inter_moe * 2).unwrap();
+        let moe_h_grp = ctx.alloc_zeroed(tk_total * inter_moe * 2).unwrap();
+        let y_ref_buf = ctx.alloc_zeroed(tk_total * h_moe * 4).unwrap();
+        let y_grp_buf = ctx.alloc_zeroed(tk_total * h_moe * 4).unwrap();
+        let moe_h_nr16 = ctx.alloc_zeroed(top_k * inter_moe * 2).unwrap();
+        let y_nr16_buf = ctx.alloc_zeroed(top_k * h_moe * 4).unwrap();
+
+        let ffn_p = MslMoeFfnParams {
+            t_count: t_cnt as u32,
+            top_k: top_k as u32,
+            h_dim: h_moe as u32,
+            inter_dim: inter_moe as u32,
+            act_kind: 0,
+            _pad0: 0,
+        };
+        let route_p = MslMoeRouteParams {
+            t_count: t_cnt as u32,
+            num_experts: num_exp as u32,
+            top_k: top_k as u32,
+            h_dim: h_moe as u32,
+            norm_topk_prob: 1,
+            has_shared_gate: 0,
+        };
+        let grp_p = MslGgufGroupedMoeParams {
+            num_active_experts: num_exp as u32,
+            t_count: t_cnt as u32,
+            top_k: top_k as u32,
+            h_dim: h_moe as u32,
+            inter_dim: inter_moe as u32,
+            act_kind: 0,
+        };
+        let ffn_t1_p = MslMoeFfnParams {
+            t_count: 1,
+            top_k: top_k as u32,
+            h_dim: h_moe as u32,
+            inter_dim: inter_moe as u32,
+            act_kind: 0,
+            _pad0: 0,
+        };
+
+        let mut cmd = ctx.command_buffer_unretained().unwrap();
+        let mut enc = cmd.compute_encoder().unwrap();
+        enc.set_pipeline(&kernels.unified.moe_up_act_nvfp4);
+        enc.set_buffer(0, &x_moe_buf, 0);
+        enc.set_buffer(1, &ids_buf, 0);
+        enc.set_buffer(2, &gu_p_buf, 0);
+        enc.set_buffer(3, &gu_s_buf, 0);
+        enc.set_buffer(4, &g2_buf, 0);
+        enc.set_buffer(5, &u2_buf, 0);
+        enc.set_buffer(6, &moe_h_ref, 0);
+        enc.set_bytes(7, &ffn_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(inter_moe.div_ceil(8), tk_total), tg_1d(256));
+        enc.memory_barrier_buffers();
+
+        enc.set_pipeline(&kernels.unified.moe_down_combine_nvfp4);
+        enc.set_buffer(0, &moe_h_ref, 0);
+        enc.set_buffer(1, &ids_buf, 0);
+        enc.set_buffer(2, &wts_buf, 0);
+        enc.set_buffer(3, &dn_p_buf, 0);
+        enc.set_buffer(4, &dn_s_buf, 0);
+        enc.set_buffer(5, &d2_buf, 0);
+        enc.set_buffer(6, &y_ref_buf, 0);
+        enc.set_bytes(7, &ffn_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(h_moe.div_ceil(8), tk_total), tg_1d(256));
+
+        enc.set_pipeline(&kernels.unified.moe_group_active_experts);
+        enc.set_buffer(0, &ids_buf, 0);
+        enc.set_buffer(1, &grp_eids, 0);
+        enc.set_buffer(2, &grp_offs, 0);
+        enc.set_buffer(3, &grp_slots, 0);
+        enc.set_bytes(4, &route_p);
+        enc.dispatch_threadgroups(MtlSize::grid_1d(1), tg_1d(256));
+        enc.memory_barrier_buffers();
+
+        enc.set_pipeline(&kernels.moe_up_act_nvfp4_grouped);
+        enc.set_buffer(0, &x_moe_buf, 0);
+        enc.set_buffer(1, &grp_eids, 0);
+        enc.set_buffer(2, &grp_offs, 0);
+        enc.set_buffer(3, &grp_slots, 0);
+        enc.set_buffer(4, &gu_p_buf, 0);
+        enc.set_buffer(5, &gu_s_buf, 0);
+        enc.set_buffer(6, &g2_buf, 0);
+        enc.set_buffer(7, &u2_buf, 0);
+        enc.set_buffer(8, &moe_h_grp, 0);
+        enc.set_bytes(9, &grp_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(inter_moe.div_ceil(8), num_exp), tg_1d(256));
+        enc.memory_barrier_buffers();
+
+        enc.set_pipeline(&kernels.moe_down_combine_nvfp4_grouped);
+        enc.set_buffer(0, &moe_h_grp, 0);
+        enc.set_buffer(1, &grp_eids, 0);
+        enc.set_buffer(2, &grp_offs, 0);
+        enc.set_buffer(3, &grp_slots, 0);
+        enc.set_buffer(4, &wts_buf, 0);
+        enc.set_buffer(5, &dn_p_buf, 0);
+        enc.set_buffer(6, &dn_s_buf, 0);
+        enc.set_buffer(7, &d2_buf, 0);
+        enc.set_buffer(8, &y_grp_buf, 0);
+        enc.set_bytes(9, &grp_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(h_moe.div_ceil(16), num_exp), tg_1d(256));
+
+        enc.set_pipeline(&kernels.unified.moe_up_act_nvfp4_nr16);
+        enc.set_buffer(0, &x_moe_buf, 0);
+        enc.set_buffer(1, &ids_buf, 0);
+        enc.set_buffer(2, &gu_p_buf, 0);
+        enc.set_buffer(3, &gu_s_buf, 0);
+        enc.set_buffer(4, &g2_buf, 0);
+        enc.set_buffer(5, &u2_buf, 0);
+        enc.set_buffer(6, &moe_h_nr16, 0);
+        enc.set_bytes(7, &ffn_t1_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(inter_moe.div_ceil(16), top_k), tg_1d(256));
+        enc.memory_barrier_buffers();
+
+        enc.set_pipeline(&kernels.unified.moe_down_combine_nvfp4_nr16);
+        enc.set_buffer(0, &moe_h_nr16, 0);
+        enc.set_buffer(1, &ids_buf, 0);
+        enc.set_buffer(2, &wts_buf, 0);
+        enc.set_buffer(3, &dn_p_buf, 0);
+        enc.set_buffer(4, &dn_s_buf, 0);
+        enc.set_buffer(5, &d2_buf, 0);
+        enc.set_buffer(6, &y_nr16_buf, 0);
+        enc.set_bytes(7, &ffn_t1_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(h_moe.div_ceil(16), top_k), tg_1d(256));
+        enc.end();
+        cmd.commit_and_wait().unwrap();
+
+        let mut y_ref = vec![0.0f32; tk_total * h_moe];
+        let mut y_grp = vec![0.0f32; tk_total * h_moe];
+        let mut y_nr16 = vec![0.0f32; top_k * h_moe];
+        y_ref_buf.read_pod(0, &mut y_ref).unwrap();
+        y_grp_buf.read_pod(0, &mut y_grp).unwrap();
+        y_nr16_buf.read_pod(0, &mut y_nr16).unwrap();
+
+        for i in 0..y_ref.len() {
+            let d = (y_ref[i] - y_grp[i]).abs();
+            assert!(d < 1e-4, "nvfp4 grouped mismatch idx {i}: {d}");
+        }
+        for i in 0..y_nr16.len() {
+            let d = (y_ref[i] - y_nr16[i]).abs();
+            assert!(d < 1e-4, "nvfp4 nr16 mismatch idx {i}: {d}");
+        }
     }
 }

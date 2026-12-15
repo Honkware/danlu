@@ -188,6 +188,8 @@ pub struct MetalKernels {
     pub exl3_v12_gemv_coal: [[MetalPipeline; 2]; 6],
     pub exl3_v12_gemv_coal_generic: MetalPipeline,
     pub exl3_gated_coal: MetalPipeline,
+    pub exl3_gated_coal_t1: [[MetalPipeline; 2]; 6],
+    pub exl3_gated_coal_t1_generic: MetalPipeline,
     pub exl3_mma_few_coal: MetalPipeline,
     pub exl3_gemm_mt8: MetalPipeline,
     pub exl3_mma_gemm_8x8: MetalPipeline,
@@ -246,6 +248,29 @@ impl MetalKernels {
             6 => &self.exl3_v12_gemv_coal[4][is_mul1],
             8 => &self.exl3_v12_gemv_coal[5][is_mul1],
             _ => &self.exl3_v12_gemv_coal_generic,
+        }
+    }
+
+    pub fn exl3_gated_t1_pipeline(
+        &self,
+        gate_k_bits: u32,
+        gate_cb_id: u32,
+        up_k_bits: u32,
+        up_cb_id: u32,
+    ) -> &MetalPipeline {
+        if gate_k_bits == up_k_bits && (gate_cb_id == 2) == (up_cb_id == 2) {
+            let is_mul1 = usize::from(gate_cb_id == 2);
+            match gate_k_bits {
+                2 => &self.exl3_gated_coal_t1[0][is_mul1],
+                3 => &self.exl3_gated_coal_t1[1][is_mul1],
+                4 => &self.exl3_gated_coal_t1[2][is_mul1],
+                5 => &self.exl3_gated_coal_t1[3][is_mul1],
+                6 => &self.exl3_gated_coal_t1[4][is_mul1],
+                8 => &self.exl3_gated_coal_t1[5][is_mul1],
+                _ => &self.exl3_gated_coal_t1_generic,
+            }
+        } else {
+            &self.exl3_gated_coal_t1_generic
         }
     }
 
@@ -328,6 +353,33 @@ impl MetalKernels {
             [
                 m_exl3.pipeline("exl3_v12_gemv_coal_k8_m0")?,
                 m_exl3.pipeline("exl3_v12_gemv_coal_k8_m1")?,
+            ],
+        ];
+
+        let exl3_gated_coal_t1 = [
+            [
+                m_exl3.pipeline("exl3_gated_coal_t1_k2_m0")?,
+                m_exl3.pipeline("exl3_gated_coal_t1_k2_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_gated_coal_t1_k3_m0")?,
+                m_exl3.pipeline("exl3_gated_coal_t1_k3_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_gated_coal_t1_k4_m0")?,
+                m_exl3.pipeline("exl3_gated_coal_t1_k4_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_gated_coal_t1_k5_m0")?,
+                m_exl3.pipeline("exl3_gated_coal_t1_k5_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_gated_coal_t1_k6_m0")?,
+                m_exl3.pipeline("exl3_gated_coal_t1_k6_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_gated_coal_t1_k8_m0")?,
+                m_exl3.pipeline("exl3_gated_coal_t1_k8_m1")?,
             ],
         ];
 
@@ -482,6 +534,8 @@ impl MetalKernels {
             exl3_v12_gemv_coal,
             exl3_v12_gemv_coal_generic: m_exl3.pipeline("exl3_v12_gemv_coal_generic")?,
             exl3_gated_coal: m_exl3.pipeline("exl3_gated_coal")?,
+            exl3_gated_coal_t1,
+            exl3_gated_coal_t1_generic: m_exl3.pipeline("exl3_gated_coal_t1_generic")?,
             exl3_mma_few_coal: m_exl3.pipeline("exl3_mma_few_coal")?,
             exl3_gemm_mt8: m_exl3.pipeline("exl3_gemm_mt8")?,
             exl3_mma_gemm_8x8: m_exl3.pipeline("exl3_mma_gemm_8x8")?,

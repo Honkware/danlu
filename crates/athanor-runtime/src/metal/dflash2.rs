@@ -10,17 +10,19 @@ use crate::metal::weights::{
 };
 use crate::qwen4::DenseQuantMode;
 use crate::unified::weights::{
-    f32_slice_to_bf16_bits, load_f32_candidates, load_matrix_candidates,
-    try_load_f32_candidates, try_load_matrix_candidates,
+    load_f32_candidates, load_matrix_candidates, try_load_f32_candidates,
+    try_load_matrix_candidates,
 };
 use athanor_ir::model::ModelConfig;
-use athanor_quant::msl::MslNormParams;
+use athanor_quant::msl::{MslNormParams, build_msl_qwen4_module};
 use athanor_quant::{
-    GgufArchive, MetalBuffer, MetalContext, MtlSize, SafetensorsArchive, TensorSource,
+    GgufArchive, MetalBuffer, MetalContext, MetalLibrary, MetalPipeline, MtlSize, QuantError,
+    SafetensorsArchive, TensorSource,
 };
 use half::bf16;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const METAL_DFLASH_KV_CAP: usize = 4096;
 pub const METAL_DFLASH_TOPK_PARTS_CAP: usize = 216;
@@ -37,15 +39,17 @@ pub enum MetalDFlashSourcePaths {
 
 pub struct MetalDFlash2DynConvWeights {
     pub base_kernel_bf16: Vec<u16>,
+    pub base_kernel_buf: MetalBuffer,
     pub kernel_proj: MetalLinear,
 }
 
 impl MetalDFlash2DynConvWeights {
     pub fn byte_len(&self) -> usize {
-        self.base_kernel_bf16.len() * 2 + self.kernel_proj.byte_len()
+        self.base_kernel_bf16.len() * 2 + self.base_kernel_buf.bytes + self.kernel_proj.byte_len()
     }
 
     pub fn push_residency_bufs<'a>(&'a self, out: &mut Vec<&'a MetalBuffer>) {
+        out.push(&self.base_kernel_buf);
         push_metal_linear_bufs(&self.kernel_proj, out);
     }
 }
@@ -64,6 +68,11 @@ pub struct MetalDFlash2LayerWeights {
     pub v_bias: Option<Vec<f32>>,
     pub q_norm: Option<Vec<f32>>,
     pub k_norm: Option<Vec<f32>>,
+    pub q_bias_buf: Option<MetalBuffer>,
+    pub k_bias_buf: Option<MetalBuffer>,
+    pub v_bias_buf: Option<MetalBuffer>,
+    pub q_norm_buf: Option<MetalBuffer>,
+    pub k_norm_buf: Option<MetalBuffer>,
     pub mlp_gate_up: MetalGatedPair,
     pub mlp_down: MetalLinear,
 }
@@ -78,6 +87,11 @@ impl MetalDFlash2LayerWeights {
             + self.k_proj.byte_len()
             + self.v_proj.byte_len()
             + self.o_proj.byte_len()
+            + self.q_bias_buf.as_ref().map_or(0, |b| b.bytes)
+            + self.k_bias_buf.as_ref().map_or(0, |b| b.bytes)
+            + self.v_bias_buf.as_ref().map_or(0, |b| b.bytes)
+            + self.q_norm_buf.as_ref().map_or(0, |b| b.bytes)
+            + self.k_norm_buf.as_ref().map_or(0, |b| b.bytes)
             + self.mlp_gate_up.byte_len()
             + self.mlp_down.byte_len()
     }
@@ -95,6 +109,18 @@ impl MetalDFlash2LayerWeights {
         push_metal_linear_bufs(&self.k_proj, out);
         push_metal_linear_bufs(&self.v_proj, out);
         push_metal_linear_bufs(&self.o_proj, out);
+        for b in [
+            &self.q_bias_buf,
+            &self.k_bias_buf,
+            &self.v_bias_buf,
+            &self.q_norm_buf,
+            &self.k_norm_buf,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.push(b);
+        }
         push_metal_gated_pair_bufs(&self.mlp_gate_up, out);
         push_metal_linear_bufs(&self.mlp_down, out);
     }
@@ -132,11 +158,13 @@ struct MetalDFlash2Scratch {
     exl3_part_b: MetalBuffer,
     taps_in: MetalBuffer,
     x_res: MetalBuffer,
+    x_res_f32: MetalBuffer,
     x_norm: MetalBuffer,
     x_prep: MetalBuffer,
     q_buf: MetalBuffer,
     k_buf: MetalBuffer,
     v_buf: MetalBuffer,
+    attn_out: MetalBuffer,
     attn_proj: MetalBuffer,
     mlp_mid: MetalBuffer,
     delta_conv: MetalBuffer,
@@ -178,11 +206,13 @@ impl MetalDFlash2Scratch {
             exl3_part_b: ctx.alloc_zeroed(max_t * max_rows * 4)?,
             taps_in: ctx.alloc_zeroed(max_t * n_taps.max(1) * hidden * 2)?,
             x_res: ctx.alloc_zeroed(max_t * hidden * 2)?,
+            x_res_f32: ctx.alloc_zeroed(block_size.max(1) * hidden * 4)?,
             x_norm: ctx.alloc_zeroed(max_t * hidden * 2)?,
             x_prep: ctx.alloc_zeroed(max_t * hidden * 2)?,
             q_buf: ctx.alloc_zeroed(block_size * q_dim.max(hidden) * 2)?,
             k_buf: ctx.alloc_zeroed(max_t * kv_dim.max(hidden) * 2)?,
             v_buf: ctx.alloc_zeroed(max_t * kv_dim.max(hidden) * 2)?,
+            attn_out: ctx.alloc_zeroed(block_size * q_dim.max(hidden) * 2)?,
             attn_proj: ctx.alloc_zeroed(block_size * hidden * 2)?,
             mlp_mid: ctx.alloc_zeroed(block_size * hidden * 2)?,
             delta_conv: ctx.alloc_zeroed(block_size * conv_out_rows.max(16) * 2)?,
@@ -228,11 +258,13 @@ impl MetalDFlash2Scratch {
             + self.exl3_part_b.bytes
             + self.taps_in.bytes
             + self.x_res.bytes
+            + self.x_res_f32.bytes
             + self.x_norm.bytes
             + self.x_prep.bytes
             + self.q_buf.bytes
             + self.k_buf.bytes
             + self.v_buf.bytes
+            + self.attn_out.bytes
             + self.attn_proj.bytes
             + self.mlp_mid.bytes
             + self.delta_conv.bytes
@@ -253,11 +285,13 @@ impl MetalDFlash2Scratch {
         out.push(&self.exl3_part_b);
         out.push(&self.taps_in);
         out.push(&self.x_res);
+        out.push(&self.x_res_f32);
         out.push(&self.x_norm);
         out.push(&self.x_prep);
         out.push(&self.q_buf);
         out.push(&self.k_buf);
         out.push(&self.v_buf);
+        out.push(&self.attn_out);
         out.push(&self.attn_proj);
         out.push(&self.mlp_mid);
         out.push(&self.delta_conv);
@@ -270,6 +304,90 @@ impl MetalDFlash2Scratch {
         if let Some(b) = &self.logits_fallback {
             out.push(b);
         }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MslQwen4DflashEmbedParams {
+    blk: u32,
+    h_dim: u32,
+    anchor_token: u32,
+    mask_token_id: u32,
+    vocab_size: u32,
+    _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MslQwen4DflashDynConvParams {
+    blk: u32,
+    h_dim: u32,
+    group_size: u32,
+    side: u32,
+    has_acc: u32,
+    _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MslQwen4DflashQkNormRopeParams {
+    t_count: u32,
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    pos_base: u32,
+    dst_kv_offset: u32,
+    rms_eps: f32,
+    has_q: u32,
+    has_q_bias: u32,
+    has_k_bias: u32,
+    has_v_bias: u32,
+    has_q_norm: u32,
+    has_k_norm: u32,
+    _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MslQwen4DflashSwaAttnParams {
+    ctx_len: u32,
+    blk: u32,
+    n_q_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    window: u32,
+    is_causal: u32,
+    _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MslQwen4DflashResAddParams {
+    n_elems: u32,
+    _pad0: u32,
+}
+
+struct MetalDFlash2Kernels {
+    _lib: Arc<MetalLibrary>,
+    embed_assemble_bf16: MetalPipeline,
+    grouped_dyn_conv_bf16: MetalPipeline,
+    qk_norm_rope_kv_bf16: MetalPipeline,
+    block_swa_attn_bf16: MetalPipeline,
+    res_add_bf16: MetalPipeline,
+}
+
+impl MetalDFlash2Kernels {
+    fn compile_and_load(ctx: &Arc<MetalContext>) -> Result<Self, QuantError> {
+        let lib = ctx.compile_library(&build_msl_qwen4_module())?;
+        Ok(Self {
+            embed_assemble_bf16: lib.pipeline("qwen4_dflash_embed_assemble_bf16")?,
+            grouped_dyn_conv_bf16: lib.pipeline("qwen4_dflash_grouped_dyn_conv_bf16")?,
+            qk_norm_rope_kv_bf16: lib.pipeline("qwen4_dflash_qk_norm_rope_kv_bf16")?,
+            block_swa_attn_bf16: lib.pipeline("qwen4_dflash_block_swa_attn_bf16")?,
+            res_add_bf16: lib.pipeline("qwen4_dflash_res_add_bf16")?,
+            _lib: lib,
+        })
     }
 }
 
@@ -295,48 +413,34 @@ pub struct MetalDFlash2Module {
     pub final_norm: MetalBuffer,
     pub selector: Option<MetalDFlash2SelectorWeights>,
     pub layers: Vec<MetalDFlash2LayerWeights>,
-    inv_freq: Vec<f32>,
-    kv_k: Vec<Vec<f32>>,
-    kv_v: Vec<Vec<f32>>,
+    inv_freq_gpu: MetalBuffer,
+    ctx_k_gpu: Vec<MetalBuffer>,
+    ctx_v_gpu: Vec<MetalBuffer>,
     pub kv_len: usize,
     max_ctx_batch: usize,
+    df_kernels: MetalDFlash2Kernels,
     scratch: MetalDFlash2Scratch,
 }
 
 impl MetalDFlash2Module {
     pub fn reset(&mut self) {
         self.kv_len = 0;
-        for k in &mut self.kv_k {
-            k.clear();
-        }
-        for v in &mut self.kv_v {
-            v.clear();
-        }
     }
 
     pub fn truncate_kv(&mut self, new_kv_len: usize) {
-        let clamped = new_kv_len.min(self.kv_len);
-        let kv_dim = self.n_kv_heads * self.head_dim;
-        let keep_elems = clamped * kv_dim;
-        for k in &mut self.kv_k {
-            if k.len() > keep_elems {
-                k.truncate(keep_elems);
-            }
-        }
-        for v in &mut self.kv_v {
-            if v.len() > keep_elems {
-                v.truncate(keep_elems);
-            }
-        }
-        self.kv_len = clamped;
+        self.kv_len = new_kv_len.min(self.kv_len);
     }
 
     pub fn vram_bytes(&self) -> usize {
         let mut total = self.fc.byte_len()
             + self.hidden_norm.bytes
             + self.final_norm.bytes
+            + self.inv_freq_gpu.bytes
             + self.selector.as_ref().map_or(0, |s| s.byte_len())
             + self.scratch.byte_len();
+        for (k, v) in self.ctx_k_gpu.iter().zip(self.ctx_v_gpu.iter()) {
+            total += k.bytes + v.bytes;
+        }
         for l in &self.layers {
             total += l.byte_len();
         }
@@ -347,6 +451,13 @@ impl MetalDFlash2Module {
         push_metal_linear_bufs(&self.fc, out);
         out.push(&self.hidden_norm);
         out.push(&self.final_norm);
+        out.push(&self.inv_freq_gpu);
+        for k in &self.ctx_k_gpu {
+            out.push(k);
+        }
+        for v in &self.ctx_v_gpu {
+            out.push(v);
+        }
         if let Some(sel) = &self.selector {
             sel.push_residency_bufs(out);
         }
@@ -393,13 +504,31 @@ impl MetalDFlash2Module {
         let kv_dim = self.n_kv_heads * self.head_dim;
         let mut offset = 0usize;
         while offset < num_new_tokens {
-            let chunk = (num_new_tokens - offset).min(self.max_ctx_batch);
+            let chunk = (num_new_tokens - offset)
+                .min(self.max_ctx_batch)
+                .min(METAL_DFLASH_KV_CAP);
+            if self.kv_len + chunk > METAL_DFLASH_KV_CAP {
+                let drop = (self.kv_len + chunk) - METAL_DFLASH_KV_CAP;
+                let keep = self.kv_len.saturating_sub(drop);
+                if keep > 0 {
+                    let drop_bytes = drop * kv_dim * 2;
+                    let mut tmp = vec![0u16; keep * kv_dim];
+                    for (k_buf, v_buf) in self.ctx_k_gpu.iter().zip(self.ctx_v_gpu.iter()) {
+                        k_buf.read_pod(drop_bytes, &mut tmp)?;
+                        k_buf.write_pod(0, &tmp)?;
+                        v_buf.read_pod(drop_bytes, &mut tmp)?;
+                        v_buf.write_pod(0, &tmp)?;
+                    }
+                }
+                self.kv_len = keep;
+            }
             let start_elem = offset * n_taps * self.hidden_size;
             let end_elem = (offset + chunk) * n_taps * self.hidden_size;
             self.scratch
                 .taps_in
                 .write_pod(0, &taps_bf16[start_elem..end_elem])?;
 
+            let pos_base = self.kv_len;
             let mut cmd = ctx.command_buffer_unretained()?;
             {
                 let mut enc = cmd.compute_encoder()?;
@@ -416,6 +545,7 @@ impl MetalDFlash2Module {
                     chunk,
                     0,
                 );
+                enc.memory_barrier_buffers();
                 let norm_p = MslNormParams {
                     t_count: chunk as u32,
                     h_dim: self.hidden_size as u32,
@@ -432,15 +562,9 @@ impl MetalDFlash2Module {
                 enc.set_buffer(2, &self.scratch.x_norm, 0);
                 enc.set_bytes(3, &norm_p);
                 enc.dispatch_threadgroups(MtlSize::grid_1d(chunk), tg_1d(256));
-                enc.end();
-            }
-            cmd.commit_and_wait()?;
+                enc.memory_barrier_buffers();
 
-            let pos_base = self.kv_len;
-            for (l_idx, layer) in self.layers.iter().enumerate() {
-                let mut l_cmd = ctx.command_buffer_unretained()?;
-                {
-                    let mut enc = l_cmd.compute_encoder()?;
+                for (l_idx, layer) in self.layers.iter().enumerate() {
                     encode_linear(
                         &mut enc,
                         kernels,
@@ -467,50 +591,46 @@ impl MetalDFlash2Module {
                         chunk,
                         0,
                     );
-                    enc.end();
-                }
-                l_cmd.commit_and_wait()?;
+                    enc.memory_barrier_buffers();
 
-                let mut k_host_bf16 = vec![0u16; chunk * kv_dim];
-                let mut v_host_bf16 = vec![0u16; chunk * kv_dim];
-                self.scratch.k_buf.read_pod(0, &mut k_host_bf16)?;
-                self.scratch.v_buf.read_pod(0, &mut v_host_bf16)?;
-                let mut k_f32: Vec<f32> = k_host_bf16
-                    .iter()
-                    .map(|&b| bf16::from_bits(b).to_f32())
-                    .collect();
-                let mut v_f32: Vec<f32> = v_host_bf16
-                    .iter()
-                    .map(|&b| bf16::from_bits(b).to_f32())
-                    .collect();
-                if let Some(bias) = &layer.k_bias {
-                    add_bias_rows(&mut k_f32, bias, chunk, kv_dim);
+                    let qk_p = MslQwen4DflashQkNormRopeParams {
+                        t_count: chunk as u32,
+                        n_q_heads: self.n_q_heads as u32,
+                        n_kv_heads: self.n_kv_heads as u32,
+                        head_dim: self.head_dim as u32,
+                        pos_base: pos_base as u32,
+                        dst_kv_offset: pos_base as u32,
+                        rms_eps: self.rms_eps,
+                        has_q: 0,
+                        has_q_bias: 0,
+                        has_k_bias: u32::from(layer.k_bias_buf.is_some()),
+                        has_v_bias: u32::from(layer.v_bias_buf.is_some()),
+                        has_q_norm: 0,
+                        has_k_norm: u32::from(layer.k_norm_buf.is_some()),
+                        _pad0: 0,
+                    };
+                    enc.set_pipeline(&self.df_kernels.qk_norm_rope_kv_bf16);
+                    enc.set_buffer(0, &self.scratch.dummy, 0);
+                    enc.set_buffer(1, &self.scratch.k_buf, 0);
+                    enc.set_buffer(2, &self.scratch.v_buf, 0);
+                    enc.set_buffer(3, &self.ctx_k_gpu[l_idx], 0);
+                    enc.set_buffer(4, &self.ctx_v_gpu[l_idx], 0);
+                    enc.set_buffer(5, &self.scratch.dummy, 0);
+                    enc.set_buffer(6, layer.k_bias_buf.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                    enc.set_buffer(7, layer.v_bias_buf.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                    enc.set_buffer(8, &self.scratch.dummy, 0);
+                    enc.set_buffer(9, layer.k_norm_buf.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                    enc.set_buffer(10, &self.inv_freq_gpu, 0);
+                    enc.set_bytes(11, &qk_p);
+                    enc.dispatch_threadgroups(
+                        MtlSize::grid_2d(2 * self.n_kv_heads, chunk),
+                        tg_1d(256),
+                    );
+                    enc.memory_barrier_buffers();
                 }
-                if let Some(bias) = &layer.v_bias {
-                    add_bias_rows(&mut v_f32, bias, chunk, kv_dim);
-                }
-                if let Some(kn) = &layer.k_norm {
-                    rmsnorm_heads_inplace(&mut k_f32, kn, chunk * self.n_kv_heads, self.head_dim, self.rms_eps);
-                }
-                apply_neox_rope_inplace(
-                    &mut k_f32,
-                    &self.inv_freq,
-                    chunk,
-                    self.n_kv_heads,
-                    self.head_dim,
-                    pos_base,
-                );
-                append_bounded_kv(
-                    &mut self.kv_k[l_idx],
-                    &k_f32,
-                    METAL_DFLASH_KV_CAP * kv_dim,
-                );
-                append_bounded_kv(
-                    &mut self.kv_v[l_idx],
-                    &v_f32,
-                    METAL_DFLASH_KV_CAP * kv_dim,
-                );
+                enc.end();
             }
+            cmd.commit_and_wait()?;
             self.kv_len = (self.kv_len + chunk).min(METAL_DFLASH_KV_CAP);
             offset += chunk;
         }
@@ -530,8 +650,6 @@ impl MetalDFlash2Module {
     ) -> Result<MetalDFlash2DraftOutput, RuntimeError> {
         let blk = self.block_size.max(2);
         let h = self.hidden_size;
-        let q_dim = self.n_q_heads * self.head_dim;
-        let kv_dim = self.n_kv_heads * self.head_dim;
         let n_slots = blk - 1;
         let want_slots = max_draft.min(n_slots);
         if want_slots == 0 {
@@ -541,395 +659,366 @@ impl MetalDFlash2Module {
             });
         }
 
-        let row_bytes = h * 2;
-        let mut x_host_bf16 = vec![0u16; blk * h];
-        let anchor_off = (anchor_token as usize).min(self.vocab_size.saturating_sub(1)) * row_bytes;
-        let mask_off = (self.mask_token_id as usize).min(self.vocab_size.saturating_sub(1)) * row_bytes;
-        embed_bf16.read_pod(anchor_off, &mut x_host_bf16[0..h])?;
-        let mut mask_row = vec![0u16; h];
-        embed_bf16.read_pod(mask_off, &mut mask_row)?;
-        for t in 1..blk {
-            x_host_bf16[t * h..(t + 1) * h].copy_from_slice(&mask_row);
-        }
-        let mut res_f32: Vec<f32> = x_host_bf16
-            .iter()
-            .map(|&b| bf16::from_bits(b).to_f32())
-            .collect();
-        self.scratch.x_res.write_pod(0, &x_host_bf16)?;
-
-        let pos_base = self.kv_len;
-        for (l_idx, layer) in self.layers.iter().enumerate() {
-            {
-                let mut cmd = ctx.command_buffer_unretained()?;
-                {
-                    let mut enc = cmd.compute_encoder()?;
-                    let norm_p = MslNormParams {
-                        t_count: blk as u32,
-                        h_dim: h as u32,
-                        has_weight: 1,
-                        has_next: 0,
-                        has_next_weight: 0,
-                        eps: self.rms_eps,
-                        add_one: 0.0,
-                        layer_scalar: 1.0,
-                    };
-                    enc.set_pipeline(&kernels.rmsnorm_bf16);
-                    enc.set_buffer(0, &self.scratch.x_res, 0);
-                    enc.set_buffer(1, &layer.input_layernorm, 0);
-                    enc.set_buffer(2, &self.scratch.x_norm, 0);
-                    enc.set_bytes(3, &norm_p);
-                    enc.dispatch_threadgroups(MtlSize::grid_1d(blk), tg_1d(256));
-                    enc.end();
-                }
-                cmd.commit_and_wait()?;
-            }
-
-            let mut norm_bf16 = vec![0u16; blk * h];
-            self.scratch.x_norm.read_pod(0, &mut norm_bf16)?;
-            let attn_in_buf = if let Some(conv) = &layer.attn_conv {
-                let mut cmd = ctx.command_buffer_unretained()?;
-                {
-                    let mut enc = cmd.compute_encoder()?;
-                    encode_linear(
-                        &mut enc,
-                        kernels,
-                        &self.scratch.dummy,
-                        self.scratch.exl3_refs(),
-                        &conv.kernel_proj,
-                        &self.scratch.x_norm,
-                        0,
-                        &self.scratch.delta_conv,
-                        &self.scratch.dummy,
-                        blk,
-                        0,
-                    );
-                    enc.end();
-                }
-                cmd.commit_and_wait()?;
-                let delta_rows = conv.kernel_proj.rows() as usize;
-                let mut delta_bf16 = vec![0u16; blk * delta_rows];
-                self.scratch.delta_conv.read_pod(0, &mut delta_bf16)?;
-                let prep = apply_grouped_dyn_conv_bf16(
-                    &norm_bf16,
-                    &delta_bf16,
-                    &conv.base_kernel_bf16,
-                    None,
-                    blk,
-                    h,
-                    self.group_size,
-                    0,
-                );
-                self.scratch.x_prep.write_pod(0, &prep)?;
-                &self.scratch.x_prep
-            } else {
-                &self.scratch.x_norm
-            };
-
-            {
-                let mut cmd = ctx.command_buffer_unretained()?;
-                {
-                    let mut enc = cmd.compute_encoder()?;
-                    encode_linear(
-                        &mut enc,
-                        kernels,
-                        &self.scratch.dummy,
-                        self.scratch.exl3_refs(),
-                        &layer.q_proj,
-                        attn_in_buf,
-                        0,
-                        &self.scratch.q_buf,
-                        &self.scratch.dummy,
-                        blk,
-                        0,
-                    );
-                    encode_linear(
-                        &mut enc,
-                        kernels,
-                        &self.scratch.dummy,
-                        self.scratch.exl3_refs(),
-                        &layer.k_proj,
-                        attn_in_buf,
-                        0,
-                        &self.scratch.k_buf,
-                        &self.scratch.dummy,
-                        blk,
-                        0,
-                    );
-                    encode_linear(
-                        &mut enc,
-                        kernels,
-                        &self.scratch.dummy,
-                        self.scratch.exl3_refs(),
-                        &layer.v_proj,
-                        attn_in_buf,
-                        0,
-                        &self.scratch.v_buf,
-                        &self.scratch.dummy,
-                        blk,
-                        0,
-                    );
-                    enc.end();
-                }
-                cmd.commit_and_wait()?;
-            }
-
-            let mut q_bf16 = vec![0u16; blk * q_dim];
-            let mut k_bf16 = vec![0u16; blk * kv_dim];
-            let mut v_bf16 = vec![0u16; blk * kv_dim];
-            self.scratch.q_buf.read_pod(0, &mut q_bf16)?;
-            self.scratch.k_buf.read_pod(0, &mut k_bf16)?;
-            self.scratch.v_buf.read_pod(0, &mut v_bf16)?;
-
-            let mut q_f32: Vec<f32> = q_bf16.iter().map(|&b| bf16::from_bits(b).to_f32()).collect();
-            let mut k_f32: Vec<f32> = k_bf16.iter().map(|&b| bf16::from_bits(b).to_f32()).collect();
-            let mut v_f32: Vec<f32> = v_bf16.iter().map(|&b| bf16::from_bits(b).to_f32()).collect();
-            if let Some(bias) = &layer.q_bias {
-                add_bias_rows(&mut q_f32, bias, blk, q_dim);
-            }
-            if let Some(bias) = &layer.k_bias {
-                add_bias_rows(&mut k_f32, bias, blk, kv_dim);
-            }
-            if let Some(bias) = &layer.v_bias {
-                add_bias_rows(&mut v_f32, bias, blk, kv_dim);
-            }
-            if let Some(qn) = &layer.q_norm {
-                rmsnorm_heads_inplace(&mut q_f32, qn, blk * self.n_q_heads, self.head_dim, self.rms_eps);
-            }
-            if let Some(kn) = &layer.k_norm {
-                rmsnorm_heads_inplace(&mut k_f32, kn, blk * self.n_kv_heads, self.head_dim, self.rms_eps);
-            }
-            apply_neox_rope_inplace(&mut q_f32, &self.inv_freq, blk, self.n_q_heads, self.head_dim, pos_base);
-            apply_neox_rope_inplace(&mut k_f32, &self.inv_freq, blk, self.n_kv_heads, self.head_dim, pos_base);
-
-            let ctx_len = self.kv_k[l_idx].len() / kv_dim;
-            let attn_out_f32 = block_swa_attention_f32(
-                &q_f32,
-                &self.kv_k[l_idx],
-                &self.kv_v[l_idx],
-                &k_f32,
-                &v_f32,
-                ctx_len,
-                blk,
-                self.n_q_heads,
-                self.n_kv_heads,
-                self.head_dim,
-                self.window,
-                self.is_causal,
-            );
-            self.scratch
-                .q_buf
-                .write_pod(0, &f32_slice_to_bf16_bits(&attn_out_f32))?;
-
-            {
-                let mut cmd = ctx.command_buffer_unretained()?;
-                {
-                    let mut enc = cmd.compute_encoder()?;
-                    encode_linear(
-                        &mut enc,
-                        kernels,
-                        &self.scratch.dummy,
-                        self.scratch.exl3_refs(),
-                        &layer.o_proj,
-                        &self.scratch.q_buf,
-                        0,
-                        &self.scratch.attn_proj,
-                        &self.scratch.dummy,
-                        blk,
-                        0,
-                    );
-                    enc.end();
-                }
-                cmd.commit_and_wait()?;
-            }
-
-            let mut attn_proj_bf16 = vec![0u16; blk * h];
-            self.scratch.attn_proj.read_pod(0, &mut attn_proj_bf16)?;
-            let attn_branch_bf16 = if let Some(conv) = &layer.attn_conv {
-                let delta_rows = conv.kernel_proj.rows() as usize;
-                let mut delta_bf16 = vec![0u16; blk * delta_rows];
-                self.scratch.delta_conv.read_pod(0, &mut delta_bf16)?;
-                apply_grouped_dyn_conv_bf16(
-                    &norm_bf16,
-                    &delta_bf16,
-                    &conv.base_kernel_bf16,
-                    Some(&attn_proj_bf16),
-                    blk,
-                    h,
-                    self.group_size,
-                    1,
-                )
-            } else {
-                attn_proj_bf16
-            };
-            for (dst, &src) in res_f32.iter_mut().zip(attn_branch_bf16.iter()) {
-                *dst += bf16::from_bits(src).to_f32();
-            }
-            self.scratch
-                .x_res
-                .write_pod(0, &f32_slice_to_bf16_bits(&res_f32))?;
-
-            {
-                let mut cmd = ctx.command_buffer_unretained()?;
-                {
-                    let mut enc = cmd.compute_encoder()?;
-                    let norm_p = MslNormParams {
-                        t_count: blk as u32,
-                        h_dim: h as u32,
-                        has_weight: 1,
-                        has_next: 0,
-                        has_next_weight: 0,
-                        eps: self.rms_eps,
-                        add_one: 0.0,
-                        layer_scalar: 1.0,
-                    };
-                    enc.set_pipeline(&kernels.rmsnorm_bf16);
-                    enc.set_buffer(0, &self.scratch.x_res, 0);
-                    enc.set_buffer(1, &layer.post_attention_layernorm, 0);
-                    enc.set_buffer(2, &self.scratch.x_norm, 0);
-                    enc.set_bytes(3, &norm_p);
-                    enc.dispatch_threadgroups(MtlSize::grid_1d(blk), tg_1d(256));
-                    enc.end();
-                }
-                cmd.commit_and_wait()?;
-            }
-
-            let mut post_norm_bf16 = vec![0u16; blk * h];
-            self.scratch.x_norm.read_pod(0, &mut post_norm_bf16)?;
-            let mlp_in_buf = if let Some(conv) = &layer.mlp_conv {
-                let mut cmd = ctx.command_buffer_unretained()?;
-                {
-                    let mut enc = cmd.compute_encoder()?;
-                    encode_linear(
-                        &mut enc,
-                        kernels,
-                        &self.scratch.dummy,
-                        self.scratch.exl3_refs(),
-                        &conv.kernel_proj,
-                        &self.scratch.x_norm,
-                        0,
-                        &self.scratch.delta_conv,
-                        &self.scratch.dummy,
-                        blk,
-                        0,
-                    );
-                    enc.end();
-                }
-                cmd.commit_and_wait()?;
-                let delta_rows = conv.kernel_proj.rows() as usize;
-                let mut delta_bf16 = vec![0u16; blk * delta_rows];
-                self.scratch.delta_conv.read_pod(0, &mut delta_bf16)?;
-                let prep = apply_grouped_dyn_conv_bf16(
-                    &post_norm_bf16,
-                    &delta_bf16,
-                    &conv.base_kernel_bf16,
-                    None,
-                    blk,
-                    h,
-                    self.group_size,
-                    0,
-                );
-                self.scratch.x_prep.write_pod(0, &prep)?;
-                &self.scratch.x_prep
-            } else {
-                &self.scratch.x_norm
-            };
-
-            {
-                let mut cmd = ctx.command_buffer_unretained()?;
-                {
-                    let mut enc = cmd.compute_encoder()?;
-                    encode_gated_pair(
-                        &mut enc,
-                        kernels,
-                        &self.scratch.dummy,
-                        self.scratch.exl3_refs(),
-                        &layer.mlp_gate_up,
-                        mlp_in_buf,
-                        &self.scratch.mlp_mid,
-                        blk,
-                        0,
-                    );
-                    encode_linear(
-                        &mut enc,
-                        kernels,
-                        &self.scratch.dummy,
-                        self.scratch.exl3_refs(),
-                        &layer.mlp_down,
-                        &self.scratch.mlp_mid,
-                        0,
-                        &self.scratch.attn_proj,
-                        &self.scratch.dummy,
-                        blk,
-                        0,
-                    );
-                    enc.end();
-                }
-                cmd.commit_and_wait()?;
-            }
-
-            let mut mlp_out_bf16 = vec![0u16; blk * h];
-            self.scratch.attn_proj.read_pod(0, &mut mlp_out_bf16)?;
-            let mlp_branch_bf16 = if let Some(conv) = &layer.mlp_conv {
-                let delta_rows = conv.kernel_proj.rows() as usize;
-                let mut delta_bf16 = vec![0u16; blk * delta_rows];
-                self.scratch.delta_conv.read_pod(0, &mut delta_bf16)?;
-                apply_grouped_dyn_conv_bf16(
-                    &post_norm_bf16,
-                    &delta_bf16,
-                    &conv.base_kernel_bf16,
-                    Some(&mlp_out_bf16),
-                    blk,
-                    h,
-                    self.group_size,
-                    1,
-                )
-            } else {
-                mlp_out_bf16
-            };
-            for (dst, &src) in res_f32.iter_mut().zip(mlp_branch_bf16.iter()) {
-                *dst += bf16::from_bits(src).to_f32();
-            }
-            self.scratch
-                .x_res
-                .write_pod(0, &f32_slice_to_bf16_bits(&res_f32))?;
-        }
-
-        {
-            let mut cmd = ctx.command_buffer_unretained()?;
-            {
-                let mut enc = cmd.compute_encoder()?;
-                let norm_p = MslNormParams {
-                    t_count: blk as u32,
-                    h_dim: h as u32,
-                    has_weight: 1,
-                    has_next: 0,
-                    has_next_weight: 0,
-                    eps: self.rms_eps,
-                    add_one: 0.0,
-                    layer_scalar: 1.0,
-                };
-                enc.set_pipeline(&kernels.rmsnorm_bf16);
-                enc.set_buffer(0, &self.scratch.x_res, 0);
-                enc.set_buffer(1, &self.final_norm, 0);
-                enc.set_buffer(2, &self.scratch.final_h, 0);
-                enc.set_bytes(3, &norm_p);
-                enc.dispatch_threadgroups(MtlSize::grid_1d(blk), tg_1d(256));
-                enc.end();
-            }
-            cmd.commit_and_wait()?;
-        }
-
+        let ctx_len = self.kv_len;
+        let pos_base = ctx_len;
         let k_top = self.selector_top_k.clamp(1, 16);
         let vocab = self.vocab_size;
         let h_off = h * 2;
-        let (cand_scores, cand_ids) = if matches!(
+        let use_gpu_topk = matches!(
             lm_head,
             MetalLinear::Bf16 { .. } | MetalLinear::Fp8 { .. } | MetalLinear::Nvfp4 { .. }
-        ) {
-            let n_parts = vocab.div_ceil(8).clamp(1, METAL_DFLASH_TOPK_PARTS_CAP);
-            let mut cmd = ctx.command_buffer_unretained()?;
-            {
-                let mut enc = cmd.compute_encoder()?;
+        );
+        if !use_gpu_topk {
+            self.scratch.ensure_logits_fallback(ctx, n_slots, vocab)?;
+        }
+
+        let mut cmd = ctx.command_buffer_unretained()?;
+        {
+            let mut enc = cmd.compute_encoder()?;
+            let emb_p = MslQwen4DflashEmbedParams {
+                blk: blk as u32,
+                h_dim: h as u32,
+                anchor_token,
+                mask_token_id: self.mask_token_id,
+                vocab_size: vocab as u32,
+                _pad0: 0,
+            };
+            enc.set_pipeline(&self.df_kernels.embed_assemble_bf16);
+            enc.set_buffer(0, embed_bf16, 0);
+            enc.set_buffer(1, &self.scratch.x_res, 0);
+            enc.set_buffer(2, &self.scratch.x_res_f32, 0);
+            enc.set_bytes(3, &emb_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(h.div_ceil(256), blk), tg_1d(256));
+            enc.memory_barrier_buffers();
+
+            let norm_p = MslNormParams {
+                t_count: blk as u32,
+                h_dim: h as u32,
+                has_weight: 1,
+                has_next: 0,
+                has_next_weight: 0,
+                eps: self.rms_eps,
+                add_one: 0.0,
+                layer_scalar: 1.0,
+            };
+            let res_p = MslQwen4DflashResAddParams {
+                n_elems: (blk * h) as u32,
+                _pad0: 0,
+            };
+
+            for (l_idx, layer) in self.layers.iter().enumerate() {
+                enc.set_pipeline(&kernels.rmsnorm_bf16);
+                enc.set_buffer(0, &self.scratch.x_res, 0);
+                enc.set_buffer(1, &layer.input_layernorm, 0);
+                enc.set_buffer(2, &self.scratch.x_norm, 0);
+                enc.set_bytes(3, &norm_p);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(blk), tg_1d(256));
+                enc.memory_barrier_buffers();
+
+                let attn_in_buf = if let Some(conv) = &layer.attn_conv {
+                    encode_linear(
+                        &mut enc,
+                        kernels,
+                        &self.scratch.dummy,
+                        self.scratch.exl3_refs(),
+                        &conv.kernel_proj,
+                        &self.scratch.x_norm,
+                        0,
+                        &self.scratch.delta_conv,
+                        &self.scratch.dummy,
+                        blk,
+                        0,
+                    );
+                    enc.memory_barrier_buffers();
+                    let conv_p = MslQwen4DflashDynConvParams {
+                        blk: blk as u32,
+                        h_dim: h as u32,
+                        group_size: self.group_size as u32,
+                        side: 0,
+                        has_acc: 0,
+                        _pad0: 0,
+                    };
+                    enc.set_pipeline(&self.df_kernels.grouped_dyn_conv_bf16);
+                    enc.set_buffer(0, &self.scratch.x_norm, 0);
+                    enc.set_buffer(1, &self.scratch.delta_conv, 0);
+                    enc.set_buffer(2, &conv.base_kernel_buf, 0);
+                    enc.set_buffer(3, &self.scratch.dummy, 0);
+                    enc.set_buffer(4, &self.scratch.x_prep, 0);
+                    enc.set_bytes(5, &conv_p);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(h.div_ceil(256), blk), tg_1d(256));
+                    enc.memory_barrier_buffers();
+                    &self.scratch.x_prep
+                } else {
+                    &self.scratch.x_norm
+                };
+
+                encode_linear(
+                    &mut enc,
+                    kernels,
+                    &self.scratch.dummy,
+                    self.scratch.exl3_refs(),
+                    &layer.q_proj,
+                    attn_in_buf,
+                    0,
+                    &self.scratch.q_buf,
+                    &self.scratch.dummy,
+                    blk,
+                    0,
+                );
+                encode_linear(
+                    &mut enc,
+                    kernels,
+                    &self.scratch.dummy,
+                    self.scratch.exl3_refs(),
+                    &layer.k_proj,
+                    attn_in_buf,
+                    0,
+                    &self.scratch.k_buf,
+                    &self.scratch.dummy,
+                    blk,
+                    0,
+                );
+                encode_linear(
+                    &mut enc,
+                    kernels,
+                    &self.scratch.dummy,
+                    self.scratch.exl3_refs(),
+                    &layer.v_proj,
+                    attn_in_buf,
+                    0,
+                    &self.scratch.v_buf,
+                    &self.scratch.dummy,
+                    blk,
+                    0,
+                );
+                enc.memory_barrier_buffers();
+
+                let qk_p = MslQwen4DflashQkNormRopeParams {
+                    t_count: blk as u32,
+                    n_q_heads: self.n_q_heads as u32,
+                    n_kv_heads: self.n_kv_heads as u32,
+                    head_dim: self.head_dim as u32,
+                    pos_base: pos_base as u32,
+                    dst_kv_offset: 0,
+                    rms_eps: self.rms_eps,
+                    has_q: 1,
+                    has_q_bias: u32::from(layer.q_bias_buf.is_some()),
+                    has_k_bias: u32::from(layer.k_bias_buf.is_some()),
+                    has_v_bias: u32::from(layer.v_bias_buf.is_some()),
+                    has_q_norm: u32::from(layer.q_norm_buf.is_some()),
+                    has_k_norm: u32::from(layer.k_norm_buf.is_some()),
+                    _pad0: 0,
+                };
+                enc.set_pipeline(&self.df_kernels.qk_norm_rope_kv_bf16);
+                enc.set_buffer(0, &self.scratch.q_buf, 0);
+                enc.set_buffer(1, &self.scratch.k_buf, 0);
+                enc.set_buffer(2, &self.scratch.v_buf, 0);
+                enc.set_buffer(3, &self.scratch.k_buf, 0);
+                enc.set_buffer(4, &self.scratch.v_buf, 0);
+                enc.set_buffer(5, layer.q_bias_buf.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                enc.set_buffer(6, layer.k_bias_buf.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                enc.set_buffer(7, layer.v_bias_buf.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                enc.set_buffer(8, layer.q_norm_buf.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                enc.set_buffer(9, layer.k_norm_buf.as_ref().unwrap_or(&self.scratch.dummy), 0);
+                enc.set_buffer(10, &self.inv_freq_gpu, 0);
+                enc.set_bytes(11, &qk_p);
+                enc.dispatch_threadgroups(
+                    MtlSize::grid_2d(self.n_q_heads + 2 * self.n_kv_heads, blk),
+                    tg_1d(256),
+                );
+                enc.memory_barrier_buffers();
+
+                let swa_p = MslQwen4DflashSwaAttnParams {
+                    ctx_len: ctx_len as u32,
+                    blk: blk as u32,
+                    n_q_heads: self.n_q_heads as u32,
+                    n_kv_heads: self.n_kv_heads as u32,
+                    head_dim: self.head_dim as u32,
+                    window: self.window as u32,
+                    is_causal: u32::from(self.is_causal),
+                    _pad0: 0,
+                };
+                enc.set_pipeline(&self.df_kernels.block_swa_attn_bf16);
+                enc.set_buffer(0, &self.scratch.q_buf, 0);
+                enc.set_buffer(1, &self.ctx_k_gpu[l_idx], 0);
+                enc.set_buffer(2, &self.ctx_v_gpu[l_idx], 0);
+                enc.set_buffer(3, &self.scratch.k_buf, 0);
+                enc.set_buffer(4, &self.scratch.v_buf, 0);
+                enc.set_buffer(5, &self.scratch.attn_out, 0);
+                enc.set_bytes(6, &swa_p);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(self.n_q_heads, blk), tg_1d(256));
+                enc.memory_barrier_buffers();
+
+                encode_linear(
+                    &mut enc,
+                    kernels,
+                    &self.scratch.dummy,
+                    self.scratch.exl3_refs(),
+                    &layer.o_proj,
+                    &self.scratch.attn_out,
+                    0,
+                    &self.scratch.attn_proj,
+                    &self.scratch.dummy,
+                    blk,
+                    0,
+                );
+                enc.memory_barrier_buffers();
+
+                let attn_branch_buf = if let Some(conv) = &layer.attn_conv {
+                    let conv_p = MslQwen4DflashDynConvParams {
+                        blk: blk as u32,
+                        h_dim: h as u32,
+                        group_size: self.group_size as u32,
+                        side: 1,
+                        has_acc: 1,
+                        _pad0: 0,
+                    };
+                    enc.set_pipeline(&self.df_kernels.grouped_dyn_conv_bf16);
+                    enc.set_buffer(0, &self.scratch.x_norm, 0);
+                    enc.set_buffer(1, &self.scratch.delta_conv, 0);
+                    enc.set_buffer(2, &conv.base_kernel_buf, 0);
+                    enc.set_buffer(3, &self.scratch.attn_proj, 0);
+                    enc.set_buffer(4, &self.scratch.x_prep, 0);
+                    enc.set_bytes(5, &conv_p);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(h.div_ceil(256), blk), tg_1d(256));
+                    enc.memory_barrier_buffers();
+                    &self.scratch.x_prep
+                } else {
+                    &self.scratch.attn_proj
+                };
+
+                enc.set_pipeline(&self.df_kernels.res_add_bf16);
+                enc.set_buffer(0, &self.scratch.x_res_f32, 0);
+                enc.set_buffer(1, &self.scratch.x_res, 0);
+                enc.set_buffer(2, attn_branch_buf, 0);
+                enc.set_bytes(3, &res_p);
+                enc.dispatch_threadgroups(MtlSize::grid_1d((blk * h).div_ceil(256)), tg_1d(256));
+                enc.memory_barrier_buffers();
+
+                enc.set_pipeline(&kernels.rmsnorm_bf16);
+                enc.set_buffer(0, &self.scratch.x_res, 0);
+                enc.set_buffer(1, &layer.post_attention_layernorm, 0);
+                enc.set_buffer(2, &self.scratch.x_norm, 0);
+                enc.set_bytes(3, &norm_p);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(blk), tg_1d(256));
+                enc.memory_barrier_buffers();
+
+                let mlp_in_buf = if let Some(conv) = &layer.mlp_conv {
+                    encode_linear(
+                        &mut enc,
+                        kernels,
+                        &self.scratch.dummy,
+                        self.scratch.exl3_refs(),
+                        &conv.kernel_proj,
+                        &self.scratch.x_norm,
+                        0,
+                        &self.scratch.delta_conv,
+                        &self.scratch.dummy,
+                        blk,
+                        0,
+                    );
+                    enc.memory_barrier_buffers();
+                    let conv_p = MslQwen4DflashDynConvParams {
+                        blk: blk as u32,
+                        h_dim: h as u32,
+                        group_size: self.group_size as u32,
+                        side: 0,
+                        has_acc: 0,
+                        _pad0: 0,
+                    };
+                    enc.set_pipeline(&self.df_kernels.grouped_dyn_conv_bf16);
+                    enc.set_buffer(0, &self.scratch.x_norm, 0);
+                    enc.set_buffer(1, &self.scratch.delta_conv, 0);
+                    enc.set_buffer(2, &conv.base_kernel_buf, 0);
+                    enc.set_buffer(3, &self.scratch.dummy, 0);
+                    enc.set_buffer(4, &self.scratch.x_prep, 0);
+                    enc.set_bytes(5, &conv_p);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(h.div_ceil(256), blk), tg_1d(256));
+                    enc.memory_barrier_buffers();
+                    &self.scratch.x_prep
+                } else {
+                    &self.scratch.x_norm
+                };
+
+                encode_gated_pair(
+                    &mut enc,
+                    kernels,
+                    &self.scratch.dummy,
+                    self.scratch.exl3_refs(),
+                    &layer.mlp_gate_up,
+                    mlp_in_buf,
+                    &self.scratch.mlp_mid,
+                    blk,
+                    0,
+                );
+                enc.memory_barrier_buffers();
+                encode_linear(
+                    &mut enc,
+                    kernels,
+                    &self.scratch.dummy,
+                    self.scratch.exl3_refs(),
+                    &layer.mlp_down,
+                    &self.scratch.mlp_mid,
+                    0,
+                    &self.scratch.attn_proj,
+                    &self.scratch.dummy,
+                    blk,
+                    0,
+                );
+                enc.memory_barrier_buffers();
+
+                let mlp_branch_buf = if let Some(conv) = &layer.mlp_conv {
+                    let conv_p = MslQwen4DflashDynConvParams {
+                        blk: blk as u32,
+                        h_dim: h as u32,
+                        group_size: self.group_size as u32,
+                        side: 1,
+                        has_acc: 1,
+                        _pad0: 0,
+                    };
+                    enc.set_pipeline(&self.df_kernels.grouped_dyn_conv_bf16);
+                    enc.set_buffer(0, &self.scratch.x_norm, 0);
+                    enc.set_buffer(1, &self.scratch.delta_conv, 0);
+                    enc.set_buffer(2, &conv.base_kernel_buf, 0);
+                    enc.set_buffer(3, &self.scratch.attn_proj, 0);
+                    enc.set_buffer(4, &self.scratch.x_prep, 0);
+                    enc.set_bytes(5, &conv_p);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(h.div_ceil(256), blk), tg_1d(256));
+                    enc.memory_barrier_buffers();
+                    &self.scratch.x_prep
+                } else {
+                    &self.scratch.attn_proj
+                };
+
+                enc.set_pipeline(&self.df_kernels.res_add_bf16);
+                enc.set_buffer(0, &self.scratch.x_res_f32, 0);
+                enc.set_buffer(1, &self.scratch.x_res, 0);
+                enc.set_buffer(2, mlp_branch_buf, 0);
+                enc.set_bytes(3, &res_p);
+                enc.dispatch_threadgroups(MtlSize::grid_1d((blk * h).div_ceil(256)), tg_1d(256));
+                enc.memory_barrier_buffers();
+            }
+
+            let final_norm_p = MslNormParams {
+                t_count: blk as u32,
+                h_dim: h as u32,
+                has_weight: 1,
+                has_next: 0,
+                has_next_weight: 0,
+                eps: self.rms_eps,
+                add_one: 0.0,
+                layer_scalar: 1.0,
+            };
+            enc.set_pipeline(&kernels.rmsnorm_bf16);
+            enc.set_buffer(0, &self.scratch.x_res, 0);
+            enc.set_buffer(1, &self.final_norm, 0);
+            enc.set_buffer(2, &self.scratch.final_h, 0);
+            enc.set_bytes(3, &final_norm_p);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(blk), tg_1d(256));
+            enc.memory_barrier_buffers();
+
+            if use_gpu_topk {
+                let n_parts = vocab.div_ceil(8).clamp(1, METAL_DFLASH_TOPK_PARTS_CAP);
                 encode_lm_head_topk(
                     &mut enc,
                     kernels,
@@ -947,24 +1036,12 @@ impl MetalDFlash2Module {
                     k_top,
                     lm_softcap,
                 )?;
-                enc.end();
-            }
-            cmd.commit_and_wait()?;
-            let mut scores = vec![0.0f32; n_slots * k_top];
-            let mut ids = vec![0u32; n_slots * k_top];
-            self.scratch.topk_out_scores.read_pod(0, &mut scores)?;
-            self.scratch.topk_out_ids.read_pod(0, &mut ids)?;
-            (scores, ids)
-        } else {
-            self.scratch.ensure_logits_fallback(ctx, n_slots, vocab)?;
-            let logits_buf = self
-                .scratch
-                .logits_fallback
-                .as_ref()
-                .expect("logits_fallback allocated");
-            let mut cmd = ctx.command_buffer_unretained()?;
-            {
-                let mut enc = cmd.compute_encoder()?;
+            } else {
+                let logits_buf = self
+                    .scratch
+                    .logits_fallback
+                    .as_ref()
+                    .expect("logits_fallback allocated");
                 encode_lm_head_logits(
                     &mut enc,
                     kernels,
@@ -979,9 +1056,39 @@ impl MetalDFlash2Module {
                     h,
                     lm_softcap,
                 );
-                enc.end();
             }
-            cmd.commit_and_wait()?;
+            if let Some(sel) = &self.selector {
+                enc.memory_barrier_buffers();
+                encode_linear(
+                    &mut enc,
+                    kernels,
+                    &self.scratch.dummy,
+                    self.scratch.exl3_refs(),
+                    &sel.hidden_projection,
+                    &self.scratch.final_h,
+                    h_off,
+                    &self.scratch.selector_h,
+                    &self.scratch.dummy,
+                    n_slots,
+                    0,
+                );
+            }
+            enc.end();
+        }
+        cmd.commit_and_wait()?;
+
+        let (cand_scores, cand_ids) = if use_gpu_topk {
+            let mut scores = vec![0.0f32; n_slots * k_top];
+            let mut ids = vec![0u32; n_slots * k_top];
+            self.scratch.topk_out_scores.read_pod(0, &mut scores)?;
+            self.scratch.topk_out_ids.read_pod(0, &mut ids)?;
+            (scores, ids)
+        } else {
+            let logits_buf = self
+                .scratch
+                .logits_fallback
+                .as_ref()
+                .expect("logits_fallback allocated");
             let mut logits = vec![0.0f32; n_slots * vocab];
             logits_buf.read_pod(0, &mut logits)?;
             topk_from_logits(&logits, n_slots, vocab, k_top)
@@ -990,27 +1097,6 @@ impl MetalDFlash2Module {
         let mut tokens = Vec::with_capacity(want_slots);
         let mut confidences = Vec::with_capacity(want_slots);
         if let Some(sel) = &self.selector {
-            {
-                let mut cmd = ctx.command_buffer_unretained()?;
-                {
-                    let mut enc = cmd.compute_encoder()?;
-                    encode_linear(
-                        &mut enc,
-                        kernels,
-                        &self.scratch.dummy,
-                        self.scratch.exl3_refs(),
-                        &sel.hidden_projection,
-                        &self.scratch.final_h,
-                        h_off,
-                        &self.scratch.selector_h,
-                        &self.scratch.dummy,
-                        n_slots,
-                        0,
-                    );
-                    enc.end();
-                }
-                cmd.commit_and_wait()?;
-            }
             let mut proj_bf16 = vec![0u16; n_slots * sel.rank];
             self.scratch.selector_h.read_pod(0, &mut proj_bf16)?;
             let (sel_toks, sel_confs) = select_candidates_with_codebooks(
@@ -1164,7 +1250,7 @@ fn probe_dflash_dir(dir: &Path) -> Result<Option<MetalDFlashSourcePaths>, Runtim
 pub fn load_metal_dflash2_if_present(
     model_path: &Path,
     explicit_draft: Option<&Path>,
-    ctx: &MetalContext,
+    ctx: &Arc<MetalContext>,
     kernels: &MetalKernels,
     target_cfg: &ModelConfig,
     quant_mode: DenseQuantMode,
@@ -1310,7 +1396,7 @@ pub fn load_metal_dflash2_if_present(
 #[allow(clippy::too_many_arguments)]
 fn build_metal_dflash2_from_source(
     source: &dyn TensorSource,
-    ctx: &MetalContext,
+    ctx: &Arc<MetalContext>,
     kernels: &MetalKernels,
     num_layers: usize,
     hidden_size: usize,
@@ -1482,6 +1568,12 @@ fn build_metal_dflash2_from_source(
             &layer_candidates(l, &["ffn_down.weight"], &["mlp.down_proj.weight"]),
         )?;
 
+        let q_bias_buf = q_bias.as_ref().map(|v| ctx.upload_pod(v)).transpose()?;
+        let k_bias_buf = k_bias.as_ref().map(|v| ctx.upload_pod(v)).transpose()?;
+        let v_bias_buf = v_bias.as_ref().map(|v| ctx.upload_pod(v)).transpose()?;
+        let q_norm_buf = q_norm.as_ref().map(|v| ctx.upload_pod(v)).transpose()?;
+        let k_norm_buf = k_norm.as_ref().map(|v| ctx.upload_pod(v)).transpose()?;
+
         layers.push(MetalDFlash2LayerWeights {
             input_layernorm: ctx.upload_pod(&input_layernorm_v)?,
             post_attention_layernorm: ctx.upload_pod(&post_attention_layernorm_v)?,
@@ -1524,6 +1616,11 @@ fn build_metal_dflash2_from_source(
             v_bias,
             q_norm,
             k_norm,
+            q_bias_buf,
+            k_bias_buf,
+            v_bias_buf,
+            q_norm_buf,
+            k_norm_buf,
             mlp_gate_up: upload_metal_gated_pair_with_gguf(
                 ctx,
                 kernels,
@@ -1565,13 +1662,14 @@ fn build_metal_dflash2_from_source(
     let inv_freq: Vec<f32> = (0..(head_dim / 2))
         .map(|i| 1.0f32 / rope_theta.powf((2 * i) as f32 / (head_dim as f32)))
         .collect();
-
-    let kv_k = (0..num_layers)
-        .map(|_| Vec::with_capacity(METAL_DFLASH_KV_CAP.min(1024) * kv_dim))
-        .collect();
-    let kv_v = (0..num_layers)
-        .map(|_| Vec::with_capacity(METAL_DFLASH_KV_CAP.min(1024) * kv_dim))
-        .collect();
+    let inv_freq_gpu = ctx.upload_pod(&inv_freq)?;
+    let df_kernels = MetalDFlash2Kernels::compile_and_load(ctx)?;
+    let ctx_k_gpu = (0..num_layers)
+        .map(|_| ctx.alloc_zeroed(METAL_DFLASH_KV_CAP * kv_dim * 2))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ctx_v_gpu = (0..num_layers)
+        .map(|_| ctx.alloc_zeroed(METAL_DFLASH_KV_CAP * kv_dim * 2))
+        .collect::<Result<Vec<_>, _>>()?;
 
     Ok(MetalDFlash2Module {
         num_layers,
@@ -1595,11 +1693,12 @@ fn build_metal_dflash2_from_source(
         final_norm,
         selector,
         layers,
-        inv_freq,
-        kv_k,
-        kv_v,
+        inv_freq_gpu,
+        ctx_k_gpu,
+        ctx_v_gpu,
         kv_len: 0,
         max_ctx_batch,
+        df_kernels,
         scratch,
     })
 }
@@ -1644,8 +1743,11 @@ fn try_load_dyn_conv(
         true,
         preserve_native_gguf,
     )?;
+    let base_kernel_bf16 = base_mat.to_bf16();
+    let base_kernel_buf = ctx.upload_pod(&base_kernel_bf16)?;
     Ok(Some(MetalDFlash2DynConvWeights {
-        base_kernel_bf16: base_mat.to_bf16(),
+        base_kernel_bf16,
+        base_kernel_buf,
         kernel_proj,
     }))
 }
@@ -1682,6 +1784,7 @@ fn default_mask_token_id(target_cfg: &ModelConfig) -> u32 {
     }
 }
 
+#[cfg(test)]
 fn add_bias_rows(buf: &mut [f32], bias: &[f32], rows: usize, dim: usize) {
     for r in 0..rows {
         let row = &mut buf[r * dim..(r + 1) * dim];
@@ -1691,6 +1794,7 @@ fn add_bias_rows(buf: &mut [f32], bias: &[f32], rows: usize, dim: usize) {
     }
 }
 
+#[cfg(test)]
 fn rmsnorm_heads_inplace(x: &mut [f32], weight: &[f32], num_heads_total: usize, head_dim: usize, eps: f32) {
     for h in 0..num_heads_total {
         let row = &mut x[h * head_dim..(h + 1) * head_dim];
@@ -1706,6 +1810,7 @@ fn rmsnorm_heads_inplace(x: &mut [f32], weight: &[f32], num_heads_total: usize, 
     }
 }
 
+#[cfg(test)]
 fn apply_neox_rope_inplace(
     x: &mut [f32],
     inv_freq: &[f32],
@@ -1731,19 +1836,7 @@ fn apply_neox_rope_inplace(
     }
 }
 
-fn append_bounded_kv(dst: &mut Vec<f32>, src: &[f32], cap_elems: usize) {
-    if dst.len() + src.len() > cap_elems {
-        let drop = (dst.len() + src.len()) - cap_elems;
-        if drop >= dst.len() {
-            dst.clear();
-        } else {
-            dst.drain(..drop);
-        }
-    }
-    let take_start = src.len().saturating_sub(cap_elems);
-    dst.extend_from_slice(&src[take_start..]);
-}
-
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn block_swa_attention_f32(
     q: &[f32],
@@ -1821,6 +1914,7 @@ fn block_swa_attention_f32(
     out
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_grouped_dyn_conv_bf16(
     x_bf16: &[u16],
@@ -2158,7 +2252,7 @@ mod tests {
         src.add_q8_0_zero("blk.0.ffn_up.weight", h, inter);
         src.add_q8_0_zero("blk.0.ffn_down.weight", inter, h);
 
-        let df = super::build_metal_dflash2_from_source(
+        let mut df = super::build_metal_dflash2_from_source(
             &src,
             &ctx,
             &kernels,
@@ -2186,6 +2280,24 @@ mod tests {
         assert_eq!(df.layers.len(), 1);
         assert!(df.layers[0].attn_conv.is_some());
         assert!(df.layers[0].mlp_conv.is_some());
+
+        let taps = vec![bf16::from_f32(0.1).to_bits(); 2 * 2 * h];
+        df.ingest_context_taps(&ctx, &kernels, &taps, 2)
+            .expect("single-CB gpu ingest_context_taps");
+        assert_eq!(df.kv_len(), 2);
+        let emb_raw = vec![bf16::from_f32(0.1).to_bits(); vocab * h];
+        let emb_buf = ctx.upload_pod(&emb_raw).unwrap();
+        let lm_head = crate::metal::weights::MetalLinear::Bf16 {
+            w: ctx.upload_pod(&emb_raw).unwrap(),
+            rows: vocab as u32,
+            cols: h as u32,
+        };
+        let draft = df
+            .draft_block(&ctx, &kernels, &emb_buf, &lm_head, 0.0, 1, 7)
+            .expect("single-CB gpu draft_block");
+        assert_eq!(draft.tokens.len(), 7);
+        df.truncate_kv(1);
+        assert_eq!(df.kv_len(), 1);
     }
 
     #[test]
@@ -2243,5 +2355,206 @@ mod tests {
         let non_causal = block_swa_attention_f32(&q, &[], &[], &k, &v, 0, 4, 1, 1, 2, 16, false);
         assert_eq!(causal[0], 0.0);
         assert!(non_causal[0] > 1.5);
+    }
+
+    #[test]
+    fn dflash2_gpu_single_cb_kernels_match_cpu_reference() {
+        use super::{
+            MetalDFlash2Kernels, MslQwen4DflashDynConvParams, MslQwen4DflashQkNormRopeParams,
+            MslQwen4DflashSwaAttnParams, add_bias_rows, apply_neox_rope_inplace,
+            rmsnorm_heads_inplace,
+        };
+        use crate::metal::forward::tg_1d;
+        use crate::unified::weights::f32_slice_to_bf16_bits;
+        use athanor_quant::{MetalContext, MtlSize};
+
+        let Ok(ctx) = MetalContext::open(0) else {
+            return;
+        };
+        let dfk = MetalDFlash2Kernels::compile_and_load(&ctx).expect("compile dflash2 kernels");
+
+        // 1) Grouped dynamic conv GPU vs CPU parity (side=0 without acc and side=1 with acc).
+        let blk = 4usize;
+        let h_dim = 16usize;
+        let group_size = 4usize;
+        let num_groups = h_dim / group_size;
+        let x_bf16: Vec<u16> = (0..(blk * h_dim))
+            .map(|i| bf16::from_f32(((i % 11) as f32 - 5.0) * 0.25).to_bits())
+            .collect();
+        let delta_bf16: Vec<u16> = (0..(blk * 4 * num_groups))
+            .map(|i| bf16::from_f32(((i % 7) as f32 - 3.0) * 0.1).to_bits())
+            .collect();
+        let base_bf16: Vec<u16> = (0..(4 * h_dim))
+            .map(|i| bf16::from_f32(((i % 9) as f32 - 4.0) * 0.15).to_bits())
+            .collect();
+        let acc_bf16: Vec<u16> = (0..(blk * h_dim))
+            .map(|i| bf16::from_f32(((i % 5) as f32) * 0.3).to_bits())
+            .collect();
+        let x_buf = ctx.upload_pod(&x_bf16).unwrap();
+        let delta_buf = ctx.upload_pod(&delta_bf16).unwrap();
+        let base_buf = ctx.upload_pod(&base_bf16).unwrap();
+        let acc_buf = ctx.upload_pod(&acc_bf16).unwrap();
+        let out0_buf = ctx.alloc_zeroed(blk * h_dim * 2).unwrap();
+        let out1_buf = ctx.alloc_zeroed(blk * h_dim * 2).unwrap();
+        {
+            let mut cmd = ctx.command_buffer_unretained().unwrap();
+            let mut enc = cmd.compute_encoder().unwrap();
+            let p0 = MslQwen4DflashDynConvParams {
+                blk: blk as u32,
+                h_dim: h_dim as u32,
+                group_size: group_size as u32,
+                side: 0,
+                has_acc: 0,
+                _pad0: 0,
+            };
+            enc.set_pipeline(&dfk.grouped_dyn_conv_bf16);
+            enc.set_buffer(0, &x_buf, 0);
+            enc.set_buffer(1, &delta_buf, 0);
+            enc.set_buffer(2, &base_buf, 0);
+            enc.set_buffer(3, &acc_buf, 0);
+            enc.set_buffer(4, &out0_buf, 0);
+            enc.set_bytes(5, &p0);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(h_dim.div_ceil(256), blk), tg_1d(256));
+
+            let p1 = MslQwen4DflashDynConvParams {
+                blk: blk as u32,
+                h_dim: h_dim as u32,
+                group_size: group_size as u32,
+                side: 1,
+                has_acc: 1,
+                _pad0: 0,
+            };
+            enc.set_pipeline(&dfk.grouped_dyn_conv_bf16);
+            enc.set_buffer(0, &x_buf, 0);
+            enc.set_buffer(1, &delta_buf, 0);
+            enc.set_buffer(2, &base_buf, 0);
+            enc.set_buffer(3, &acc_buf, 0);
+            enc.set_buffer(4, &out1_buf, 0);
+            enc.set_bytes(5, &p1);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(h_dim.div_ceil(256), blk), tg_1d(256));
+            enc.end();
+            cmd.commit_and_wait().unwrap();
+        }
+        let mut gpu0 = vec![0u16; blk * h_dim];
+        let mut gpu1 = vec![0u16; blk * h_dim];
+        out0_buf.read_pod(0, &mut gpu0).unwrap();
+        out1_buf.read_pod(0, &mut gpu1).unwrap();
+        let cpu0 = apply_grouped_dyn_conv_bf16(&x_bf16, &delta_bf16, &base_bf16, None, blk, h_dim, group_size, 0);
+        let cpu1 = apply_grouped_dyn_conv_bf16(&x_bf16, &delta_bf16, &base_bf16, Some(&acc_bf16), blk, h_dim, group_size, 1);
+        for i in 0..gpu0.len() {
+            let d0 = (bf16::from_bits(gpu0[i]).to_f32() - bf16::from_bits(cpu0[i]).to_f32()).abs();
+            let d1 = (bf16::from_bits(gpu1[i]).to_f32() - bf16::from_bits(cpu1[i]).to_f32()).abs();
+            assert!(d0 < 1e-2, "dyn_conv side=0 mismatch idx {i}: {d0}");
+            assert!(d1 < 1e-2, "dyn_conv side=1 mismatch idx {i}: {d1}");
+        }
+
+        // 2) QK norm + NeoX RoPE + Block SWA Attention GPU vs CPU parity.
+        let n_q = 4usize;
+        let n_kv = 2usize;
+        let hd = 8usize;
+        let ctx_len = 5usize;
+        let pos_base = ctx_len;
+        let q_dim = n_q * hd;
+        let kv_dim = n_kv * hd;
+        let q_init: Vec<f32> = (0..(blk * q_dim)).map(|i| ((i % 13) as f32 - 6.0) * 0.2).collect();
+        let k_init: Vec<f32> = (0..(blk * kv_dim)).map(|i| ((i % 11) as f32 - 5.0) * 0.2).collect();
+        let v_init: Vec<f32> = (0..(blk * kv_dim)).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
+        let ctx_k: Vec<f32> = (0..(ctx_len * kv_dim)).map(|i| ((i % 9) as f32 - 4.0) * 0.15).collect();
+        let ctx_v: Vec<f32> = (0..(ctx_len * kv_dim)).map(|i| ((i % 5) as f32 - 2.0) * 0.3).collect();
+        let qb: Vec<f32> = (0..q_dim).map(|i| (i as f32) * 0.01).collect();
+        let kb: Vec<f32> = (0..kv_dim).map(|i| (i as f32) * -0.02).collect();
+        let vb: Vec<f32> = (0..kv_dim).map(|i| (i as f32) * 0.015).collect();
+        let qn: Vec<f32> = (0..hd).map(|i| 0.9 + 0.05 * (i as f32)).collect();
+        let kn: Vec<f32> = (0..hd).map(|i| 1.1 - 0.04 * (i as f32)).collect();
+        let inv_freq: Vec<f32> = (0..(hd / 2)).map(|i| 1.0f32 / 10000.0f32.powf((2 * i) as f32 / (hd as f32))).collect();
+
+        let q_buf = ctx.upload_pod(&f32_slice_to_bf16_bits(&q_init)).unwrap();
+        let k_buf = ctx.upload_pod(&f32_slice_to_bf16_bits(&k_init)).unwrap();
+        let v_buf = ctx.upload_pod(&f32_slice_to_bf16_bits(&v_init)).unwrap();
+        let ctx_k_buf = ctx.upload_pod(&f32_slice_to_bf16_bits(&ctx_k)).unwrap();
+        let ctx_v_buf = ctx.upload_pod(&f32_slice_to_bf16_bits(&ctx_v)).unwrap();
+        let qb_buf = ctx.upload_pod(&qb).unwrap();
+        let kb_buf = ctx.upload_pod(&kb).unwrap();
+        let vb_buf = ctx.upload_pod(&vb).unwrap();
+        let qn_buf = ctx.upload_pod(&qn).unwrap();
+        let kn_buf = ctx.upload_pod(&kn).unwrap();
+        let inv_buf = ctx.upload_pod(&inv_freq).unwrap();
+        let attn_out_buf = ctx.alloc_zeroed(blk * q_dim * 2).unwrap();
+        {
+            let mut cmd = ctx.command_buffer_unretained().unwrap();
+            let mut enc = cmd.compute_encoder().unwrap();
+            let qk_p = MslQwen4DflashQkNormRopeParams {
+                t_count: blk as u32,
+                n_q_heads: n_q as u32,
+                n_kv_heads: n_kv as u32,
+                head_dim: hd as u32,
+                pos_base: pos_base as u32,
+                dst_kv_offset: 0,
+                rms_eps: 1e-6,
+                has_q: 1,
+                has_q_bias: 1,
+                has_k_bias: 1,
+                has_v_bias: 1,
+                has_q_norm: 1,
+                has_k_norm: 1,
+                _pad0: 0,
+            };
+            enc.set_pipeline(&dfk.qk_norm_rope_kv_bf16);
+            enc.set_buffer(0, &q_buf, 0);
+            enc.set_buffer(1, &k_buf, 0);
+            enc.set_buffer(2, &v_buf, 0);
+            enc.set_buffer(3, &k_buf, 0);
+            enc.set_buffer(4, &v_buf, 0);
+            enc.set_buffer(5, &qb_buf, 0);
+            enc.set_buffer(6, &kb_buf, 0);
+            enc.set_buffer(7, &vb_buf, 0);
+            enc.set_buffer(8, &qn_buf, 0);
+            enc.set_buffer(9, &kn_buf, 0);
+            enc.set_buffer(10, &inv_buf, 0);
+            enc.set_bytes(11, &qk_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_q + 2 * n_kv, blk), tg_1d(256));
+            enc.memory_barrier_buffers();
+
+            let swa_p = MslQwen4DflashSwaAttnParams {
+                ctx_len: ctx_len as u32,
+                blk: blk as u32,
+                n_q_heads: n_q as u32,
+                n_kv_heads: n_kv as u32,
+                head_dim: hd as u32,
+                window: 6,
+                is_causal: 0,
+                _pad0: 0,
+            };
+            enc.set_pipeline(&dfk.block_swa_attn_bf16);
+            enc.set_buffer(0, &q_buf, 0);
+            enc.set_buffer(1, &ctx_k_buf, 0);
+            enc.set_buffer(2, &ctx_v_buf, 0);
+            enc.set_buffer(3, &k_buf, 0);
+            enc.set_buffer(4, &v_buf, 0);
+            enc.set_buffer(5, &attn_out_buf, 0);
+            enc.set_bytes(6, &swa_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_q, blk), tg_1d(256));
+            enc.end();
+            cmd.commit_and_wait().unwrap();
+        }
+
+        let mut q_cpu = q_init.clone();
+        let mut k_cpu = k_init.clone();
+        let mut v_cpu = v_init.clone();
+        add_bias_rows(&mut q_cpu, &qb, blk, q_dim);
+        add_bias_rows(&mut k_cpu, &kb, blk, kv_dim);
+        add_bias_rows(&mut v_cpu, &vb, blk, kv_dim);
+        rmsnorm_heads_inplace(&mut q_cpu, &qn, blk * n_q, hd, 1e-6);
+        rmsnorm_heads_inplace(&mut k_cpu, &kn, blk * n_kv, hd, 1e-6);
+        apply_neox_rope_inplace(&mut q_cpu, &inv_freq, blk, n_q, hd, pos_base);
+        apply_neox_rope_inplace(&mut k_cpu, &inv_freq, blk, n_kv, hd, pos_base);
+        let cpu_attn = block_swa_attention_f32(&q_cpu, &ctx_k, &ctx_v, &k_cpu, &v_cpu, ctx_len, blk, n_q, n_kv, hd, 6, false);
+
+        let mut gpu_attn_bf16 = vec![0u16; blk * q_dim];
+        attn_out_buf.read_pod(0, &mut gpu_attn_bf16).unwrap();
+        for (i, (&got, &want)) in gpu_attn_bf16.iter().zip(cpu_attn.iter()).enumerate() {
+            let err = (bf16::from_bits(got).to_f32() - want).abs();
+            assert!(err < 3e-2, "gpu block_swa_attn mismatch idx {i}: err={err}");
+        }
     }
 }

@@ -1,3 +1,4 @@
+use crate::pull::{bitmap_path_for, is_auxiliary_gguf_path, part_path_for};
 use athanor_ir::model::ModelConfig;
 use athanor_ir::vram::{
     DEFAULT_VRAM_HEADROOM_BYTES, HostHardwareProfile, load_config_from_dir, plan_vram,
@@ -48,6 +49,53 @@ enum DraftInspect {
     Model(Box<LoadedModelInspect>),
 }
 
+fn pick_primary_gguf(dir: &Path, mut files: Vec<PathBuf>, strip_header_ext: bool) -> Option<PathBuf> {
+    if files.is_empty() {
+        return None;
+    }
+    let mut primary = Vec::new();
+    let mut fallback = Vec::new();
+    for p in files.drain(..) {
+        if part_path_for(&p).exists() || bitmap_path_for(&p).exists() {
+            continue;
+        }
+        let rel = p
+            .strip_prefix(dir)
+            .ok()
+            .and_then(|r| r.to_str())
+            .unwrap_or("");
+        let check_rel = if strip_header_ext {
+            rel.strip_suffix(".header")
+                .or_else(|| rel.strip_suffix(".HEADER"))
+                .unwrap_or(rel)
+        } else {
+            rel
+        };
+        if is_auxiliary_gguf_path(check_rel) {
+            fallback.push(p);
+        } else {
+            primary.push(p);
+        }
+    }
+    let mut chosen = if primary.is_empty() { fallback } else { primary };
+    chosen.sort_by(|a, b| {
+        let rel_a = a.strip_prefix(dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+        let rel_b = b.strip_prefix(dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+        let nested_a = rel_a.contains('/') || rel_a.contains('\\');
+        let nested_b = rel_b.contains('/') || rel_b.contains('\\');
+        nested_a.cmp(&nested_b).then_with(|| a.cmp(b))
+    });
+    chosen
+        .iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.contains("-00001-of-"))
+        })
+        .or_else(|| chosen.first())
+        .cloned()
+}
+
 fn find_gguf_or_header(dir: &Path) -> Option<PathBuf> {
     let mut ggufs = Vec::new();
     let mut headers = Vec::new();
@@ -74,20 +122,7 @@ fn find_gguf_or_header(dir: &Path) -> Option<PathBuf> {
             }
         }
     }
-    ggufs.sort();
-    if let Some(first) = ggufs
-        .iter()
-        .find(|p| {
-            p.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n.contains("-00001-of-"))
-        })
-        .or_else(|| ggufs.first())
-    {
-        return Some(first.clone());
-    }
-    headers.sort();
-    headers.into_iter().next()
+    pick_primary_gguf(dir, ggufs, false).or_else(|| pick_primary_gguf(dir, headers, true))
 }
 
 fn inspect_model_endpoint(path: &Path) -> Result<LoadedModelInspect, String> {
@@ -880,6 +915,32 @@ mod tests {
             "expected DFlash2 VRAM/KV warning, got {:?}",
             tight_rep.warnings
         );
+
+        let _ = fs::remove_dir_all(&root); // ignore: cleanup temp directory.
+    }
+
+    #[test]
+    fn find_gguf_or_header_excludes_auxiliary_mtp_and_dflash_sidecars() {
+        let root = std::env::temp_dir().join(format!(
+            "athanor_draft_compat_aux_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root); // ignore: clean stale temp dir.
+        fs::create_dir_all(root.join("MTP")).unwrap();
+
+        let mtp_hdr = root.join("MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf.header");
+        let main_hdr = root.join("gemma-4-26B-A4B-it-Q8_0.gguf.header");
+        fs::write(&mtp_hdr, b"MTP_HDR").unwrap();
+        fs::write(&main_hdr, b"MAIN_HDR").unwrap();
+        assert_eq!(find_gguf_or_header(&root), Some(main_hdr));
+
+        let mtp_gguf = root.join("MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf");
+        let dflash_gguf = root.join("MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf");
+        let main_gguf = root.join("gemma-4-26B-A4B-it-Q8_0.gguf");
+        fs::write(&mtp_gguf, b"MTP_GGUF").unwrap();
+        fs::write(&dflash_gguf, b"DFLASH_GGUF").unwrap();
+        fs::write(&main_gguf, b"MAIN_GGUF").unwrap();
+        assert_eq!(find_gguf_or_header(&root), Some(main_gguf));
 
         let _ = fs::remove_dir_all(&root); // ignore: cleanup temp directory.
     }
