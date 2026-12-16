@@ -542,6 +542,8 @@ pub struct UnifiedKernels {
     pub gemv_q8_0_t1_bf16: CudaFunction,
     pub quantize_x_bf16_to_q8_1: CudaFunction,
     pub gemv_q4k_q8_1_t1_bf16: CudaFunction,
+    pub gemv_q4k_q8_1_swiglu_t1_bf16: CudaFunction,
+    pub gemv_q4k_q8_1_kway2_t1_bf16: CudaFunction,
     pub gemv_q6k_q8_1_t1_bf16: CudaFunction,
     pub dequant_exl3_mul1_tiles_bf16: CudaFunction,
     pub exl3_wht128_rows_suh_bf16: CudaFunction,
@@ -651,6 +653,8 @@ impl UnifiedKernels {
         gemv_q8_0_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
         let quantize_x_bf16_to_q8_1 = m_gguf.function("quantize_x_bf16_to_q8_1")?;
         let gemv_q4k_q8_1_t1_bf16 = m_gguf.function("gemv_q4k_q8_1_t1_bf16")?;
+        let gemv_q4k_q8_1_swiglu_t1_bf16 = m_gguf.function("gemv_q4k_q8_1_swiglu_t1_bf16")?;
+        let gemv_q4k_q8_1_kway2_t1_bf16 = m_gguf.function("gemv_q4k_q8_1_kway2_t1_bf16")?;
         let gemv_q6k_q8_1_t1_bf16 = m_gguf.function("gemv_q6k_q8_1_t1_bf16")?;
 
         let dequant_exl3_mul1_tiles_bf16 = m_exl3.function("dequant_exl3_mul1_tiles_bf16")?;
@@ -769,6 +773,8 @@ impl UnifiedKernels {
             gemv_q8_0_t1_bf16,
             quantize_x_bf16_to_q8_1,
             gemv_q4k_q8_1_t1_bf16,
+            gemv_q4k_q8_1_swiglu_t1_bf16,
+            gemv_q4k_q8_1_kway2_t1_bf16,
             gemv_q6k_q8_1_t1_bf16,
             dequant_exl3_mul1_tiles_bf16,
             exl3_wht128_rows_suh_bf16,
