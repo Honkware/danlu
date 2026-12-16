@@ -2210,4 +2210,56 @@ mod tests {
             assert_eq!(out_diff, expected, "diff-draft mismatch for {policy:?}");
         }
     }
+
+    #[test]
+    fn oracle_verify_tokens_parity_with_decode_step() {
+        let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+            .probe()
+            .unwrap();
+        let prompt = [1u32, 5, 9, 13];
+        let draft = [17u32, 21, 25, 29];
+        for arch in [
+            ArchitectureKind::DenseTransformer,
+            ArchitectureKind::MixtureOfExperts,
+            ArchitectureKind::HybridAttentionGdn,
+        ] {
+            let mut m = LoadedModel::synthetic_tiny(arch, &hw).unwrap();
+            m.prefill(0, &prompt).unwrap();
+            let batch_logits = m.verify_tokens_with_logits(0, &draft).unwrap();
+            assert_eq!(batch_logits.len(), draft.len());
+
+            m.reset_sequence(0).unwrap();
+            m.prefill(0, &prompt).unwrap();
+            for (pos, &tok) in draft.iter().enumerate() {
+                let dec = m.decode_step(0, tok).unwrap();
+                let max_diff = batch_logits[pos]
+                    .iter()
+                    .zip(dec.logits.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff.is_finite() && max_diff <= 1e-4,
+                    "{arch:?} pos {pos}: max_diff={max_diff}"
+                );
+                let batch_top = batch_logits[pos]
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map(|(i, _)| i as u32);
+                assert_eq!(batch_top, Some(dec.next_token), "{arch:?} pos {pos}");
+            }
+
+            m.reset_sequence(0).unwrap();
+            m.prefill(0, &prompt).unwrap();
+            let batch_greedy = m.verify_tokens_greedy(0, &draft).unwrap();
+            m.reset_sequence(0).unwrap();
+            m.prefill(0, &prompt).unwrap();
+            let mut seq_greedy = Vec::with_capacity(draft.len());
+            for &tok in &draft {
+                let (nt, _) = m.decode_step_greedy(0, tok).unwrap();
+                seq_greedy.push(nt);
+            }
+            assert_eq!(batch_greedy, seq_greedy, "{arch:?} greedy parity");
+        }
+    }
 }

@@ -36,6 +36,7 @@ struct SlotPageState {
     private_pages: Vec<u32>,
     all_pages: Vec<u32>,
     seq_len: usize,
+    pre_matched_tokens: usize,
 }
 
 /// Manages multi-slot physical KV page tables with 64-token radix prefix sharing,
@@ -232,51 +233,110 @@ impl SlotPageTable {
                 .map(|(i, &id)| PrefixToken::text(id, i as u32))
                 .collect();
 
-            // Temporarily pin any existing match so LRU eviction only reclaims unrelated pages.
-            let pre_match = self.radix.peek_prefix(&wrapped);
-            let pre_matched_pages = pre_match.matched_tokens / UNIFIED_KV_PAGE_TOKENS;
-            let temp_pin = if pre_match.matched_node != self.radix.root_id() {
-                self.radix.pin(&mut self.pool, pre_match.matched_node)?;
-                Some(pre_match.matched_node)
-            } else {
-                None
-            };
-
-            let needed_new = need_total.saturating_sub(pre_matched_pages);
-            let free_now = self.pool.counts().free;
-            if free_now < needed_new {
-                let deficit = needed_new - free_now;
-                let evicted = self.radix.evict_pages(&mut self.pool, deficit)?;
-                if free_now + evicted < needed_new {
-                    if let Some(nid) = temp_pin {
-                        let _ = self.radix.unpin(&mut self.pool, nid); // ignore: restoring before error return
+            if priority == CachePriority::Ephemeral {
+                let pre_match = self.radix.peek_prefix(&wrapped);
+                let mut pre_matched_pages = pre_match.matched_tokens / UNIFIED_KV_PAGE_TOKENS;
+                let mut temp_pin = if pre_match.matched_node != self.radix.root_id()
+                    && let Ok(node_pages) = self.radix.node_pages(pre_match.matched_node)
+                {
+                    if node_pages.len() <= pre_matched_pages {
+                        self.radix.pin(&mut self.pool, pre_match.matched_node)?;
+                        radix_pages = node_pages;
+                        pre_matched_pages = radix_pages.len();
+                        matched_tokens = pre_matched_pages * UNIFIED_KV_PAGE_TOKENS;
+                        Some(pre_match.matched_node)
+                    } else {
+                        pre_matched_pages = 0;
+                        None
                     }
-                    return Err(RuntimeError::InvalidPlan(
-                        "insufficient free KV pages after radix eviction".into(),
-                    ));
+                } else {
+                    pre_matched_pages = 0;
+                    None
+                };
+
+                let needed_new = need_total.saturating_sub(pre_matched_pages);
+                let free_now = self.pool.counts().free;
+                if free_now < needed_new {
+                    let deficit = needed_new - free_now;
+                    let mut evicted = self.radix.evict_pages_up_to_priority(
+                        &mut self.pool,
+                        deficit,
+                        CachePriority::Ephemeral,
+                    )?;
+                    if free_now + evicted < needed_new {
+                        evicted += self
+                            .radix
+                            .evict_pages(&mut self.pool, deficit - evicted)?;
+                    }
+                    if free_now + evicted < needed_new {
+                        if let Some(nid) = temp_pin.take() {
+                            let _ = self.radix.unpin(&mut self.pool, nid); // ignore: restoring before error return
+                        }
+                        return Err(RuntimeError::InvalidPlan(
+                            "insufficient free KV pages after radix eviction".into(),
+                        ));
+                    }
                 }
-            }
+                pinned_node = temp_pin;
+            } else {
+                // Temporarily pin any existing match so LRU eviction only reclaims unrelated pages.
+                let pre_match = self.radix.peek_prefix(&wrapped);
+                let pre_matched_pages = pre_match.matched_tokens / UNIFIED_KV_PAGE_TOKENS;
+                let temp_pin = if pre_match.matched_node != self.radix.root_id() {
+                    self.radix.pin(&mut self.pool, pre_match.matched_node)?;
+                    Some(pre_match.matched_node)
+                } else {
+                    None
+                };
 
-            if let Some(nid) = temp_pin {
-                self.radix.unpin(&mut self.pool, nid)?;
-            }
+                let needed_new = need_total.saturating_sub(pre_matched_pages);
+                let free_now = self.pool.counts().free;
+                if free_now < needed_new {
+                    let deficit = needed_new - free_now;
+                    let evicted = self.radix.evict_pages(&mut self.pool, deficit)?;
+                    if free_now + evicted < needed_new {
+                        if let Some(nid) = temp_pin {
+                            let _ = self.radix.unpin(&mut self.pool, nid); // ignore: restoring before error return
+                        }
+                        return Err(RuntimeError::InvalidPlan(
+                            "insufficient free KV pages after radix eviction".into(),
+                        ));
+                    }
+                }
 
-            let ins = self.radix.insert_text_with_priority(
-                &mut self.pool,
-                share_slice,
-                RetainedPayload::KvPagesOnly,
-                true,
-                priority,
-                session_id,
-            )?;
-            matched_tokens = ins.matched_tokens;
-            pinned_node = Some(ins.node);
-            radix_pages = self.radix.peek_prefix(&wrapped).pages;
+                if let Some(nid) = temp_pin {
+                    self.radix.unpin(&mut self.pool, nid)?;
+                }
+
+                let ins = self.radix.insert_text_with_priority(
+                    &mut self.pool,
+                    share_slice,
+                    RetainedPayload::KvPagesOnly,
+                    true,
+                    priority,
+                    session_id,
+                )?;
+                matched_tokens = ins.matched_tokens;
+                pinned_node = Some(ins.node);
+                radix_pages = self.radix.peek_prefix(&wrapped).pages;
+            }
         } else {
             let free_now = self.pool.counts().free;
             if free_now < need_total {
-                self.radix
-                    .evict_pages(&mut self.pool, need_total - free_now)?;
+                if priority == CachePriority::Ephemeral {
+                    let deficit = need_total - free_now;
+                    let evicted = self.radix.evict_pages_up_to_priority(
+                        &mut self.pool,
+                        deficit,
+                        CachePriority::Ephemeral,
+                    )?;
+                    if evicted < deficit {
+                        self.radix.evict_pages(&mut self.pool, deficit - evicted)?;
+                    }
+                } else {
+                    self.radix
+                        .evict_pages(&mut self.pool, need_total - free_now)?;
+                }
             }
         }
 
@@ -310,11 +370,50 @@ impl SlotPageTable {
             private_pages,
             all_pages,
             seq_len: matched_tokens,
+            pre_matched_tokens: matched_tokens,
         };
         for ring in self.swa_layers.values_mut() {
             ring.set_seq_len(slot, matched_tokens)?;
         }
         Ok(matched_tokens)
+    }
+
+    /// Commits any computed page-aligned prefix (`tokens.len() / 64 * 64`) on mid-prefill abort,
+    /// discarding uncomputed trailing radix pages while keeping computed prefix pages reusable.
+    pub fn commit_partial_prefix(
+        &mut self,
+        slot: usize,
+        computed_tokens: &[u32],
+        priority: CachePriority,
+    ) -> Result<usize, RuntimeError> {
+        if slot >= self.max_slots {
+            return Err(RuntimeError::InvalidPlan(format!(
+                "slot {slot} >= {}",
+                self.max_slots
+            )));
+        }
+        if priority == CachePriority::Ephemeral {
+            return Ok(0);
+        }
+        let aligned = (computed_tokens.len() / UNIFIED_KV_PAGE_TOKENS) * UNIFIED_KV_PAGE_TOKENS;
+        let keep_tokens = aligned.max(self.slots[slot].pre_matched_tokens);
+        if let Some(pinned) = self.slots[slot].pinned_node.take() {
+            let radix_len = self.slots[slot].radix_pages.len() * UNIFIED_KV_PAGE_TOKENS;
+            if keep_tokens < radix_len {
+                self.radix.unpin(&mut self.pool, pinned)?;
+                let retained = self
+                    .radix
+                    .truncate_leaf_to_tokens(&mut self.pool, pinned, keep_tokens)?;
+                let keep_pages = retained / UNIFIED_KV_PAGE_TOKENS;
+                self.slots[slot].radix_pages.truncate(keep_pages);
+                self.slots[slot].seq_len = retained;
+                self.slots[slot].pinned_node = None;
+                return Ok(retained);
+            }
+            self.slots[slot].pinned_node = Some(pinned);
+            return Ok(radix_len);
+        }
+        Ok(0)
     }
 
     /// Zero-copy CoW radix fork from `src_slot` into `dst_slot` for best-of-N branching.
@@ -1937,5 +2036,42 @@ mod tests {
         assert_eq!(pool.stats().evictions, 1);
         let (plan_after, _) = pool.find_deepest_restore(&prompt).unwrap();
         assert_eq!(plan_after.restored_tokens, 256);
+    }
+
+    #[test]
+    fn ephemeral_policy_isolates_radix_and_partial_commit_trims_uncomputed_pages() {
+        let total = 12usize;
+        let mut mgr = SlotPageTable::new(2, total, 8).unwrap();
+
+        // Fill warm session prefix (4 radix pages = 256 tokens + partial tail).
+        let warm: Vec<u32> = (1..270).collect();
+        mgr.prepare_prefill_with_policy(0, &warm, CachePriority::Normal, None)
+            .unwrap();
+        mgr.advance_seq_len(0, warm.len()).unwrap();
+        mgr.reset_slot(0).unwrap();
+        assert_eq!(mgr.free_pages(), total - 4);
+
+        // Ephemeral side-request (2 pages = 128 tokens) must NOT pollute shared radix tree.
+        let side: Vec<u32> = (5000..5140).collect();
+        let matched = mgr
+            .prepare_prefill_with_policy(1, &side, CachePriority::Ephemeral, None)
+            .unwrap();
+        assert_eq!(matched, 0);
+        mgr.advance_seq_len(1, side.len()).unwrap();
+        mgr.reset_slot(1).unwrap();
+        assert_eq!(mgr.free_pages(), total - 4);
+        assert_eq!(mgr.diagnose_prefill(&side).hit_tokens, 0);
+
+        // Mid-prefill abort after 130 tokens on a 300-token prompt preserves 128 aligned tokens only.
+        let long_prompt: Vec<u32> = (1000..1300).collect();
+        mgr.prepare_prefill_with_policy(0, &long_prompt, CachePriority::Normal, None)
+            .unwrap();
+        let retained = mgr
+            .commit_partial_prefix(0, &long_prompt[..130], CachePriority::Normal)
+            .unwrap();
+        assert_eq!(retained, 128);
+        mgr.reset_slot(0).unwrap();
+        assert_eq!(mgr.diagnose_prefill(&long_prompt).hit_tokens, 128);
+        assert_eq!(mgr.free_pages(), total - 6);
     }
 }

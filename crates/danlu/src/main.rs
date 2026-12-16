@@ -227,6 +227,12 @@ enum Command {
         /// Re-validate and refresh cached model files from remote
         #[arg(long, help_heading = "Download & Cache")]
         refresh: bool,
+        /// Disk budget in GiB for spilled KV/GDN checkpoints (0 disables)
+        #[arg(long, help_heading = "Download & Cache")]
+        disk_cache_gb: Option<u64>,
+        /// Directory for spilled KV/GDN context checkpoints
+        #[arg(long, help_heading = "Download & Cache")]
+        disk_cache_dir: Option<PathBuf>,
         /// Enforce strict memory limits during weight loading
         #[arg(long, help_heading = "Hardware & Context")]
         strict_vram: bool,
@@ -639,6 +645,8 @@ async fn main() -> Result<()> {
             draft,
             offline,
             refresh,
+            disk_cache_gb,
+            disk_cache_dir,
             strict_vram,
             no_loop_guard,
             no_spec,
@@ -677,6 +685,8 @@ async fn main() -> Result<()> {
                 api_key,
                 cors: cors.then_some(true),
                 cors_origins: (!cors_origin.is_empty()).then_some(cors_origin),
+                disk_cache_gb,
+                disk_cache_dir,
             };
             let resolved = load_and_resolve_config(config.as_deref(), &cli_layer, &hw)?;
             let unified_opts = UnifiedOptions {
@@ -749,6 +759,8 @@ async fn main() -> Result<()> {
                 ui_enabled: ui,
                 ctx_checkpoints,
                 ser_config: ser,
+                disk_cache_gb: resolved.disk_cache_gb,
+                disk_cache_dir: resolved.disk_cache_dir,
                 ..ServerConfig::default()
             };
             let state = AppState::with_pool(pool, srv_cfg);

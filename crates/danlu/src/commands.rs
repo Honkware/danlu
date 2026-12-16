@@ -2137,6 +2137,7 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
         CellSpec { name: "runtime.synthetic_dense".into(), required: true },
         CellSpec { name: "runtime.synthetic_moe".into(), required: false },
         CellSpec { name: "runtime.synthetic_hybrid_gdn".into(), required: false },
+        CellSpec { name: "runtime.spec_verify_parity".into(), required: true },
     ];
     if has_cuda_driver {
         for name in [
@@ -2397,6 +2398,75 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
                 Ok(())
             })?;
         }
+    }
+
+    if matches_filter("runtime.spec_verify_parity") {
+        tracker.run_cell("runtime.spec_verify_parity", || {
+            let prompt = [1u32, 5, 9, 13];
+            let draft_tokens = [17u32, 21, 25, 29];
+            for arch in [
+                ArchitectureKind::DenseTransformer,
+                ArchitectureKind::MixtureOfExperts,
+                ArchitectureKind::HybridAttentionGdn,
+            ] {
+                let mut m = LoadedModel::synthetic_tiny(arch, &hw).map_err(|e| e.to_string())?;
+                m.prefill(0, &prompt).map_err(|e| e.to_string())?;
+                let batch_logits = m
+                    .verify_tokens_with_logits(0, &draft_tokens)
+                    .map_err(|e| e.to_string())?;
+                if batch_logits.len() != draft_tokens.len() {
+                    return Err(format!(
+                        "{arch:?}: verify_tokens_with_logits len {} != {}",
+                        batch_logits.len(),
+                        draft_tokens.len()
+                    ));
+                }
+                m.reset_sequence(0).map_err(|e| e.to_string())?;
+                m.prefill(0, &prompt).map_err(|e| e.to_string())?;
+                for (i, &tok) in draft_tokens.iter().enumerate() {
+                    let dec = m.decode_step(0, tok).map_err(|e| e.to_string())?;
+                    let max_diff = batch_logits[i]
+                        .iter()
+                        .zip(dec.logits.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    if !max_diff.is_finite() || max_diff > 1e-4 {
+                        return Err(format!(
+                            "{arch:?} pos {i}: verify logits max_abs_diff={max_diff:.6} > 1e-4"
+                        ));
+                    }
+                    let argmax_batch = batch_logits[i]
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                        .map(|(idx, _)| idx as u32);
+                    if argmax_batch != Some(dec.next_token) {
+                        return Err(format!(
+                            "{arch:?} pos {i}: verify argmax {argmax_batch:?} != {}",
+                            dec.next_token
+                        ));
+                    }
+                }
+                m.reset_sequence(0).map_err(|e| e.to_string())?;
+                m.prefill(0, &prompt).map_err(|e| e.to_string())?;
+                let batch_greedy = m
+                    .verify_tokens_greedy(0, &draft_tokens)
+                    .map_err(|e| e.to_string())?;
+                m.reset_sequence(0).map_err(|e| e.to_string())?;
+                m.prefill(0, &prompt).map_err(|e| e.to_string())?;
+                let mut seq_greedy = Vec::with_capacity(draft_tokens.len());
+                for &tok in &draft_tokens {
+                    let (nt, _) = m.decode_step_greedy(0, tok).map_err(|e| e.to_string())?;
+                    seq_greedy.push(nt);
+                }
+                if batch_greedy != seq_greedy {
+                    return Err(format!(
+                        "{arch:?}: verify_tokens_greedy {batch_greedy:?} != {seq_greedy:?}"
+                    ));
+                }
+            }
+            Ok(())
+        })?;
     }
 
     if has_cuda_driver {

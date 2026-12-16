@@ -15,3 +15,4 @@ pub mod qwen4_cli;
 pub mod server;
 pub mod tool_stream;
 pub mod top_ui;
+pub mod turn_cache;

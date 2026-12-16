@@ -16,6 +16,7 @@ struct SlotEntry<T> {
     hash: [u64; 2],
     prev: usize,
     next: usize,
+    protected: bool,
 }
 
 pub struct PrefixSnapshotStore<T> {
@@ -135,21 +136,24 @@ impl<T> PrefixSnapshotStore<T> {
         self.head = idx;
     }
 
-    fn evict_lru(&mut self) -> bool {
-        let victim = self.tail;
-        if victim == NONE_IDX {
-            return false;
-        }
-        let entry = self.slots[victim].take().expect("tail slot occupied");
+    fn unlink_and_remove_slot(&mut self, victim: usize) {
+        let entry = self.slots[victim].take().expect("slot occupied");
         if entry.prev != NONE_IDX {
             self.slots[entry.prev]
                 .as_mut()
                 .expect("prev slot occupied")
-                .next = NONE_IDX;
+                .next = entry.next;
         } else {
-            self.head = NONE_IDX;
+            self.head = entry.next;
         }
-        self.tail = entry.prev;
+        if entry.next != NONE_IDX {
+            self.slots[entry.next]
+                .as_mut()
+                .expect("next slot occupied")
+                .prev = entry.prev;
+        } else {
+            self.tail = entry.prev;
+        }
 
         if let Some(bucket) = self.by_hash.get_mut(&entry.hash) {
             bucket.retain(|&s| s != victim);
@@ -167,6 +171,29 @@ impl<T> PrefixSnapshotStore<T> {
         self.total_bytes -= entry.bytes;
         self.live_count -= 1;
         self.free_slots.push(victim);
+    }
+
+    fn oldest_unprotected_slot(&self) -> Option<usize> {
+        let mut cur = self.tail;
+        while cur != NONE_IDX {
+            let entry = self.slots[cur].as_ref().expect("live LRU slot");
+            if !entry.protected {
+                return Some(cur);
+            }
+            cur = entry.prev;
+        }
+        None
+    }
+
+    fn evict_lru_prefer_unprotected(&mut self, allow_protected: bool) -> bool {
+        let victim = if let Some(unprot) = self.oldest_unprotected_slot() {
+            unprot
+        } else if allow_protected && self.tail != NONE_IDX {
+            self.tail
+        } else {
+            return false;
+        };
+        self.unlink_and_remove_slot(victim);
         true
     }
 
@@ -251,6 +278,16 @@ impl<T> PrefixSnapshotStore<T> {
     }
 
     pub fn insert(&mut self, tokens: Vec<u32>, payload: T, bytes: usize) -> bool {
+        self.insert_with_protection(tokens, payload, bytes, false)
+    }
+
+    pub fn insert_with_protection(
+        &mut self,
+        tokens: Vec<u32>,
+        payload: T,
+        bytes: usize,
+        ephemeral: bool,
+    ) -> bool {
         if tokens.is_empty() || self.max_entries == 0 || bytes > self.max_bytes {
             return false;
         }
@@ -263,26 +300,64 @@ impl<T> PrefixSnapshotStore<T> {
             })
         });
 
+        let entry_protected = !ephemeral;
+
         if let Some(idx) = existing {
-            self.touch_mru(idx);
+            let old_protected = self.slots[idx].as_ref().expect("existing slot").protected;
+            if ephemeral && old_protected {
+                return false;
+            }
             let old_bytes = self.slots[idx].as_ref().expect("existing slot").bytes;
+            let bytes_after_drop = self.total_bytes - old_bytes;
+            let need_free = bytes_after_drop.saturating_sub(self.max_bytes - bytes);
+            if ephemeral && need_free > 0 {
+                let mut evictable = 0usize;
+                for slot in self.slots.iter().flatten() {
+                    if !slot.protected && slot.tokens != tokens {
+                        evictable += slot.bytes;
+                    }
+                }
+                if evictable < need_free {
+                    return false;
+                }
+            }
+            self.touch_mru(idx);
             self.total_bytes -= old_bytes;
             self.slots[idx].as_mut().expect("existing slot").bytes = 0;
             while self.total_bytes > self.max_bytes - bytes {
-                if !self.evict_lru() {
+                if !self.evict_lru_prefer_unprotected(!ephemeral) {
                     break;
                 }
             }
             let slot = self.slots[idx].as_mut().expect("existing slot");
             slot.payload = payload;
             slot.bytes = bytes;
+            slot.protected = entry_protected;
             self.total_bytes += bytes;
             return true;
         }
 
+        if ephemeral {
+            let mut unprot_count = 0usize;
+            let mut unprot_bytes = 0usize;
+            for slot in self.slots.iter().flatten() {
+                if !slot.protected {
+                    unprot_count += 1;
+                    unprot_bytes += slot.bytes;
+                }
+            }
+            let min_remaining_count = self.live_count - unprot_count;
+            let min_remaining_bytes = self.total_bytes - unprot_bytes;
+            if min_remaining_count >= self.max_entries
+                || min_remaining_bytes > self.max_bytes - bytes
+            {
+                return false;
+            }
+        }
+
         while self.live_count >= self.max_entries || self.total_bytes > self.max_bytes - bytes {
-            if !self.evict_lru() {
-                break;
+            if !self.evict_lru_prefer_unprotected(!ephemeral) {
+                return false;
             }
         }
 
@@ -309,6 +384,7 @@ impl<T> PrefixSnapshotStore<T> {
             hash,
             prev: NONE_IDX,
             next: old_head,
+            protected: entry_protected,
         });
 
         self.by_hash.entry(hash).or_default().push(slot_idx);
@@ -590,5 +666,25 @@ mod tests {
         assert_eq!(store.lookup_exact(&[10, 20]), None);
         assert_eq!(store.lookup_longest_prefix(&[10, 20, 30]), None);
         assert_eq!(store.misses(), 6);
+    }
+
+    #[test]
+    fn oracle_ephemeral_insert_never_evicts_protected_sessions() {
+        let mut store = PrefixSnapshotStore::<u32>::new(3, 300);
+        let warm_a: Vec<u32> = (0..4096).collect();
+        let warm_b: Vec<u32> = (4096..8192).collect();
+        assert!(store.insert_with_protection(warm_a.clone(), 1, 120, false));
+        assert!(store.insert_with_protection(warm_b.clone(), 2, 120, false));
+        // Room remains for 1 small ephemeral entry (60 bytes <= 300 - 240).
+        assert!(store.insert_with_protection(vec![99, 100], 9, 60, true));
+        // Second ephemeral replaces/evicts only the first ephemeral entry (not warm_a or warm_b).
+        assert!(store.insert_with_protection(vec![101, 102], 10, 60, true));
+        assert_eq!(store.lookup_exact(&[99, 100]), None);
+        assert_eq!(store.lookup_exact(&warm_a).copied(), Some(1));
+        assert_eq!(store.lookup_exact(&warm_b).copied(), Some(2));
+        // Oversized ephemeral entry that cannot fit without evicting a warm session is rejected.
+        assert!(!store.insert_with_protection(vec![200], 20, 120, true));
+        assert_eq!(store.lookup_exact(&warm_a).copied(), Some(1));
+        assert_eq!(store.lookup_exact(&warm_b).copied(), Some(2));
     }
 }

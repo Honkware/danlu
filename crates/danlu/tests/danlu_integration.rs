@@ -2988,3 +2988,281 @@ fn eval_cli_harness_hw_profile_roundtrip_and_ser_parser() {
     assert!(parse_ser_spec("2:1.5").is_err());
 }
 
+#[tokio::test]
+async fn server_turn_cache_ephemeral_isolation_and_checkpoint_endpoints() {
+    use danlu_runtime::disk_checkpoint::{CheckpointSalt, SlotCheckpointPayload};
+    use danlu_sched::radix::CachePriority;
+
+    let ckpt_dir = temp_test_dir("srv_ckpt");
+    let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+        .probe()
+        .unwrap();
+    let loader = Arc::new(SyntheticTestLoader::new());
+    let supervisor = ModelSupervisor::start_with(
+        loader,
+        hw,
+        "synthetic-dense".into(),
+        ModelTarget::Synthetic(ArchitectureKind::DenseTransformer),
+    )
+    .await
+    .expect("start supervisor");
+
+    let srv_cfg = ServerConfig {
+        api_key: Some("test-ckpt-secret".into()),
+        disk_cache_gb: 1,
+        disk_cache_dir: Some(ckpt_dir.clone()),
+        ..ServerConfig::default()
+    };
+    let state = AppState::new(supervisor, srv_cfg);
+
+    // Seed a synthetic disk checkpoint to test REST listing and deletion.
+    let salt = CheckpointSalt {
+        model_id: "synthetic-dense".into(),
+        arch: "DenseTransformer".into(),
+        kv_codec: "cpu-f32".into(),
+        num_layers: 2,
+        hidden_size: 64,
+        max_seq_len: 512,
+        quant_tag: "Silu-2".into(),
+    };
+    let make_payload = |toks: Vec<u32>| SlotCheckpointPayload {
+        backend_kind: 0,
+        tokens: toks,
+        seq_len: 4,
+        num_pages: 1,
+        k_pages: vec![1, 2, 3, 4],
+        v_pages: vec![5, 6, 7, 8],
+        gdn_conv: Vec::new(),
+        gdn_s: Vec::new(),
+        hq_residual: Vec::new(),
+    };
+    let meta1 = state
+        .disk_checkpoints
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .put(&salt, &make_payload(vec![10, 11, 12, 13]))
+        .unwrap()
+        .expect("checkpoint 1 written");
+
+    let cache_tracker_ref = Arc::clone(&state.cache_tracker);
+    let store_ref = state.disk_checkpoints.as_ref().unwrap().clone();
+    let router = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await; // ignore: test server aborts on exit.
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Auth enforcement on /v1/cache/checkpoints + GET/DELETE lifecycle.
+    let unauth_ckpt = client
+        .get(format!("{base}/v1/cache/checkpoints"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_ckpt.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let list_res: Value = client
+        .get(format!("{base}/v1/cache/checkpoints"))
+        .bearer_auth("test-ckpt-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_res["enabled"], true);
+    assert_eq!(list_res["count"], 1);
+    assert_eq!(list_res["checkpoints"][0]["id"], meta1.id);
+
+    let del_one = client
+        .delete(format!("{base}/v1/cache/checkpoints/{}", meta1.id))
+        .bearer_auth("test-ckpt-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_one.status(), reqwest::StatusCode::OK);
+    let del_one_body: Value = del_one.json().await.unwrap();
+    assert_eq!(del_one_body["deleted"], true);
+
+    store_ref
+        .lock()
+        .unwrap()
+        .put(&salt, &make_payload(vec![20, 21, 22, 23]))
+        .unwrap()
+        .expect("checkpoint 2");
+    store_ref
+        .lock()
+        .unwrap()
+        .put(&salt, &make_payload(vec![30, 31, 32, 33]))
+        .unwrap()
+        .expect("checkpoint 3");
+    let del_all: Value = client
+        .delete(format!("{base}/v1/cache/checkpoints"))
+        .bearer_auth("test-ckpt-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_all["cleared"], 2);
+
+    // 2. Multi-turn /v1/chat/completions exact token turn cache (miss -> hit despite client think stripping).
+    let turn1_resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("test-ckpt-secret")
+        .json(&json!({
+            "model": "synthetic-dense",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 6,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turn1_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        turn1_resp
+            .headers()
+            .get("x-danlu-turn-cache")
+            .and_then(|v| v.to_str().ok()),
+        Some("miss")
+    );
+    assert_eq!(
+        turn1_resp
+            .headers()
+            .get("x-danlu-cache-class")
+            .and_then(|v| v.to_str().ok()),
+        Some("normal")
+    );
+    let turn1_body: Value = turn1_resp.json().await.unwrap();
+    let asst_content = turn1_body["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("");
+    let completion_cnt = turn1_body["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+    if completion_cnt > 0 {
+        let turn2_resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth("test-ckpt-secret")
+            .json(&json!({
+                "model": "synthetic-dense",
+                "messages": [
+                    {"role": "user", "content": "Hello"},
+                    {"role": "assistant", "content": format!("  <think>client noise</think>\n{asst_content}  ")},
+                    {"role": "user", "content": "Follow up"}
+                ],
+                "max_tokens": 4,
+                "temperature": 0.0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(turn2_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            turn2_resp
+                .headers()
+                .get("x-danlu-turn-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("hit")
+        );
+    }
+
+    // 3. Explicit ephemeral header + automatic <512-token side-request isolation when >=4096 warm prefix exists.
+    let explicit_eph = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("test-ckpt-secret")
+        .header("X-Danlu-Cache-Class", "ephemeral")
+        .json(&json!({
+            "model": "synthetic-dense",
+            "messages": [{"role": "user", "content": "summarize title"}],
+            "max_tokens": 2,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(explicit_eph.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        explicit_eph
+            .headers()
+            .get("x-danlu-cache-class")
+            .and_then(|v| v.to_str().ok()),
+        Some("ephemeral")
+    );
+
+    let warm_tokens: Vec<u32> = (0u32..4096u32).map(|i| (i % 199) + 10).collect();
+    {
+        let mut tracker = cache_tracker_ref.lock().unwrap();
+        let _ = tracker.diagnose_and_record(
+            "synthetic-dense",
+            false,
+            &warm_tokens,
+            CachePriority::SessionAffinity,
+            Some("agent-session"),
+        ); // ignore: seeding warm prefix for side-request isolation test.
+        assert!(tracker.has_warm_prefix("synthetic-dense", 4096));
+    }
+
+    let auto_side = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("test-ckpt-secret")
+        .json(&json!({
+            "model": "synthetic-dense",
+            "messages": [{"role": "user", "content": "short classifier call"}],
+            "max_tokens": 2,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auto_side.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        auto_side
+            .headers()
+            .get("x-danlu-cache-class")
+            .and_then(|v| v.to_str().ok()),
+        Some("ephemeral")
+    );
+    assert!(
+        cache_tracker_ref
+            .lock()
+            .unwrap()
+            .has_warm_prefix("synthetic-dense", 4096)
+    );
+
+    let metrics_text = client
+        .get(format!("{base}/metrics"))
+        .bearer_auth("test-ckpt-secret")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics_text.contains("danlu_disk_checkpoint_spills_total 5\n"),
+        "expected spills_total=5 (3 seeded + 2 non-ephemeral turns) in metrics:\n{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("danlu_disk_checkpoint_hits_total 1\n"),
+        "expected disk_checkpoint_hits_total=1 in metrics:\n{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("danlu_turn_cache_hits_total 1\n"),
+        "expected turn_cache_hits_total=1 in metrics:\n{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("danlu_ephemeral_requests_total 2\n"),
+        "expected ephemeral_requests_total=2 in metrics:\n{metrics_text}"
+    );
+
+    srv_handle.abort();
+    let _ = fs::remove_dir_all(&ckpt_dir); // ignore: temp dir cleanup.
+}
+
+

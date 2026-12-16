@@ -3,7 +3,7 @@ use danlu_ir::vram::{CardClass, HostHardwareProfile};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const AUTO_BUDGET_PREFIX: &str = "# danlu:auto-budget=";
 
@@ -40,6 +40,10 @@ pub struct DanluConfig {
     pub cors: Option<bool>,
     #[serde(default)]
     pub cors_origins: Option<Vec<String>>,
+    #[serde(default)]
+    pub disk_cache_gb: Option<u64>,
+    #[serde(default)]
+    pub disk_cache_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +103,8 @@ pub struct ServeOverrides {
     pub api_key: Option<String>,
     pub cors: Option<bool>,
     pub cors_origins: Option<Vec<String>>,
+    pub disk_cache_gb: Option<u64>,
+    pub disk_cache_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +130,8 @@ pub struct ResolvedConfig {
     pub api_key: Option<String>,
     pub cors: bool,
     pub cors_origins: Vec<String>,
+    pub disk_cache_gb: u64,
+    pub disk_cache_dir: Option<PathBuf>,
 }
 
 pub fn parse_auto_budget_comment(raw: &str) -> Option<u64> {
@@ -238,6 +246,17 @@ pub fn resolve_config_layered(
         .or(file_cfg.cors)
         .unwrap_or(!cors_origins.is_empty());
 
+    let disk_cache_gb = cli_layer
+        .disk_cache_gb
+        .or(env_layer.disk_cache_gb)
+        .or(file_cfg.disk_cache_gb)
+        .unwrap_or(0);
+    let disk_cache_dir = cli_layer
+        .disk_cache_dir
+        .clone()
+        .or_else(|| env_layer.disk_cache_dir.clone())
+        .or(file_cfg.disk_cache_dir);
+
     ResolvedConfig {
         model,
         host,
@@ -264,6 +283,8 @@ pub fn resolve_config_layered(
         api_key,
         cors,
         cors_origins,
+        disk_cache_gb,
+        disk_cache_dir,
     }
 }
 
@@ -299,6 +320,9 @@ fn serve_overrides_from_env_with(get: impl Fn(&str) -> Option<String>) -> ServeO
         api_key: env_non_empty("DANLU_API_KEY", &get),
         cors: env_non_empty("DANLU_CORS", &get).and_then(|v| parse_env_bool(&v)),
         cors_origins: env_origins,
+        disk_cache_gb: env_non_empty("DANLU_DISK_CACHE_GB", &get)
+            .and_then(|v| v.parse::<u64>().ok()),
+        disk_cache_dir: env_non_empty("DANLU_DISK_CACHE_DIR", &get).map(PathBuf::from),
     }
 }
 
@@ -383,5 +407,46 @@ mod tests {
         assert_eq!(budget, Some(8192));
 
         let _ = fs::remove_dir_all(&dir); // ignore: cleanup temp directory.
+    }
+
+    #[test]
+    fn disk_cache_config_precedence_and_env() {
+        use danlu_ir::vram::{HardwareProbe, SyntheticHardwareProbe};
+        let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+            .probe()
+            .unwrap();
+        let defaults = resolve_config_layered(
+            None,
+            None,
+            &ServeOverrides::default(),
+            &ServeOverrides::default(),
+            &hw,
+        );
+        assert_eq!(defaults.disk_cache_gb, 0);
+        assert_eq!(defaults.disk_cache_dir, None);
+
+        let toml_cfg = DanluConfig {
+            disk_cache_gb: Some(8),
+            disk_cache_dir: Some(PathBuf::from("/tmp/toml-kv")),
+            ..Default::default()
+        };
+        let mut map = HashMap::new();
+        map.insert("DANLU_DISK_CACHE_GB", "16");
+        map.insert("DANLU_DISK_CACHE_DIR", "/tmp/env-kv");
+        let env_layer = serve_overrides_from_env_with(|k| map.get(k).map(|v| (*v).to_string()));
+        let env_wins =
+            resolve_config_layered(Some(&toml_cfg), None, &env_layer, &ServeOverrides::default(), &hw);
+        assert_eq!(env_wins.disk_cache_gb, 16);
+        assert_eq!(env_wins.disk_cache_dir, Some(PathBuf::from("/tmp/env-kv")));
+
+        let cli_layer = ServeOverrides {
+            disk_cache_gb: Some(32),
+            disk_cache_dir: Some(PathBuf::from("/tmp/cli-kv")),
+            ..Default::default()
+        };
+        let cli_wins =
+            resolve_config_layered(Some(&toml_cfg), None, &env_layer, &cli_layer, &hw);
+        assert_eq!(cli_wins.disk_cache_gb, 32);
+        assert_eq!(cli_wins.disk_cache_dir, Some(PathBuf::from("/tmp/cli-kv")));
     }
 }
