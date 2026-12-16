@@ -2989,7 +2989,15 @@ fn encode_gated_pair_prehad_opts(
                         (true, Some((d_suh, d_rot))) => (d_suh, d_rot),
                         _ => (dummy, out_bf16),
                     };
-                    enc.set_pipeline(t1_pso);
+                    let active_t1_pso = if ks > 1
+                        && let Some(u4_pso) =
+                            kernels.exl3_gated_u4_1nt_pipeline(*gate_k_bits, *gate_cb_id)
+                    {
+                        u4_pso
+                    } else {
+                        t1_pso
+                    };
+                    enc.set_pipeline(active_t1_pso);
                     enc.set_buffer(0, exl3_scratch.x_rot, 0);
                     enc.set_buffer(1, exl3_scratch.x_rot_b, 0);
                     enc.set_buffer(2, gate_trellis, 0);
@@ -3001,9 +3009,17 @@ fn encode_gated_pair_prehad_opts(
                     enc.set_buffer(8, exl3_scratch.part_b, 0);
                     enc.set_bytes(9, &params);
                     if ks > 1 {
+                        let stage1_tg = if kernels
+                            .exl3_gated_u4_1nt_pipeline(*gate_k_bits, *gate_cb_id)
+                            .is_some()
+                        {
+                            256
+                        } else {
+                            128
+                        };
                         enc.dispatch_threadgroups(
                             MtlSize::grid_2d(n_tiles as usize, ks as usize),
-                            tg_1d(128),
+                            tg_1d(stage1_tg),
                         );
                         enc.memory_barrier_buffers();
                         if let Some((d_suh, d_rot)) = down_suh_rot {
@@ -9829,14 +9845,21 @@ pub(crate) fn encode_lm_head_topk_with_rot_into_offset(
                 softcap,
                 tensor_scale: 1.0,
             };
-            enc.set_pipeline(kernels.exl3_lm_head_topk_stage1_pipeline(*k_bits, *cb_id));
+            let (stage1_pso, stage1_tg) = if let Some(tg256_pso) =
+                kernels.exl3_lm_head_topk_stage1_tg256_pipeline(*k_bits, *cb_id)
+            {
+                (tg256_pso, 256)
+            } else {
+                (kernels.exl3_lm_head_topk_stage1_pipeline(*k_bits, *cb_id), 128)
+            };
+            enc.set_pipeline(stage1_pso);
             enc.set_buffer(0, x_rot, 0);
             enc.set_buffer(1, trellis, 0);
             enc.set_buffer(2, svh, 0);
             enc.set_buffer(3, part_scores, 0);
             enc.set_buffer(4, part_ids, 0);
             enc.set_bytes(5, &params);
-            enc.dispatch_threadgroups(MtlSize::grid_2d(n_parts, t_count), tg_1d(128));
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_parts, t_count), tg_1d(stage1_tg));
         }
         MetalLinear::Q4K { .. }
         | MetalLinear::Iq4Nl { .. }

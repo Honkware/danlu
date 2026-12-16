@@ -177,6 +177,7 @@ pub struct MetalKernels {
     pub lm_head_topk_reduce: MetalPipeline,
     pub exl3_lm_head_topk_stage1: [[MetalPipeline; 2]; 6],
     pub exl3_lm_head_topk_stage1_generic: MetalPipeline,
+    pub exl3_lm_head_topk_stage1_tg256: [[MetalPipeline; 2]; 6],
     pub dequant_exl3_tiles_bf16: MetalPipeline,
     pub exl3_wht128_rows_suh_bf16: MetalPipeline,
     pub exl3_wht128_cols_svh_bf16: MetalPipeline,
@@ -202,6 +203,7 @@ pub struct MetalKernels {
     pub exl3_gated_coal_t1: [[MetalPipeline; 2]; 6],
     pub exl3_gated_coal_t1_generic: MetalPipeline,
     pub exl3_gated_coal_t1_interleaved: [[MetalPipeline; 2]; 6],
+    pub exl3_gated_u4_1nt: [[MetalPipeline; 2]; 6],
     pub exl3_mma_few_coal: MetalPipeline,
     pub exl3_mma_few_coal_h16: MetalPipeline,
     pub exl3_gated_coal_interleaved_mt: MetalPipeline,
@@ -315,6 +317,23 @@ impl MetalKernels {
         }
     }
 
+    pub fn exl3_lm_head_topk_stage1_tg256_pipeline(
+        &self,
+        k_bits: u32,
+        cb_id: u32,
+    ) -> Option<&MetalPipeline> {
+        let is_mul1 = usize::from(cb_id == 2);
+        match k_bits {
+            2 => Some(&self.exl3_lm_head_topk_stage1_tg256[0][is_mul1]),
+            3 => Some(&self.exl3_lm_head_topk_stage1_tg256[1][is_mul1]),
+            4 => Some(&self.exl3_lm_head_topk_stage1_tg256[2][is_mul1]),
+            5 => Some(&self.exl3_lm_head_topk_stage1_tg256[3][is_mul1]),
+            6 => Some(&self.exl3_lm_head_topk_stage1_tg256[4][is_mul1]),
+            8 => Some(&self.exl3_lm_head_topk_stage1_tg256[5][is_mul1]),
+            _ => None,
+        }
+    }
+
     pub fn exl3_gated_t1_interleaved_pipeline(
         &self,
         k_bits: u32,
@@ -328,6 +347,23 @@ impl MetalKernels {
             5 => Some(&self.exl3_gated_coal_t1_interleaved[3][is_mul1]),
             6 => Some(&self.exl3_gated_coal_t1_interleaved[4][is_mul1]),
             8 => Some(&self.exl3_gated_coal_t1_interleaved[5][is_mul1]),
+            _ => None,
+        }
+    }
+
+    pub fn exl3_gated_u4_1nt_pipeline(
+        &self,
+        k_bits: u32,
+        cb_id: u32,
+    ) -> Option<&MetalPipeline> {
+        let is_mul1 = usize::from(cb_id == 2);
+        match k_bits {
+            2 => Some(&self.exl3_gated_u4_1nt[0][is_mul1]),
+            3 => Some(&self.exl3_gated_u4_1nt[1][is_mul1]),
+            4 => Some(&self.exl3_gated_u4_1nt[2][is_mul1]),
+            5 => Some(&self.exl3_gated_u4_1nt[3][is_mul1]),
+            6 => Some(&self.exl3_gated_u4_1nt[4][is_mul1]),
+            8 => Some(&self.exl3_gated_u4_1nt[5][is_mul1]),
             _ => None,
         }
     }
@@ -606,7 +642,9 @@ impl MetalKernels {
         let exl3_gated_coal_interleaved_t4 = load_exl3_grid("exl3_gated_coal_interleaved_t4")?;
         let exl3_gated_coal_interleaved_t8 = load_exl3_grid("exl3_gated_coal_interleaved_t8")?;
         let exl3_lm_head_topk_stage1 = load_exl3_grid("exl3_lm_head_topk_stage1")?;
+        let exl3_lm_head_topk_stage1_tg256 = load_exl3_grid("exl3_lm_head_topk_stage1_tg256")?;
         let exl3_v12_gemv_u4_1nt = load_exl3_grid("exl3_v12_gemv_u4_1nt")?;
+        let exl3_gated_u4_1nt = load_exl3_grid("exl3_gated_u4_1nt")?;
 
         let gemm_nax_bf16 = if let Some(m_nax) = ctx.compile_library_nax(&build_msl_nax_module())? {
             let p = m_nax.pipeline("gemm_nax_bf16")?;
@@ -772,10 +810,12 @@ impl MetalKernels {
             exl3_lm_head_topk_stage1,
             exl3_lm_head_topk_stage1_generic: m_exl3
                 .pipeline("exl3_lm_head_topk_stage1_generic")?,
+            exl3_lm_head_topk_stage1_tg256,
             exl3_gated_coal: m_exl3.pipeline("exl3_gated_coal")?,
             exl3_gated_coal_t1,
             exl3_gated_coal_t1_generic: m_exl3.pipeline("exl3_gated_coal_t1_generic")?,
             exl3_gated_coal_t1_interleaved,
+            exl3_gated_u4_1nt,
             exl3_mma_few_coal: m_exl3.pipeline("exl3_mma_few_coal")?,
             exl3_mma_few_coal_h16: m_exl3.pipeline("exl3_mma_few_coal_h16")?,
             exl3_gated_coal_interleaved_mt: m_exl3.pipeline("exl3_gated_coal_interleaved_mt")?,

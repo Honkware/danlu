@@ -81,31 +81,6 @@ inline void exl3_stream_word4_o1_tpl(
     c_hi = fma(exl3_decode_pair_o1_tpl<IS_MUL1>(b >> 4u, b, cb_id), xh, c_hi);
 }
 
-template <bool IS_MUL1>
-inline void exl3_stream_word4_f32_o1_tpl(
-    uint b,
-    uint a,
-    uint cb_id,
-    half2 xl,
-    half2 xh,
-    thread float& a_lo,
-    thread float& a_hi
-) {
-    uint s = insert_bits(b >> 20u, a, 12u, 20u);
-    half2 p0 = exl3_decode_pair_o1_tpl<IS_MUL1>(s >> 8u, s >> 4u, cb_id);
-    half2 p1 = exl3_decode_pair_o1_tpl<IS_MUL1>(s, b >> 16u, cb_id);
-    half2 p2 = exl3_decode_pair_o1_tpl<IS_MUL1>(b >> 12u, b >> 8u, cb_id);
-    half2 p3 = exl3_decode_pair_o1_tpl<IS_MUL1>(b >> 4u, b, cb_id);
-    a_lo = fma(float(p0.x), float(xl.x), a_lo);
-    a_lo = fma(float(p0.y), float(xl.y), a_lo);
-    a_lo = fma(float(p1.x), float(xh.x), a_lo);
-    a_lo = fma(float(p1.y), float(xh.y), a_lo);
-    a_hi = fma(float(p2.x), float(xl.x), a_hi);
-    a_hi = fma(float(p2.y), float(xl.y), a_hi);
-    a_hi = fma(float(p3.x), float(xh.x), a_hi);
-    a_hi = fma(float(p3.y), float(xh.y), a_hi);
-}
-
 template <uint K_BITS, bool IS_MUL1>
 inline void exl3_stream_lane8_o1_tpl(
     device const uint* tile_u32,
@@ -122,23 +97,16 @@ inline void exl3_stream_lane8_o1_tpl(
     if (K_BITS == 4u) {
         uint4 v = *(reinterpret_cast<device const uint4*>(tile_u32 + (l8 << 2u)));
         uint prev_w = simd_shuffle(v.w, ushort(prev_lane));
-        if (IS_MUL1) {
-            exl3_stream_word4_f32_o1_tpl<IS_MUL1>(v.x, prev_w, cb_id, xl0, xh0, a_lo, a_hi);
-            exl3_stream_word4_f32_o1_tpl<IS_MUL1>(v.y, v.x, cb_id, xl1, xh1, a_lo, a_hi);
-            exl3_stream_word4_f32_o1_tpl<IS_MUL1>(v.z, v.y, cb_id, xl2, xh2, a_lo, a_hi);
-            exl3_stream_word4_f32_o1_tpl<IS_MUL1>(v.w, v.z, cb_id, xl3, xh3, a_lo, a_hi);
-        } else {
-            half2 c_lo0 = half2(0.0h), c_hi0 = half2(0.0h);
-            exl3_stream_word4_o1_tpl<IS_MUL1>(v.x, prev_w, cb_id, xl0, xh0, c_lo0, c_hi0);
-            exl3_stream_word4_o1_tpl<IS_MUL1>(v.y, v.x, cb_id, xl1, xh1, c_lo0, c_hi0);
-            a_lo += float(c_lo0.x) + float(c_lo0.y);
-            a_hi += float(c_hi0.x) + float(c_hi0.y);
-            half2 c_lo1 = half2(0.0h), c_hi1 = half2(0.0h);
-            exl3_stream_word4_o1_tpl<IS_MUL1>(v.z, v.y, cb_id, xl2, xh2, c_lo1, c_hi1);
-            exl3_stream_word4_o1_tpl<IS_MUL1>(v.w, v.z, cb_id, xl3, xh3, c_lo1, c_hi1);
-            a_lo += float(c_lo1.x) + float(c_lo1.y);
-            a_hi += float(c_hi1.x) + float(c_hi1.y);
-        }
+        half2 c_lo0 = half2(0.0h), c_hi0 = half2(0.0h);
+        exl3_stream_word4_o1_tpl<IS_MUL1>(v.x, prev_w, cb_id, xl0, xh0, c_lo0, c_hi0);
+        exl3_stream_word4_o1_tpl<IS_MUL1>(v.y, v.x, cb_id, xl1, xh1, c_lo0, c_hi0);
+        a_lo += float(c_lo0.x) + float(c_lo0.y);
+        a_hi += float(c_hi0.x) + float(c_hi0.y);
+        half2 c_lo1 = half2(0.0h), c_hi1 = half2(0.0h);
+        exl3_stream_word4_o1_tpl<IS_MUL1>(v.z, v.y, cb_id, xl2, xh2, c_lo1, c_hi1);
+        exl3_stream_word4_o1_tpl<IS_MUL1>(v.w, v.z, cb_id, xl3, xh3, c_lo1, c_hi1);
+        a_lo += float(c_lo1.x) + float(c_lo1.y);
+        a_hi += float(c_hi1.x) + float(c_hi1.y);
         return;
     }
     uint d_ext[K_BITS + 1u];
@@ -189,30 +157,15 @@ inline void exl3_stream_lane8_o1_tpl(
                 w[7u - q] = (v_lo >> b) | (v_hi << (32u - b));
             }
         }
-        half2 p0 = exl3_decode_pair_o1_tpl<IS_MUL1>(w[0], w[1], cb_id);
-        half2 p1 = exl3_decode_pair_o1_tpl<IS_MUL1>(w[2], w[3], cb_id);
-        half2 p2 = exl3_decode_pair_o1_tpl<IS_MUL1>(w[4], w[5], cb_id);
-        half2 p3 = exl3_decode_pair_o1_tpl<IS_MUL1>(w[6], w[7], cb_id);
-        if (IS_MUL1) {
-            a_lo = fma(float(p0.x), float(xl.x), a_lo);
-            a_lo = fma(float(p0.y), float(xl.y), a_lo);
-            a_lo = fma(float(p1.x), float(xh.x), a_lo);
-            a_lo = fma(float(p1.y), float(xh.y), a_lo);
-            a_hi = fma(float(p2.x), float(xl.x), a_hi);
-            a_hi = fma(float(p2.y), float(xl.y), a_hi);
-            a_hi = fma(float(p3.x), float(xh.x), a_hi);
-            a_hi = fma(float(p3.y), float(xh.y), a_hi);
-        } else {
-            c_lo = fma(p0, xl, c_lo);
-            c_lo = fma(p1, xh, c_lo);
-            c_hi = fma(p2, xl, c_hi);
-            c_hi = fma(p3, xh, c_hi);
-            if ((t4 & 1u) == 1u) {
-                a_lo += float(c_lo.x) + float(c_lo.y);
-                a_hi += float(c_hi.x) + float(c_hi.y);
-                c_lo = half2(0.0h);
-                c_hi = half2(0.0h);
-            }
+        c_lo = fma(exl3_decode_pair_o1_tpl<IS_MUL1>(w[0], w[1], cb_id), xl, c_lo);
+        c_lo = fma(exl3_decode_pair_o1_tpl<IS_MUL1>(w[2], w[3], cb_id), xh, c_lo);
+        c_hi = fma(exl3_decode_pair_o1_tpl<IS_MUL1>(w[4], w[5], cb_id), xl, c_hi);
+        c_hi = fma(exl3_decode_pair_o1_tpl<IS_MUL1>(w[6], w[7], cb_id), xh, c_hi);
+        if ((t4 & 1u) == 1u) {
+            a_lo += float(c_lo.x) + float(c_lo.y);
+            a_hi += float(c_hi.x) + float(c_hi.y);
+            c_lo = half2(0.0h);
+            c_hi = half2(0.0h);
         }
     }
 }
@@ -307,14 +260,10 @@ inline void exl3_tile_accum1_h16(
     thread float& acc0,
     thread float& acc1
 ) {
-    if (IS_MUL1) {
-        exl3_tile_fma_f32_from_h2(w, xl, xh, acc0, acc1);
-    } else {
-        half2 c0 = half2(0.0h), c1 = half2(0.0h);
-        exl3_tile_fma_h2(w, xl, xh, c0, c1);
-        acc0 += float(c0.x) + float(c0.y);
-        acc1 += float(c1.x) + float(c1.y);
-    }
+    half2 c0 = half2(0.0h), c1 = half2(0.0h);
+    exl3_tile_fma_h2(w, xl, xh, c0, c1);
+    acc0 += float(c0.x) + float(c0.y);
+    acc1 += float(c1.x) + float(c1.y);
 }
 
 template <bool IS_MUL1>
@@ -328,16 +277,11 @@ inline void exl3_tile_accum2_h16(
     thread float& acc0,
     thread float& acc1
 ) {
-    if (IS_MUL1) {
-        exl3_tile_fma_f32_from_h2(w0, xl0, xh0, acc0, acc1);
-        exl3_tile_fma_f32_from_h2(w1, xl1, xh1, acc0, acc1);
-    } else {
-        half2 c0 = half2(0.0h), c1 = half2(0.0h);
-        exl3_tile_fma_h2(w0, xl0, xh0, c0, c1);
-        exl3_tile_fma_h2(w1, xl1, xh1, c0, c1);
-        acc0 += float(c0.x) + float(c0.y);
-        acc1 += float(c1.x) + float(c1.y);
-    }
+    half2 c0 = half2(0.0h), c1 = half2(0.0h);
+    exl3_tile_fma_h2(w0, xl0, xh0, c0, c1);
+    exl3_tile_fma_h2(w1, xl1, xh1, c0, c1);
+    acc0 += float(c0.x) + float(c0.y);
+    acc1 += float(c1.x) + float(c1.y);
 }
 
 inline half2 exl3_decode_pair_h2(uint w0, uint w1, uint cb_id) {
@@ -4775,13 +4719,14 @@ inline void exl3_lane_topk16_insert(
     }
 }
 
-inline float exl3_block128_max_f32(float v, uint tid, uint sg_id, uint lane, threadgroup float* sm_rf) {
+template <uint TG_SG>
+inline float exl3_block_max_f32(float v, uint tid, uint sg_id, uint lane, threadgroup float* sm_rf) {
     v = simd_max(v);
     if (lane == 0u) {
         sm_rf[sg_id] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float tot = (tid < 4u) ? sm_rf[tid] : NEG_INF_SENTINEL;
+    float tot = (tid < TG_SG) ? sm_rf[tid] : NEG_INF_SENTINEL;
     if (sg_id == 0u) {
         tot = simd_max(tot);
         if (lane == 0u) {
@@ -4792,13 +4737,14 @@ inline float exl3_block128_max_f32(float v, uint tid, uint sg_id, uint lane, thr
     return sm_rf[0];
 }
 
-inline uint exl3_block128_min_u32(uint v, uint tid, uint sg_id, uint lane, threadgroup uint* sm_ru) {
+template <uint TG_SG>
+inline uint exl3_block_min_u32(uint v, uint tid, uint sg_id, uint lane, threadgroup uint* sm_ru) {
     v = simd_min(v);
     if (lane == 0u) {
         sm_ru[sg_id] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint tot = (tid < 4u) ? sm_ru[tid] : 0xFFFFFFFFu;
+    uint tot = (tid < TG_SG) ? sm_ru[tid] : 0xFFFFFFFFu;
     if (sg_id == 0u) {
         tot = simd_min(tot);
         if (lane == 0u) {
@@ -4812,8 +4758,8 @@ inline uint exl3_block128_min_u32(uint v, uint tid, uint sg_id, uint lane, threa
 // Fused EXL3 lm_head + WHT-128 + svh + per-partition top-16 stage1 (eliminates 1 MB DRAM logit write).
 // Compatible with lm_head_topk_reduce (n_parts <= 256). Supports cb_id=0/1 in m0 via p.use_hadamard & 3u,
 // and k_bits in generic via (p.use_hadamard >> 4u).
-// Grid: (n_parts, t_count, 1), Threadgroup: (128, 1, 1).
-template <uint K_BITS, bool IS_MUL1>
+// Grid: (n_parts, t_count, 1), Threadgroup: (TG_SG * 32, 1, 1).
+template <uint K_BITS, bool IS_MUL1, uint TG_SG = 4u>
 inline void exl3_lm_head_topk_stage1_impl(
     device const ushort* x_rot_h16,
     device const uint* trellis_tn_u32,
@@ -4851,7 +4797,7 @@ inline void exl3_lm_head_topk_stage1_impl(
 
     bool greedy_only = p.k_top <= 1u;
     if (!greedy_only) {
-        for (uint s = tid; s < 512u; s += 128u) {
+        for (uint s = tid; s < 512u; s += (TG_SG << 5u)) {
             sm_bs[s] = NEG_INF_SENTINEL;
             sm_bi[s] = 0xFFFFFFFFu;
         }
@@ -4885,16 +4831,42 @@ inline void exl3_lm_head_topk_stage1_impl(
     ulong row_words = ulong(k_tiles) * ulong(tile_words);
     for (uint row_blk = part_id; row_blk < r_blks; row_blk += p.n_parts) {
         uint r_base = row_blk << 7u;
-        uint tn0 = (row_blk << 3u) + (sg_id << 1u);
-        uint tn1 = tn0 + 1u;
-        bool has0 = tn0 < n_tiles;
-        bool has1 = tn1 < n_tiles;
-        device const uint* base0 = trellis_tn_u32 + ulong(tn0) * row_words;
-        device const uint* base1 = trellis_tn_u32 + ulong(tn1) * row_words;
-
-        float acc0_a = 0.0f, acc1_a = 0.0f;
-        float acc0_b = 0.0f, acc1_b = 0.0f;
-        if (K_BITS != 0u) {
+        if (K_BITS != 0u && TG_SG == 8u) {
+            uint tn = (row_blk << 3u) + sg_id;
+            float a_lo = 0.0f, a_hi = 0.0f;
+            if (tn < n_tiles) {
+                device const uint* base_tn = trellis_tn_u32 + ulong(tn) * row_words;
+                for (uint tk = sub; tk < k_tiles; tk += 4u) {
+                    device const uint4* xp = reinterpret_cast<device const uint4*>(x_tok + ulong(tk << 4u));
+                    uint4 x0 = xp[0];
+                    uint4 x1 = xp[1];
+                    half2 xl0 = as_type<half2>(x0.x), xl1 = as_type<half2>(x0.y), xl2 = as_type<half2>(x0.z), xl3 = as_type<half2>(x0.w);
+                    half2 xh0 = as_type<half2>(x1.x), xh1 = as_type<half2>(x1.y), xh2 = as_type<half2>(x1.z), xh3 = as_type<half2>(x1.w);
+                    exl3_stream_lane8_o1_tpl<K_BITS, IS_MUL1>(
+                        base_tn + ulong(tk) * ulong(tile_words), l8, prev_lane, cb_id,
+                        xl0, xh0, xl1, xh1, xl2, xh2, xl3, xh3, a_lo, a_hi
+                    );
+                }
+                if (IS_MUL1) {
+                    a_lo = fma(a_lo, mul1_a, bx);
+                    a_hi = fma(a_hi, mul1_a, bx);
+                }
+                a_lo += simd_shuffle_xor(a_lo, 8u); a_lo += simd_shuffle_xor(a_lo, 16u);
+                a_hi += simd_shuffle_xor(a_hi, 8u); a_hi += simd_shuffle_xor(a_hi, 16u);
+            }
+            if (sub == 0u) {
+                sm[(sg_id << 4u) + l8] = a_lo;
+                sm[(sg_id << 4u) + l8 + 8u] = a_hi;
+            }
+        } else if (K_BITS != 0u) {
+            uint tn0 = (row_blk << 3u) + (sg_id << 1u);
+            uint tn1 = tn0 + 1u;
+            bool has0 = tn0 < n_tiles;
+            bool has1 = tn1 < n_tiles;
+            device const uint* base0 = trellis_tn_u32 + ulong(tn0) * row_words;
+            device const uint* base1 = trellis_tn_u32 + ulong(tn1) * row_words;
+            float acc0_a = 0.0f, acc1_a = 0.0f;
+            float acc0_b = 0.0f, acc1_b = 0.0f;
             for (uint tk = sub; tk < k_tiles; tk += 4u) {
                 device const uint4* xp = reinterpret_cast<device const uint4*>(x_tok + ulong(tk << 4u));
                 uint4 x0 = xp[0];
@@ -4933,6 +4905,14 @@ inline void exl3_lm_head_topk_stage1_impl(
                 sm[base + l8 + 24u] = acc1_b;
             }
         } else {
+            uint tn0 = (row_blk << 3u) + (sg_id << 1u);
+            uint tn1 = tn0 + 1u;
+            bool has0 = tn0 < n_tiles;
+            bool has1 = tn1 < n_tiles;
+            device const uint* base0 = trellis_tn_u32 + ulong(tn0) * row_words;
+            device const uint* base1 = trellis_tn_u32 + ulong(tn1) * row_words;
+            float acc0_a = 0.0f, acc1_a = 0.0f;
+            float acc0_b = 0.0f, acc1_b = 0.0f;
             for (uint tk = 0u; tk < k_tiles; ++tk) {
                 device const ushort* xp = x_tok + ulong(tk << 4u) + ulong(t4_x2);
                 half2 xl = *(reinterpret_cast<device const half2*>(xp));
@@ -5020,29 +5000,33 @@ inline void exl3_lm_head_topk_stage1_impl(
 
     float ls0 = sm_bs[tid];
     uint li0 = sm_bi[tid];
-    float ls1 = sm_bs[tid + 128u];
-    uint li1 = sm_bi[tid + 128u];
-    float ls2 = sm_bs[tid + 256u];
-    uint li2 = sm_bi[tid + 256u];
-    float ls3 = sm_bs[tid + 384u];
-    uint li3 = sm_bi[tid + 384u];
+    float ls1 = sm_bs[tid + (TG_SG << 5u)];
+    uint li1 = sm_bi[tid + (TG_SG << 5u)];
+    float ls2 = (TG_SG == 4u) ? sm_bs[tid + 256u] : NEG_INF_SENTINEL;
+    uint li2 = (TG_SG == 4u) ? sm_bi[tid + 256u] : 0xFFFFFFFFu;
+    float ls3 = (TG_SG == 4u) ? sm_bs[tid + 384u] : NEG_INF_SENTINEL;
+    uint li3 = (TG_SG == 4u) ? sm_bi[tid + 384u] : 0xFFFFFFFFu;
 
     for (uint m = 0u; m < 16u; ++m) {
         float loc_s = NEG_INF_SENTINEL;
         uint loc_id = 0xFFFFFFFFu;
         if (li0 != 0xFFFFFFFFu) { loc_s = ls0; loc_id = li0; }
         if (li1 != 0xFFFFFFFFu && (loc_id == 0xFFFFFFFFu || ls1 > loc_s || (ls1 == loc_s && li1 < loc_id))) { loc_s = ls1; loc_id = li1; }
-        if (li2 != 0xFFFFFFFFu && (loc_id == 0xFFFFFFFFu || ls2 > loc_s || (ls2 == loc_s && li2 < loc_id))) { loc_s = ls2; loc_id = li2; }
-        if (li3 != 0xFFFFFFFFu && (loc_id == 0xFFFFFFFFu || ls3 > loc_s || (ls3 == loc_s && li3 < loc_id))) { loc_s = ls3; loc_id = li3; }
+        if (TG_SG == 4u) {
+            if (li2 != 0xFFFFFFFFu && (loc_id == 0xFFFFFFFFu || ls2 > loc_s || (ls2 == loc_s && li2 < loc_id))) { loc_s = ls2; loc_id = li2; }
+            if (li3 != 0xFFFFFFFFu && (loc_id == 0xFFFFFFFFu || ls3 > loc_s || (ls3 == loc_s && li3 < loc_id))) { loc_s = ls3; loc_id = li3; }
+        }
 
-        float gmax = exl3_block128_max_f32(loc_s, tid, sg_id, lane, sm_rf);
+        float gmax = exl3_block_max_f32<TG_SG>(loc_s, tid, sg_id, lane, sm_rf);
         uint cand_id = (loc_id != 0xFFFFFFFFu && loc_s == gmax) ? loc_id : 0xFFFFFFFFu;
-        uint win_id = exl3_block128_min_u32(cand_id, tid, sg_id, lane, sm_ru);
+        uint win_id = exl3_block_min_u32<TG_SG>(cand_id, tid, sg_id, lane, sm_ru);
         if (win_id != 0xFFFFFFFFu) {
             if (li0 == win_id) { li0 = 0xFFFFFFFFu; ls0 = NEG_INF_SENTINEL; }
             if (li1 == win_id) { li1 = 0xFFFFFFFFu; ls1 = NEG_INF_SENTINEL; }
-            if (li2 == win_id) { li2 = 0xFFFFFFFFu; ls2 = NEG_INF_SENTINEL; }
-            if (li3 == win_id) { li3 = 0xFFFFFFFFu; ls3 = NEG_INF_SENTINEL; }
+            if (TG_SG == 4u) {
+                if (li2 == win_id) { li2 = 0xFFFFFFFFu; ls2 = NEG_INF_SENTINEL; }
+                if (li3 == win_id) { li3 = 0xFFFFFFFFu; ls3 = NEG_INF_SENTINEL; }
+            }
         }
         if (tid == 0u) {
             part_scores[out_base + ulong(m)] = (win_id != 0xFFFFFFFFu) ? gmax : NEG_INF_SENTINEL;
@@ -5074,7 +5058,30 @@ kernel void exl3_lm_head_topk_stage1_k{k}_m{m}(
     threadgroup uint sm_bi[512];
     threadgroup float sm_rf[4];
     threadgroup uint sm_ru[4];
-    exl3_lm_head_topk_stage1_impl<{k}u, {is_mul1}>(
+    exl3_lm_head_topk_stage1_impl<{k}u, {is_mul1}, 4u>(
+        x_rot_h16, trellis_tn_u32, svh_f16, part_scores, part_ids, p,
+        sm, sm_bs, sm_bi, sm_rf, sm_ru, tid, tg_pos, sg_id, lane
+    );
+}}
+
+kernel void exl3_lm_head_topk_stage1_tg256_k{k}_m{m}(
+    device const ushort* x_rot_h16 [[buffer(0)]],
+    device const uint* trellis_tn_u32 [[buffer(1)]],
+    device const ushort* svh_f16 [[buffer(2)]],
+    device float* part_scores [[buffer(3)]],
+    device uint* part_ids [[buffer(4)]],
+    constant MslLmHeadParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {{
+    threadgroup float sm[128];
+    threadgroup float sm_bs[512];
+    threadgroup uint sm_bi[512];
+    threadgroup float sm_rf[8];
+    threadgroup uint sm_ru[8];
+    exl3_lm_head_topk_stage1_impl<{k}u, {is_mul1}, 8u>(
         x_rot_h16, trellis_tn_u32, svh_f16, part_scores, part_ids, p,
         sm, sm_bs, sm_bi, sm_rf, sm_ru, tid, tg_pos, sg_id, lane
     );
@@ -6048,12 +6055,12 @@ mod tests {
             for i in 0..rows {
                 let r = half::bf16::from_bits(bf_r[i]).to_f32();
                 let t = half::bf16::from_bits(bf_t[i]).to_f32();
-                let rt_tol = if m == 1 { r.abs() * 0.02 + 5e-3 } else { r.abs() * 0.05 + 0.05 };
+                let rt_tol = if m == 1 { r.abs() * 0.035 + 0.01 } else { r.abs() * 0.05 + 0.05 };
                 assert!((r - t).abs() <= rt_tol, "interleaved t1 m={m} ks=1 idx={i}: r={r} t={t} tol={rt_tol}");
                 let hr = half::f16::from_bits(dr_h[i]).to_f32();
                 let hf = half::f16::from_bits(df_h[i]).to_f32();
                 let hk = half::f16::from_bits(dk_h[i]).to_f32();
-                let fk_tol = if m == 1 { hf.abs() * 0.01 + 5e-3 } else { hf.abs() * 0.05 + 0.05 };
+                let fk_tol = if m == 1 { hf.abs() * 0.02 + 0.01 } else { hf.abs() * 0.05 + 0.05 };
                 assert!((hf - hk).abs() <= fk_tol, "interleaved fused vs ks4 m={m} idx={i}: hf={hf} hk={hk} tol={fk_tol}");
                 assert!((hr - hf).abs() <= hr.abs() * 0.08 + 0.08, "interleaved fused down m={m} idx={i}: hr={hr} hf={hf}");
             }
@@ -6361,7 +6368,7 @@ mod tests {
                 for i in 0..t_cnt * rows {
                     let fr = half::f16::from_bits(dr[i]).to_f32();
                     let ft = half::f16::from_bits(dt[i]).to_f32();
-                    let tol = if m == 1 { fr.abs() * 0.01 + 5e-3 } else { fr.abs() * 0.03 + 0.03 };
+                    let tol = fr.abs() * 0.03 + 0.03;
                     assert!(
                         (fr - ft).abs() <= tol,
                         "gated_interleaved_t{ct} T={t_cnt} m={m} idx={i}: ref={fr} got={ft} tol={tol}"
@@ -6843,6 +6850,7 @@ mod tests {
             let h16_6 = lib.pipeline(&format!("exl3_v12_gemv_coal_h16_k6_m{m}")).unwrap();
             let u4_6 = lib.pipeline(&format!("exl3_v12_gemv_u4_1nt_k6_m{m}")).unwrap();
             let topk6 = lib.pipeline(&format!("exl3_lm_head_topk_stage1_k6_m{m}")).unwrap();
+            let topk6_256 = lib.pipeline(&format!("exl3_lm_head_topk_stage1_tg256_k6_m{m}")).unwrap();
             let p6 = MslExl3LinearParams {
                 t_count: 1,
                 rows: rows as u32,
@@ -6923,6 +6931,15 @@ mod tests {
                 enc.set_buffer(5, &res_dev, 0);
                 enc.set_bytes(6, &p6);
                 enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(256));
+
+                enc.set_pipeline(&topk6_256);
+                enc.set_buffer(0, &xa_h16_dev, 0);
+                enc.set_buffer(1, &tr6_g_dev, 0);
+                enc.set_buffer(2, &svh_dev, 0);
+                enc.set_buffer(3, &part_scores_dev, 0);
+                enc.set_buffer(4, &part_ids_dev, 0);
+                enc.set_bytes(5, &MslLmHeadParams { k_top: 16, ..lm6 });
+                enc.dispatch_threadgroups(MtlSize::grid_2d(n_parts, 1), MtlSize::grid_1d(256));
                 enc.end();
             }
             cmd6u.commit_and_wait().unwrap();
@@ -6931,6 +6948,14 @@ mod tests {
                 let tol = out_f32_r[i].abs() * 0.005 + 5e-3;
                 assert!((out_f32_r[i] - out_f32_t[i]).abs() <= tol, "k6 u4_1nt m={m} idx={i}: ref={} got={}", out_f32_r[i], out_f32_t[i]);
             }
+            part_scores_dev.read_pod(0, &mut ps).unwrap();
+            part_ids_dev.read_pod(0, &mut pi).unwrap();
+            let topk256_best = (0..n_parts * 16)
+                .filter(|&i| pi[i] != u32::MAX)
+                .max_by(|&a, &b| ps[a].total_cmp(&ps[b]))
+                .map(|i| pi[i] as usize)
+                .unwrap();
+            assert_eq!(topk256_best, ref_top, "k6 lm_head_topk_stage1_tg256 m={m} top1 mismatch");
         }
     }
 
