@@ -132,13 +132,90 @@ fn probe_macos_host_hardware() -> (String, bool, bool, bool, u64, u64) {
     )
 }
 
+#[cfg(target_os = "windows")]
+fn probe_windows_host_hardware() -> (String, bool, bool, bool, u64, u64) {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    let mut mem = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `mem.dw_length` is initialized to `size_of::<MemoryStatusEx>()` as required by Win32.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut mem) };
+    let (total_ram_bytes, available_ram_bytes) = if ok != 0 {
+        (mem.ull_total_phys, mem.ull_avail_phys)
+    } else {
+        (0, 0)
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    let (cpu_brand, avx2, avx512f, fma) = {
+        let mut brand_bytes = [0u8; 48];
+        // SAFETY: x86_64 always supports CPUID; check extended leaf support before reading 0x80000002..=4.
+        let max_ext = unsafe { std::arch::x86_64::__cpuid(0x8000_0000).eax };
+        if max_ext >= 0x8000_0004 {
+            for (idx, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].into_iter().enumerate() {
+                let r = unsafe { std::arch::x86_64::__cpuid(leaf) };
+                let off = idx * 16;
+                brand_bytes[off..off + 4].copy_from_slice(&r.eax.to_le_bytes());
+                brand_bytes[off + 4..off + 8].copy_from_slice(&r.ebx.to_le_bytes());
+                brand_bytes[off + 8..off + 12].copy_from_slice(&r.ecx.to_le_bytes());
+                brand_bytes[off + 12..off + 16].copy_from_slice(&r.edx.to_le_bytes());
+            }
+        }
+        let end = brand_bytes.iter().position(|&b| b == 0).unwrap_or(brand_bytes.len());
+        let raw = String::from_utf8_lossy(&brand_bytes[..end]).trim().to_string();
+        let brand = if raw.is_empty() {
+            String::from("unknown-cpu")
+        } else {
+            raw
+        };
+        (
+            brand,
+            std::is_x86_feature_detected!("avx2"),
+            std::is_x86_feature_detected!("avx512f"),
+            std::is_x86_feature_detected!("fma"),
+        )
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (cpu_brand, avx2, avx512f, fma) = (String::from("windows-arm64"), false, false, false);
+
+    (cpu_brand, avx2, avx512f, fma, total_ram_bytes, available_ram_bytes)
+}
+
 impl HardwareProbe for LinuxSysfsProbe {
     fn probe(&self) -> Result<HostHardwareProfile, IrError> {
         #[cfg(target_os = "macos")]
         let (cpu_brand, avx2, avx512f, fma, total_ram_bytes, available_ram_bytes) =
             probe_macos_host_hardware();
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        let (cpu_brand, avx2, avx512f, fma, total_ram_bytes, available_ram_bytes) =
+            probe_windows_host_hardware();
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let (cpu_brand, avx2, avx512f, fma, total_ram_bytes, available_ram_bytes) = {
             let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
             let mut cpu_brand = String::from("unknown-cpu");
@@ -614,7 +691,7 @@ fn estimate_gdn_state_bytes(cfg: &ModelConfig) -> u64 {
     total
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn parse_meminfo_kb(meminfo: &str, key: &str) -> Option<u64> {
     for line in meminfo.lines() {
         if let Some(rest) = line.strip_prefix(key) {
