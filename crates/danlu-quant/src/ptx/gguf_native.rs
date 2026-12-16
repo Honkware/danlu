@@ -999,7 +999,7 @@ fn emit_gemv_q5k_t1_bf16(k: &mut PtxKernel) {
     k.emit(format!("mad.lo.u32 {xsum_p_lo}, {sb_lo}, 4, {smem_xsum};"));
     k.emit(format!("mad.lo.u32 {xsum_p_hi}, {sb_hi}, 4, {smem_xsum};"));
     k.emit(format!("ld.shared.f32 {xsum_lo}, [{xsum_p_lo}];"));
-    k.emit(format!("ld.shared.f32 {xsum_p_hi}, [{xsum_p_hi}];"));
+    k.emit(format!("ld.shared.f32 {xsum_hi}, [{xsum_p_hi}];"));
     let mlo_f = k.reg(PtxType::F32);
     let mhi_f = k.reg(PtxType::F32);
     let m_term = k.reg(PtxType::F32);

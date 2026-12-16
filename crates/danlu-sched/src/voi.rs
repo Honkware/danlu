@@ -729,15 +729,17 @@ pub struct BayesianVoiArbiter {
 fn default_drafter_depth_post() -> [[ConjugateBeta; SPEC_TREE_MAX_DEPTH]; SPEC_DRAFTER_COUNT] {
     let dummy = ConjugateBeta::from_prior(0.5, 2.0);
     let mut out = [[dummy; SPEC_TREE_MAX_DEPTH]; SPEC_DRAFTER_COUNT];
-    for d in 0..SPEC_TREE_MAX_DEPTH {
-        let df = (0.90 - 0.048 * (d as f64)).clamp(0.24, 0.92);
-        let mtp = (0.80 - 0.042 * (d as f64)).clamp(0.18, 0.85);
-        let sfx = (0.78 - 0.036 * (d as f64)).clamp(0.24, 0.88);
-        let cmp = (0.84 - 0.040 * (d as f64)).clamp(0.26, 0.88);
-        out[SpecDrafterSource::Mtp.index()][d] = ConjugateBeta::from_prior(mtp, 3.5);
-        out[SpecDrafterSource::DFlash2.index()][d] = ConjugateBeta::from_prior(df, 4.0);
-        out[SpecDrafterSource::Suffix.index()][d] = ConjugateBeta::from_prior(sfx, 3.0);
-        out[SpecDrafterSource::CompanionDraft.index()][d] = ConjugateBeta::from_prior(cmp, 3.5);
+    let configs = [
+        (SpecDrafterSource::Mtp.index(), 0.80_f64, 0.042, 0.18, 0.85, 3.5),
+        (SpecDrafterSource::DFlash2.index(), 0.90, 0.048, 0.24, 0.92, 4.0),
+        (SpecDrafterSource::Suffix.index(), 0.78, 0.036, 0.24, 0.88, 3.0),
+        (SpecDrafterSource::CompanionDraft.index(), 0.84, 0.040, 0.26, 0.88, 3.5),
+    ];
+    for (idx, base, slope, lo, hi, strength) in configs {
+        for (d, slot) in out[idx].iter_mut().enumerate() {
+            let p = (base - slope * (d as f64)).clamp(lo, hi);
+            *slot = ConjugateBeta::from_prior(p, strength);
+        }
     }
     out
 }

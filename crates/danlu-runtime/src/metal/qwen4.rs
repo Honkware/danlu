@@ -5587,8 +5587,8 @@ impl Qwen4MetalEngine {
         }
 
         let mut tokens = [0u32; QWEN4_METAL_T_CHUNK];
-        for i in 0..t_count {
-            tokens[i] = plan.nodes[i].token_id;
+        for (dst, node) in tokens.iter_mut().zip(plan.nodes.iter()).take(t_count) {
+            *dst = node.token_id;
         }
         let start_pos = self.seq_pos as u32;
         let (ple_scale, hist_after) =

@@ -266,7 +266,7 @@ fn open_cuda_driver_lib() -> *mut c_void {
     #[cfg(windows)]
     {
         // SAFETY: NUL-terminated NVIDIA driver DLL name passed to Win32 LoadLibraryA.
-        unsafe { LoadLibraryA(b"nvcuda.dll\0".as_ptr().cast::<c_char>()) }
+        unsafe { LoadLibraryA(c"nvcuda.dll".as_ptr()) }
     }
     #[cfg(not(any(unix, windows)))]
     {

@@ -1940,8 +1940,8 @@ fn run_token_forward(
                     for i in 0..d {
                         let row = &s_head[i * d..(i + 1) * d];
                         let mut pred = 0.0f32;
-                        for j in 0..d {
-                            pred += (decay * row[j]) * work.gdn_k_norm[j];
+                        for (&rv, &kv) in row.iter().zip(work.gdn_k_norm[..d].iter()) {
+                            pred += (decay * rv) * kv;
                         }
                         work.gdn_v_pred[i] = pred;
                     }
@@ -1952,10 +1952,14 @@ fn run_token_forward(
                         let dl = beta * (v_h[i] - work.gdn_v_pred[i]);
                         let row = &mut s_head[i * d..(i + 1) * d];
                         let mut y_acc = 0.0f32;
-                        for j in 0..d {
-                            let next_s = decay * row[j] + dl * work.gdn_k_norm[j];
-                            row[j] = next_s;
-                            y_acc += next_s * work.gdn_q_norm[j];
+                        for ((r_slot, &kv), &qv) in row
+                            .iter_mut()
+                            .zip(work.gdn_k_norm[..d].iter())
+                            .zip(work.gdn_q_norm[..d].iter())
+                        {
+                            let next_s = decay * *r_slot + dl * kv;
+                            *r_slot = next_s;
+                            y_acc += next_s * qv;
                         }
                         y_h[i] = y_acc;
                     }
@@ -1966,13 +1970,13 @@ fn run_token_forward(
                     }
                     let inv_rms =
                         (sum_sq / (d as f64) + cfg.rms_norm_eps as f64).sqrt().recip() as f32;
-                    for i in 0..d {
+                    for (i, y_slot) in y_h.iter_mut().enumerate().take(d) {
                         let nw = if gdn.norm_w.len() == v_dim {
                             gdn.norm_w[vh * d + i]
                         } else {
                             gdn.norm_w[i % gdn.norm_w.len()]
                         };
-                        y_h[i] = y_h[i] * inv_rms * nw * silu_f32(work.gdn_z[vh * d + i]);
+                        *y_slot = *y_slot * inv_rms * nw * silu_f32(work.gdn_z[vh * d + i]);
                     }
                 }
 

@@ -1838,14 +1838,27 @@ unsafe fn load_sym<T>(
     name: &str,
 ) -> Result<T, String> {
     let c_name = CString::new(name).map_err(|_| format!("invalid symbol name {name}"))?;
-    let mut ptr = if let Some(gipa) = get_proc {
-        unsafe { gipa(inst, c_name.as_ptr()) as *mut c_void }
-    } else {
-        ptr::null_mut()
+    #[cfg(unix)]
+    let ptr = {
+        let mut p = if let Some(gipa) = get_proc {
+            unsafe { gipa(inst, c_name.as_ptr()) as *mut c_void }
+        } else {
+            ptr::null_mut()
+        };
+        if p.is_null() {
+            p = unsafe { libc::dlsym(lib, c_name.as_ptr()) };
+        }
+        p
     };
-    if ptr.is_null() {
-        ptr = unsafe { libc::dlsym(lib, c_name.as_ptr()) };
-    }
+    #[cfg(not(unix))]
+    let ptr = {
+        let _ = lib;
+        if let Some(gipa) = get_proc {
+            unsafe { gipa(inst, c_name.as_ptr()) as *mut c_void }
+        } else {
+            ptr::null_mut()
+        }
+    };
     if ptr.is_null() {
         return Err(format!("missing Vulkan symbol {name}"));
     }

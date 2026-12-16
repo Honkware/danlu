@@ -3939,14 +3939,17 @@ fn cell_gdn_chronostate() -> Result<(), String> {
                     }
                 }
             }
-            let y_sq: f64 = y.iter().map(|v| v * v).sum();
+            let y_in: [f64; 128] = std::array::from_fn(|dv| {
+                bf16_bits_to_f32(out32_h[(t * v_heads + vh) * head_dim + dv]) as f64
+            });
+            let y_sq: f64 = y_in.iter().map(|v| v * v).sum();
             let inv_y = 1.0 / ((y_sq / head_dim as f64) + eps_f as f64).sqrt();
             for dv in 0..head_dim {
                 let zv = bf16_bits_to_f32(z_gate[(t * v_heads + vh) * head_dim + dv]) as f64;
                 let sig_z = 1.0 / (1.0 + (-zv).exp());
-                let ref_norm = y[dv] * inv_y * (norm_w[dv] as f64) * sig_z;
+                let ref_norm = y_in[dv] * inv_y * (norm_w[dv] as f64) * sig_z;
                 let got_norm = bf16_bits_to_f32(norm_out_h[(t * v_heads + vh) * head_dim + dv]) as f64;
-                if (got_norm - ref_norm).abs() > 2e-2 {
+                if (got_norm - ref_norm).abs() > 1e-2 {
                     return Err(format!("gdn_out_norm err ({t},{vh},{dv}): {got_norm} vs {ref_norm}"));
                 }
             }

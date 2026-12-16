@@ -4414,13 +4414,14 @@ fn emit_sage2pp_prefill_causal(k: &mut PtxKernel, k8v4: bool) {
                     for j in 0..step {
                         let i0 = base + j;
                         let i1 = i0 + step;
-                        for c in 0..2 {
+                        let (lo, hi) = row_v.split_at_mut(i1);
+                        for (a, b) in lo[i0].iter_mut().zip(hi[0].iter_mut()) {
                             let s = k.reg(PtxType::F32);
                             let d = k.reg(PtxType::F32);
-                            k.emit(format!("add.f32 {s}, {}, {};", row_v[i0][c], row_v[i1][c]));
-                            k.emit(format!("sub.f32 {d}, {}, {};", row_v[i0][c], row_v[i1][c]));
-                            row_v[i0][c] = s;
-                            row_v[i1][c] = d;
+                            k.emit(format!("add.f32 {s}, {a}, {b};"));
+                            k.emit(format!("sub.f32 {d}, {a}, {b};"));
+                            *a = s;
+                            *b = d;
                         }
                     }
                 }
