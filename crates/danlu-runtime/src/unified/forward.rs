@@ -201,7 +201,7 @@ impl UnifiedScratch {
         let lm_topk_out_ids = ctx.alloc(32 * UNIFIED_MAX_GPU_TOPK * 4)?;
         let lm_logits_dev = ctx.alloc(vocab * 4)?;
         let max_exl3_rows = hidden.max(max_q_dim).max(max_kv_dim).max(max_inter);
-        let exl3_splitk_part = ctx.alloc((8 * max_exl3_rows * 4).max(4))?;
+        let exl3_splitk_part = ctx.alloc((32 * max_exl3_rows * 4 + max_exl3_rows * 2 + 256).max(256))?;
         let quest_max_pages = (cfg.max_seq_len as usize)
             .clamp(64, 32768)
             .div_ceil(UNIFIED_KV_PAGE_TOKENS)
@@ -841,6 +841,76 @@ pub(crate) fn launch_linear(
                 && row_blocks < 256
                 && k_tiles >= 2
             {
+                if kb_u == 3 && cb_u != 2 {
+                    let mut x_wht_p = exl3_splitk_part_ptr;
+                    let wht_bytes = (c_u * 2).div_ceil(256) * 256;
+                    let mut part_p = exl3_splitk_part_ptr + u64::from(wht_bytes);
+                    let mut k_splits = if row_blocks <= 16 {
+                        32u32
+                    } else if row_blocks <= 48 {
+                        if k_tiles >= 64 { 32u32 } else { 16u32 }
+                    } else {
+                        8u32
+                    }
+                    .min(k_tiles);
+                    let mut wht_params = [
+                        std::ptr::addr_of_mut!(xp).cast(),
+                        std::ptr::addr_of_mut!(suhp).cast(),
+                        std::ptr::addr_of_mut!(x_wht_p).cast(),
+                        std::ptr::addr_of_mut!(c_u).cast(),
+                    ];
+                    // SAFETY: exl3_wht128_vec_f16 writes cols F16 elements into x_wht_p.
+                    unsafe {
+                        kernels.exl3_wht128_vec_f16.launch(
+                            (k_tiles.div_ceil(4), 1, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            false,
+                            &mut wht_params,
+                        )?;
+                    }
+                    let mut part_params = [
+                        std::ptr::addr_of_mut!(x_wht_p).cast(),
+                        std::ptr::addr_of_mut!(tp).cast(),
+                        std::ptr::addr_of_mut!(part_p).cast(),
+                        std::ptr::addr_of_mut!(n_u).cast(),
+                        std::ptr::addr_of_mut!(c_u).cast(),
+                        std::ptr::addr_of_mut!(cb_u).cast(),
+                        std::ptr::addr_of_mut!(k_splits).cast(),
+                    ];
+                    // SAFETY: exl3_3bit_lcg_splitk_part_f32 uses 512 B static SMEM across (rows/128, k_splits, 1).
+                    unsafe {
+                        kernels.exl3_3bit_lcg_splitk_part_f32.launch(
+                            (row_blocks, k_splits, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            false,
+                            &mut part_params,
+                        )?;
+                    }
+                    let mut red_params = [
+                        std::ptr::addr_of_mut!(part_p).cast(),
+                        std::ptr::addr_of_mut!(svhp).cast(),
+                        std::ptr::addr_of_mut!(op).cast(),
+                        std::ptr::addr_of_mut!(t_reg).cast(),
+                        std::ptr::addr_of_mut!(n_u).cast(),
+                        std::ptr::addr_of_mut!(k_splits).cast(),
+                    ];
+                    // SAFETY: exl3_splitk_wht128_svh_bf16 reduces k_splits partials across (rows/128, 1, 1), 32 threads/CTA.
+                    unsafe {
+                        kernels.exl3_splitk_wht128_svh_bf16.launch(
+                            (row_blocks, 1, 1),
+                            (32, 1, 1),
+                            0,
+                            stream,
+                            false,
+                            &mut red_params,
+                        )?;
+                    }
+                    return Ok(());
+                }
                 let mut k_splits = (256u32 / row_blocks.max(1)).clamp(2, 8).min(k_tiles);
                 let mut part_p = exl3_splitk_part_ptr;
                 if kb_u == 4 || kb_u == 3 {
