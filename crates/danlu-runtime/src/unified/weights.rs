@@ -1,7 +1,7 @@
 use crate::backend::{WeightMatrix, layer_candidates};
 use crate::engine::RuntimeError;
 use crate::qwen4::weights::{quantize_bf16_matrix_fns, quantize_staged_bf16_fns, upload_slice};
-use crate::qwen4::{DenseQuantMode, GpuQuantScratch, QuantLinear};
+use crate::qwen4::{DenseQuantMode, GgufNativeKind, GpuQuantScratch, QuantLinear};
 use crate::unified::UnifiedKernels;
 use danlu_ir::model::{DType, LayerAttentionSpec, LayerKind, ModelConfig};
 use danlu_ir::quant::{SmartQuantPolicy, SmartQuantTier, WeightFormat};
@@ -33,6 +33,20 @@ pub enum UnifiedGatedPair {
         cols: u32,
         use_hadamard: u32,
     },
+    GgufNative {
+        gate_w: CudaBuffer,
+        gate_kind: GgufNativeKind,
+        up_w: CudaBuffer,
+        up_kind: GgufNativeKind,
+        inter: u32,
+        cols: u32,
+    },
+    Exl3 {
+        gate: Box<QuantLinear>,
+        up: Box<QuantLinear>,
+        inter: u32,
+        cols: u32,
+    },
 }
 
 impl UnifiedGatedPair {
@@ -46,6 +60,8 @@ impl UnifiedGatedPair {
                 scale2,
                 ..
             } => packed.bytes + scales.bytes + scale2.bytes,
+            Self::GgufNative { gate_w, up_w, .. } => gate_w.bytes + up_w.bytes,
+            Self::Exl3 { gate, up, .. } => gate.byte_len() + up.byte_len(),
         }
     }
 }
@@ -1437,6 +1453,25 @@ fn stage_raw_exl3_to_bf16_gpu(
     Ok(())
 }
 
+fn raw_gguf_native_parts(mat: &DecodedMatrix) -> Option<(GgufNativeKind, &[u8], usize, usize)> {
+    let (kind, bytes, rows, cols, blk_elems, smem_extra_per_32) = match mat {
+        DecodedMatrix::RawQ4K { rows, cols, bytes } => (GgufNativeKind::Q4K, bytes.as_slice(), *rows, *cols, 256, 8),
+        DecodedMatrix::RawQ5K { rows, cols, bytes } => (GgufNativeKind::Q5K, bytes.as_slice(), *rows, *cols, 256, 8),
+        DecodedMatrix::RawIq4Xs { rows, cols, bytes } => (GgufNativeKind::Iq4Xs, bytes.as_slice(), *rows, *cols, 256, 4),
+        DecodedMatrix::RawQ6K { rows, cols, bytes } => (GgufNativeKind::Q6K, bytes.as_slice(), *rows, *cols, 256, 4),
+        DecodedMatrix::RawQ8_0 { rows, cols, bytes } => (GgufNativeKind::Q8_0, bytes.as_slice(), *rows, *cols, 32, 4),
+        _ => return None,
+    };
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(blk_elems) {
+        return None;
+    }
+    let dyn_smem = cols + (cols / 32) * smem_extra_per_32;
+    if dyn_smem > 49152 {
+        return None;
+    }
+    Some((kind, bytes, rows, cols))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upload_quant_linear_inner(
     ctx: &CudaDriverContext,
@@ -1446,9 +1481,20 @@ fn upload_quant_linear_inner(
     mat: DecodedMatrix,
     mode: DenseQuantMode,
     allow_native_exl3: bool,
+    allow_native_gguf: bool,
 ) -> Result<QuantLinear, RuntimeError> {
     let rows = mat.rows();
     let cols = mat.cols();
+    if allow_native_gguf
+        && let Some((kind, bytes, r, c)) = raw_gguf_native_parts(&mat)
+    {
+        return Ok(QuantLinear::GgufNative {
+            w: upload_slice(ctx, stream, bytes)?,
+            kind,
+            rows: r as u32,
+            cols: c as u32,
+        });
+    }
     let eff = effective_quant_mode(mode, cols);
     if let DecodedMatrix::PreFp8 {
         w_u8, row_scales, ..
@@ -1473,7 +1519,8 @@ fn upload_quant_linear_inner(
     {
         if allow_native_exl3
             && (2..=8).contains(k_bits)
-            && matches!(eff, DenseQuantMode::Nvfp4 | DenseQuantMode::Nvfp4NoHad)
+            && (allow_native_gguf
+                || matches!(eff, DenseQuantMode::Nvfp4 | DenseQuantMode::Nvfp4NoHad))
             && rows.is_multiple_of(128)
             && cols.is_multiple_of(128)
             && rows < 32768
@@ -1572,7 +1619,20 @@ pub(crate) fn upload_quant_linear(
     mat: DecodedMatrix,
     mode: DenseQuantMode,
 ) -> Result<QuantLinear, RuntimeError> {
-    upload_quant_linear_inner(ctx, stream, kernels, scratch, mat, mode, true)
+    upload_quant_linear_inner(ctx, stream, kernels, scratch, mat, mode, true, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_quant_linear_with_native(
+    ctx: &CudaDriverContext,
+    stream: &CudaStream,
+    kernels: &UnifiedKernels,
+    scratch: &mut GpuQuantScratch,
+    mat: DecodedMatrix,
+    mode: DenseQuantMode,
+    allow_native_gguf: bool,
+) -> Result<QuantLinear, RuntimeError> {
+    upload_quant_linear_inner(ctx, stream, kernels, scratch, mat, mode, true, allow_native_gguf)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1585,6 +1645,20 @@ pub(crate) fn upload_gated_pair(
     up: DecodedMatrix,
     mode: DenseQuantMode,
 ) -> Result<UnifiedGatedPair, RuntimeError> {
+    upload_gated_pair_with_native(ctx, stream, kernels, scratch, gate, up, mode, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_gated_pair_with_native(
+    ctx: &CudaDriverContext,
+    stream: &CudaStream,
+    kernels: &UnifiedKernels,
+    scratch: &mut GpuQuantScratch,
+    gate: DecodedMatrix,
+    up: DecodedMatrix,
+    mode: DenseQuantMode,
+    allow_native_gguf: bool,
+) -> Result<UnifiedGatedPair, RuntimeError> {
     let inter = gate.rows();
     let cols = gate.cols();
     if up.rows() != inter || up.cols() != cols {
@@ -1594,6 +1668,35 @@ pub(crate) fn upload_gated_pair(
             up.cols()
         ))
         .into());
+    }
+    if allow_native_gguf
+        && matches!(gate, DecodedMatrix::RawExl3 { .. })
+        && matches!(up, DecodedMatrix::RawExl3 { .. })
+        && inter.is_multiple_of(128)
+        && cols.is_multiple_of(128)
+        && inter < 32768
+    {
+        let gq = upload_quant_linear_inner(ctx, stream, kernels, scratch, gate, mode, true, true)?;
+        let uq = upload_quant_linear_inner(ctx, stream, kernels, scratch, up, mode, true, true)?;
+        return Ok(UnifiedGatedPair::Exl3 {
+            gate: Box::new(gq),
+            up: Box::new(uq),
+            inter: inter as u32,
+            cols: cols as u32,
+        });
+    }
+    if allow_native_gguf
+        && let (Some((gate_kind, g_bytes, _, _)), Some((up_kind, u_bytes, _, _))) =
+            (raw_gguf_native_parts(&gate), raw_gguf_native_parts(&up))
+    {
+        return Ok(UnifiedGatedPair::GgufNative {
+            gate_w: upload_slice(ctx, stream, g_bytes)?,
+            gate_kind,
+            up_w: upload_slice(ctx, stream, u_bytes)?,
+            up_kind,
+            inter: inter as u32,
+            cols: cols as u32,
+        });
     }
     let eff = effective_quant_mode(mode, cols);
 
@@ -1629,8 +1732,8 @@ pub(crate) fn upload_gated_pair(
         || matches!(gate, DecodedMatrix::RawExl3 { .. })
         || matches!(up, DecodedMatrix::RawExl3 { .. })
     {
-        let gq = upload_quant_linear_inner(ctx, stream, kernels, scratch, gate, eff, false)?;
-        let uq = upload_quant_linear_inner(ctx, stream, kernels, scratch, up, eff, false)?;
+        let gq = upload_quant_linear_inner(ctx, stream, kernels, scratch, gate, eff, false, false)?;
+        let uq = upload_quant_linear_inner(ctx, stream, kernels, scratch, up, eff, false, false)?;
         return match (gq, uq) {
             (QuantLinear::Bf16 { w: gw, .. }, QuantLinear::Bf16 { w: uw, .. }) => {
                 let half = inter * cols * 2;
@@ -2567,6 +2670,20 @@ pub fn load_unified_weights_with_policy(
     mode: DenseQuantMode,
     smart_policy: Option<&SmartQuantPolicy>,
 ) -> Result<UnifiedWeights, RuntimeError> {
+    load_unified_weights_opts(source, cfg, ctx, stream, kernels, mode, smart_policy, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn load_unified_weights_opts(
+    source: &dyn TensorSource,
+    cfg: &ModelConfig,
+    ctx: &CudaDriverContext,
+    stream: &CudaStream,
+    kernels: &UnifiedKernels,
+    mode: DenseQuantMode,
+    smart_policy: Option<&SmartQuantPolicy>,
+    allow_native_gguf: bool,
+) -> Result<UnifiedWeights, RuntimeError> {
     let hidden = cfg.hidden_size as usize;
     let inter = cfg.intermediate_size as usize;
     let mut scratch = GpuQuantScratch::new(ctx, (hidden * inter.max(hidden)).max(65536))?;
@@ -2596,10 +2713,13 @@ pub fn load_unified_weights_with_policy(
     let final_norm = upload_slice(ctx, stream, &final_norm_vec)?;
 
     let num_layers = cfg.layer_kinds.len();
-    let lm_mode = match smart_policy {
+    let mut lm_mode = match smart_policy {
         Some(policy) => resolve_smart_tensor_mode(policy, "lm_head.weight", None, num_layers, mode),
         None => nvfp4_lm_head_mode(mode, num_layers, cfg.vocab_size as usize),
     };
+    if allow_native_gguf && lm_mode == DenseQuantMode::Bf16 && hidden.is_multiple_of(128) {
+        lm_mode = DenseQuantMode::Fp8;
+    }
     let lm_head = match try_load_matrix_candidates(
         source,
         &[
@@ -2608,11 +2728,22 @@ pub fn load_unified_weights_with_policy(
             "language_model.lm_head.weight".into(),
         ],
     )? {
-        Some((_, mat)) => upload_quant_linear(ctx, stream, kernels, &mut scratch, mat, lm_mode)?,
+        Some((_, mat)) => {
+            upload_quant_linear_inner(ctx, stream, kernels, &mut scratch, mat, lm_mode, false, false)?
+        }
         None if cfg.tie_word_embeddings
             || (embed_mat.rows() == cfg.vocab_size as usize && embed_mat.cols() == hidden) =>
         {
-            upload_quant_linear(ctx, stream, kernels, &mut scratch, embed_mat, lm_mode)?
+            upload_quant_linear_inner(
+                ctx,
+                stream,
+                kernels,
+                &mut scratch,
+                embed_mat,
+                lm_mode,
+                false,
+                false,
+            )?
         }
         None => {
             return Err(RuntimeError::MissingTensor(
@@ -2691,9 +2822,25 @@ pub fn load_unified_weights_with_policy(
                 let qb_mode = select_mode("attn_q_b.weight", layer_mode);
                 (
                     None,
-                    Some(upload_quant_linear(ctx, stream, kernels, &mut scratch, qa_mat, qa_mode)?),
+                    Some(upload_quant_linear_with_native(
+                        ctx,
+                        stream,
+                        kernels,
+                        &mut scratch,
+                        qa_mat,
+                        qa_mode,
+                        allow_native_gguf,
+                    )?),
                     Some(upload_slice(ctx, stream, &qa_norm_v)?),
-                    Some(upload_quant_linear(ctx, stream, kernels, &mut scratch, qb_mat, qb_mode)?),
+                    Some(upload_quant_linear_with_native(
+                        ctx,
+                        stream,
+                        kernels,
+                        &mut scratch,
+                        qb_mat,
+                        qb_mode,
+                        allow_native_gguf,
+                    )?),
                 )
             } else {
                 let (_, q_mat) = load_matrix_candidates(
@@ -2702,7 +2849,15 @@ pub fn load_unified_weights_with_policy(
                 )?;
                 let q_mode = select_mode("attn_q.weight", layer_mode);
                 (
-                    Some(upload_quant_linear(ctx, stream, kernels, &mut scratch, q_mat, q_mode)?),
+                    Some(upload_quant_linear_with_native(
+                        ctx,
+                        stream,
+                        kernels,
+                        &mut scratch,
+                        q_mat,
+                        q_mode,
+                        allow_native_gguf,
+                    )?),
                     None,
                     None,
                     None,
@@ -2718,7 +2873,15 @@ pub fn load_unified_weights_with_policy(
                 ),
             )?;
             let kv_a_mode = select_mode("attn_kv_a_mqa.weight", layer_mode);
-            let kv_a_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, kv_a_mat, kv_a_mode)?;
+            let kv_a_proj = upload_quant_linear_with_native(
+                ctx,
+                stream,
+                kernels,
+                &mut scratch,
+                kv_a_mat,
+                kv_a_mode,
+                allow_native_gguf,
+            )?;
 
             let kv_a_norm_v = load_f32_candidates(
                 source,
@@ -2768,7 +2931,15 @@ pub fn load_unified_weights_with_policy(
                 &layer_candidates(l, &["attn_output.weight"], &["self_attn.o_proj.weight"]),
             )?;
             let o_mode = select_mode("attn_output.weight", layer_mode);
-            let mla_o_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, o_mat, o_mode)?;
+            let mla_o_proj = upload_quant_linear_with_native(
+                ctx,
+                stream,
+                kernels,
+                &mut scratch,
+                o_mat,
+                o_mode,
+                allow_native_gguf,
+            )?;
 
             let mla_box = Box::new(UnifiedMlaWeights {
                 inv_freq_dev: mla_inv_freq,
@@ -2850,23 +3021,48 @@ pub fn load_unified_weights_with_policy(
             let v_mode = select_mode("attn_v.weight", layer_mode);
             let o_mode = select_mode("attn_output.weight", layer_mode);
 
-            let q_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, q_mat, q_mode)?;
+            let q_proj = upload_quant_linear_with_native(
+                ctx,
+                stream,
+                kernels,
+                &mut scratch,
+                q_mat,
+                q_mode,
+                allow_native_gguf,
+            )?;
             let k_proj = match k_mat_opt {
-                Some(km) => upload_quant_linear(ctx, stream, kernels, &mut scratch, km, k_mode)?,
+                Some(km) => upload_quant_linear_with_native(
+                    ctx,
+                    stream,
+                    kernels,
+                    &mut scratch,
+                    km,
+                    k_mode,
+                    allow_native_gguf,
+                )?,
                 None => empty_bf16_linear(ctx, stream)?,
             };
             let v_proj = match v_mat {
-                Some(vm) => Some(upload_quant_linear(
+                Some(vm) => Some(upload_quant_linear_with_native(
                     ctx,
                     stream,
                     kernels,
                     &mut scratch,
                     vm,
                     v_mode,
+                    allow_native_gguf,
                 )?),
                 None => None,
             };
-            let o_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, o_mat, o_mode)?;
+            let o_proj = upload_quant_linear_with_native(
+                ctx,
+                stream,
+                kernels,
+                &mut scratch,
+                o_mat,
+                o_mode,
+                allow_native_gguf,
+            )?;
             (q_proj, k_proj, v_proj, o_proj, None)
         };
 
@@ -3076,10 +3272,25 @@ pub fn load_unified_weights_with_policy(
                     {
                         sd_mode = DenseQuantMode::Bf16;
                     }
-                    let sgu =
-                        upload_gated_pair(ctx, stream, kernels, &mut scratch, sg, su, sg_mode)?;
-                    let sdn =
-                        upload_quant_linear(ctx, stream, kernels, &mut scratch, sd, sd_mode)?;
+                    let sgu = upload_gated_pair_with_native(
+                        ctx,
+                        stream,
+                        kernels,
+                        &mut scratch,
+                        sg,
+                        su,
+                        sg_mode,
+                        allow_native_gguf,
+                    )?;
+                    let sdn = upload_quant_linear_with_native(
+                        ctx,
+                        stream,
+                        kernels,
+                        &mut scratch,
+                        sd,
+                        sd_mode,
+                        allow_native_gguf,
+                    )?;
                     (Some(sgu), Some(sdn), s_inter)
                 }
                 None => (None, None, 0),
@@ -3131,9 +3342,25 @@ pub fn load_unified_weights_with_policy(
             {
                 d_mode = DenseQuantMode::Bf16;
             }
-            let gate_up =
-                upload_gated_pair(ctx, stream, kernels, &mut scratch, gate, up, gu_mode)?;
-            let down_q = upload_quant_linear(ctx, stream, kernels, &mut scratch, down, d_mode)?;
+            let gate_up = upload_gated_pair_with_native(
+                ctx,
+                stream,
+                kernels,
+                &mut scratch,
+                gate,
+                up,
+                gu_mode,
+                allow_native_gguf,
+            )?;
+            let down_q = upload_quant_linear_with_native(
+                ctx,
+                stream,
+                kernels,
+                &mut scratch,
+                down,
+                d_mode,
+                allow_native_gguf,
+            )?;
             UnifiedFfnWeights::Dense {
                 gate_up,
                 down: down_q,

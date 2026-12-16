@@ -66,10 +66,12 @@ pub fn build_transformer_module(target: PtxTarget) -> String {
         emit_sage2pp_prefill_causal(k, true);
     });
     m.add_kernel("logit_softcap_f32", emit_logit_softcap_f32);
+    m.add_kernel("act_mul_bf16", emit_act_mul_bf16);
     m.add_kernel("mla_split_q_bf16", emit_mla_split_q_bf16);
     m.add_kernel("mla_kv_rope_append_bf16", emit_mla_kv_rope_append_bf16);
     m.add_kernel("mla_absorb_q_bf16", emit_mla_absorb_q_bf16);
-    m.add_kernel("mla_latent_decode_bf16", emit_mla_latent_decode_bf16);
+    m.add_kernel("mla_latent_decode_bf16", |k| emit_mla_latent_decode_impl(k, false));
+    m.add_kernel("mla_latent_decode_ptr_bf16", |k| emit_mla_latent_decode_impl(k, true));
     m.add_kernel("mla_project_v_bf16", emit_mla_project_v_bf16);
     m.add_kernel("quest_update_page_bounds_bf16", emit_quest_update_page_bounds_bf16);
     m.add_kernel("quest_score_pages_bf16", emit_quest_score_pages_bf16);
@@ -4607,13 +4609,24 @@ fn emit_mla_absorb_q_bf16(k: &mut PtxKernel) {
 /// (`[seq_len, d_kv_lora + d_rope]` BF16) given `q_absorbed` (`[num_heads, d_kv_lora]` BF16)
 /// and `q_rope` (`[num_heads, d_rope]` BF16), writing `out_latent` (`[num_heads, d_kv_lora]` F32).
 /// Grid: `(num_heads, 1, 1)`, Block: `128`, Static SMEM: `5136 B`.
-fn emit_mla_latent_decode_bf16(k: &mut PtxKernel) {
+fn emit_mla_latent_decode_impl(k: &mut PtxKernel, use_seq_ptr: bool) {
     let q_absorbed = k.param_u64("q_absorbed");
     let q_rope = k.param_u64("q_rope");
     let latent_kv = k.param_u64("latent_kv");
     let out_latent = k.param_u64("out_latent");
     let num_heads = k.param_u32("num_heads");
-    let seq_len = k.param_u32("seq_len");
+    let seq_len = if use_seq_ptr {
+        let seq_len_ptr = k.param_u64("seq_len_ptr");
+        let seq_len_imm = k.param_u32("seq_len_imm");
+        let sl = k.reg(PtxType::U32);
+        let p_sp = k.reg(PtxType::Pred);
+        k.emit(format!("mov.u32 {sl}, {seq_len_imm};"));
+        k.emit(format!("setp.ne.u64 {p_sp}, {seq_len_ptr}, 0;"));
+        k.emit(format!("@{p_sp} ld.global.u32 {sl}, [{seq_len_ptr}];"));
+        sl
+    } else {
+        k.param_u32("seq_len")
+    };
     let d_kv_lora = k.param_u32("d_kv_lora");
     let d_rope = k.param_u32("d_rope");
     let scale = k.param_f32("scale");
@@ -4981,6 +4994,66 @@ fn emit_mla_project_v_bf16(k: &mut PtxKernel) {
     let bf = k.f32_to_bf16(tot);
     let op = k.addr_add_u32_elem(out_v, hv_row, 2);
     k.emit(format!("@{p_l0} st.global.b16 [{op}], {bf};"));
+
+    k.emit_label(&l_done);
+    k.pdl_launch_dependents();
+    k.ret();
+}
+
+/// Elementwise BF16 gated activation: `out[i] = bf16(act(gate[i]) * up[i])`.
+/// `is_geglu == 0` -> SiLU (SwiGLU), `is_geglu != 0` -> GeLU-tanh (GeGLU).
+/// Grid: `(ceil(count / 256), 1, 1)`, Block: `256`.
+fn emit_act_mul_bf16(k: &mut PtxKernel) {
+    let gate = k.param_u64("gate");
+    let up = k.param_u64("up");
+    let out = k.param_u64("out");
+    let count = k.param_u32("count");
+    let is_geglu = k.param_u32("is_geglu");
+
+    k.set_maxntid(256);
+    let tid = k.tid_x();
+    let cid = k.ctaid_x();
+    let idx = k.reg(PtxType::U32);
+    k.emit(format!("mad.lo.u32 {idx}, {cid}, 256, {tid};"));
+
+    let l_done = k.label("actmul_done");
+    let p_oob = k.reg(PtxType::Pred);
+    k.emit(format!("setp.ge.u32 {p_oob}, {idx}, {count};"));
+    k.bra_if(p_oob, &l_done);
+    k.pdl_wait();
+
+    let gp = k.addr_add_u32_elem(gate, idx, 2);
+    let up_p = k.addr_add_u32_elem(up, idx, 2);
+    let op = k.addr_add_u32_elem(out, idx, 2);
+    let gr = k.reg(PtxType::U16);
+    let ur = k.reg(PtxType::U16);
+    k.emit(format!("ld.global.nc.u16 {gr}, [{gp}];"));
+    k.emit(format!("ld.global.nc.u16 {ur}, [{up_p}];"));
+    let gf = k.bf16_to_f32(gr);
+    let uf = k.bf16_to_f32(ur);
+
+    let act_v = k.reg(PtxType::F32);
+    let p_ge = k.reg(PtxType::Pred);
+    let l_ge = k.label("actmul_ge");
+    let l_mul = k.label("actmul_mul");
+    k.emit(format!("setp.ne.u32 {p_ge}, {is_geglu}, 0;"));
+    k.bra_if(p_ge, &l_ge);
+    {
+        let s = k.silu_f32(gf);
+        k.emit(format!("mov.f32 {act_v}, {s};"));
+        k.bra(&l_mul);
+    }
+    k.emit_label(&l_ge);
+    {
+        let g = k.gelu_tanh_f32(gf);
+        k.emit(format!("mov.f32 {act_v}, {g};"));
+    }
+    k.emit_label(&l_mul);
+
+    let prod = k.reg(PtxType::F32);
+    k.emit(format!("mul.f32 {prod}, {act_v}, {uf};"));
+    let bf = k.f32_to_bf16(prod);
+    k.emit(format!("st.global.b16 [{op}], {bf};"));
 
     k.emit_label(&l_done);
     k.pdl_launch_dependents();

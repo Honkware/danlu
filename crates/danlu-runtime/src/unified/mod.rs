@@ -540,6 +540,9 @@ pub struct UnifiedKernels {
     pub gemv_q6k_t1_bf16: CudaFunction,
     pub dequant_q8_0_to_bf16: CudaFunction,
     pub gemv_q8_0_t1_bf16: CudaFunction,
+    pub quantize_x_bf16_to_q8_1: CudaFunction,
+    pub gemv_q4k_q8_1_t1_bf16: CudaFunction,
+    pub gemv_q6k_q8_1_t1_bf16: CudaFunction,
     pub dequant_exl3_mul1_tiles_bf16: CudaFunction,
     pub exl3_wht128_rows_suh_bf16: CudaFunction,
     pub exl3_wht128_cols_svh_bf16: CudaFunction,
@@ -548,15 +551,19 @@ pub struct UnifiedKernels {
     pub gemv_exl3_kbit_batch_bf16: CudaFunction,
     pub gemm_exl3_mt8_bf16: CudaFunction,
     pub exl3_4bit_splitk_part_f32: CudaFunction,
+    pub exl3_3bit_splitk_part_f32: CudaFunction,
+    pub exl3_kbit_splitk_part_f32: CudaFunction,
     pub exl3_splitk_wht128_svh_bf16: CudaFunction,
     pub moe_up_act_exl3_t1: CudaFunction,
     pub moe_down_combine_exl3_t1: CudaFunction,
     pub moe_up_act_exl3_dedup: CudaFunction,
     pub moe_down_combine_exl3_dedup: CudaFunction,
+    pub act_mul_bf16: CudaFunction,
     pub mla_split_q_bf16: CudaFunction,
     pub mla_kv_rope_append_bf16: CudaFunction,
     pub mla_absorb_q_bf16: CudaFunction,
     pub mla_latent_decode_bf16: CudaFunction,
+    pub mla_latent_decode_ptr_bf16: CudaFunction,
     pub mla_project_v_bf16: CudaFunction,
     pub quest_update_page_bounds_bf16: CudaFunction,
     pub quest_score_pages_bf16: CudaFunction,
@@ -640,6 +647,9 @@ impl UnifiedKernels {
         let dequant_q8_0_to_bf16 = m_gguf.function("dequant_q8_0_to_bf16")?;
         let gemv_q8_0_t1_bf16 = m_gguf.function("gemv_q8_0_t1_bf16")?;
         gemv_q8_0_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
+        let quantize_x_bf16_to_q8_1 = m_gguf.function("quantize_x_bf16_to_q8_1")?;
+        let gemv_q4k_q8_1_t1_bf16 = m_gguf.function("gemv_q4k_q8_1_t1_bf16")?;
+        let gemv_q6k_q8_1_t1_bf16 = m_gguf.function("gemv_q6k_q8_1_t1_bf16")?;
 
         let dequant_exl3_mul1_tiles_bf16 = m_exl3.function("dequant_exl3_mul1_tiles_bf16")?;
         let exl3_wht128_rows_suh_bf16 = m_exl3.function("exl3_wht128_rows_suh_bf16")?;
@@ -755,6 +765,9 @@ impl UnifiedKernels {
             gemv_q6k_t1_bf16,
             dequant_q8_0_to_bf16,
             gemv_q8_0_t1_bf16,
+            quantize_x_bf16_to_q8_1,
+            gemv_q4k_q8_1_t1_bf16,
+            gemv_q6k_q8_1_t1_bf16,
             dequant_exl3_mul1_tiles_bf16,
             exl3_wht128_rows_suh_bf16,
             exl3_wht128_cols_svh_bf16,
@@ -763,15 +776,19 @@ impl UnifiedKernels {
             gemv_exl3_kbit_batch_bf16: m_exl3.function("gemv_exl3_kbit_batch_bf16")?,
             gemm_exl3_mt8_bf16: m_exl3.function("gemm_exl3_mt8_bf16")?,
             exl3_4bit_splitk_part_f32: m_exl3.function("exl3_4bit_splitk_part_f32")?,
+            exl3_3bit_splitk_part_f32: m_exl3.function("exl3_3bit_splitk_part_f32")?,
+            exl3_kbit_splitk_part_f32: m_exl3.function("exl3_kbit_splitk_part_f32")?,
             exl3_splitk_wht128_svh_bf16: m_exl3.function("exl3_splitk_wht128_svh_bf16")?,
             moe_up_act_exl3_t1: m_exl3.function("moe_up_act_exl3_t1")?,
             moe_down_combine_exl3_t1: m_exl3.function("moe_down_combine_exl3_t1")?,
             moe_up_act_exl3_dedup: m_exl3.function("moe_up_act_exl3_dedup")?,
             moe_down_combine_exl3_dedup: m_exl3.function("moe_down_combine_exl3_dedup")?,
+            act_mul_bf16: m_tr.function("act_mul_bf16")?,
             mla_split_q_bf16: m_tr.function("mla_split_q_bf16")?,
             mla_kv_rope_append_bf16: m_tr.function("mla_kv_rope_append_bf16")?,
             mla_absorb_q_bf16: m_tr.function("mla_absorb_q_bf16")?,
             mla_latent_decode_bf16: m_tr.function("mla_latent_decode_bf16")?,
+            mla_latent_decode_ptr_bf16: m_tr.function("mla_latent_decode_ptr_bf16")?,
             mla_project_v_bf16: m_tr.function("mla_project_v_bf16")?,
             quest_update_page_bounds_bf16: m_tr.function("quest_update_page_bounds_bf16")?,
             quest_score_pages_bf16: m_tr.function("quest_score_pages_bf16")?,

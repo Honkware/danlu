@@ -12,7 +12,7 @@ use crate::unified::kv_cache::{
 use crate::unified::mtp::MtpEagleHead;
 use crate::unified::weights::{
     UnifiedExperts, UnifiedFfnWeights, UnifiedGatedPair, UnifiedMoeWeights, UnifiedWeights,
-    load_unified_weights,
+    load_unified_weights_opts,
 };
 use crate::unified::{
     UnifiedKernels, UnifiedOptions, resolve_auto_quant, should_enable_pdl,
@@ -55,6 +55,7 @@ pub struct UnifiedScratch {
     pub attn_out: CudaBuffer,
     pub branch_out: CudaBuffer,
     pub ffn_h: CudaBuffer,
+    pub ffn_up_tmp: CudaBuffer,
     pub router_logits: CudaBuffer,
     pub topk_ids: CudaBuffer,
     pub topk_weights: CudaBuffer,
@@ -166,6 +167,7 @@ impl UnifiedScratch {
         let attn_out = ctx.alloc(max_t_chunk * max_q_dim * 2)?;
         let branch_out = ctx.alloc(max_t_chunk * hidden * 2)?;
         let ffn_h = ctx.alloc(max_t_chunk * max_inter * 2)?;
+        let ffn_up_tmp = ctx.alloc(max_t_chunk * max_inter * 2)?;
 
         let router_logits = ctx.alloc((max_t_chunk * moe_ne * 4).max(4))?;
         let topk_ids = ctx.alloc((max_t_chunk * moe_tk * 4).max(4))?;
@@ -263,6 +265,7 @@ impl UnifiedScratch {
             + attn_out.bytes
             + branch_out.bytes
             + ffn_h.bytes
+            + ffn_up_tmp.bytes
             + router_logits.bytes
             + topk_ids.bytes
             + topk_weights.bytes
@@ -321,6 +324,7 @@ impl UnifiedScratch {
             attn_out,
             branch_out,
             ffn_h,
+            ffn_up_tmp,
             router_logits,
             topk_ids,
             topk_weights,
@@ -830,6 +834,89 @@ pub(crate) fn launch_linear(
                 }
                 return Ok(());
             }
+            if t_count == 1
+                && exl3_splitk_part_ptr != 0
+                && n_u.is_multiple_of(128)
+                && c_u.is_multiple_of(128)
+                && row_blocks < 256
+                && k_tiles >= 2
+            {
+                let mut k_splits = (256u32 / row_blocks.max(1)).clamp(2, 8).min(k_tiles);
+                let mut part_p = exl3_splitk_part_ptr;
+                if kb_u == 4 || kb_u == 3 {
+                    let part_fn = if kb_u == 4 {
+                        &kernels.exl3_4bit_splitk_part_f32
+                    } else {
+                        &kernels.exl3_3bit_splitk_part_f32
+                    };
+                    let mut part_params = [
+                        std::ptr::addr_of_mut!(xp).cast(),
+                        std::ptr::addr_of_mut!(tp).cast(),
+                        std::ptr::addr_of_mut!(suhp).cast(),
+                        std::ptr::addr_of_mut!(part_p).cast(),
+                        std::ptr::addr_of_mut!(t_reg).cast(),
+                        std::ptr::addr_of_mut!(n_u).cast(),
+                        std::ptr::addr_of_mut!(c_u).cast(),
+                        std::ptr::addr_of_mut!(cb_u).cast(),
+                        std::ptr::addr_of_mut!(k_splits).cast(),
+                    ];
+                    // SAFETY: exl3_{4,3}bit_splitk_part_f32 uses 2560 B static SMEM across (rows/128, k_splits, t_u), 128 threads/CTA.
+                    unsafe {
+                        part_fn.launch(
+                            (row_blocks, k_splits, t_u),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            false,
+                            &mut part_params,
+                        )?;
+                    }
+                } else {
+                    let mut part_params = [
+                        std::ptr::addr_of_mut!(xp).cast(),
+                        std::ptr::addr_of_mut!(tp).cast(),
+                        std::ptr::addr_of_mut!(suhp).cast(),
+                        std::ptr::addr_of_mut!(part_p).cast(),
+                        std::ptr::addr_of_mut!(t_reg).cast(),
+                        std::ptr::addr_of_mut!(n_u).cast(),
+                        std::ptr::addr_of_mut!(c_u).cast(),
+                        std::ptr::addr_of_mut!(kb_u).cast(),
+                        std::ptr::addr_of_mut!(cb_u).cast(),
+                        std::ptr::addr_of_mut!(k_splits).cast(),
+                    ];
+                    // SAFETY: exl3_kbit_splitk_part_f32 uses 2560 B static SMEM across (rows/128, k_splits, t_u), 128 threads/CTA.
+                    unsafe {
+                        kernels.exl3_kbit_splitk_part_f32.launch(
+                            (row_blocks, k_splits, t_u),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            false,
+                            &mut part_params,
+                        )?;
+                    }
+                }
+                let mut red_params = [
+                    std::ptr::addr_of_mut!(part_p).cast(),
+                    std::ptr::addr_of_mut!(svhp).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(k_splits).cast(),
+                ];
+                // SAFETY: exl3_splitk_wht128_svh_bf16 reduces k_splits partials across (rows/128, t_u, 1), 32 threads/CTA.
+                unsafe {
+                    kernels.exl3_splitk_wht128_svh_bf16.launch(
+                        (row_blocks, t_u, 1),
+                        (32, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut red_params,
+                    )?;
+                }
+                return Ok(());
+            }
             if kb_u != 4 {
                 let mut params = [
                     std::ptr::addr_of_mut!(xp).cast(),
@@ -856,58 +943,6 @@ pub(crate) fn launch_linear(
                 }
                 return Ok(());
             }
-            if t_count == 1
-                && exl3_splitk_part_ptr != 0
-                && n_u.is_multiple_of(128)
-                && c_u.is_multiple_of(128)
-                && row_blocks < 256
-                && k_tiles >= 2
-            {
-                let mut k_splits = (256u32 / row_blocks.max(1)).clamp(2, 8).min(k_tiles);
-                let mut part_p = exl3_splitk_part_ptr;
-                let mut part_params = [
-                    std::ptr::addr_of_mut!(xp).cast(),
-                    std::ptr::addr_of_mut!(tp).cast(),
-                    std::ptr::addr_of_mut!(suhp).cast(),
-                    std::ptr::addr_of_mut!(part_p).cast(),
-                    std::ptr::addr_of_mut!(t_reg).cast(),
-                    std::ptr::addr_of_mut!(n_u).cast(),
-                    std::ptr::addr_of_mut!(c_u).cast(),
-                    std::ptr::addr_of_mut!(cb_u).cast(),
-                    std::ptr::addr_of_mut!(k_splits).cast(),
-                ];
-                // SAFETY: exl3_4bit_splitk_part_f32 uses 2560 B static SMEM across (rows/128, k_splits, t_u), 128 threads/CTA.
-                unsafe {
-                    kernels.exl3_4bit_splitk_part_f32.launch(
-                        (row_blocks, k_splits, t_u),
-                        (128, 1, 1),
-                        0,
-                        stream,
-                        false,
-                        &mut part_params,
-                    )?;
-                }
-                let mut red_params = [
-                    std::ptr::addr_of_mut!(part_p).cast(),
-                    std::ptr::addr_of_mut!(svhp).cast(),
-                    std::ptr::addr_of_mut!(op).cast(),
-                    std::ptr::addr_of_mut!(t_reg).cast(),
-                    std::ptr::addr_of_mut!(n_u).cast(),
-                    std::ptr::addr_of_mut!(k_splits).cast(),
-                ];
-                // SAFETY: exl3_splitk_wht128_svh_bf16 reduces k_splits partials across (rows/128, t_u, 1), 32 threads/CTA.
-                unsafe {
-                    kernels.exl3_splitk_wht128_svh_bf16.launch(
-                        (row_blocks, t_u, 1),
-                        (32, 1, 1),
-                        0,
-                        stream,
-                        false,
-                        &mut red_params,
-                    )?;
-                }
-                return Ok(());
-            }
             let mut params = [
                 std::ptr::addr_of_mut!(xp).cast(),
                 std::ptr::addr_of_mut!(tp).cast(),
@@ -929,6 +964,44 @@ pub(crate) fn launch_linear(
                     false,
                     &mut params,
                 )?;
+            }
+            Ok(())
+        }
+        QuantLinear::GgufNative {
+            w,
+            kind,
+            rows,
+            cols,
+        } => {
+            if epi != LinearEpilogue::StoreBf16 {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "unsupported GgufNative linear epilogue {epi:?}"
+                )));
+            }
+            let r_u = *rows;
+            let c_u = *cols;
+            let w_p = w.dev_ptr();
+            for ti in 0..t_count {
+                let x_ti = x + (ti * (c_u as usize) * 2) as u64;
+                let y_ti = out + (ti * (r_u as usize) * 2) as u64;
+                if exl3_splitk_part_ptr != 0
+                    && matches!(kind, GgufNativeKind::Q4K | GgufNativeKind::Q6K)
+                {
+                    launch_quantize_x_q8_1(stream, kernels, x_ti, exl3_splitk_part_ptr, c_u, pdl)?;
+                    launch_gguf_native_gemv_q8_1_t1(
+                        stream,
+                        kernels,
+                        *kind,
+                        exl3_splitk_part_ptr,
+                        w_p,
+                        y_ti,
+                        r_u,
+                        c_u,
+                        pdl,
+                    )?;
+                } else {
+                    launch_gguf_native_gemv_t1(stream, kernels, *kind, x_ti, w_p, y_ti, r_u, c_u, pdl)?;
+                }
             }
             Ok(())
         }
@@ -1117,14 +1190,7 @@ fn launch_linear_kway_nvfp4_unified(
     Ok(true)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GgufNativeKind {
-    Q4K,
-    Iq4Xs,
-    Q5K,
-    Q6K,
-    Q8_0,
-}
+pub use crate::qwen4::GgufNativeKind;
 
 /// Launches native CUDA PTX GGUF block dequantization into BF16 (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`).
 pub fn launch_gguf_native_dequant(
@@ -1168,6 +1234,84 @@ pub fn launch_gguf_native_dequant(
             pdl,
             &mut params,
         )?;
+    }
+    Ok(())
+}
+
+/// Pre-quantizes BF16 activation vector `x_bf16_ptr[cols]` once into L2-cached `x_q8_1_ptr`.
+pub fn launch_quantize_x_q8_1(
+    stream: &CudaStream,
+    kernels: &UnifiedKernels,
+    x_bf16_ptr: u64,
+    x_q8_1_ptr: u64,
+    cols: u32,
+    pdl: bool,
+) -> Result<(), RuntimeError> {
+    if cols == 0 {
+        return Ok(());
+    }
+    let mut xp = x_bf16_ptr;
+    let mut qp = x_q8_1_ptr;
+    let mut c_u = cols;
+    let mut params = [
+        std::ptr::addr_of_mut!(xp).cast(),
+        std::ptr::addr_of_mut!(qp).cast(),
+        std::ptr::addr_of_mut!(c_u).cast(),
+    ];
+    // SAFETY: quantize_x_bf16_to_q8_1 quantizes 128 elements/CTA (4 warps x 32) into x_q8_1_ptr.
+    unsafe {
+        kernels.quantize_x_bf16_to_q8_1.launch(
+            (cols.div_ceil(128), 1, 1),
+            (128, 1, 1),
+            0,
+            stream,
+            pdl,
+            &mut params,
+        )?;
+    }
+    Ok(())
+}
+
+/// Launches zero-SMEM L2-cached `Q8_1`-x-weight `dp4a` T=1 GEMV for `Q4_K` (8 rows/CTA) or `Q6_K` (4 rows/CTA).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_gguf_native_gemv_q8_1_t1(
+    stream: &CudaStream,
+    kernels: &UnifiedKernels,
+    kind: GgufNativeKind,
+    x_q8_1_ptr: u64,
+    w_ptr: u64,
+    y_bf16_ptr: u64,
+    rows: u32,
+    cols: u32,
+    pdl: bool,
+) -> Result<(), RuntimeError> {
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    let (func, grid_x) = match kind {
+        GgufNativeKind::Q4K => (&kernels.gemv_q4k_q8_1_t1_bf16, rows.div_ceil(8)),
+        GgufNativeKind::Q6K => (&kernels.gemv_q6k_q8_1_t1_bf16, rows.div_ceil(8)),
+        _ => {
+            return Err(RuntimeError::InvalidPlan(format!(
+                "pre-quantized Q8_1 GEMV not implemented for {kind:?}"
+            )));
+        }
+    };
+    let mut xp = x_q8_1_ptr;
+    let mut wp = w_ptr;
+    let mut yp = y_bf16_ptr;
+    let mut r_u = rows;
+    let mut c_u = cols;
+    let mut params = [
+        std::ptr::addr_of_mut!(xp).cast(),
+        std::ptr::addr_of_mut!(wp).cast(),
+        std::ptr::addr_of_mut!(yp).cast(),
+        std::ptr::addr_of_mut!(r_u).cast(),
+        std::ptr::addr_of_mut!(c_u).cast(),
+    ];
+    // SAFETY: zero-SMEM Q8_1 GEMV reads L2-cached x_q8_1_ptr and emits 8 (Q4_K) or 4 (Q6_K) rows/CTA.
+    unsafe {
+        func.launch((grid_x, 1, 1), (128, 1, 1), 0, stream, pdl, &mut params)?;
     }
     Ok(())
 }
@@ -1325,6 +1469,8 @@ pub(crate) fn launch_gated_pair(
     pair: &UnifiedGatedPair,
     x: u64,
     out: u64,
+    up_tmp: u64,
+    x_q8_1_ptr: u64,
     t_count: usize,
     epi: LinearEpilogue,
     pdl: bool,
@@ -1595,6 +1741,116 @@ pub(crate) fn launch_gated_pair(
                     stream,
                     pdl,
                     &mut params,
+                )?;
+            }
+            Ok(())
+        }
+        UnifiedGatedPair::GgufNative {
+            gate_w,
+            gate_kind,
+            up_w,
+            up_kind,
+            inter,
+            cols,
+        } => {
+            let r_u = *inter;
+            let c_u = *cols;
+            let gw_p = gate_w.dev_ptr();
+            let uw_p = up_w.dev_ptr();
+            let both_fast = matches!(gate_kind, GgufNativeKind::Q4K | GgufNativeKind::Q6K)
+                && matches!(up_kind, GgufNativeKind::Q4K | GgufNativeKind::Q6K);
+            for ti in 0..t_count {
+                let x_ti = x + (ti * (c_u as usize) * 2) as u64;
+                let g_ti = out + (ti * (r_u as usize) * 2) as u64;
+                let u_ti = up_tmp + (ti * (r_u as usize) * 2) as u64;
+                if both_fast && x_q8_1_ptr != 0 {
+                    launch_quantize_x_q8_1(stream, kernels, x_ti, x_q8_1_ptr, c_u, pdl)?;
+                    launch_gguf_native_gemv_q8_1_t1(
+                        stream, kernels, *gate_kind, x_q8_1_ptr, gw_p, g_ti, r_u, c_u, pdl,
+                    )?;
+                    launch_gguf_native_gemv_q8_1_t1(
+                        stream, kernels, *up_kind, x_q8_1_ptr, uw_p, u_ti, r_u, c_u, pdl,
+                    )?;
+                } else {
+                    launch_gguf_native_gemv_t1(stream, kernels, *gate_kind, x_ti, gw_p, g_ti, r_u, c_u, pdl)?;
+                    launch_gguf_native_gemv_t1(stream, kernels, *up_kind, x_ti, uw_p, u_ti, r_u, c_u, pdl)?;
+                }
+            }
+            let mut g_p = out;
+            let mut u_p = up_tmp;
+            let mut o_p = out;
+            let mut count_u = t_u * r_u;
+            let mut is_geglu = u32::from(matches!(epi, LinearEpilogue::GeGluPair));
+            let mut act_params = [
+                std::ptr::addr_of_mut!(g_p).cast(),
+                std::ptr::addr_of_mut!(u_p).cast(),
+                std::ptr::addr_of_mut!(o_p).cast(),
+                std::ptr::addr_of_mut!(count_u).cast(),
+                std::ptr::addr_of_mut!(is_geglu).cast(),
+            ];
+            // SAFETY: act_mul_bf16 computes out[i] = act(gate[i]) * up[i] across count_u BF16 elements.
+            unsafe {
+                kernels.act_mul_bf16.launch(
+                    (count_u.div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    pdl,
+                    &mut act_params,
+                )?;
+            }
+            Ok(())
+        }
+        UnifiedGatedPair::Exl3 {
+            gate,
+            up,
+            inter,
+            ..
+        } => {
+            let r_u = *inter;
+            launch_linear(
+                stream,
+                kernels,
+                gate,
+                x,
+                out,
+                x_q8_1_ptr,
+                t_count,
+                LinearEpilogue::StoreBf16,
+                pdl,
+            )?;
+            launch_linear(
+                stream,
+                kernels,
+                up,
+                x,
+                up_tmp,
+                x_q8_1_ptr,
+                t_count,
+                LinearEpilogue::StoreBf16,
+                pdl,
+            )?;
+            let mut g_p = out;
+            let mut u_p = up_tmp;
+            let mut o_p = out;
+            let mut count_u = t_u * r_u;
+            let mut is_geglu = u32::from(matches!(epi, LinearEpilogue::GeGluPair));
+            let mut act_params = [
+                std::ptr::addr_of_mut!(g_p).cast(),
+                std::ptr::addr_of_mut!(u_p).cast(),
+                std::ptr::addr_of_mut!(o_p).cast(),
+                std::ptr::addr_of_mut!(count_u).cast(),
+                std::ptr::addr_of_mut!(is_geglu).cast(),
+            ];
+            // SAFETY: act_mul_bf16 computes out[i] = act(gate[i]) * up[i] across count_u BF16 elements.
+            unsafe {
+                kernels.act_mul_bf16.launch(
+                    (count_u.div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    pdl,
+                    &mut act_params,
                 )?;
             }
             Ok(())
@@ -2318,6 +2574,8 @@ fn launch_moe_ffn(
             shared_gu,
             x_p,
             scratch.shared_h.dev_ptr(),
+            scratch.ffn_up_tmp.dev_ptr(),
+            scratch.exl3_splitk_part.dev_ptr(),
             t_count,
             epi,
             pdl,
@@ -2399,12 +2657,31 @@ impl UnifiedEngine {
 
         let (free_vram, _) = ctx.mem_free_total()?;
         let quant_mode = resolve_auto_quant(&cfg, target, free_vram, opts.quant);
-        let weights = load_unified_weights(source, &cfg, &ctx, &stream, &kernels, quant_mode)?;
+        let prefer_native_gguf = opts.quant == crate::unified::UnifiedQuantPref::Auto
+            && ([
+                "blk.0.attn_q.weight",
+                "blk.0.ffn_gate.weight",
+                "blk.0.attn_kv_a_mqa.weight",
+            ]
+            .iter()
+            .any(|name| source.tensor_meta(name).and_then(|m| m.ggml_type).is_some())
+                || [
+                    "model.layers.0.self_attn.q_proj.trellis",
+                    "model.layers.0.mlp.gate_proj.trellis",
+                ]
+                .iter()
+                .any(|name| source.tensor_meta(name).is_some()));
+        let weights = load_unified_weights_opts(
+            source,
+            &cfg,
+            &ctx,
+            &stream,
+            &kernels,
+            quant_mode,
+            None,
+            prefer_native_gguf,
+        )?;
 
-        let mut opts = opts;
-        if cfg.mla.is_some() {
-            opts.use_graphs = false;
-        }
         let max_slots = opts.max_slots.clamp(1, 32);
         let max_seq_len = opts.max_seq_len.clamp(64, cfg.max_seq_len.max(64) as usize);
         let desired_pages_per_slot = max_seq_len.div_ceil(UNIFIED_KV_PAGE_TOKENS).max(2);
@@ -2559,7 +2836,7 @@ impl UnifiedEngine {
     }
 
     pub fn set_use_graphs(&mut self, use_graphs: bool) {
-        self.opts.use_graphs = use_graphs && self.config.mla.is_none();
+        self.opts.use_graphs = use_graphs;
     }
 
     pub fn set_quest_page_budget(&mut self, budget: Option<usize>) {
@@ -3240,27 +3517,54 @@ impl UnifiedEngine {
                         )?;
                     }
 
-                    let mut dec_params = [
-                        std::ptr::addr_of_mut!(q_abs_p).cast(),
-                        std::ptr::addr_of_mut!(qr_ti).cast(),
-                        std::ptr::addr_of_mut!(latent_kv_p).cast(),
-                        std::ptr::addr_of_mut!(out_lat_p).cast(),
-                        std::ptr::addr_of_mut!(n_heads).cast(),
-                        std::ptr::addr_of_mut!(cur_seq).cast(),
-                        std::ptr::addr_of_mut!(d_kv_lora).cast(),
-                        std::ptr::addr_of_mut!(d_rope).cast(),
-                        std::ptr::addr_of_mut!(mla_scale).cast(),
-                    ];
-                    // SAFETY: mla_latent_decode_bf16 attends over latent_kv[0..cur_seq] into scratch.mla_out_latent.
-                    unsafe {
-                        kernels.mla_latent_decode_bf16.launch(
-                            (n_heads, 1, 1),
-                            (128, 1, 1),
-                            0,
-                            stream,
-                            pdl,
-                            &mut dec_params,
-                        )?;
+                    if t_count == 1 && seq_len_ptr != 0 {
+                        let mut sl_p = seq_len_ptr;
+                        let mut dec_params = [
+                            std::ptr::addr_of_mut!(q_abs_p).cast(),
+                            std::ptr::addr_of_mut!(qr_ti).cast(),
+                            std::ptr::addr_of_mut!(latent_kv_p).cast(),
+                            std::ptr::addr_of_mut!(out_lat_p).cast(),
+                            std::ptr::addr_of_mut!(n_heads).cast(),
+                            std::ptr::addr_of_mut!(sl_p).cast(),
+                            std::ptr::addr_of_mut!(cur_seq).cast(),
+                            std::ptr::addr_of_mut!(d_kv_lora).cast(),
+                            std::ptr::addr_of_mut!(d_rope).cast(),
+                            std::ptr::addr_of_mut!(mla_scale).cast(),
+                        ];
+                        // SAFETY: mla_latent_decode_ptr_bf16 reads live seq_len from seq_len_ptr for CUDA graph replay.
+                        unsafe {
+                            kernels.mla_latent_decode_ptr_bf16.launch(
+                                (n_heads, 1, 1),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                pdl,
+                                &mut dec_params,
+                            )?;
+                        }
+                    } else {
+                        let mut dec_params = [
+                            std::ptr::addr_of_mut!(q_abs_p).cast(),
+                            std::ptr::addr_of_mut!(qr_ti).cast(),
+                            std::ptr::addr_of_mut!(latent_kv_p).cast(),
+                            std::ptr::addr_of_mut!(out_lat_p).cast(),
+                            std::ptr::addr_of_mut!(n_heads).cast(),
+                            std::ptr::addr_of_mut!(cur_seq).cast(),
+                            std::ptr::addr_of_mut!(d_kv_lora).cast(),
+                            std::ptr::addr_of_mut!(d_rope).cast(),
+                            std::ptr::addr_of_mut!(mla_scale).cast(),
+                        ];
+                        // SAFETY: mla_latent_decode_bf16 attends over latent_kv[0..cur_seq] into scratch.mla_out_latent.
+                        unsafe {
+                            kernels.mla_latent_decode_bf16.launch(
+                                (n_heads, 1, 1),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                pdl,
+                                &mut dec_params,
+                            )?;
+                        }
                     }
 
                     let mut pv_params = [
@@ -3332,40 +3636,110 @@ impl UnifiedEngine {
             };
             if !fused_qkv {
                 let exl3_sk = scratch.exl3_splitk_part.dev_ptr();
-                launch_linear(
-                    stream,
-                    kernels,
-                    &lw.q_proj,
-                    xnorm_p,
-                    q_p,
-                    exl3_sk,
-                    t_count,
-                    LinearEpilogue::StoreBf16,
-                    pdl,
-                )?;
-                launch_linear(
-                    stream,
-                    kernels,
-                    &lw.k_proj,
-                    xnorm_p,
-                    k_p,
-                    exl3_sk,
-                    t_count,
-                    LinearEpilogue::StoreBf16,
-                    pdl,
-                )?;
-                if let Some(ref vp) = lw.v_proj {
+                let hoisted_q8_1 = if t_count == 1 && exl3_sk != 0 {
+                    match (&lw.q_proj, &lw.k_proj, lw.v_proj.as_ref()) {
+                        (
+                            QuantLinear::GgufNative {
+                                w: qw,
+                                kind: qk,
+                                rows: qr,
+                                cols: qc,
+                            },
+                            QuantLinear::GgufNative {
+                                w: kw,
+                                kind: kk,
+                                rows: kr,
+                                cols: kc,
+                            },
+                            Some(QuantLinear::GgufNative {
+                                w: vw,
+                                kind: vk,
+                                rows: vr,
+                                cols: vc,
+                            }),
+                        ) if *qc == *kc
+                            && *qc == *vc
+                            && matches!(qk, GgufNativeKind::Q4K | GgufNativeKind::Q6K)
+                            && matches!(kk, GgufNativeKind::Q4K | GgufNativeKind::Q6K)
+                            && matches!(vk, GgufNativeKind::Q4K | GgufNativeKind::Q6K) =>
+                        {
+                            launch_quantize_x_q8_1(stream, kernels, xnorm_p, exl3_sk, *qc, pdl)?;
+                            launch_gguf_native_gemv_q8_1_t1(
+                                stream,
+                                kernels,
+                                *qk,
+                                exl3_sk,
+                                qw.dev_ptr(),
+                                q_p,
+                                *qr,
+                                *qc,
+                                pdl,
+                            )?;
+                            launch_gguf_native_gemv_q8_1_t1(
+                                stream,
+                                kernels,
+                                *kk,
+                                exl3_sk,
+                                kw.dev_ptr(),
+                                k_p,
+                                *kr,
+                                *kc,
+                                pdl,
+                            )?;
+                            launch_gguf_native_gemv_q8_1_t1(
+                                stream,
+                                kernels,
+                                *vk,
+                                exl3_sk,
+                                vw.dev_ptr(),
+                                v_p,
+                                *vr,
+                                *vc,
+                                pdl,
+                            )?;
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if !hoisted_q8_1 {
                     launch_linear(
                         stream,
                         kernels,
-                        vp,
+                        &lw.q_proj,
                         xnorm_p,
-                        v_p,
+                        q_p,
                         exl3_sk,
                         t_count,
                         LinearEpilogue::StoreBf16,
                         pdl,
                     )?;
+                    launch_linear(
+                        stream,
+                        kernels,
+                        &lw.k_proj,
+                        xnorm_p,
+                        k_p,
+                        exl3_sk,
+                        t_count,
+                        LinearEpilogue::StoreBf16,
+                        pdl,
+                    )?;
+                    if let Some(ref vp) = lw.v_proj {
+                        launch_linear(
+                            stream,
+                            kernels,
+                            vp,
+                            xnorm_p,
+                            v_p,
+                            exl3_sk,
+                            t_count,
+                            LinearEpilogue::StoreBf16,
+                            pdl,
+                        )?;
+                    }
                 }
             }
 
@@ -4109,7 +4483,18 @@ impl UnifiedEngine {
             match &lw.ffn {
                 UnifiedFfnWeights::Dense { gate_up, down, .. } => {
                     let ffnh_p = scratch.ffn_h.dev_ptr();
-                    launch_gated_pair(stream, kernels, gate_up, xnorm_p, ffnh_p, t_count, dense_epi, pdl)?;
+                    launch_gated_pair(
+                        stream,
+                        kernels,
+                        gate_up,
+                        xnorm_p,
+                        ffnh_p,
+                        scratch.ffn_up_tmp.dev_ptr(),
+                        scratch.exl3_splitk_part.dev_ptr(),
+                        t_count,
+                        dense_epi,
+                        pdl,
+                    )?;
                     launch_linear(
                         stream,
                         kernels,
@@ -4364,7 +4749,7 @@ impl UnifiedEngine {
                     )?;
                 }
             }
-            QuantLinear::Exl3 { .. } => {
+            QuantLinear::Exl3 { .. } | QuantLinear::GgufNative { .. } => {
                 return Err(RuntimeError::InvalidArgument(
                     "lm_head logits require bf16, fp8, or nvfp4".into(),
                 ));
@@ -4508,7 +4893,7 @@ impl UnifiedEngine {
                     )?;
                 }
             }
-            QuantLinear::Exl3 { .. } => {
+            QuantLinear::Exl3 { .. } | QuantLinear::GgufNative { .. } => {
                 return Err(RuntimeError::InvalidArgument(
                     "lm_head topk requires bf16, fp8, or nvfp4".into(),
                 ));
@@ -4736,7 +5121,7 @@ impl UnifiedEngine {
                     h_u.saturating_mul(16)
                 }
             }
-            QuantLinear::Nvfp4 { .. } | QuantLinear::Exl3 { .. } => {
+            QuantLinear::Nvfp4 { .. } | QuantLinear::Exl3 { .. } | QuantLinear::GgufNative { .. } => {
                 t_u.min(8).saturating_mul(h_u).saturating_mul(2)
             }
         };
@@ -4771,7 +5156,9 @@ impl UnifiedEngine {
                     8 * h_u * 2
                 }
             }
-            QuantLinear::Nvfp4 { .. } | QuantLinear::Exl3 { .. } => t_u.min(8) * h_u * 2,
+            QuantLinear::Nvfp4 { .. } | QuantLinear::Exl3 { .. } | QuantLinear::GgufNative { .. } => {
+                t_u.min(8) * h_u * 2
+            }
         };
         let full_ctas = (sm_count * 2).clamp(32, 512);
         let grid_y = t_u.div_ceil(8);
@@ -4854,7 +5241,7 @@ impl UnifiedEngine {
                     )?;
                 }
             }
-            QuantLinear::Exl3 { .. } => {
+            QuantLinear::Exl3 { .. } | QuantLinear::GgufNative { .. } => {
                 return Err(RuntimeError::InvalidArgument(
                     "lm_head argmax requires bf16, fp8, or nvfp4".into(),
                 ));
