@@ -1,18 +1,22 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/athanor-ir",
-    "crates/athanor-quant",
-    "crates/athanor-runtime",
-    "crates/athanor-sched",
-    "crates/athanor-verify",
-    "crates/athanor",
+    "crates/danlu-ir",
+    "crates/danlu-quant",
+    "crates/danlu-runtime",
+    "crates/danlu-sched",
+    "crates/danlu-verify",
+    "crates/danlu",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+authors = ["Honkware"]
+repository = "https://github.com/Honkware/danlu"
+keywords = ["llm", "inference", "metal", "cuda", "gguf"]
+categories = ["command-line-utilities", "science"]
 
 [workspace.dependencies]
 anyhow = "1"

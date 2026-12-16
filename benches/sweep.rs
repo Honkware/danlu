@@ -1,19 +1,19 @@
 use anyhow::Result;
-use athanor::commands::probe_hardware;
-use athanor::lifecycle::build_tok_trie;
-use athanor_ir::model::ArchitectureKind;
-use athanor_ir::vram::{HardwareProbe, SyntheticHardwareProbe};
-use athanor_quant::blocks::{
+use danlu::commands::probe_hardware;
+use danlu::lifecycle::build_tok_trie;
+use danlu_ir::model::ArchitectureKind;
+use danlu_ir::vram::{HardwareProbe, SyntheticHardwareProbe};
+use danlu_quant::blocks::{
     BlockIq4KsR4, BlockNvfp4Gguf, BlockQ4K, BlockQ4KR4, QuantFormat, quantize_row_iq4ks,
     quantize_row_nvfp4_gguf, quantize_row_q4k, quantize_row_q8k_into, repack_iq4ks_to_r4,
     repack_q4k_to_r4,
 };
-use athanor_quant::matmul::{MatmulScratch, default_matmul};
-use athanor_quant::{PtxTarget, probe_cuda_device};
-use athanor_runtime::{LoadedModel, TraceRecorder};
-use athanor_sched::radix::{KV_PAGE_TOKENS, PhysicalPagePool, RadixState, RetainedPayload};
-use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, TokenBitmask};
-use athanor_verify::bench_guard::{
+use danlu_quant::matmul::{MatmulScratch, default_matmul};
+use danlu_quant::{PtxTarget, probe_cuda_device};
+use danlu_runtime::{LoadedModel, TraceRecorder};
+use danlu_sched::radix::{KV_PAGE_TOKENS, PhysicalPagePool, RadixState, RetainedPayload};
+use danlu_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, TokenBitmask};
+use danlu_verify::bench_guard::{
     BenchGuard, BenchRepInput, BenchSample, DecodeBenchConfig, WARMUP_REPS, WorkloadDigest,
     greedy_pick,
 };
@@ -103,7 +103,7 @@ struct SweepReport {
     mask_latency_us: f64,
     quant_kernels: Vec<QuantKernelBench>,
     gpu_device: Option<serde_json::Value>,
-    bench_receipt: athanor_verify::bench_guard::BenchReceipt,
+    bench_receipt: danlu_verify::bench_guard::BenchReceipt,
     trace_path: String,
 }
 
@@ -137,7 +137,7 @@ fn main() -> Result<()> {
 
     let mut prompt_tokens = model
         .tokenizer()
-        .encode("Benchmark prompt for Athanor prefill and batch-1 decode.", true);
+        .encode("Benchmark prompt for danlu prefill and batch-1 decode.", true);
     if prompt_tokens.is_empty() {
         prompt_tokens.push(model.config().bos_token_id.unwrap_or(0));
     }
@@ -170,7 +170,7 @@ fn main() -> Result<()> {
         let slot = 0u32;
         model.reset_sequence(slot)?;
         let seq_len = model.sequence_len(slot)?;
-        let probe = athanor_verify::bench_guard::CacheProbe {
+        let probe = danlu_verify::bench_guard::CacheProbe {
             seq_len,
             k_width: kv_width,
             v_width: kv_width,
@@ -508,7 +508,7 @@ fn main() -> Result<()> {
             model.export_trace(&dir.join("runtime_trace.json"))?;
             dir.join("sweep_trace.json")
         }
-        None => std::env::temp_dir().join("athanor_sweep_trace.json"),
+        None => std::env::temp_dir().join("danlu_sweep_trace.json"),
     };
     recorder.write_perfetto_json(&trace_path)?;
 

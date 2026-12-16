@@ -1,0 +1,46 @@
+[package]
+name = "danlu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "danlu CLI and OpenAI/Anthropic/Ollama-compatible local LLM server"
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "danlu"
+path = "src/main.rs"
+
+[[bench]]
+name = "sweep"
+path = "../../benches/sweep.rs"
+harness = false
+
+[features]
+default = []
+
+[dependencies]
+danlu-ir = { path = "../danlu-ir" }
+danlu-quant = { path = "../danlu-quant" }
+danlu-runtime = { path = "../danlu-runtime" }
+danlu-sched = { path = "../danlu-sched" }
+danlu-verify = { path = "../danlu-verify" }
+anyhow.workspace = true
+axum.workspace = true
+bytemuck.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+minijinja.workspace = true
+minijinja-contrib.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
