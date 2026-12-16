@@ -179,8 +179,8 @@ fn expand_tilde_with(raw: &str, get_env: &impl Fn(&str) -> Option<String>) -> St
             non_empty_env("HOME", get_env).or_else(|| non_empty_env("USERPROFILE", get_env))
     {
         let mut p = PathBuf::from(home);
-        if !tail.is_empty() {
-            p.push(tail);
+        for seg in tail.split(['/', '\\']).filter(|s| !s.is_empty()) {
+            p.push(seg);
         }
         return p.to_string_lossy().into_owned();
     }
@@ -1669,7 +1669,10 @@ mod tests {
             "HOME" => Some("/home/tester".into()),
             _ => None,
         });
-        assert_eq!(expanded, PathBuf::from("/home/tester/Models/foo.gguf").to_string_lossy());
+        assert_eq!(
+            Path::new(&expanded),
+            Path::new("/home/tester").join("Models").join("foo.gguf")
+        );
 
         let entries = vec![
             LocalModelEntry {
