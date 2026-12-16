@@ -235,6 +235,8 @@ const EXPECTED_GGUF_NATIVE_KERNELS: &[&str] = &[
     "gemv_q8_0_t1_bf16",
     "quantize_x_bf16_to_q8_1",
     "gemv_q4k_q8_1_t1_bf16",
+    "gemv_q4k_q8_1_swiglu_t1_bf16",
+    "gemv_q4k_q8_1_kway2_t1_bf16",
     "gemv_q6k_q8_1_t1_bf16",
 ];
 

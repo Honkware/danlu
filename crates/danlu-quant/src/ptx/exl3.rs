@@ -2202,14 +2202,14 @@ fn emit_exl3_3bit_lcg_splitk_part_f32(k: &mut PtxKernel) {
     k.emit(format!("sub.u32 {d2_3}, {idx1_3}, 1;"));
     k.emit(format!("selp.u32 {idx2_3}, 23, {d2_3}, {pz1_3};"));
 
-    let acc00 = k.reg(PtxType::F32);
-    let acc01 = k.reg(PtxType::F32);
-    let acc10 = k.reg(PtxType::F32);
-    let acc11 = k.reg(PtxType::F32);
-    k.emit(format!("mov.f32 {acc00}, 0f00000000;"));
-    k.emit(format!("mov.f32 {acc01}, 0f00000000;"));
-    k.emit(format!("mov.f32 {acc10}, 0f00000000;"));
-    k.emit(format!("mov.f32 {acc11}, 0f00000000;"));
+    let acc00_h2 = k.reg(PtxType::B32);
+    let acc01_h2 = k.reg(PtxType::B32);
+    let acc10_h2 = k.reg(PtxType::B32);
+    let acc11_h2 = k.reg(PtxType::B32);
+    k.emit(format!("mov.b32 {acc00_h2}, 0;"));
+    k.emit(format!("mov.b32 {acc01_h2}, 0;"));
+    k.emit(format!("mov.b32 {acc10_h2}, 0;"));
+    k.emit(format!("mov.b32 {acc11_h2}, 0;"));
 
     let tk = k.reg(PtxType::U32);
     k.emit(format!("mov.u32 {tk}, {tk_start};"));
@@ -2300,27 +2300,28 @@ fn emit_exl3_3bit_lcg_splitk_part_f32(k: &mut PtxKernel) {
         let f10 = decode_lcg_pair(k, w4, w5);
         let f11 = decode_lcg_pair(k, w6, w7);
 
-        let p0 = k.reg(PtxType::B32);
-        let p1 = k.reg(PtxType::B32);
-        k.emit(format!("mul.f16x2 {p0}, {f00}, {x_lo_h2};"));
-        k.emit(format!("fma.rn.f16x2 {p0}, {f01}, {x_hi_h2}, {p0};"));
-        k.emit(format!("mul.f16x2 {p1}, {f10}, {x_lo_h2};"));
-        k.emit(format!("fma.rn.f16x2 {p1}, {f11}, {x_hi_h2}, {p1};"));
-        let (p0l, p0h) = k.f16x2_to_f32_pair(p0);
-        let (p1l, p1h) = k.f16x2_to_f32_pair(p1);
-        let s0 = k.reg(PtxType::F32);
-        let s1 = k.reg(PtxType::F32);
-        k.emit(format!("add.f32 {s0}, {p0l}, {p0h};"));
-        k.emit(format!("add.f32 {s1}, {p1l}, {p1h};"));
-        k.emit(format!("add.f32 {a0}, {a0}, {s0};"));
-        k.emit(format!("add.f32 {a1}, {a1}, {s1};"));
+        k.emit(format!("fma.rn.f16x2 {a0}, {f00}, {x_lo_h2}, {a0};"));
+        k.emit(format!("fma.rn.f16x2 {a0}, {f01}, {x_hi_h2}, {a0};"));
+        k.emit(format!("fma.rn.f16x2 {a1}, {f10}, {x_lo_h2}, {a1};"));
+        k.emit(format!("fma.rn.f16x2 {a1}, {f11}, {x_hi_h2}, {a1};"));
     };
-    emit_tile3_lcg(k, w_ld0, acc00, acc01);
-    emit_tile3_lcg(k, w_ld1, acc10, acc11);
+    emit_tile3_lcg(k, w_ld0, acc00_h2, acc01_h2);
+    emit_tile3_lcg(k, w_ld1, acc10_h2, acc11_h2);
 
     k.emit(format!("add.u32 {tk}, {tk}, 1;"));
     k.bra(&l_klp);
     k.emit_label(&l_kend);
+
+    let h2_to_sum_f32 = |k: &mut PtxKernel, h2: PtxReg| -> PtxReg {
+        let (lo, hi) = k.f16x2_to_f32_pair(h2);
+        let s = k.reg(PtxType::F32);
+        k.emit(format!("add.f32 {s}, {lo}, {hi};"));
+        s
+    };
+    let acc00 = h2_to_sum_f32(k, acc00_h2);
+    let acc01 = h2_to_sum_f32(k, acc01_h2);
+    let acc10 = h2_to_sum_f32(k, acc10_h2);
+    let acc11 = h2_to_sum_f32(k, acc11_h2);
 
     let p_t0 = k.reg(PtxType::Pred);
     k.emit(format!("setp.eq.u32 {p_t0}, {t4}, 0;"));

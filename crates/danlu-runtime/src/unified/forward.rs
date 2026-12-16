@@ -1829,6 +1829,40 @@ pub(crate) fn launch_gated_pair(
             let uw_p = up_w.dev_ptr();
             let both_fast = matches!(gate_kind, GgufNativeKind::Q4K | GgufNativeKind::Q6K)
                 && matches!(up_kind, GgufNativeKind::Q4K | GgufNativeKind::Q6K);
+            if t_count == 1
+                && x_q8_1_ptr != 0
+                && *gate_kind == GgufNativeKind::Q4K
+                && *up_kind == GgufNativeKind::Q4K
+                && matches!(epi, LinearEpilogue::SwiGluPair)
+            {
+                launch_quantize_x_q8_1(stream, kernels, x, x_q8_1_ptr, c_u, pdl)?;
+                let mut xq_p = x_q8_1_ptr;
+                let mut gw_m = gw_p;
+                let mut uw_m = uw_p;
+                let mut y_m = out;
+                let mut r_m = r_u;
+                let mut c_m = c_u;
+                let mut params = [
+                    std::ptr::addr_of_mut!(xq_p).cast(),
+                    std::ptr::addr_of_mut!(gw_m).cast(),
+                    std::ptr::addr_of_mut!(uw_m).cast(),
+                    std::ptr::addr_of_mut!(y_m).cast(),
+                    std::ptr::addr_of_mut!(r_m).cast(),
+                    std::ptr::addr_of_mut!(c_m).cast(),
+                ];
+                // SAFETY: gemv_q4k_q8_1_swiglu_t1_bf16 fuses gate+up+SiLU across 8 rows/CTA.
+                unsafe {
+                    kernels.gemv_q4k_q8_1_swiglu_t1_bf16.launch(
+                        (r_u.div_ceil(8), 1, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+                return Ok(());
+            }
             for ti in 0..t_count {
                 let x_ti = x + (ti * (c_u as usize) * 2) as u64;
                 let g_ti = out + (ti * (r_u as usize) * 2) as u64;
@@ -3734,28 +3768,63 @@ impl UnifiedEngine {
                             && matches!(vk, GgufNativeKind::Q4K | GgufNativeKind::Q6K) =>
                         {
                             launch_quantize_x_q8_1(stream, kernels, xnorm_p, exl3_sk, *qc, pdl)?;
-                            launch_gguf_native_gemv_q8_1_t1(
-                                stream,
-                                kernels,
-                                *qk,
-                                exl3_sk,
-                                qw.dev_ptr(),
-                                q_p,
-                                *qr,
-                                *qc,
-                                pdl,
-                            )?;
-                            launch_gguf_native_gemv_q8_1_t1(
-                                stream,
-                                kernels,
-                                *kk,
-                                exl3_sk,
-                                kw.dev_ptr(),
-                                k_p,
-                                *kr,
-                                *kc,
-                                pdl,
-                            )?;
+                            if *qk == GgufNativeKind::Q4K && *kk == GgufNativeKind::Q4K {
+                                let mut xq_p = exl3_sk;
+                                let mut wa_p = qw.dev_ptr();
+                                let mut ya_p = q_p;
+                                let mut ra_u = *qr;
+                                let mut cta_a_u = ra_u.div_ceil(8);
+                                let mut wb_p = kw.dev_ptr();
+                                let mut yb_p = k_p;
+                                let mut rb_u = *kr;
+                                let mut c_u = *qc;
+                                let total_ctas = cta_a_u + rb_u.div_ceil(8);
+                                let mut params = [
+                                    std::ptr::addr_of_mut!(xq_p).cast(),
+                                    std::ptr::addr_of_mut!(wa_p).cast(),
+                                    std::ptr::addr_of_mut!(ya_p).cast(),
+                                    std::ptr::addr_of_mut!(ra_u).cast(),
+                                    std::ptr::addr_of_mut!(cta_a_u).cast(),
+                                    std::ptr::addr_of_mut!(wb_p).cast(),
+                                    std::ptr::addr_of_mut!(yb_p).cast(),
+                                    std::ptr::addr_of_mut!(rb_u).cast(),
+                                    std::ptr::addr_of_mut!(c_u).cast(),
+                                ];
+                                // SAFETY: gemv_q4k_q8_1_kway2_t1_bf16 fuses Q+K Q4_K GEMVs across total_ctas.
+                                unsafe {
+                                    kernels.gemv_q4k_q8_1_kway2_t1_bf16.launch(
+                                        (total_ctas, 1, 1),
+                                        (128, 1, 1),
+                                        0,
+                                        stream,
+                                        pdl,
+                                        &mut params,
+                                    )?;
+                                }
+                            } else {
+                                launch_gguf_native_gemv_q8_1_t1(
+                                    stream,
+                                    kernels,
+                                    *qk,
+                                    exl3_sk,
+                                    qw.dev_ptr(),
+                                    q_p,
+                                    *qr,
+                                    *qc,
+                                    pdl,
+                                )?;
+                                launch_gguf_native_gemv_q8_1_t1(
+                                    stream,
+                                    kernels,
+                                    *kk,
+                                    exl3_sk,
+                                    kw.dev_ptr(),
+                                    k_p,
+                                    *kr,
+                                    *kc,
+                                    pdl,
+                                )?;
+                            }
                             launch_gguf_native_gemv_q8_1_t1(
                                 stream,
                                 kernels,
