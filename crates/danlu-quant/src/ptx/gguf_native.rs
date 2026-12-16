@@ -13,10 +13,13 @@ pub fn build_gguf_native_module(target: PtxTarget) -> String {
     m.add_kernel("dequant_q8_0_to_bf16", emit_dequant_q8_0_to_bf16);
     m.add_kernel("gemv_q8_0_t1_bf16", emit_gemv_q8_0_t1_bf16);
     m.add_kernel("quantize_x_bf16_to_q8_1", emit_quantize_x_bf16_to_q8_1);
+    m.add_kernel("quantize_x_bf16_to_q8_1_batch", emit_quantize_x_bf16_to_q8_1_batch);
     m.add_kernel("gemv_q4k_q8_1_t1_bf16", emit_gemv_q4k_q8_1_t1_bf16);
     m.add_kernel("gemv_q4k_q8_1_swiglu_t1_bf16", emit_gemv_q4k_q8_1_swiglu_t1_bf16);
     m.add_kernel("gemv_q4k_q8_1_kway2_t1_bf16", emit_gemv_q4k_q8_1_kway2_t1_bf16);
     m.add_kernel("gemv_q6k_q8_1_t1_bf16", emit_gemv_q6k_q8_1_t1_bf16);
+    m.add_kernel("gemm_q4k_q8_1_mt8_bf16", emit_gemm_q4k_q8_1_mt8_bf16);
+    m.add_kernel("gemm_q6k_q8_1_mt8_bf16", emit_gemm_q6k_q8_1_mt8_bf16);
 
     m.finish()
 }
@@ -2469,5 +2472,588 @@ fn emit_gemv_q6k_q8_1_t1_bf16(k: &mut PtxKernel) {
 
     k.emit_label(&l_done);
     k.pdl_launch_dependents();
+    k.ret();
+}
+
+/// Batched BF16 -> `Q8_1` activation pre-quantizer across `t_count` tokens.
+/// Grid: `(ceil(cols / 128), t_count, 1)`, Block: `128`.
+fn emit_quantize_x_bf16_to_q8_1_batch(k: &mut PtxKernel) {
+    let x_bf16 = k.param_u64("x_bf16");
+    let x_q8_1 = k.param_u64("x_q8_1");
+    let t_count = k.param_u32("t_count");
+    let cols = k.param_u32("cols");
+    let q8_stride = k.param_u32("q8_stride");
+
+    k.set_maxntid(128);
+    let tid = k.tid_x();
+    let wid = k.warp_id(tid);
+    let lane = k.lane_id(tid);
+    let cid = k.ctaid_x();
+    let t_idx = k.ctaid_y();
+
+    let n_sb = k.reg(PtxType::U32);
+    k.emit(format!("shr.u32 {n_sb}, {cols}, 5;"));
+    let sb = k.reg(PtxType::U32);
+    k.emit(format!("mad.lo.u32 {sb}, {cid}, 4, {wid};"));
+    let l_done = k.label("qx81b_done");
+    let p_oob_s = k.reg(PtxType::Pred);
+    let p_oob_t = k.reg(PtxType::Pred);
+    let p_oob = k.reg(PtxType::Pred);
+    k.emit(format!("setp.ge.u32 {p_oob_s}, {sb}, {n_sb};"));
+    k.emit(format!("setp.ge.u32 {p_oob_t}, {t_idx}, {t_count};"));
+    k.emit(format!("or.pred {p_oob}, {p_oob_s}, {p_oob_t};"));
+    k.bra_if(p_oob, &l_done);
+
+    let x_tok_el = k.reg(PtxType::U64);
+    let x_tok_b = k.reg(PtxType::U64);
+    let x_t = k.reg(PtxType::U64);
+    let q_tok_b = k.reg(PtxType::U64);
+    let q_t = k.reg(PtxType::U64);
+    k.emit(format!("mul.wide.u32 {x_tok_el}, {t_idx}, {cols};"));
+    k.emit(format!("shl.b64 {x_tok_b}, {x_tok_el}, 1;"));
+    k.emit(format!("add.u64 {x_t}, {x_bf16}, {x_tok_b};"));
+    k.emit(format!("mul.wide.u32 {q_tok_b}, {t_idx}, {q8_stride};"));
+    k.emit(format!("add.u64 {q_t}, {x_q8_1}, {q_tok_b};"));
+
+    let x_idx = k.reg(PtxType::U32);
+    k.emit(format!("mad.lo.u32 {x_idx}, {sb}, 32, {lane};"));
+    let xp = k.addr_add_u32_elem(x_t, x_idx, 2);
+    let xb = k.reg(PtxType::U16);
+    k.emit(format!("ld.global.nc.u16 {xb}, [{xp}];"));
+    let xf = k.bf16_to_f32(xb);
+
+    let ax = k.reg(PtxType::F32);
+    k.emit(format!("abs.f32 {ax}, {xf};"));
+    let amax = k.warp_reduce_max_f32(ax);
+
+    let sc = k.reg(PtxType::F32);
+    let p_nz = k.reg(PtxType::Pred);
+    let inv = k.reg(PtxType::F32);
+    let inv_nz = k.reg(PtxType::F32);
+    k.emit(format!("mul.f32 {sc}, {amax}, 0f3c010204;"));
+    k.emit(format!("setp.gt.f32 {p_nz}, {amax}, 0f322bcc77;"));
+    k.emit(format!("div.approx.f32 {inv_nz}, 0f42fe0000, {amax};"));
+    k.emit(format!("selp.f32 {inv}, {inv_nz}, 0f00000000, {p_nz};"));
+
+    let qf = k.reg(PtxType::F32);
+    let qi = k.reg(PtxType::S32);
+    let qc = k.reg(PtxType::S32);
+    let qb = k.reg(PtxType::U32);
+    k.emit(format!("mul.f32 {qf}, {xf}, {inv};"));
+    k.emit(format!("cvt.rni.s32.f32 {qi}, {qf};"));
+    k.emit(format!("min.s32 {qc}, {qi}, 127;"));
+    k.emit(format!("max.s32 {qc}, {qc}, -127;"));
+    k.emit(format!("and.b32 {qb}, {qc}, 255;"));
+
+    let qp = k.addr_add_u32_elem(q_t, x_idx, 1);
+    k.emit(format!("st.global.u8 [{qp}], {qb};"));
+
+    let sum_f = k.warp_reduce_sum_f32(xf);
+    let p_l0 = k.reg(PtxType::Pred);
+    k.emit(format!("setp.eq.u32 {p_l0}, {lane}, 0;"));
+    let xsc_base = k.addr_add_u32_elem(q_t, cols, 1);
+    let xsum_base = k.addr_add_u32_elem(xsc_base, n_sb, 4);
+    let scp = k.addr_add_u32_elem(xsc_base, sb, 4);
+    let sump = k.addr_add_u32_elem(xsum_base, sb, 4);
+    k.emit(format!("@{p_l0} st.global.f32 [{scp}], {sc};"));
+    k.emit(format!("@{p_l0} st.global.f32 [{sump}], {sum_f};"));
+
+    k.emit_label(&l_done);
+    k.ret();
+}
+
+/// Batched `MT=8` `Q8_1`-x-`Q4_K` `dp4a` prefill GEMM: loads and unpacks each `Q4_K` superblock
+/// once and reuses it across up to 8 tokens (8x weight DRAM reduction).
+/// Grid: `(ceil(rows / 8), ceil(t_count / 8), 1)`, Block: `128`, Dynamic SMEM: `0`.
+fn emit_gemm_q4k_q8_1_mt8_bf16(k: &mut PtxKernel) {
+    let x_q8_1 = k.param_u64("x_q8_1");
+    let w_q4k = k.param_u64("w_q4k");
+    let y_bf16 = k.param_u64("y_bf16");
+    let t_count = k.param_u32("t_count");
+    let rows = k.param_u32("rows");
+    let cols = k.param_u32("cols");
+    let q8_stride = k.param_u32("q8_stride");
+
+    k.set_maxntid(128);
+    let tid = k.tid_x();
+    let hw_id = k.reg(PtxType::U32);
+    let hlane = k.reg(PtxType::U32);
+    let cid_x = k.ctaid_x();
+    let cid_y = k.ctaid_y();
+    k.emit(format!("shr.u32 {hw_id}, {tid}, 4;"));
+    k.emit(format!("and.b32 {hlane}, {tid}, 15;"));
+
+    let row = k.reg(PtxType::U32);
+    let t_base = k.reg(PtxType::U32);
+    k.emit(format!("mad.lo.u32 {row}, {cid_x}, 8, {hw_id};"));
+    k.emit(format!("shl.b32 {t_base}, {cid_y}, 3;"));
+    let l_done = k.label("gmq4k8_done");
+    let p_oob_r = k.reg(PtxType::Pred);
+    let p_oob_t = k.reg(PtxType::Pred);
+    let p_oob = k.reg(PtxType::Pred);
+    k.emit(format!("setp.ge.u32 {p_oob_r}, {row}, {rows};"));
+    k.emit(format!("setp.ge.u32 {p_oob_t}, {t_base}, {t_count};"));
+    k.emit(format!("or.pred {p_oob}, {p_oob_r}, {p_oob_t};"));
+    k.bra_if(p_oob, &l_done);
+
+    let n_sb = k.reg(PtxType::U32);
+    let n_blk = k.reg(PtxType::U32);
+    k.emit(format!("shr.u32 {n_sb}, {cols}, 5;"));
+    k.emit(format!("shr.u32 {n_blk}, {cols}, 8;"));
+
+    let row_blk_off = k.reg(PtxType::U64);
+    let row_boff = k.reg(PtxType::U64);
+    let row_ptr = k.reg(PtxType::U64);
+    k.emit(format!("mul.wide.u32 {row_blk_off}, {row}, {n_blk};"));
+    k.emit(format!("mul.lo.u64 {row_boff}, {row_blk_off}, 144;"));
+    k.emit(format!("add.u64 {row_ptr}, {w_q4k}, {row_boff};"));
+
+    let il = k.reg(PtxType::U32);
+    let sub_l = k.reg(PtxType::U32);
+    let is_lo = k.reg(PtxType::U32);
+    let is_hi = k.reg(PtxType::U32);
+    let p_sub0 = k.reg(PtxType::Pred);
+    k.emit(format!("shr.u32 {il}, {hlane}, 2;"));
+    k.emit(format!("and.b32 {sub_l}, {hlane}, 3;"));
+    k.emit(format!("shl.b32 {is_lo}, {il}, 1;"));
+    k.emit(format!("add.u32 {is_hi}, {is_lo}, 1;"));
+    k.emit(format!("setp.eq.u32 {p_sub0}, {sub_l}, 0;"));
+
+    let qs_off = k.reg(PtxType::U32);
+    k.emit(format!("mad.lo.u32 {qs_off}, {hlane}, 8, 16;"));
+    let il64 = k.reg(PtxType::U32);
+    let loc_lo = k.reg(PtxType::U32);
+    let loc_hi = k.reg(PtxType::U32);
+    k.emit(format!("shl.b32 {il64}, {il}, 6;"));
+    k.emit(format!("mad.lo.u32 {loc_lo}, {sub_l}, 8, {il64};"));
+    k.emit(format!("add.u32 {loc_hi}, {loc_lo}, 32;"));
+
+    let mut accs = [PtxReg { id: 0, ty: PtxType::F32 }; 8];
+    let mut x_tok_ptrs = [PtxReg { id: 0, ty: PtxType::U64 }; 8];
+    let mut t_valid = [PtxReg { id: 0, ty: PtxType::Pred }; 8];
+    for mt in 0..8u32 {
+        let a = k.reg(PtxType::F32);
+        k.emit(format!("mov.f32 {a}, 0f00000000;"));
+        accs[mt as usize] = a;
+        let ti = k.reg(PtxType::U32);
+        let pv = k.reg(PtxType::Pred);
+        k.emit(format!("add.u32 {ti}, {t_base}, {mt};"));
+        k.emit(format!("setp.lt.u32 {pv}, {ti}, {t_count};"));
+        t_valid[mt as usize] = pv;
+        let toff = k.reg(PtxType::U64);
+        let xp = k.reg(PtxType::U64);
+        k.emit(format!("mul.wide.u32 {toff}, {ti}, {q8_stride};"));
+        k.emit(format!("add.u64 {xp}, {x_q8_1}, {toff};"));
+        x_tok_ptrs[mt as usize] = xp;
+    }
+
+    let blk = k.reg(PtxType::U32);
+    k.emit(format!("mov.u32 {blk}, 0;"));
+    let l_blp = k.label("gmq4k8_blp");
+    let l_bend = k.label("gmq4k8_bend");
+    let p_blp = k.reg(PtxType::Pred);
+    k.emit_label(&l_blp);
+    k.emit(format!("setp.ge.u32 {p_blp}, {blk}, {n_blk};"));
+    k.bra_if(p_blp, &l_bend);
+
+    let b64 = k.reg(PtxType::U64);
+    let boff = k.reg(PtxType::U64);
+    let bp = k.reg(PtxType::U64);
+    k.emit(format!("cvt.u64.u32 {b64}, {blk};"));
+    k.emit(format!("mul.lo.u64 {boff}, {b64}, 144;"));
+    k.emit(format!("add.u64 {bp}, {row_ptr}, {boff};"));
+
+    let dh_u = k.reg(PtxType::U32);
+    let sc0 = k.reg(PtxType::U32);
+    let sc1 = k.reg(PtxType::U32);
+    let sc2 = k.reg(PtxType::U32);
+    k.emit(format!("ld.global.nc.v4.u32 {{{dh_u}, {sc0}, {sc1}, {sc2}}}, [{bp}];"));
+    let qp = k.addr_add_u32_elem(bp, qs_off, 1);
+    let qs_w0 = k.reg(PtxType::B32);
+    let qs_w1 = k.reg(PtxType::B32);
+    k.emit(format!("ld.global.nc.v2.b32 {{{qs_w0}, {qs_w1}}}, [{qp}];"));
+
+    let dh_b = k.reg(PtxType::B32);
+    k.emit(format!("mov.b32 {dh_b}, {dh_u};"));
+    let (d_f, dmin_f) = k.f16x2_to_f32_pair(dh_b);
+    let (sc_lo_u, m_lo_u) = unpack_q4k_scale_min_pair(k, sc0, sc1, sc2, is_lo);
+    let (sc_hi_u, m_hi_u) = unpack_q4k_scale_min_pair(k, sc0, sc1, sc2, is_hi);
+
+    let d_sc_lo = k.reg(PtxType::F32);
+    let d_sc_hi = k.reg(PtxType::F32);
+    let neg_dm_lo = k.reg(PtxType::F32);
+    let neg_dm_hi = k.reg(PtxType::F32);
+    let sclo_f = k.reg(PtxType::F32);
+    let schi_f = k.reg(PtxType::F32);
+    let mlo_f = k.reg(PtxType::F32);
+    let mhi_f = k.reg(PtxType::F32);
+    let neg_dmin = k.reg(PtxType::F32);
+    k.emit(format!("cvt.rn.f32.u32 {sclo_f}, {sc_lo_u};"));
+    k.emit(format!("cvt.rn.f32.u32 {schi_f}, {sc_hi_u};"));
+    k.emit(format!("cvt.rn.f32.u32 {mlo_f}, {m_lo_u};"));
+    k.emit(format!("cvt.rn.f32.u32 {mhi_f}, {m_hi_u};"));
+    k.emit(format!("mul.f32 {d_sc_lo}, {d_f}, {sclo_f};"));
+    k.emit(format!("mul.f32 {d_sc_hi}, {d_f}, {schi_f};"));
+    k.emit(format!("neg.f32 {neg_dmin}, {dmin_f};"));
+    k.emit(format!("mul.f32 {neg_dm_lo}, {neg_dmin}, {mlo_f};"));
+    k.emit(format!("mul.f32 {neg_dm_hi}, {neg_dmin}, {mhi_f};"));
+
+    let q_lo0 = k.reg(PtxType::B32);
+    let q_lo1 = k.reg(PtxType::B32);
+    let q_hi0_sh = k.reg(PtxType::B32);
+    let q_hi1_sh = k.reg(PtxType::B32);
+    let q_hi0 = k.reg(PtxType::B32);
+    let q_hi1 = k.reg(PtxType::B32);
+    k.emit(format!("and.b32 {q_lo0}, {qs_w0}, 0x0f0f0f0f;"));
+    k.emit(format!("and.b32 {q_lo1}, {qs_w1}, 0x0f0f0f0f;"));
+    k.emit(format!("shr.b32 {q_hi0_sh}, {qs_w0}, 4;"));
+    k.emit(format!("shr.b32 {q_hi1_sh}, {qs_w1}, 4;"));
+    k.emit(format!("and.b32 {q_hi0}, {q_hi0_sh}, 0x0f0f0f0f;"));
+    k.emit(format!("and.b32 {q_hi1}, {q_hi1_sh}, 0x0f0f0f0f;"));
+
+    let blk256 = k.reg(PtxType::U32);
+    let x_off_lo = k.reg(PtxType::U32);
+    let x_off_hi = k.reg(PtxType::U32);
+    let sb_lo = k.reg(PtxType::U32);
+    let sc_boff = k.reg(PtxType::U32);
+    let sum_boff = k.reg(PtxType::U32);
+    k.emit(format!("shl.b32 {blk256}, {blk}, 8;"));
+    k.emit(format!("add.u32 {x_off_lo}, {blk256}, {loc_lo};"));
+    k.emit(format!("add.u32 {x_off_hi}, {blk256}, {loc_hi};"));
+    k.emit(format!("mad.lo.u32 {sb_lo}, {blk}, 8, {is_lo};"));
+    k.emit(format!("mad.lo.u32 {sc_boff}, {sb_lo}, 4, {cols};"));
+    k.emit(format!("mad.lo.u32 {sum_boff}, {n_sb}, 4, {sc_boff};"));
+
+    for mt in 0..8usize {
+        let l_skip = k.label(&format!("gmq4k8_sk{mt}"));
+        k.bra_if_not(t_valid[mt], &l_skip);
+        let xbase = x_tok_ptrs[mt];
+        let xp_lo = k.addr_add_u32_elem(xbase, x_off_lo, 1);
+        let xp_hi = k.addr_add_u32_elem(xbase, x_off_hi, 1);
+        let xq_lo0 = k.reg(PtxType::B32);
+        let xq_lo1 = k.reg(PtxType::B32);
+        let xq_hi0 = k.reg(PtxType::B32);
+        let xq_hi1 = k.reg(PtxType::B32);
+        k.emit(format!("ld.global.nc.v2.b32 {{{xq_lo0}, {xq_lo1}}}, [{xp_lo}];"));
+        k.emit(format!("ld.global.nc.v2.b32 {{{xq_hi0}, {xq_hi1}}}, [{xp_hi}];"));
+
+        let xsc_p = k.addr_add_u32_elem(xbase, sc_boff, 1);
+        let xsum_p = k.addr_add_u32_elem(xbase, sum_boff, 1);
+        let xsc_lo = k.reg(PtxType::F32);
+        let xsc_hi = k.reg(PtxType::F32);
+        let xsum_lo = k.reg(PtxType::F32);
+        let xsum_hi = k.reg(PtxType::F32);
+        k.emit(format!("ld.global.nc.v2.f32 {{{xsc_lo}, {xsc_hi}}}, [{xsc_p}];"));
+        k.emit(format!("ld.global.nc.v2.f32 {{{xsum_lo}, {xsum_hi}}}, [{xsum_p}];"));
+
+        let dot_lo = k.reg(PtxType::S32);
+        let dot_hi = k.reg(PtxType::S32);
+        k.emit(format!("dp4a.s32.s32 {dot_lo}, {q_lo0}, {xq_lo0}, 0;"));
+        k.emit(format!("dp4a.s32.s32 {dot_lo}, {q_lo1}, {xq_lo1}, {dot_lo};"));
+        k.emit(format!("dp4a.s32.s32 {dot_hi}, {q_hi0}, {xq_hi0}, 0;"));
+        k.emit(format!("dp4a.s32.s32 {dot_hi}, {q_hi1}, {xq_hi1}, {dot_hi};"));
+
+        let dlo_f = k.reg(PtxType::F32);
+        let dhi_f = k.reg(PtxType::F32);
+        let s_lo = k.reg(PtxType::F32);
+        let s_hi = k.reg(PtxType::F32);
+        k.emit(format!("cvt.rn.f32.s32 {dlo_f}, {dot_lo};"));
+        k.emit(format!("cvt.rn.f32.s32 {dhi_f}, {dot_hi};"));
+        k.emit(format!("mul.f32 {s_lo}, {d_sc_lo}, {xsc_lo};"));
+        k.emit(format!("mul.f32 {s_hi}, {d_sc_hi}, {xsc_hi};"));
+        let a = accs[mt];
+        k.emit(format!("fma.rn.f32 {a}, {dlo_f}, {s_lo}, {a};"));
+        k.emit(format!("fma.rn.f32 {a}, {dhi_f}, {s_hi}, {a};"));
+        k.emit(format!("@{p_sub0} fma.rn.f32 {a}, {neg_dm_lo}, {xsum_lo}, {a};"));
+        k.emit(format!("@{p_sub0} fma.rn.f32 {a}, {neg_dm_hi}, {xsum_hi}, {a};"));
+        k.emit_label(&l_skip);
+    }
+
+    k.emit(format!("add.u32 {blk}, {blk}, 1;"));
+    k.bra(&l_blp);
+    k.emit_label(&l_bend);
+
+    let p_h0 = k.reg(PtxType::Pred);
+    k.emit(format!("setp.eq.u32 {p_h0}, {hlane}, 0;"));
+    for mt in 0..8usize {
+        let l_wskip = k.label(&format!("gmq4k8_wsk{mt}"));
+        k.bra_if_not(t_valid[mt], &l_wskip);
+        let a = accs[mt];
+        for offset in [8u32, 4, 2, 1] {
+            let peer = k.reg(PtxType::F32);
+            k.emit(format!("shfl.sync.bfly.b32 {peer}, {a}, {offset}, 31, 0xffffffff;"));
+            k.emit(format!("add.f32 {a}, {a}, {peer};"));
+        }
+        let bf = k.f32_to_bf16(a);
+        let ti = k.reg(PtxType::U32);
+        let y_el = k.reg(PtxType::U64);
+        let y_b = k.reg(PtxType::U64);
+        let yp = k.reg(PtxType::U64);
+        k.emit(format!("add.u32 {ti}, {t_base}, {mt};"));
+        k.emit(format!("mul.wide.u32 {y_el}, {ti}, {rows};"));
+        k.emit(format!("add.u64 {y_el}, {y_el}, 0;"));
+        let r64 = k.reg(PtxType::U64);
+        k.emit(format!("cvt.u64.u32 {r64}, {row};"));
+        k.emit(format!("add.u64 {y_el}, {y_el}, {r64};"));
+        k.emit(format!("shl.b64 {y_b}, {y_el}, 1;"));
+        k.emit(format!("add.u64 {yp}, {y_bf16}, {y_b};"));
+        k.emit(format!("@{p_h0} st.global.b16 [{yp}], {bf};"));
+        k.emit_label(&l_wskip);
+    }
+
+    k.emit_label(&l_done);
+    k.ret();
+}
+
+/// Batched `MT=8` `Q8_1`-x-`Q6_K` `dp4a` prefill GEMM: unpacks each `Q6_K` superblock once
+/// and reuses it across up to 8 tokens (8x weight DRAM reduction).
+/// Grid: `(ceil(rows / 8), ceil(t_count / 8), 1)`, Block: `128`, Dynamic SMEM: `0`.
+fn emit_gemm_q6k_q8_1_mt8_bf16(k: &mut PtxKernel) {
+    let x_q8_1 = k.param_u64("x_q8_1");
+    let w_q6k = k.param_u64("w_q6k");
+    let y_bf16 = k.param_u64("y_bf16");
+    let t_count = k.param_u32("t_count");
+    let rows = k.param_u32("rows");
+    let cols = k.param_u32("cols");
+    let q8_stride = k.param_u32("q8_stride");
+
+    k.set_maxntid(128);
+    let tid = k.tid_x();
+    let hw_id = k.reg(PtxType::U32);
+    let hlane = k.reg(PtxType::U32);
+    let cid_x = k.ctaid_x();
+    let cid_y = k.ctaid_y();
+    k.emit(format!("shr.u32 {hw_id}, {tid}, 4;"));
+    k.emit(format!("and.b32 {hlane}, {tid}, 15;"));
+
+    let row = k.reg(PtxType::U32);
+    let t_base = k.reg(PtxType::U32);
+    k.emit(format!("mad.lo.u32 {row}, {cid_x}, 8, {hw_id};"));
+    k.emit(format!("shl.b32 {t_base}, {cid_y}, 3;"));
+    let l_done = k.label("gmq6k8_done");
+    let p_oob_r = k.reg(PtxType::Pred);
+    let p_oob_t = k.reg(PtxType::Pred);
+    let p_oob = k.reg(PtxType::Pred);
+    k.emit(format!("setp.ge.u32 {p_oob_r}, {row}, {rows};"));
+    k.emit(format!("setp.ge.u32 {p_oob_t}, {t_base}, {t_count};"));
+    k.emit(format!("or.pred {p_oob}, {p_oob_r}, {p_oob_t};"));
+    k.bra_if(p_oob, &l_done);
+
+    let n_blk = k.reg(PtxType::U32);
+    k.emit(format!("shr.u32 {n_blk}, {cols}, 8;"));
+    let row_blk_off = k.reg(PtxType::U64);
+    let row_boff = k.reg(PtxType::U64);
+    let row_ptr = k.reg(PtxType::U64);
+    k.emit(format!("mul.wide.u32 {row_blk_off}, {row}, {n_blk};"));
+    k.emit(format!("mul.lo.u64 {row_boff}, {row_blk_off}, 210;"));
+    k.emit(format!("add.u64 {row_ptr}, {w_q6k}, {row_boff};"));
+
+    let n_idx = k.reg(PtxType::U32);
+    let sub = k.reg(PtxType::U32);
+    let l0 = k.reg(PtxType::U32);
+    let is_idx = k.reg(PtxType::U32);
+    let ql_off0 = k.reg(PtxType::U32);
+    let ql_off1 = k.reg(PtxType::U32);
+    let qh_off = k.reg(PtxType::U32);
+    let sc_off = k.reg(PtxType::U32);
+    let y_loc = k.reg(PtxType::U32);
+    let sb_base = k.reg(PtxType::U32);
+    k.emit(format!("shr.u32 {n_idx}, {hlane}, 3;"));
+    k.emit(format!("and.b32 {sub}, {hlane}, 7;"));
+    k.emit(format!("shl.b32 {l0}, {sub}, 2;"));
+    k.emit(format!("shr.u32 {is_idx}, {l0}, 4;"));
+    k.emit(format!("mad.lo.u32 {ql_off0}, {n_idx}, 64, {l0};"));
+    k.emit(format!("add.u32 {ql_off1}, {ql_off0}, 32;"));
+    k.emit(format!("mad.lo.u32 {qh_off}, {n_idx}, 32, {l0};"));
+    k.emit(format!("add.u32 {qh_off}, {qh_off}, 128;"));
+    k.emit(format!("mad.lo.u32 {sc_off}, {n_idx}, 8, {is_idx};"));
+    k.emit(format!("add.u32 {sc_off}, {sc_off}, 192;"));
+    k.emit(format!("mad.lo.u32 {y_loc}, {n_idx}, 128, {l0};"));
+    k.emit(format!("shl.b32 {sb_base}, {n_idx}, 2;"));
+
+    let mut accs = [PtxReg { id: 0, ty: PtxType::F32 }; 8];
+    let mut x_tok_ptrs = [PtxReg { id: 0, ty: PtxType::U64 }; 8];
+    let mut t_valid = [PtxReg { id: 0, ty: PtxType::Pred }; 8];
+    for mt in 0..8u32 {
+        let a = k.reg(PtxType::F32);
+        k.emit(format!("mov.f32 {a}, 0f00000000;"));
+        accs[mt as usize] = a;
+        let ti = k.reg(PtxType::U32);
+        let pv = k.reg(PtxType::Pred);
+        k.emit(format!("add.u32 {ti}, {t_base}, {mt};"));
+        k.emit(format!("setp.lt.u32 {pv}, {ti}, {t_count};"));
+        t_valid[mt as usize] = pv;
+        let toff = k.reg(PtxType::U64);
+        let xp = k.reg(PtxType::U64);
+        k.emit(format!("mul.wide.u32 {toff}, {ti}, {q8_stride};"));
+        k.emit(format!("add.u64 {xp}, {x_q8_1}, {toff};"));
+        x_tok_ptrs[mt as usize] = xp;
+    }
+
+    let blk = k.reg(PtxType::U32);
+    k.emit(format!("mov.u32 {blk}, 0;"));
+    let l_blp = k.label("gmq6k8_blp");
+    let l_bend = k.label("gmq6k8_bend");
+    let p_blp = k.reg(PtxType::Pred);
+    k.emit_label(&l_blp);
+    k.emit(format!("setp.ge.u32 {p_blp}, {blk}, {n_blk};"));
+    k.bra_if(p_blp, &l_bend);
+
+    let b64 = k.reg(PtxType::U64);
+    let boff = k.reg(PtxType::U64);
+    let bp = k.reg(PtxType::U64);
+    k.emit(format!("cvt.u64.u32 {b64}, {blk};"));
+    k.emit(format!("mul.lo.u64 {boff}, {b64}, 210;"));
+    k.emit(format!("add.u64 {bp}, {row_ptr}, {boff};"));
+
+    let d_b16 = k.reg(PtxType::B16);
+    let d_f = k.reg(PtxType::F32);
+    k.emit(format!("ld.global.nc.b16 {d_b16}, [{bp}+208];"));
+    k.emit(format!("cvt.f32.f16 {d_f}, {d_b16};"));
+
+    let p_ql0 = k.addr_add_u32_elem(bp, ql_off0, 1);
+    let p_ql1 = k.addr_add_u32_elem(bp, ql_off1, 1);
+    let p_qh = k.addr_add_u32_elem(bp, qh_off, 1);
+    let p_sc = k.addr_add_u32_elem(bp, sc_off, 1);
+    let ql0_lo = k.reg(PtxType::U32);
+    let ql0_hi = k.reg(PtxType::U32);
+    let ql1_lo = k.reg(PtxType::U32);
+    let ql1_hi = k.reg(PtxType::U32);
+    let qh_lo = k.reg(PtxType::U32);
+    let qh_hi = k.reg(PtxType::U32);
+    let ql0_32 = k.reg(PtxType::U32);
+    let ql1_32 = k.reg(PtxType::U32);
+    let qh_32 = k.reg(PtxType::U32);
+    k.emit(format!("ld.global.nc.u16 {ql0_lo}, [{p_ql0}];"));
+    k.emit(format!("ld.global.nc.u16 {ql0_hi}, [{p_ql0}+2];"));
+    k.emit(format!("ld.global.nc.u16 {ql1_lo}, [{p_ql1}];"));
+    k.emit(format!("ld.global.nc.u16 {ql1_hi}, [{p_ql1}+2];"));
+    k.emit(format!("ld.global.nc.u16 {qh_lo}, [{p_qh}];"));
+    k.emit(format!("ld.global.nc.u16 {qh_hi}, [{p_qh}+2];"));
+    k.emit(format!("shl.b32 {ql0_hi}, {ql0_hi}, 16;"));
+    k.emit(format!("or.b32 {ql0_32}, {ql0_lo}, {ql0_hi};"));
+    k.emit(format!("shl.b32 {ql1_hi}, {ql1_hi}, 16;"));
+    k.emit(format!("or.b32 {ql1_32}, {ql1_lo}, {ql1_hi};"));
+    k.emit(format!("shl.b32 {qh_hi}, {qh_hi}, 16;"));
+    k.emit(format!("or.b32 {qh_32}, {qh_lo}, {qh_hi};"));
+
+    // Unpack 4 quarters of signed 6-bit weights and d*scale ONCE for all 8 tokens.
+    let mut q_pks = [PtxReg { id: 0, ty: PtxType::B32 }; 4];
+    let mut d_scs = [PtxReg { id: 0, ty: PtxType::F32 }; 4];
+    for quarter in 0..4u32 {
+        let src_ql = if quarter % 2 == 0 { ql0_32 } else { ql1_32 };
+        let ql_shift = if quarter < 2 { 0u32 } else { 4u32 };
+        let qh_shift = quarter * 2;
+        let q_lo4 = k.reg(PtxType::U32);
+        let q_hi_s = k.reg(PtxType::U32);
+        let q_hi2 = k.reg(PtxType::U32);
+        let q_u6 = k.reg(PtxType::U32);
+        let not_q = k.reg(PtxType::U32);
+        let b5 = k.reg(PtxType::U32);
+        let sext = k.reg(PtxType::U32);
+        let q_lo5 = k.reg(PtxType::U32);
+        let q_pk = k.reg(PtxType::B32);
+        if ql_shift == 0 {
+            k.emit(format!("and.b32 {q_lo4}, {src_ql}, 0x0f0f0f0f;"));
+        } else {
+            let ql_s = k.reg(PtxType::U32);
+            k.emit(format!("shr.u32 {ql_s}, {src_ql}, 4;"));
+            k.emit(format!("and.b32 {q_lo4}, {ql_s}, 0x0f0f0f0f;"));
+        }
+        if qh_shift == 0 {
+            k.emit(format!("and.b32 {q_hi_s}, {qh_32}, 0x03030303;"));
+        } else {
+            let qh_t = k.reg(PtxType::U32);
+            k.emit(format!("shr.u32 {qh_t}, {qh_32}, {qh_shift};"));
+            k.emit(format!("and.b32 {q_hi_s}, {qh_t}, 0x03030303;"));
+        }
+        k.emit(format!("shl.b32 {q_hi2}, {q_hi_s}, 4;"));
+        k.emit(format!("or.b32 {q_u6}, {q_lo4}, {q_hi2};"));
+        k.emit(format!("not.b32 {not_q}, {q_u6};"));
+        k.emit(format!("and.b32 {b5}, {not_q}, 0x20202020;"));
+        k.emit(format!("mul.lo.u32 {sext}, {b5}, 7;"));
+        k.emit(format!("and.b32 {q_lo5}, {q_u6}, 0x1f1f1f1f;"));
+        k.emit(format!("or.b32 {q_pk}, {q_lo5}, {sext};"));
+        q_pks[quarter as usize] = q_pk;
+
+        let sc_s = k.reg(PtxType::S32);
+        let sc_f = k.reg(PtxType::F32);
+        let d_sc = k.reg(PtxType::F32);
+        k.emit(format!("ld.global.nc.s8 {sc_s}, [{p_sc}+{}];", quarter * 2));
+        k.emit(format!("cvt.rn.f32.s32 {sc_f}, {sc_s};"));
+        k.emit(format!("mul.f32 {d_sc}, {d_f}, {sc_f};"));
+        d_scs[quarter as usize] = d_sc;
+    }
+
+    let blk256 = k.reg(PtxType::U32);
+    let x_blk_off = k.reg(PtxType::U32);
+    let blk8 = k.reg(PtxType::U32);
+    let sb_blk = k.reg(PtxType::U32);
+    let sc_boff = k.reg(PtxType::U32);
+    k.emit(format!("shl.b32 {blk256}, {blk}, 8;"));
+    k.emit(format!("add.u32 {x_blk_off}, {blk256}, {y_loc};"));
+    k.emit(format!("shl.b32 {blk8}, {blk}, 3;"));
+    k.emit(format!("add.u32 {sb_blk}, {blk8}, {sb_base};"));
+    k.emit(format!("mad.lo.u32 {sc_boff}, {sb_blk}, 4, {cols};"));
+
+    for mt in 0..8usize {
+        let l_skip = k.label(&format!("gmq6k8_sk{mt}"));
+        k.bra_if_not(t_valid[mt], &l_skip);
+        let xbase = x_tok_ptrs[mt];
+        let x_p0 = k.addr_add_u32_elem(xbase, x_blk_off, 1);
+        let xsc_p0 = k.addr_add_u32_elem(xbase, sc_boff, 1);
+        let xsc0 = k.reg(PtxType::F32);
+        let xsc1 = k.reg(PtxType::F32);
+        let xsc2 = k.reg(PtxType::F32);
+        let xsc3 = k.reg(PtxType::F32);
+        k.emit(format!("ld.global.nc.v4.f32 {{{xsc0}, {xsc1}, {xsc2}, {xsc3}}}, [{xsc_p0}];"));
+        let xscs = [xsc0, xsc1, xsc2, xsc3];
+        let a = accs[mt];
+        for quarter in 0..4usize {
+            let x_u32 = k.reg(PtxType::B32);
+            let dot_q = k.reg(PtxType::S32);
+            let dot_f = k.reg(PtxType::F32);
+            let sc_tot = k.reg(PtxType::F32);
+            k.emit(format!("ld.global.nc.b32 {x_u32}, [{x_p0}+{}];", quarter * 32));
+            k.emit(format!("dp4a.s32.s32 {dot_q}, {}, {x_u32}, 0;", q_pks[quarter]));
+            k.emit(format!("cvt.rn.f32.s32 {dot_f}, {dot_q};"));
+            k.emit(format!("mul.f32 {sc_tot}, {}, {};", d_scs[quarter], xscs[quarter]));
+            k.emit(format!("fma.rn.f32 {a}, {dot_f}, {sc_tot}, {a};"));
+        }
+        k.emit_label(&l_skip);
+    }
+
+    k.emit(format!("add.u32 {blk}, {blk}, 1;"));
+    k.bra(&l_blp);
+    k.emit_label(&l_bend);
+
+    let p_h0 = k.reg(PtxType::Pred);
+    k.emit(format!("setp.eq.u32 {p_h0}, {hlane}, 0;"));
+    for mt in 0..8usize {
+        let l_wskip = k.label(&format!("gmq6k8_wsk{mt}"));
+        k.bra_if_not(t_valid[mt], &l_wskip);
+        let a = accs[mt];
+        for offset in [8u32, 4, 2, 1] {
+            let peer = k.reg(PtxType::F32);
+            k.emit(format!("shfl.sync.bfly.b32 {peer}, {a}, {offset}, 31, 0xffffffff;"));
+            k.emit(format!("add.f32 {a}, {a}, {peer};"));
+        }
+        let bf = k.f32_to_bf16(a);
+        let ti = k.reg(PtxType::U32);
+        let y_el = k.reg(PtxType::U64);
+        let r64 = k.reg(PtxType::U64);
+        let y_b = k.reg(PtxType::U64);
+        let yp = k.reg(PtxType::U64);
+        k.emit(format!("add.u32 {ti}, {t_base}, {mt};"));
+        k.emit(format!("mul.wide.u32 {y_el}, {ti}, {rows};"));
+        k.emit(format!("cvt.u64.u32 {r64}, {row};"));
+        k.emit(format!("add.u64 {y_el}, {y_el}, {r64};"));
+        k.emit(format!("shl.b64 {y_b}, {y_el}, 1;"));
+        k.emit(format!("add.u64 {yp}, {y_bf16}, {y_b};"));
+        k.emit(format!("@{p_h0} st.global.b16 [{yp}], {bf};"));
+        k.emit_label(&l_wskip);
+    }
+
+    k.emit_label(&l_done);
     k.ret();
 }
