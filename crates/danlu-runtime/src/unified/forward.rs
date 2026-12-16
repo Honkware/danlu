@@ -90,6 +90,10 @@ pub struct UnifiedScratch {
     pub quest_max_pages: usize,
     pub mla_q_absorbed: CudaBuffer,
     pub mla_out_latent: CudaBuffer,
+    pub mla_q_nope: CudaBuffer,
+    pub mla_q_rope: CudaBuffer,
+    pub mla_q_a: CudaBuffer,
+    pub mla_q_a_norm: CudaBuffer,
     pub batch_slots_dev: CudaBuffer,
     pub batch_pos_dev: CudaBuffer,
     pub batch_seq_lens_dev: CudaBuffer,
@@ -120,6 +124,13 @@ impl UnifiedScratch {
             max_heads = max_heads.max(spec.num_heads as usize);
             max_kv_heads = max_kv_heads.max(spec.num_kv_heads as usize);
             max_hd = max_hd.max(spec.head_dim as usize);
+        }
+        if let Some(ref mla) = cfg.mla {
+            let mla_q = max_heads * ((mla.qk_nope_head_dim + mla.qk_rope_head_dim) as usize);
+            let mla_v = max_heads * (mla.v_head_dim as usize);
+            let mla_kv = (mla.kv_lora_rank + mla.qk_rope_head_dim) as usize;
+            max_q_dim = max_q_dim.max(mla_q).max(mla_v);
+            max_kv_dim = max_kv_dim.max(mla_kv);
         }
 
         let (moe_ne, moe_tk, moe_inter, moe_shared_inter) = match &cfg.moe {
@@ -197,13 +208,38 @@ impl UnifiedScratch {
         let quest_k_max = ctx.alloc(quest_max_pages * max_kv_heads * max_hd * 2)?;
         let quest_page_scores = ctx.alloc(max_heads * quest_max_pages * 4)?;
         let quest_selected_pages = ctx.alloc(max_heads * quest_max_pages * 4)?;
-        let mla_latent_bytes = cfg
+        let mla_q_abs_bytes = cfg
             .mla
             .as_ref()
             .map_or(0, |m| max_heads * (m.kv_lora_rank as usize) * 2)
             .max(4);
-        let mla_q_absorbed = ctx.alloc(mla_latent_bytes)?;
-        let mla_out_latent = ctx.alloc(mla_latent_bytes)?;
+        let mla_out_lat_bytes = cfg
+            .mla
+            .as_ref()
+            .map_or(0, |m| max_heads * (m.kv_lora_rank as usize) * 4)
+            .max(4);
+        let mla_q_nope_bytes = cfg
+            .mla
+            .as_ref()
+            .map_or(0, |m| max_t_chunk * max_heads * (m.qk_nope_head_dim as usize) * 2)
+            .max(4);
+        let mla_q_rope_bytes = cfg
+            .mla
+            .as_ref()
+            .map_or(0, |m| max_t_chunk * max_heads * (m.qk_rope_head_dim as usize) * 2)
+            .max(4);
+        let mla_q_a_bytes = cfg
+            .mla
+            .as_ref()
+            .and_then(|m| m.q_lora_rank)
+            .map_or(0, |r| max_t_chunk * (r as usize) * 2)
+            .max(4);
+        let mla_q_absorbed = ctx.alloc(mla_q_abs_bytes)?;
+        let mla_out_latent = ctx.alloc(mla_out_lat_bytes)?;
+        let mla_q_nope = ctx.alloc(mla_q_nope_bytes)?;
+        let mla_q_rope = ctx.alloc(mla_q_rope_bytes)?;
+        let mla_q_a = ctx.alloc(mla_q_a_bytes)?;
+        let mla_q_a_norm = ctx.alloc(mla_q_a_bytes)?;
         let batch_slots_dev = ctx.alloc(32 * 4)?;
         let batch_pos_dev = ctx.alloc(32 * 4)?;
         let batch_seq_lens_dev = ctx.alloc(32 * 4)?;
@@ -261,6 +297,10 @@ impl UnifiedScratch {
             + quest_selected_pages.bytes
             + mla_q_absorbed.bytes
             + mla_out_latent.bytes
+            + mla_q_nope.bytes
+            + mla_q_rope.bytes
+            + mla_q_a.bytes
+            + mla_q_a_norm.bytes
             + batch_slots_dev.bytes
             + batch_pos_dev.bytes
             + batch_seq_lens_dev.bytes;
@@ -316,6 +356,10 @@ impl UnifiedScratch {
             quest_max_pages,
             mla_q_absorbed,
             mla_out_latent,
+            mla_q_nope,
+            mla_q_rope,
+            mla_q_a,
+            mla_q_a_norm,
             batch_slots_dev,
             batch_pos_dev,
             batch_seq_lens_dev,
@@ -2357,6 +2401,10 @@ impl UnifiedEngine {
         let quant_mode = resolve_auto_quant(&cfg, target, free_vram, opts.quant);
         let weights = load_unified_weights(source, &cfg, &ctx, &stream, &kernels, quant_mode)?;
 
+        let mut opts = opts;
+        if cfg.mla.is_some() {
+            opts.use_graphs = false;
+        }
         let max_slots = opts.max_slots.clamp(1, 32);
         let max_seq_len = opts.max_seq_len.clamp(64, cfg.max_seq_len.max(64) as usize);
         let desired_pages_per_slot = max_seq_len.div_ceil(UNIFIED_KV_PAGE_TOKENS).max(2);
@@ -2511,7 +2559,7 @@ impl UnifiedEngine {
     }
 
     pub fn set_use_graphs(&mut self, use_graphs: bool) {
-        self.opts.use_graphs = use_graphs;
+        self.opts.use_graphs = use_graphs && self.config.mla.is_none();
     }
 
     pub fn set_quest_page_budget(&mut self, budget: Option<usize>) {
@@ -2568,7 +2616,7 @@ impl UnifiedEngine {
         // SAFETY: mla_absorb_q_bf16 writes [num_heads, d_kv_lora] into scratch.mla_q_absorbed.
         unsafe {
             self.kernels.mla_absorb_q_bf16.launch(
-                (d_kv_lora.div_ceil(4), num_heads, 1),
+                (d_kv_lora.div_ceil(128), num_heads, 1),
                 (128, 1, 1),
                 0,
                 &self.stream,
@@ -3004,6 +3052,250 @@ impl UnifiedEngine {
 
         let num_layers = weights.layers.len();
         for (l, lw) in weights.layers.iter().enumerate() {
+            let mut bout_p = scratch.branch_out.dev_ptr();
+            if let Some(ref mla) = lw.mla {
+                let mla_cfg = cfg.mla.as_ref().ok_or_else(|| {
+                    RuntimeError::InvalidPlan("MLA layer weights present without MlaConfig".into())
+                })?;
+                let spec = lw.attn_spec;
+                let mut n_heads = spec.num_heads;
+                let mut d_nope = mla_cfg.qk_nope_head_dim;
+                let mut d_rope = mla_cfg.qk_rope_head_dim;
+                let mut d_kv_lora = mla_cfg.kv_lora_rank;
+                let mut d_v = mla_cfg.v_head_dim;
+                let mut mla_rotary_dim = d_rope & !1;
+                let mut mla_rope_neox = u32::from(cfg.rope_neox);
+                let mut mla_scale = cfg.mla_attn_scale(l);
+                let mut latent_kv_p = kv_pool
+                    .layer_mla_latent_ptr(lw.kv_layer_idx, slot)
+                    .ok_or_else(|| {
+                        RuntimeError::InvalidPlan("missing MLA latent KV pool for layer".into())
+                    })?;
+
+                let exl3_sk = scratch.exl3_splitk_part.dev_ptr();
+                let mut q_p = scratch.q_buf.dev_ptr();
+                let mut k_p = scratch.k_buf.dev_ptr();
+                let aout_p = scratch.attn_out.dev_ptr();
+                let mut q_nope_p = scratch.mla_q_nope.dev_ptr();
+                let mut q_rope_p = scratch.mla_q_rope.dev_ptr();
+                let mut q_abs_p = scratch.mla_q_absorbed.dev_ptr();
+                let mut out_lat_p = scratch.mla_out_latent.dev_ptr();
+
+                if let (Some(qa), Some(qn), Some(qb)) =
+                    (&mla.q_a_proj, &mla.q_a_norm, &mla.q_b_proj)
+                {
+                    let mut qa_out_p = scratch.mla_q_a.dev_ptr();
+                    let mut qa_norm_p = scratch.mla_q_a_norm.dev_ptr();
+                    launch_linear(
+                        stream,
+                        kernels,
+                        qa,
+                        xnorm_p,
+                        qa_out_p,
+                        exl3_sk,
+                        t_count,
+                        LinearEpilogue::StoreBf16,
+                        pdl,
+                    )?;
+                    let mut qn_w = qn.dev_ptr();
+                    let mut qa_h = qa.rows();
+                    let mut qn_params = [
+                        std::ptr::addr_of_mut!(qa_out_p).cast(),
+                        std::ptr::addr_of_mut!(qn_w).cast(),
+                        std::ptr::addr_of_mut!(qa_norm_p).cast(),
+                        std::ptr::addr_of_mut!(t_mut).cast(),
+                        std::ptr::addr_of_mut!(qa_h).cast(),
+                        std::ptr::addr_of_mut!(eps_mut).cast(),
+                        std::ptr::addr_of_mut!(add1_mut).cast(),
+                    ];
+                    // SAFETY: rmsnorm_bf16 normalizes mla_q_a[t_count, q_lora_rank] into mla_q_a_norm.
+                    unsafe {
+                        kernels.rmsnorm_bf16.launch(
+                            (t_u, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut qn_params,
+                        )?;
+                    }
+                    launch_linear(
+                        stream,
+                        kernels,
+                        qb,
+                        qa_norm_p,
+                        q_p,
+                        exl3_sk,
+                        t_count,
+                        LinearEpilogue::StoreBf16,
+                        pdl,
+                    )?;
+                } else if let Some(ref qp) = mla.q_proj {
+                    launch_linear(
+                        stream,
+                        kernels,
+                        qp,
+                        xnorm_p,
+                        q_p,
+                        exl3_sk,
+                        t_count,
+                        LinearEpilogue::StoreBf16,
+                        pdl,
+                    )?;
+                }
+
+                launch_linear(
+                    stream,
+                    kernels,
+                    &mla.kv_a_proj,
+                    xnorm_p,
+                    k_p,
+                    exl3_sk,
+                    t_count,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+
+                let mut sq_params = [
+                    std::ptr::addr_of_mut!(q_p).cast(),
+                    std::ptr::addr_of_mut!(q_nope_p).cast(),
+                    std::ptr::addr_of_mut!(q_rope_p).cast(),
+                    std::ptr::addr_of_mut!(t_mut).cast(),
+                    std::ptr::addr_of_mut!(n_heads).cast(),
+                    std::ptr::addr_of_mut!(d_nope).cast(),
+                    std::ptr::addr_of_mut!(d_rope).cast(),
+                ];
+                // SAFETY: mla_split_q_bf16 splits q_buf[t, h, d_nope+d_rope] into mla_q_nope and mla_q_rope.
+                unsafe {
+                    kernels.mla_split_q_bf16.launch(
+                        ((d_nope + d_rope).div_ceil(256), n_heads, t_u),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut sq_params,
+                    )?;
+                }
+
+                let mut kvan_p = mla.kv_a_norm.dev_ptr();
+                let mut mla_inv_p = mla.inv_freq_dev.dev_ptr();
+                let mut pp_mut = pos_ptr;
+                let mut pi_mut = pos_imm;
+                let mut app_params = [
+                    std::ptr::addr_of_mut!(k_p).cast(),
+                    std::ptr::addr_of_mut!(kvan_p).cast(),
+                    std::ptr::addr_of_mut!(mla_inv_p).cast(),
+                    std::ptr::addr_of_mut!(q_rope_p).cast(),
+                    std::ptr::addr_of_mut!(latent_kv_p).cast(),
+                    std::ptr::addr_of_mut!(pp_mut).cast(),
+                    std::ptr::addr_of_mut!(pi_mut).cast(),
+                    std::ptr::addr_of_mut!(t_mut).cast(),
+                    std::ptr::addr_of_mut!(n_heads).cast(),
+                    std::ptr::addr_of_mut!(d_kv_lora).cast(),
+                    std::ptr::addr_of_mut!(d_rope).cast(),
+                    std::ptr::addr_of_mut!(mla_rotary_dim).cast(),
+                    std::ptr::addr_of_mut!(mla_rope_neox).cast(),
+                    std::ptr::addr_of_mut!(eps_mut).cast(),
+                ];
+                // SAFETY: mla_kv_rope_append_bf16 normalizes c_kv, rotates k_pe & q_rope, and appends to latent_kv.
+                unsafe {
+                    kernels.mla_kv_rope_append_bf16.launch(
+                        (t_u, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut app_params,
+                    )?;
+                }
+
+                let mut wuk_p = mla.w_uk.dev_ptr();
+                let mut wuv_p = mla.w_uv.dev_ptr();
+                for ti in 0..t_count {
+                    let mut qn_ti =
+                        q_nope_p + (ti * (n_heads as usize) * (d_nope as usize) * 2) as u64;
+                    let mut qr_ti =
+                        q_rope_p + (ti * (n_heads as usize) * (d_rope as usize) * 2) as u64;
+                    let mut ov_ti =
+                        aout_p + (ti * (n_heads as usize) * (d_v as usize) * 2) as u64;
+                    let mut cur_seq = pos_imm + (ti as u32) + 1;
+
+                    let mut abs_params = [
+                        std::ptr::addr_of_mut!(qn_ti).cast(),
+                        std::ptr::addr_of_mut!(wuk_p).cast(),
+                        std::ptr::addr_of_mut!(q_abs_p).cast(),
+                        std::ptr::addr_of_mut!(n_heads).cast(),
+                        std::ptr::addr_of_mut!(d_nope).cast(),
+                        std::ptr::addr_of_mut!(d_kv_lora).cast(),
+                    ];
+                    // SAFETY: mla_absorb_q_bf16 writes [n_heads, d_kv_lora] into scratch.mla_q_absorbed.
+                    unsafe {
+                        kernels.mla_absorb_q_bf16.launch(
+                            (d_kv_lora.div_ceil(128), n_heads, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut abs_params,
+                        )?;
+                    }
+
+                    let mut dec_params = [
+                        std::ptr::addr_of_mut!(q_abs_p).cast(),
+                        std::ptr::addr_of_mut!(qr_ti).cast(),
+                        std::ptr::addr_of_mut!(latent_kv_p).cast(),
+                        std::ptr::addr_of_mut!(out_lat_p).cast(),
+                        std::ptr::addr_of_mut!(n_heads).cast(),
+                        std::ptr::addr_of_mut!(cur_seq).cast(),
+                        std::ptr::addr_of_mut!(d_kv_lora).cast(),
+                        std::ptr::addr_of_mut!(d_rope).cast(),
+                        std::ptr::addr_of_mut!(mla_scale).cast(),
+                    ];
+                    // SAFETY: mla_latent_decode_bf16 attends over latent_kv[0..cur_seq] into scratch.mla_out_latent.
+                    unsafe {
+                        kernels.mla_latent_decode_bf16.launch(
+                            (n_heads, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut dec_params,
+                        )?;
+                    }
+
+                    let mut pv_params = [
+                        std::ptr::addr_of_mut!(out_lat_p).cast(),
+                        std::ptr::addr_of_mut!(wuv_p).cast(),
+                        std::ptr::addr_of_mut!(ov_ti).cast(),
+                        std::ptr::addr_of_mut!(n_heads).cast(),
+                        std::ptr::addr_of_mut!(d_v).cast(),
+                        std::ptr::addr_of_mut!(d_kv_lora).cast(),
+                    ];
+                    // SAFETY: mla_project_v_bf16 projects mla_out_latent into attn_out slice ov_ti.
+                    unsafe {
+                        kernels.mla_project_v_bf16.launch(
+                            (d_v.div_ceil(4), n_heads, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            pdl,
+                            &mut pv_params,
+                        )?;
+                    }
+                }
+
+                launch_linear(
+                    stream,
+                    kernels,
+                    &mla.o_proj,
+                    aout_p,
+                    bout_p,
+                    exl3_sk,
+                    t_count,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+            } else {
             let spec = lw.attn_spec;
             let n_heads = spec.num_heads;
             let n_kv = spec.num_kv_heads;
@@ -3749,7 +4041,6 @@ impl UnifiedEngine {
                 }
             }
 
-            let mut bout_p = scratch.branch_out.dev_ptr();
             launch_linear(
                 stream,
                 kernels,
@@ -3761,6 +4052,7 @@ impl UnifiedEngine {
                 LinearEpilogue::StoreBf16,
                 pdl,
             )?;
+            }
 
             let mut ffn_nw = lw.ffn_norm.dev_ptr();
             let mut one_sc = 1.0f32;

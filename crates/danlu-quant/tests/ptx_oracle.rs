@@ -211,6 +211,8 @@ const EXPECTED_TRANSFORMER_KERNELS: &[&str] = &[
     "sage2pp_prefill_causal",
     "sage2pp_prefill_causal_k8v4",
     "logit_softcap_f32",
+    "mla_split_q_bf16",
+    "mla_kv_rope_append_bf16",
     "mla_absorb_q_bf16",
     "mla_latent_decode_bf16",
     "mla_project_v_bf16",

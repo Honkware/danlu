@@ -1309,6 +1309,8 @@ pub struct GpuPagedKvLayer {
     pub ov_k: Option<CudaBuffer>,
     pub ov_v: Option<CudaBuffer>,
     pub ov_tags: Option<CudaBuffer>,
+    pub mla_latent: Option<CudaBuffer>,
+    pub mla_slot_bytes: usize,
     pub ov_slot_tag_bytes: usize,
     pub k_page_bytes: usize,
     pub v_page_bytes: usize,
@@ -1348,7 +1350,34 @@ impl GpuPagedKvPool {
             let spec = cfg.layer_attn_spec(l);
             let per_page_rows = (spec.num_kv_heads as usize) * UNIFIED_KV_PAGE_TOKENS;
             let rows = total_pages * per_page_rows;
-            if effective_mode == UnifiedKvCacheMode::K8V4Hadamard {
+            if let Some(ref mla_cfg) = cfg.mla {
+                let slot_tokens = (max_pages_per_slot * UNIFIED_KV_PAGE_TOKENS).max(1);
+                let latent_dim = (mla_cfg.kv_lora_rank + mla_cfg.qk_rope_head_dim) as usize;
+                let mla_slot_bytes = slot_tokens * latent_dim * 2;
+                let mla_bytes = (max_slots.max(1) * mla_slot_bytes).max(16);
+                let k_pool = ctx.alloc(16)?;
+                let v_pool = ctx.alloc(16)?;
+                let mla_latent = ctx.alloc(mla_bytes)?;
+                k_pool.memset_zero_async(16, stream)?;
+                v_pool.memset_zero_async(16, stream)?;
+                mla_latent.memset_zero_async(mla_bytes, stream)?;
+                total_vram_bytes += 32 + mla_bytes;
+                layers.push(GpuPagedKvLayer {
+                    k_pool,
+                    v_pool,
+                    k_scales: None,
+                    v_scales: None,
+                    ov_k: None,
+                    ov_v: None,
+                    ov_tags: None,
+                    mla_latent: Some(mla_latent),
+                    mla_slot_bytes,
+                    ov_slot_tag_bytes: 0,
+                    k_page_bytes: 0,
+                    v_page_bytes: 0,
+                    scale_page_bytes: 0,
+                });
+            } else if effective_mode == UnifiedKvCacheMode::K8V4Hadamard {
                 let k_page_bytes = per_page_rows * 128;
                 let v_page_bytes = per_page_rows * 64;
                 let scale_page_bytes = per_page_rows * 4;
@@ -1372,6 +1401,8 @@ impl GpuPagedKvPool {
                     ov_k: None,
                     ov_v: None,
                     ov_tags: None,
+                    mla_latent: None,
+                    mla_slot_bytes: 0,
                     ov_slot_tag_bytes: 0,
                     k_page_bytes,
                     v_page_bytes,
@@ -1413,6 +1444,8 @@ impl GpuPagedKvPool {
                     ov_k: Some(ov_k),
                     ov_v: Some(ov_v),
                     ov_tags: Some(ov_tags),
+                    mla_latent: None,
+                    mla_slot_bytes: 0,
                     ov_slot_tag_bytes,
                     k_page_bytes: kv_page_bytes,
                     v_page_bytes: kv_page_bytes,
@@ -1434,6 +1467,8 @@ impl GpuPagedKvPool {
                     ov_k: None,
                     ov_v: None,
                     ov_tags: None,
+                    mla_latent: None,
+                    mla_slot_bytes: 0,
                     ov_slot_tag_bytes: 0,
                     k_page_bytes: page_bytes,
                     v_page_bytes: page_bytes,
@@ -1496,6 +1531,12 @@ impl GpuPagedKvPool {
             (Some(ok), Some(ov), Some(tags)) => Some((ok.dev_ptr(), ov.dev_ptr(), tags.dev_ptr())),
             _ => None,
         }
+    }
+
+    pub fn layer_mla_latent_ptr(&self, kv_layer: usize, slot: usize) -> Option<u64> {
+        let lay = &self.layers[kv_layer];
+        let buf = lay.mla_latent.as_ref()?;
+        Some(buf.dev_ptr() + (slot * lay.mla_slot_bytes) as u64)
     }
 
     pub fn invalidate_slot_overlay(&self, slot: usize, stream: &CudaStream) -> Result<(), QuantError> {
