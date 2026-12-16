@@ -1,0 +1,77 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target_name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target_name: macos-arm64
+            ext: ""
+            archive: tar.gz
+          - os: ubuntu-latest
+            target_name: linux-x86_64
+            ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            target_name: windows-x86_64
+            ext: ".exe"
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release -p danlu
+      - name: Package release archive (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/release/danlu${{ matrix.ext }}" "dist/danlu${{ matrix.ext }}"
+          tar -C dist -czf "danlu-${{ matrix.target_name }}.tar.gz" "danlu${{ matrix.ext }}"
+      - name: Package release archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\release\danlu${{ matrix.ext }}" "dist\danlu${{ matrix.ext }}"
+          Compress-Archive -Force -Path "dist\danlu${{ matrix.ext }}" -DestinationPath "danlu-${{ matrix.target_name }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: danlu-${{ matrix.target_name }}
+          path: danlu-${{ matrix.target_name }}.${{ matrix.archive }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          cd artifacts
+          sha256sum danlu-*.tar.gz danlu-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/danlu-*.tar.gz
+            artifacts/danlu-*.zip
+            artifacts/SHA256SUMS.txt

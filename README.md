@@ -1,11 +1,13 @@
 <div align="center">
 
-# Athanor
+English | [中文](README_ZH.md)
 
-<b>Fast local LLM inference and serving in Rust</b>
+# danlu
+
+<b>danlu: fast local LLM inference and serving in pure Rust</b>
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](Cargo.toml)
-[![CI](https://img.shields.io/github/actions/workflow/status/Honkware/Athanor/ci.yml?branch=main&label=CI)](https://github.com/Honkware/Athanor/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/Honkware/danlu/ci.yml?branch=main&label=CI)](https://github.com/Honkware/danlu/actions/workflows/ci.yml)
 
 | <a href="#about"><b>About</b></a> | <a href="#getting-started"><b>Getting Started</b></a> | <a href="#contributing"><b>Contributing</b></a> |
 
@@ -15,63 +17,75 @@
 
 ## About
 
-Athanor is a fast, single-binary Rust engine for local LLM inference and serving, with runtime-emitted CUDA PTX and Apple Silicon Metal MSL kernels plus a CPU fallback.
+`danlu` is a single-binary pure Rust engine for local LLM inference and serving. It generates native CUDA PTX and Apple Silicon Metal MSL kernels directly at runtime with no external GPU SDKs (`nvcc` or Xcode) required, alongside a full CPU fallback.
 
-Athanor is built for speed with:
+It supports quantized GGUF dense and routed MoE models (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`, `IQ4_NL`, `Q4_0`, `Q5_0`, `F16`, `BF16`, `F32`), Hugging Face Safetensors (`BF16`, on-the-fly `FP8`, and `NVFP4`), and streaming 2-8 bpw EXL3 checkpoints across Qwen, GLM, Gemma, Llama, Mistral, and DeepSeek/Kimi architectures, paired with compressed KV caches (`BF16`, `Int8`, `K8V4`, `TQ5`/`TQ6`).
 
-- Runtime CUDA PTX code generation targeting NVIDIA Ampere through Blackwell (`sm_80`, `sm_89`, `sm_90a`, `sm_120a`) with full CUDA Graph capture, Tensor Core MMA quantized GEMM/MoE kernels, and Programmatic Dependent Launch (`PDL`), with no `nvcc` build dependency
-- Zero-dependency pure Rust + raw MSL runtime for Apple Silicon via dynamic `libobjc` and `Metal.framework` loading (no Xcode build dependency), featuring `simdgroup_matrix` prefill MMA and native fused gated FFN
-- GGUF (`Q4_0`, `Q4_K`, `Q5_0`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`, `F16`, `BF16`, `F32`, including native Metal `Q4_K`/`IQ4_XS` MMA and fused gated FFN), Hugging Face Safetensors (`BF16`, on-the-fly `FP8` and `NVFP4`), EXL3 2-8 bpw trellis GEMV/GEMM/MoE on Metal, plus `BF16`, `Int8`, `K8V4`, and TurboQuant `TQ5`/`TQ6` KV caches
-- Speculative decoding (lossless `SuffixDrafter` + built-in MTP/EAGLE-3, standalone `--draft`, and DFlash2 heads), paged radix prefix caching, continuous batching with chunked prefill, and exact vocabulary screening for greedy decode
-
-Athanor is simple to run and deploy with:
-
-- Single Rust binary with no Python runtime, dynamically loading `libcuda.so.1` on NVIDIA GPUs, `libobjc`/`Metal.framework` on Apple Silicon (`--backend auto|metal|cuda|cpu`), or running on CPUs (`AVX2`+`FMA` / scalar)
-- Support for dense Transformers, Mixture-of-Experts, hybrid attention / Gated DeltaNet (`qwen35`), and `Qwen4MetalEngine` (`RadixArk/Qwen4-35B-A3B-NVFP4`), with direct Hugging Face resolution (`org/repo`, `:Q4_K_M`, or URLs) into the shared hub cache
-- Native Jinja chat templates, interactive `athanor chat`, and built-in anti-looping (DRY-C, thinking-block loop breaking, and cycle stopping)
-- OpenAI, Anthropic, WebSocket, and Prometheus (`/metrics`) serving with continuous batching, chunked prefill, constrained JSON Schema output, multi-format tool-call streaming (`tool_choice`), opt-in API key auth and CORS, and live model switching
+For low-latency local workflows and coding agents, `danlu` ships lossless DFlash2 and MTP speculative decoding, paged radix prefix caching, continuous batching, native Jinja2 chat templating with `--raw` opt-out, built-in repetition guards, and an OpenAI, Anthropic, Ollama, and WebSocket compatible server with Prometheus `/metrics` and `danlu top`.
 
 ## Getting Started
 
-Clone and build from source with Rust (1.85+):
+Download prebuilt release binaries from [GitHub Releases](https://github.com/Honkware/danlu/releases), or build from source with Rust (1.85+):
 
 ```bash
-git clone https://github.com/Honkware/Athanor
-cd Athanor
+git clone https://github.com/Honkware/danlu
+cd danlu
 cargo build --release
 ```
 
-Run single-shot generation, interactive chat, backend selection, or constrained JSON output from a local path or Hugging Face repo:
+Pull checkpoints from Hugging Face (with branch or quant selectors, `--mirror cn` or `HF_ENDPOINT` support, `ms://org/repo` ModelScope URIs, and optional MTP sidecars via `--with-mtp`) and probe local hardware:
 
 ```bash
-./target/release/athanor run Qwen/Qwen3-4B --prompt "Hello" --max-tokens 128
-./target/release/athanor run Qwen/Qwen3-4B --backend metal --kv-cache tq5 --prompt "Hello"
-
-./target/release/athanor chat Qwen/Qwen3-4B --draft Qwen/Qwen3-0.6B
-
-./target/release/athanor run /path/to/model \
-  --prompt "Return status ok as JSON." \
-  --schema '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}'
+./target/release/danlu doctor
+./target/release/danlu pull RadixArk/Qwen4-35B-A3B-NVFP4
+./target/release/danlu pull turboderp/Qwen3.8-27B-exl3:4bpw
+./target/release/danlu pull z-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M
 ```
 
-Start the OpenAI/Anthropic-compatible API server (`127.0.0.1:8080` by default) with continuous batching and chunked prefill:
+Run single-shot generation, tune sampling or context flags, disable formatting with `--raw`, or chat interactively:
 
 ```bash
-./target/release/athanor serve Qwen/Qwen3-4B --host 127.0.0.1 --port 8080
+./target/release/danlu run RadixArk/Qwen4-35B-A3B-NVFP4 --prompt "Explain radix KV caching." -n 256
+./target/release/danlu run unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M -p "Design a work-stealing deque." -n 512 --temp 0.6 --min-p 0.05 -c 32768 --kv-cache k8v4
+./target/release/danlu run turboderp/Qwen3.8-27B-exl3:4bpw --draft z-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M --prompt "Write a Rust merge helper."
+./target/release/danlu run unsloth/GLM-4.7-Flash-GGUF:Q6_K --raw --prompt "def fib(n):"
+
+./target/release/danlu chat unsloth/gemma-4-26B-A4B-it-GGUF:Q8_0
 ```
 
-You can also pull or manage cached checkpoints (`athanor pull <owner>/<repo>:Q4_K_M`, `athanor cache list`, `athanor cache rm`), inspect VRAM/unified-memory layout (`athanor tune /path/to/model`), probe local CPU/CUDA/Metal hardware (`athanor doctor`), or run local speed and parity checks (`athanor bench`, `athanor parity`).
+Run `./target/release/danlu run --help` or `./target/release/danlu serve --help` for the full set of sampling, context, and server options. Start the server (`127.0.0.1:8080` by default) or run benchmarks and cache inspection:
+
+```bash
+./target/release/danlu serve unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M --host 127.0.0.1 --port 8080
+./target/release/danlu bench turboderp/Qwen3.8-27B-exl3:4bpw --draft z-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M --ceiling
+./target/release/danlu cache list
+```
+
+Use `danlu serve` out of the box with **OpenCode** (`@ai-sdk/openai-compatible` with `stream_options.include_usage`, streaming `tool_calls`, `tool_choice`, and `reasoning_content`), **Claude Code / Cline**, **Cherry Studio**, and **LobeChat** (`http://127.0.0.1:8080/v1` or `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "danlu": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "http://127.0.0.1:8080/v1" },
+      "models": { "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M": {} }
+    }
+  }
+}
+```
 
 ## Contributing
 
-Contributions and pull requests are welcome. Run the workspace tests and kernel checks before opening a PR:
+Contributions are welcome. Run the workspace tests and kernel checks before opening a PR:
 
 ```bash
 cargo test --workspace
-cargo test -p athanor-quant --test ptx_oracle
-cargo test -p athanor-quant --test msl_oracle
-./target/release/athanor kernel-check
-./target/release/athanor kernel-check --only msl,metal
+cargo test -p danlu-quant --test ptx_oracle
+cargo test -p danlu-quant --test msl_oracle
+./target/release/danlu kernel-check
+./target/release/danlu kernel-check --only msl,metal
 ```
 
 Licensed under the [Apache-2.0 License](Cargo.toml).

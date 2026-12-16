@@ -1,0 +1,17 @@
+[package]
+name = "danlu-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Model configuration, GGUF/Safetensors/EXL3 metadata IR, and VRAM placement for danlu"
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
