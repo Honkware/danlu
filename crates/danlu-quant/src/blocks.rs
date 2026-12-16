@@ -617,16 +617,16 @@ pub fn repack_q4k_to_r4(
                 &src[(g * 4 + 3) * blocks_per_row + c],
             ];
             let mut blk = BlockQ4KR4::zeroed();
-            for r in 0..4 {
-                blk.d[r] = rows[r].d;
-                blk.dmin[r] = rows[r].dmin;
-                blk.scales[r * 12..(r + 1) * 12].copy_from_slice(&rows[r].scales);
+            for (r, row) in rows.iter().enumerate() {
+                blk.d[r] = row.d;
+                blk.dmin[r] = row.dmin;
+                blk.scales[r * 12..(r + 1) * 12].copy_from_slice(&row.scales);
                 for il in 0..4 {
                     for half in 0..2 {
                         let dst_off = il * 128 + half * 64 + r * 16;
                         let src_off = il * 32 + half * 16;
                         blk.qs[dst_off..dst_off + 16]
-                            .copy_from_slice(&rows[r].qs[src_off..src_off + 16]);
+                            .copy_from_slice(&row.qs[src_off..src_off + 16]);
                     }
                 }
             }
@@ -666,16 +666,16 @@ pub fn repack_iq4ks_to_r4(
                 &src[(g * 4 + 3) * blocks_per_row + c],
             ];
             let mut blk = BlockIq4KsR4::zeroed();
-            for r in 0..4 {
-                blk.d[r] = rows[r].d;
-                blk.scales_h[r] = rows[r].scales_h;
-                blk.scales_l[r * 4..(r + 1) * 4].copy_from_slice(&rows[r].scales_l);
+            for (r, row) in rows.iter().enumerate() {
+                blk.d[r] = row.d;
+                blk.scales_h[r] = row.scales_h;
+                blk.scales_l[r * 4..(r + 1) * 4].copy_from_slice(&row.scales_l);
                 for il in 0..4 {
                     for half in 0..2 {
                         let dst_off = il * 128 + half * 64 + r * 16;
                         let src_off = il * 32 + half * 16;
                         blk.qs[dst_off..dst_off + 16]
-                            .copy_from_slice(&rows[r].qs[src_off..src_off + 16]);
+                            .copy_from_slice(&row.qs[src_off..src_off + 16]);
                     }
                 }
             }

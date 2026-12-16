@@ -1462,7 +1462,8 @@ async fn download_file_network_stage(
             });
         }
 
-        let f = OpenOptions::new().read(true).open(&part_path)?;
+        // Windows FlushFileBuffers (File::sync_all) requires GENERIC_WRITE on the handle.
+        let f = OpenOptions::new().read(true).write(true).open(&part_path)?;
         f.sync_all()?;
         drop(f);
         fs::rename(&part_path, &dest_owned)?;

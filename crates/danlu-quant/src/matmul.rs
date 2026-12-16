@@ -130,9 +130,9 @@ impl QuantizedMatmul for ScalarMatmul {
             let (sc, m) = unpack_q4k_scales(&b4.scales);
 
             let mut min_sum = 0i32;
-            for is in 0..8 {
+            for (is, &mv) in m.iter().enumerate() {
                 let bsum = (b8.bsums[2 * is] as i32) + (b8.bsums[2 * is + 1] as i32);
-                min_sum += (m[is] as i32) * bsum;
+                min_sum += (mv as i32) * bsum;
             }
 
             let mut q_sum = 0i32;
@@ -953,9 +953,9 @@ unsafe fn avx2_dot_q4k_q8k(q4: &[BlockQ4K], q8: &[BlockQ8K]) -> f32 {
         let (sc, m) = unpack_q4k_scales(&b4.scales);
 
         let mut min_sum = 0i32;
-        for is in 0..8 {
+        for (is, &mv) in m.iter().enumerate() {
             let bsum = (b8.bsums[2 * is] as i32) + (b8.bsums[2 * is + 1] as i32);
-            min_sum += (m[is] as i32) * bsum;
+            min_sum += (mv as i32) * bsum;
         }
 
         let mut q_sum = 0i32;
@@ -1139,9 +1139,9 @@ unsafe fn neon_sdot_dot_q4k_q8k(q4: &[BlockQ4K], q8: &[BlockQ8K]) -> f32 {
             let (sc, m) = unpack_q4k_scales(&b4.scales);
 
             let mut min_sum = 0i32;
-            for is in 0..8 {
+            for (is, &mv) in m.iter().enumerate() {
                 let bsum = (b8.bsums[2 * is] as i32) + (b8.bsums[2 * is + 1] as i32);
-                min_sum += (m[is] as i32) * bsum;
+                min_sum += (mv as i32) * bsum;
             }
 
             let mut q_sum = 0i32;
@@ -1182,9 +1182,9 @@ unsafe fn neon_i8mm_dot_q4k_q8k(q4: &[BlockQ4K], q8: &[BlockQ8K]) -> f32 {
             let (sc, m) = unpack_q4k_scales(&b4.scales);
 
             let mut min_sum = 0i32;
-            for is in 0..8 {
+            for (is, &mv) in m.iter().enumerate() {
                 let bsum = (b8.bsums[2 * is] as i32) + (b8.bsums[2 * is + 1] as i32);
-                min_sum += (m[is] as i32) * bsum;
+                min_sum += (mv as i32) * bsum;
             }
 
             let mut q_sum = 0i32;

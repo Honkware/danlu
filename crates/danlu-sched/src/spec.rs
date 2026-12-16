@@ -676,8 +676,8 @@ impl GroupedDynamicCausalConv {
                 for (tap, slot) in weights.iter_mut().enumerate().take(k_max) {
                     let row = (g * k_max + tap) * d;
                     let mut acc = 0.0_f32;
-                    for c in 0..d {
-                        acc += self.kernel_proj[row + c] * x_t[c];
+                    for (&kp, &xv) in self.kernel_proj[row..row + d].iter().zip(x_t.iter()) {
+                        acc += kp * xv;
                     }
                     *slot = acc;
                     if acc.is_finite() && acc > max_w {
@@ -841,31 +841,31 @@ impl CandidateSelector {
         }
         logits_buf.resize(self.vocab_size, 0.0);
         if self.bilinear.is_empty() {
-            for v in 0..self.vocab_size {
+            for (v, slot) in logits_buf.iter_mut().enumerate().take(self.vocab_size) {
                 let emb = &self.embeddings[v * d..(v + 1) * d];
                 let mut acc = 0.0_f32;
-                for c in 0..d {
-                    acc += hidden[c] * emb[c];
+                for (&h, &e) in hidden[..d].iter().zip(emb.iter()) {
+                    acc += h * e;
                 }
-                logits_buf[v] = acc;
+                *slot = acc;
             }
         } else {
             let mut q = vec![0.0_f32; d];
-            for r in 0..d {
+            for (r, q_slot) in q.iter_mut().enumerate() {
                 let row = &self.bilinear[r * d..(r + 1) * d];
                 let mut acc = 0.0_f32;
-                for c in 0..d {
-                    acc += row[c] * hidden[c];
+                for (&rw, &h) in row.iter().zip(hidden[..d].iter()) {
+                    acc += rw * h;
                 }
-                q[r] = acc;
+                *q_slot = acc;
             }
-            for v in 0..self.vocab_size {
+            for (v, slot) in logits_buf.iter_mut().enumerate().take(self.vocab_size) {
                 let emb = &self.embeddings[v * d..(v + 1) * d];
                 let mut acc = 0.0_f32;
-                for c in 0..d {
-                    acc += q[c] * emb[c];
+                for (&qv, &e) in q.iter().zip(emb.iter()) {
+                    acc += qv * e;
                 }
-                logits_buf[v] = acc;
+                *slot = acc;
             }
         }
         Self::select_topk_from_scores(logits_buf, self.top_k, out_ids, out_probs)
@@ -1342,13 +1342,13 @@ impl Drafter for XPressRefiner {
             for t in 0..steps {
                 let h_row = &scratch.hidden_work[t * d..(t + 1) * d];
                 let b_row = &mut scratch.bottleneck_a[t * r..(t + 1) * r];
-                for ri in 0..r {
+                for (ri, b_slot) in b_row.iter_mut().enumerate() {
                     let w_row = &self.w_down[ri * d..(ri + 1) * d];
                     let mut acc = 0.0_f32;
-                    for c in 0..d {
-                        acc += w_row[c] * h_row[c];
+                    for (&w, &h) in w_row.iter().zip(h_row.iter()) {
+                        acc += w * h;
                     }
-                    b_row[ri] = acc;
+                    *b_slot = acc;
                 }
             }
 
@@ -1357,13 +1357,13 @@ impl Drafter for XPressRefiner {
             for t in locked_len..steps {
                 let b_row = &scratch.bottleneck_b[t * r..(t + 1) * r];
                 let h_row = &mut scratch.hidden_work[t * d..(t + 1) * d];
-                for c in 0..d {
+                for (c, h_slot) in h_row.iter_mut().enumerate() {
                     let w_row = &self.w_up[c * r..(c + 1) * r];
                     let mut acc = 0.0_f32;
-                    for ri in 0..r {
-                        acc += w_row[ri] * b_row[ri];
+                    for (&w, &b) in w_row.iter().zip(b_row.iter()) {
+                        acc += w * b;
                     }
-                    h_row[c] += acc;
+                    *h_slot += acc;
                 }
 
                 let valid = self.base.selector.select_for_hidden(
@@ -1557,8 +1557,8 @@ impl Drafter for TrimmedMtpDrafter {
             for i in 0..trim_vocab {
                 let row = &w_step[i * d..(i + 1) * d];
                 let mut acc = 0.0_f64;
-                for c in 0..d {
-                    acc += (row[c] as f64) * (scratch.hidden_work[c] as f64);
+                for (&rv, &hv) in row.iter().zip(scratch.hidden_work[..d].iter()) {
+                    acc += (rv as f64) * (hv as f64);
                 }
                 scratch.logits_work[i] = acc as f32;
                 if acc.is_finite() && acc > max_logit {
@@ -1815,13 +1815,13 @@ impl SpeculativeVerifier {
             }
             let row = &target_probs[step * vocab_size..(step + 1) * vocab_size];
             let mut sum_p = 0.0_f64;
-            for v in 0..vocab_size {
-                let pv = if row[v].is_finite() && row[v] > 0.0 {
-                    row[v] as f64
+            for (&rv, dst) in row.iter().zip(scratch.residual_f64.iter_mut().take(vocab_size)) {
+                let pv = if rv.is_finite() && rv > 0.0 {
+                    rv as f64
                 } else {
                     0.0
                 };
-                scratch.residual_f64[v] = pv;
+                *dst = pv;
                 sum_p += pv;
             }
             if sum_p <= 0.0 {
@@ -1942,13 +1942,13 @@ impl SpeculativeVerifier {
                     let inv_q = if sum_q > 0.0 { 1.0 / sum_q } else { 0.0 };
                     match d2t {
                         None => {
-                            for v in 0..vocab_size {
-                                let qv = if q_row[v].is_finite() && q_row[v] > 0.0 {
-                                    (q_row[v] as f64) * inv_q
+                            for (&qv_raw, dst) in q_row.iter().zip(scratch.residual_f64.iter_mut().take(vocab_size)) {
+                                let qv = if qv_raw.is_finite() && qv_raw > 0.0 {
+                                    (qv_raw as f64) * inv_q
                                 } else {
                                     0.0
                                 };
-                                scratch.residual_f64[v] = (scratch.residual_f64[v] - qv).max(0.0);
+                                *dst = (*dst - qv).max(0.0);
                             }
                         }
                         Some(map) => {
@@ -1972,9 +1972,9 @@ impl SpeculativeVerifier {
             let correction = match Self::sample_from_f64_slice(&scratch.residual_f64, &mut rng) {
                 Ok(tok) => tok,
                 Err(_) => {
-                    for v in 0..vocab_size {
-                        scratch.residual_f64[v] = if row[v].is_finite() && row[v] > 0.0 {
-                            row[v] as f64
+                    for (&rv, dst) in row.iter().zip(scratch.residual_f64.iter_mut().take(vocab_size)) {
+                        *dst = if rv.is_finite() && rv > 0.0 {
+                            rv as f64
                         } else {
                             0.0
                         };
@@ -1989,9 +1989,9 @@ impl SpeculativeVerifier {
         }
 
         let bonus_row = &target_probs[k_steps * vocab_size..(k_steps + 1) * vocab_size];
-        for v in 0..vocab_size {
-            scratch.residual_f64[v] = if bonus_row[v].is_finite() && bonus_row[v] > 0.0 {
-                bonus_row[v] as f64
+        for (&bv, dst) in bonus_row.iter().zip(scratch.residual_f64.iter_mut().take(vocab_size)) {
+            *dst = if bv.is_finite() && bv > 0.0 {
+                bv as f64
             } else {
                 0.0
             };

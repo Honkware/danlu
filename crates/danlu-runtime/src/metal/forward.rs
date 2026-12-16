@@ -6029,8 +6029,7 @@ impl UnifiedMetalEngine {
                         }
                     }
 
-                    if !has_suf_strong
-                        && !(slot == 0 && self.dflash.is_some())
+                    if !(has_suf_strong || (slot == 0 && self.dflash.is_some()))
                         && let Some(ref mtp) = self.mtp_head
                         && remaining >= 2
                         && draft_cap >= 1

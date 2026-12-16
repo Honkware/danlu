@@ -294,9 +294,9 @@ impl CausalDagMockBackend {
             if u >= v || v >= n {
                 continue;
             }
-            for w in 0..words {
-                let bits = reach[u][w];
-                reach[v][w] |= bits;
+            let (lo, hi) = reach.split_at_mut(v);
+            for (dst, &bits) in hi[0].iter_mut().zip(lo[u].iter()) {
+                *dst |= bits;
             }
             reach[v][u / 64] |= 1u64 << (u % 64);
         }

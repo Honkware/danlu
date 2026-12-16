@@ -83,11 +83,16 @@ impl PleParams {
             let mixed2 = (x0 as i64).wrapping_mul(m0) ^ (h1 as i64).wrapping_mul(m1);
             let mixed3 = mixed2 ^ (h2 as i64).wrapping_mul(m2);
             let row = &mut out_rows[t * PLE_NGRAM_HEADS..(t + 1) * PLE_NGRAM_HEADS];
-            for h in 0..PLE_HEADS_PER_ORDER {
-                row[h] = (mixed2.rem_euclid(self.head_sizes[h]) + self.head_offsets[h]) as u64;
+            for (h, slot) in row.iter_mut().enumerate().take(PLE_HEADS_PER_ORDER) {
+                *slot = (mixed2.rem_euclid(self.head_sizes[h]) + self.head_offsets[h]) as u64;
             }
-            for h in PLE_HEADS_PER_ORDER..PLE_NGRAM_HEADS {
-                row[h] = (mixed3.rem_euclid(self.head_sizes[h]) + self.head_offsets[h]) as u64;
+            for (h, slot) in row
+                .iter_mut()
+                .enumerate()
+                .take(PLE_NGRAM_HEADS)
+                .skip(PLE_HEADS_PER_ORDER)
+            {
+                *slot = (mixed3.rem_euclid(self.head_sizes[h]) + self.head_offsets[h]) as u64;
             }
             prev2 = prev1;
             prev1 = x0;

@@ -47,8 +47,7 @@ impl QuestPageIndex {
             return;
         }
         let off = (p * self.num_kv_heads + kv_head) * self.head_dim;
-        for d in 0..self.head_dim {
-            let v = k_head[d];
+        for (d, &v) in k_head.iter().enumerate().take(self.head_dim) {
             if v < self.k_min[off + d] {
                 self.k_min[off + d] = v;
             }
@@ -71,8 +70,7 @@ impl QuestPageIndex {
         }
         let off = (p * self.num_kv_heads + kv_head) * self.head_dim;
         let mut acc = 0.0f32;
-        for d in 0..self.head_dim {
-            let q = q_head[d];
+        for (d, &q) in q_head.iter().enumerate().take(self.head_dim) {
             let lo = q * self.k_min[off + d];
             let hi = q * self.k_max[off + d];
             acc += lo.max(hi);
