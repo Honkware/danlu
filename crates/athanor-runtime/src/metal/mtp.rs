@@ -2,7 +2,8 @@ use crate::engine::RuntimeError;
 use crate::metal::MetalKernels;
 use crate::metal::forward::{
     METAL_TOPK_PARTS_CAP, MetalPagedKvPool, MetalScratch, encode_gated_pair_prehad, encode_linear,
-    encode_lm_head_logits, encode_lm_head_topk_into_offset, push_metal_ffn_bufs,
+    encode_lm_head_logits, encode_lm_head_topk_into_offset, encode_lm_head_topk_with_rot_into_offset,
+    lm_head_linear_supports_fused_topk, push_metal_ffn_bufs,
     push_metal_linear_bufs, tg_1d,
 };
 use crate::metal::weights::{
@@ -964,10 +965,7 @@ impl EagleMtpState {
         let softcap = cfg.final_logit_softcapping.unwrap_or(0.0);
         let topk = MTP_TOPK_SAMPLE.min(vocab).max(1);
 
-        let fused_topk = matches!(
-            weights.lm_head,
-            MetalLinear::Bf16 { .. } | MetalLinear::Fp8 { .. } | MetalLinear::Nvfp4 { .. }
-        );
+        let fused_topk = lm_head_linear_supports_fused_topk(&weights.lm_head);
         if self.d2t.is_none() && fused_topk {
             self.tok_buf.write_pod(0, &[prev_tok])?;
             let mut cmd = ctx.command_buffer_unretained()?;
@@ -993,11 +991,13 @@ impl EagleMtpState {
                         prev_h_off,
                         i,
                     );
-                    encode_lm_head_topk_into_offset(
+                    encode_lm_head_topk_with_rot_into_offset(
                         &mut enc,
                         kernels,
                         &weights.lm_head,
                         &scratch.x_norm,
+                        Some(&scratch.exl3_x_rot),
+                        false,
                         0,
                         &scratch.lm_topk_part_scores,
                         &scratch.lm_topk_part_ids,
@@ -1122,11 +1122,13 @@ impl EagleMtpState {
                     prev_h_off,
                     i,
                 );
-                encode_lm_head_topk_into_offset(
+                encode_lm_head_topk_with_rot_into_offset(
                     &mut enc,
                     kernels,
                     &weights.lm_head,
                     &scratch.x_norm,
+                    Some(&scratch.exl3_x_rot),
+                    false,
                     0,
                     &scratch.lm_topk_part_scores,
                     &scratch.lm_topk_part_ids,

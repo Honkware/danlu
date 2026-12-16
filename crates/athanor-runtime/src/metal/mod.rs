@@ -175,6 +175,8 @@ pub struct MetalKernels {
     pub lm_head_topk_stage1_fp8: MetalPipeline,
     pub lm_head_topk_stage1_nvfp4: MetalPipeline,
     pub lm_head_topk_reduce: MetalPipeline,
+    pub exl3_lm_head_topk_stage1: [[MetalPipeline; 2]; 6],
+    pub exl3_lm_head_topk_stage1_generic: MetalPipeline,
     pub dequant_exl3_tiles_bf16: MetalPipeline,
     pub exl3_wht128_rows_suh_bf16: MetalPipeline,
     pub exl3_wht128_cols_svh_bf16: MetalPipeline,
@@ -283,6 +285,19 @@ impl MetalKernels {
             6 => &self.exl3_v12_gemv_coal_h16[4][is_mul1],
             8 => &self.exl3_v12_gemv_coal_h16[5][is_mul1],
             _ => &self.exl3_v12_gemv_coal_h16_generic,
+        }
+    }
+
+    pub fn exl3_lm_head_topk_stage1_pipeline(&self, k_bits: u32, cb_id: u32) -> &MetalPipeline {
+        let is_mul1 = usize::from(cb_id == 2);
+        match k_bits {
+            2 => &self.exl3_lm_head_topk_stage1[0][is_mul1],
+            3 => &self.exl3_lm_head_topk_stage1[1][is_mul1],
+            4 => &self.exl3_lm_head_topk_stage1[2][is_mul1],
+            5 => &self.exl3_lm_head_topk_stage1[3][is_mul1],
+            6 => &self.exl3_lm_head_topk_stage1[4][is_mul1],
+            8 => &self.exl3_lm_head_topk_stage1[5][is_mul1],
+            _ => &self.exl3_lm_head_topk_stage1_generic,
         }
     }
 
@@ -576,6 +591,7 @@ impl MetalKernels {
         let exl3_v12_gemm_coal_h16_t8 = load_exl3_grid("exl3_v12_gemm_coal_h16_t8")?;
         let exl3_gated_coal_interleaved_t4 = load_exl3_grid("exl3_gated_coal_interleaved_t4")?;
         let exl3_gated_coal_interleaved_t8 = load_exl3_grid("exl3_gated_coal_interleaved_t8")?;
+        let exl3_lm_head_topk_stage1 = load_exl3_grid("exl3_lm_head_topk_stage1")?;
 
         let gemm_nax_bf16 = if let Some(m_nax) = ctx.compile_library_nax(&build_msl_nax_module())? {
             let p = m_nax.pipeline("gemm_nax_bf16")?;
@@ -737,6 +753,9 @@ impl MetalKernels {
             exl3_v12_gemv_coal_generic: m_exl3.pipeline("exl3_v12_gemv_coal_generic")?,
             exl3_v12_gemv_coal_h16,
             exl3_v12_gemv_coal_h16_generic: m_exl3.pipeline("exl3_v12_gemv_coal_h16_generic")?,
+            exl3_lm_head_topk_stage1,
+            exl3_lm_head_topk_stage1_generic: m_exl3
+                .pipeline("exl3_lm_head_topk_stage1_generic")?,
             exl3_gated_coal: m_exl3.pipeline("exl3_gated_coal")?,
             exl3_gated_coal_t1,
             exl3_gated_coal_t1_generic: m_exl3.pipeline("exl3_gated_coal_t1_generic")?,
