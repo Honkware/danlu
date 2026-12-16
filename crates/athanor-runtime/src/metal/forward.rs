@@ -1015,6 +1015,67 @@ fn exl3_t1_ksplits(rows: u32, cols: u32, part_bytes: usize) -> u32 {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn dispatch_exl3_t1_stage1(
+    enc: &mut MetalComputeEncoder<'_>,
+    kernels: &MetalKernels,
+    x_rot_h16: &MetalBuffer,
+    trellis_tn: &MetalBuffer,
+    svh: &MetalBuffer,
+    out_bf16: &MetalBuffer,
+    dst_raw: &MetalBuffer,
+    res_bf16: &MetalBuffer,
+    rows: u32,
+    cols: u32,
+    k_bits: u32,
+    cb_id: u32,
+    epilogue: u32,
+    k_splits: u32,
+) {
+    let n_tiles = rows / 16;
+    let n_pairs = n_tiles.div_ceil(2);
+    let gemv_params = MslExl3LinearParams {
+        t_count: 1,
+        rows,
+        cols,
+        k_bits,
+        cb_id,
+        epilogue,
+        k_splits,
+        _pad0: 0,
+    };
+    let (pso, grid, tg) = if k_bits != 4
+        && k_splits > 1
+        && let Some(u4_pso) = kernels.exl3_v12_u4_1nt_pipeline(k_bits, cb_id)
+    {
+        (
+            u4_pso,
+            MtlSize::grid_2d(n_tiles as usize, k_splits as usize),
+            tg_1d(256),
+        )
+    } else {
+        let g = if k_splits > 1 {
+            MtlSize::grid_2d(n_pairs as usize, k_splits as usize)
+        } else {
+            MtlSize::grid_1d((rows / 128) as usize)
+        };
+        (
+            kernels.exl3_v12_coal_h16_pipeline(k_bits, cb_id),
+            g,
+            tg_1d(128),
+        )
+    };
+    enc.set_pipeline(pso);
+    enc.set_buffer(0, x_rot_h16, 0);
+    enc.set_buffer(1, trellis_tn, 0);
+    enc.set_buffer(2, svh, 0);
+    enc.set_buffer(3, out_bf16, 0);
+    enc.set_buffer(4, dst_raw, 0);
+    enc.set_buffer(5, res_bf16, 0);
+    enc.set_bytes(6, &gemv_params);
+    enc.dispatch_threadgroups(grid, tg);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn encode_exl3_matvec_coal_from_rot(
     enc: &mut MetalComputeEncoder<'_>,
     kernels: &MetalKernels,
@@ -1037,33 +1098,24 @@ fn encode_exl3_matvec_coal_from_rot(
     let n_tiles = rows / 16;
     let k_tiles = cols / 16;
     if t_count == 1 {
-        let n_pairs = n_tiles.div_ceil(2);
         let k_splits = exl3_t1_ksplits(rows, cols, part_out.bytes);
-        let gemv_params = MslExl3LinearParams {
-            t_count: 1,
+        let dst_raw = if k_splits > 1 { part_out } else { out_f32 };
+        dispatch_exl3_t1_stage1(
+            enc,
+            kernels,
+            x_rot_h16,
+            trellis_tn,
+            svh,
+            out_bf16,
+            dst_raw,
+            res_bf16,
             rows,
             cols,
             k_bits,
             cb_id,
             epilogue,
             k_splits,
-            _pad0: 0,
-        };
-        enc.set_pipeline(kernels.exl3_v12_coal_h16_pipeline(k_bits, cb_id));
-        enc.set_buffer(0, x_rot_h16, 0);
-        enc.set_buffer(1, trellis_tn, 0);
-        enc.set_buffer(2, svh, 0);
-        enc.set_buffer(3, out_bf16, 0);
-        let dst_raw = if k_splits > 1 { part_out } else { out_f32 };
-        enc.set_buffer(4, dst_raw, 0);
-        enc.set_buffer(5, res_bf16, 0);
-        enc.set_bytes(6, &gemv_params);
-        let grid = if k_splits > 1 {
-            MtlSize::grid_2d(n_pairs as usize, k_splits as usize)
-        } else {
-            MtlSize::grid_1d((rows / 128) as usize)
-        };
-        enc.dispatch_threadgroups(grid, tg_1d(128));
+        );
         if k_splits > 1 {
             if concurrent {
                 enc.memory_barrier_buffers();
@@ -1310,31 +1362,22 @@ fn encode_exl3_matvec_pair_from_rot(
                       cb: u32|
      -> u32 {
         let ks = exl3_t1_ksplits(rows, cols, part.bytes);
-        let n_pairs = (rows / 16).div_ceil(2);
-        let p = MslExl3LinearParams {
-            t_count: 1,
+        dispatch_exl3_t1_stage1(
+            enc,
+            kernels,
+            x_rot,
+            trellis,
+            svh,
+            out,
+            if ks > 1 { part } else { dummy },
+            dummy,
             rows,
             cols,
-            k_bits: kb,
-            cb_id: cb,
-            epilogue: 0,
-            k_splits: ks,
-            _pad0: 0,
-        };
-        enc.set_pipeline(kernels.exl3_v12_coal_h16_pipeline(kb, cb));
-        enc.set_buffer(0, x_rot, 0);
-        enc.set_buffer(1, trellis, 0);
-        enc.set_buffer(2, svh, 0);
-        enc.set_buffer(3, out, 0);
-        enc.set_buffer(4, if ks > 1 { part } else { dummy }, 0);
-        enc.set_buffer(5, dummy, 0);
-        enc.set_bytes(6, &p);
-        let grid = if ks > 1 {
-            MtlSize::grid_2d(n_pairs as usize, ks as usize)
-        } else {
-            MtlSize::grid_1d((rows / 128) as usize)
-        };
-        enc.dispatch_threadgroups(grid, tg_1d(128));
+            kb,
+            cb,
+            0,
+            ks,
+        );
         ks
     };
 
