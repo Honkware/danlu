@@ -346,6 +346,15 @@ impl Qwen4Kernels {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GgufNativeKind {
+    Q4K,
+    Iq4Xs,
+    Q5K,
+    Q6K,
+    Q8_0,
+}
+
 pub enum QuantLinear {
     Bf16 {
         w: CudaBuffer,
@@ -375,12 +384,18 @@ pub enum QuantLinear {
         k_bits: u32,
         cb_id: u32,
     },
+    GgufNative {
+        w: CudaBuffer,
+        kind: GgufNativeKind,
+        rows: u32,
+        cols: u32,
+    },
 }
 
 impl QuantLinear {
     pub fn byte_len(&self) -> usize {
         match self {
-            Self::Bf16 { w, .. } => w.bytes,
+            Self::Bf16 { w, .. } | Self::GgufNative { w, .. } => w.bytes,
             Self::Fp8 { w, scales, .. } => w.bytes + scales.bytes,
             Self::Nvfp4 {
                 packed,
@@ -399,7 +414,8 @@ impl QuantLinear {
             Self::Bf16 { rows, .. }
             | Self::Fp8 { rows, .. }
             | Self::Nvfp4 { rows, .. }
-            | Self::Exl3 { rows, .. } => *rows,
+            | Self::Exl3 { rows, .. }
+            | Self::GgufNative { rows, .. } => *rows,
         }
     }
 
@@ -408,7 +424,8 @@ impl QuantLinear {
             Self::Bf16 { cols, .. }
             | Self::Fp8 { cols, .. }
             | Self::Nvfp4 { cols, .. }
-            | Self::Exl3 { cols, .. } => *cols,
+            | Self::Exl3 { cols, .. }
+            | Self::GgufNative { cols, .. } => *cols,
         }
     }
 }
@@ -600,6 +617,10 @@ impl Qwen4Weights {
             }
             QuantLinear::Exl3 { cols, k_bits, .. } => {
                 (eval_rows * (*cols as usize) * (*k_bits as usize) / 8) as u64
+            }
+            QuantLinear::GgufNative { w, rows, .. } => {
+                let r = (*rows as usize).max(1);
+                ((w.bytes / r) * eval_rows) as u64
             }
         };
         for l in &self.layers {

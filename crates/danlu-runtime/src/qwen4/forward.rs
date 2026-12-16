@@ -745,6 +745,11 @@ pub(crate) fn launch_linear(
                 }
             }
         }
+        QuantLinear::GgufNative { .. } => {
+            return Err(RuntimeError::InvalidArgument(
+                "GgufNative linear not supported on Qwen4 direct path".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -3916,7 +3921,7 @@ impl Qwen4Engine {
                     )?;
                 }
             }
-            (_, QuantLinear::Fp8 { .. } | QuantLinear::Exl3 { .. }) => {
+            (_, QuantLinear::Fp8 { .. } | QuantLinear::Exl3 { .. } | QuantLinear::GgufNative { .. }) => {
                 return Err(RuntimeError::InvalidArgument(
                     "lm_head must be bf16 or nvfp4".into(),
                 ));
@@ -4274,7 +4279,7 @@ impl Qwen4Engine {
                     )?;
                 }
             }
-            QuantLinear::Fp8 { .. } | QuantLinear::Exl3 { .. } => {
+            QuantLinear::Fp8 { .. } | QuantLinear::Exl3 { .. } | QuantLinear::GgufNative { .. } => {
                 return Err(RuntimeError::InvalidArgument(
                     "lm_head must be bf16 or nvfp4".into(),
                 ));
@@ -4751,7 +4756,7 @@ impl Qwen4Engine {
                     )?;
                 }
             }
-            QuantLinear::Fp8 { .. } | QuantLinear::Exl3 { .. } => {
+            QuantLinear::Fp8 { .. } | QuantLinear::Exl3 { .. } | QuantLinear::GgufNative { .. } => {
                 return Err(RuntimeError::InvalidArgument(
                     "lm_head must be bf16 or nvfp4".into(),
                 ));
@@ -4852,7 +4857,7 @@ impl Qwen4Engine {
                     )?;
                 }
             }
-            QuantLinear::Fp8 { .. } | QuantLinear::Exl3 { .. } => {
+            QuantLinear::Fp8 { .. } | QuantLinear::Exl3 { .. } | QuantLinear::GgufNative { .. } => {
                 return Err(RuntimeError::InvalidArgument(
                     "lm_head must be bf16 or nvfp4".into(),
                 ));

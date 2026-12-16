@@ -339,7 +339,16 @@ impl MtpEagleHead {
             let ffnh_p = scratch.ffn_h.dev_ptr();
             let bout_p = scratch.branch_out.dev_ptr();
             crate::unified::forward::launch_gated_pair(
-                stream, kernels, gate_up, hnorm_p, ffnh_p, 1, dense_epi, pdl,
+                stream,
+                kernels,
+                gate_up,
+                hnorm_p,
+                ffnh_p,
+                scratch.ffn_up_tmp.dev_ptr(),
+                scratch.exl3_splitk_part.dev_ptr(),
+                1,
+                dense_epi,
+                pdl,
             )?;
             crate::unified::forward::launch_linear(
                 stream,

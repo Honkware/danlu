@@ -20,7 +20,7 @@ pub use forward::Qwen4State;
 pub use prefix_cache::{PrefixMatch, PrefixSnapshotStore};
 pub use sampling::Qwen4SamplingParams;
 pub use weights::{
-    AttnBranchWeights, GpuQuantScratch, QuantLinear, Qwen4Kernels, Qwen4Weights,
+    AttnBranchWeights, GgufNativeKind, GpuQuantScratch, QuantLinear, Qwen4Kernels, Qwen4Weights,
     build_rademacher_signs, dequant_nvfp4_row_f32, quantize_bf16_matrix_gpu, upload_slice,
 };
 

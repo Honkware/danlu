@@ -211,10 +211,12 @@ const EXPECTED_TRANSFORMER_KERNELS: &[&str] = &[
     "sage2pp_prefill_causal",
     "sage2pp_prefill_causal_k8v4",
     "logit_softcap_f32",
+    "act_mul_bf16",
     "mla_split_q_bf16",
     "mla_kv_rope_append_bf16",
     "mla_absorb_q_bf16",
     "mla_latent_decode_bf16",
+    "mla_latent_decode_ptr_bf16",
     "mla_project_v_bf16",
     "quest_update_page_bounds_bf16",
     "quest_score_pages_bf16",
@@ -231,6 +233,9 @@ const EXPECTED_GGUF_NATIVE_KERNELS: &[&str] = &[
     "gemv_q6k_t1_bf16",
     "dequant_q8_0_to_bf16",
     "gemv_q8_0_t1_bf16",
+    "quantize_x_bf16_to_q8_1",
+    "gemv_q4k_q8_1_t1_bf16",
+    "gemv_q6k_q8_1_t1_bf16",
 ];
 
 const EXPECTED_EXL3_KERNELS: &[&str] = &[
@@ -242,6 +247,8 @@ const EXPECTED_EXL3_KERNELS: &[&str] = &[
     "gemv_exl3_kbit_batch_bf16",
     "gemm_exl3_mt8_bf16",
     "exl3_4bit_splitk_part_f32",
+    "exl3_3bit_splitk_part_f32",
+    "exl3_kbit_splitk_part_f32",
     "exl3_splitk_wht128_svh_bf16",
     "moe_up_act_exl3_t1",
     "moe_down_combine_exl3_t1",
