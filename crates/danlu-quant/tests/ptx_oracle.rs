@@ -234,10 +234,13 @@ const EXPECTED_GGUF_NATIVE_KERNELS: &[&str] = &[
     "dequant_q8_0_to_bf16",
     "gemv_q8_0_t1_bf16",
     "quantize_x_bf16_to_q8_1",
+    "quantize_x_bf16_to_q8_1_batch",
     "gemv_q4k_q8_1_t1_bf16",
     "gemv_q4k_q8_1_swiglu_t1_bf16",
     "gemv_q4k_q8_1_kway2_t1_bf16",
     "gemv_q6k_q8_1_t1_bf16",
+    "gemm_q4k_q8_1_mt8_bf16",
+    "gemm_q6k_q8_1_mt8_bf16",
 ];
 
 const EXPECTED_EXL3_KERNELS: &[&str] = &[
@@ -249,6 +252,7 @@ const EXPECTED_EXL3_KERNELS: &[&str] = &[
     "gemv_exl3_kbit_batch_bf16",
     "gemm_exl3_mt8_bf16",
     "exl3_4bit_splitk_part_f32",
+    "exl3_4bit_mul1_splitk_part_f32",
     "exl3_3bit_splitk_part_f32",
     "exl3_wht128_vec_f16",
     "exl3_3bit_lcg_splitk_part_f32",

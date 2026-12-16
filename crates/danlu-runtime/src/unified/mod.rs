@@ -541,10 +541,13 @@ pub struct UnifiedKernels {
     pub dequant_q8_0_to_bf16: CudaFunction,
     pub gemv_q8_0_t1_bf16: CudaFunction,
     pub quantize_x_bf16_to_q8_1: CudaFunction,
+    pub quantize_x_bf16_to_q8_1_batch: CudaFunction,
     pub gemv_q4k_q8_1_t1_bf16: CudaFunction,
     pub gemv_q4k_q8_1_swiglu_t1_bf16: CudaFunction,
     pub gemv_q4k_q8_1_kway2_t1_bf16: CudaFunction,
     pub gemv_q6k_q8_1_t1_bf16: CudaFunction,
+    pub gemm_q4k_q8_1_mt8_bf16: CudaFunction,
+    pub gemm_q6k_q8_1_mt8_bf16: CudaFunction,
     pub dequant_exl3_mul1_tiles_bf16: CudaFunction,
     pub exl3_wht128_rows_suh_bf16: CudaFunction,
     pub exl3_wht128_cols_svh_bf16: CudaFunction,
@@ -553,6 +556,7 @@ pub struct UnifiedKernels {
     pub gemv_exl3_kbit_batch_bf16: CudaFunction,
     pub gemm_exl3_mt8_bf16: CudaFunction,
     pub exl3_4bit_splitk_part_f32: CudaFunction,
+    pub exl3_4bit_mul1_splitk_part_f32: CudaFunction,
     pub exl3_3bit_splitk_part_f32: CudaFunction,
     pub exl3_wht128_vec_f16: CudaFunction,
     pub exl3_3bit_lcg_splitk_part_f32: CudaFunction,
@@ -652,10 +656,13 @@ impl UnifiedKernels {
         let gemv_q8_0_t1_bf16 = m_gguf.function("gemv_q8_0_t1_bf16")?;
         gemv_q8_0_t1_bf16.set_max_dynamic_smem_bytes(49152)?;
         let quantize_x_bf16_to_q8_1 = m_gguf.function("quantize_x_bf16_to_q8_1")?;
+        let quantize_x_bf16_to_q8_1_batch = m_gguf.function("quantize_x_bf16_to_q8_1_batch")?;
         let gemv_q4k_q8_1_t1_bf16 = m_gguf.function("gemv_q4k_q8_1_t1_bf16")?;
         let gemv_q4k_q8_1_swiglu_t1_bf16 = m_gguf.function("gemv_q4k_q8_1_swiglu_t1_bf16")?;
         let gemv_q4k_q8_1_kway2_t1_bf16 = m_gguf.function("gemv_q4k_q8_1_kway2_t1_bf16")?;
         let gemv_q6k_q8_1_t1_bf16 = m_gguf.function("gemv_q6k_q8_1_t1_bf16")?;
+        let gemm_q4k_q8_1_mt8_bf16 = m_gguf.function("gemm_q4k_q8_1_mt8_bf16")?;
+        let gemm_q6k_q8_1_mt8_bf16 = m_gguf.function("gemm_q6k_q8_1_mt8_bf16")?;
 
         let dequant_exl3_mul1_tiles_bf16 = m_exl3.function("dequant_exl3_mul1_tiles_bf16")?;
         let exl3_wht128_rows_suh_bf16 = m_exl3.function("exl3_wht128_rows_suh_bf16")?;
@@ -772,10 +779,13 @@ impl UnifiedKernels {
             dequant_q8_0_to_bf16,
             gemv_q8_0_t1_bf16,
             quantize_x_bf16_to_q8_1,
+            quantize_x_bf16_to_q8_1_batch,
             gemv_q4k_q8_1_t1_bf16,
             gemv_q4k_q8_1_swiglu_t1_bf16,
             gemv_q4k_q8_1_kway2_t1_bf16,
             gemv_q6k_q8_1_t1_bf16,
+            gemm_q4k_q8_1_mt8_bf16,
+            gemm_q6k_q8_1_mt8_bf16,
             dequant_exl3_mul1_tiles_bf16,
             exl3_wht128_rows_suh_bf16,
             exl3_wht128_cols_svh_bf16,
@@ -784,6 +794,7 @@ impl UnifiedKernels {
             gemv_exl3_kbit_batch_bf16: m_exl3.function("gemv_exl3_kbit_batch_bf16")?,
             gemm_exl3_mt8_bf16: m_exl3.function("gemm_exl3_mt8_bf16")?,
             exl3_4bit_splitk_part_f32: m_exl3.function("exl3_4bit_splitk_part_f32")?,
+            exl3_4bit_mul1_splitk_part_f32: m_exl3.function("exl3_4bit_mul1_splitk_part_f32")?,
             exl3_3bit_splitk_part_f32: m_exl3.function("exl3_3bit_splitk_part_f32")?,
             exl3_wht128_vec_f16: m_exl3.function("exl3_wht128_vec_f16")?,
             exl3_3bit_lcg_splitk_part_f32: m_exl3.function("exl3_3bit_lcg_splitk_part_f32")?,

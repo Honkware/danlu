@@ -841,7 +841,7 @@ pub(crate) fn launch_linear(
                 && row_blocks < 256
                 && k_tiles >= 2
             {
-                if kb_u == 3 && cb_u != 2 {
+                if (kb_u == 3 && cb_u != 2) || (kb_u == 4 && cb_u == 2) {
                     let mut x_wht_p = exl3_splitk_part_ptr;
                     let wht_bytes = (c_u * 2).div_ceil(256) * 256;
                     let mut part_p = exl3_splitk_part_ptr + u64::from(wht_bytes);
@@ -870,25 +870,47 @@ pub(crate) fn launch_linear(
                             &mut wht_params,
                         )?;
                     }
-                    let mut part_params = [
-                        std::ptr::addr_of_mut!(x_wht_p).cast(),
-                        std::ptr::addr_of_mut!(tp).cast(),
-                        std::ptr::addr_of_mut!(part_p).cast(),
-                        std::ptr::addr_of_mut!(n_u).cast(),
-                        std::ptr::addr_of_mut!(c_u).cast(),
-                        std::ptr::addr_of_mut!(cb_u).cast(),
-                        std::ptr::addr_of_mut!(k_splits).cast(),
-                    ];
-                    // SAFETY: exl3_3bit_lcg_splitk_part_f32 uses 512 B static SMEM across (rows/128, k_splits, 1).
-                    unsafe {
-                        kernels.exl3_3bit_lcg_splitk_part_f32.launch(
-                            (row_blocks, k_splits, 1),
-                            (128, 1, 1),
-                            0,
-                            stream,
-                            false,
-                            &mut part_params,
-                        )?;
+                    if kb_u == 4 {
+                        let mut part_params = [
+                            std::ptr::addr_of_mut!(x_wht_p).cast(),
+                            std::ptr::addr_of_mut!(tp).cast(),
+                            std::ptr::addr_of_mut!(part_p).cast(),
+                            std::ptr::addr_of_mut!(n_u).cast(),
+                            std::ptr::addr_of_mut!(c_u).cast(),
+                            std::ptr::addr_of_mut!(k_splits).cast(),
+                        ];
+                        // SAFETY: exl3_4bit_mul1_splitk_part_f32 uses 512 B static SMEM across (rows/128, k_splits, 1).
+                        unsafe {
+                            kernels.exl3_4bit_mul1_splitk_part_f32.launch(
+                                (row_blocks, k_splits, 1),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                false,
+                                &mut part_params,
+                            )?;
+                        }
+                    } else {
+                        let mut part_params = [
+                            std::ptr::addr_of_mut!(x_wht_p).cast(),
+                            std::ptr::addr_of_mut!(tp).cast(),
+                            std::ptr::addr_of_mut!(part_p).cast(),
+                            std::ptr::addr_of_mut!(n_u).cast(),
+                            std::ptr::addr_of_mut!(c_u).cast(),
+                            std::ptr::addr_of_mut!(cb_u).cast(),
+                            std::ptr::addr_of_mut!(k_splits).cast(),
+                        ];
+                        // SAFETY: exl3_3bit_lcg_splitk_part_f32 uses 512 B static SMEM across (rows/128, k_splits, 1).
+                        unsafe {
+                            kernels.exl3_3bit_lcg_splitk_part_f32.launch(
+                                (row_blocks, k_splits, 1),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                false,
+                                &mut part_params,
+                            )?;
+                        }
                     }
                     let mut red_params = [
                         std::ptr::addr_of_mut!(part_p).cast(),
@@ -1051,6 +1073,68 @@ pub(crate) fn launch_linear(
             let r_u = *rows;
             let c_u = *cols;
             let w_p = w.dev_ptr();
+            if t_count >= 2
+                && exl3_splitk_part_ptr != 0
+                && matches!(kind, GgufNativeKind::Q4K | GgufNativeKind::Q6K)
+            {
+                let mut q8_stride = (c_u + (c_u / 32) * 8).div_ceil(256) * 256;
+                let mut t_off = 0usize;
+                while t_off < t_count {
+                    let chunk = (t_count - t_off).min(32);
+                    let mut chunk_u = chunk as u32;
+                    let mut x_c = x + (t_off * (c_u as usize) * 2) as u64;
+                    let mut y_c = out + (t_off * (r_u as usize) * 2) as u64;
+                    let mut q_p = exl3_splitk_part_ptr;
+                    let mut c_m = c_u;
+                    let mut q_params = [
+                        std::ptr::addr_of_mut!(x_c).cast(),
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(chunk_u).cast(),
+                        std::ptr::addr_of_mut!(c_m).cast(),
+                        std::ptr::addr_of_mut!(q8_stride).cast(),
+                    ];
+                    // SAFETY: quantize_x_bf16_to_q8_1_batch quantizes chunk_u tokens into q_p.
+                    unsafe {
+                        kernels.quantize_x_bf16_to_q8_1_batch.launch(
+                            (c_u.div_ceil(128), chunk_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            false,
+                            &mut q_params,
+                        )?;
+                    }
+                    let mut w_m = w_p;
+                    let mut r_m = r_u;
+                    let func = if *kind == GgufNativeKind::Q4K {
+                        &kernels.gemm_q4k_q8_1_mt8_bf16
+                    } else {
+                        &kernels.gemm_q6k_q8_1_mt8_bf16
+                    };
+                    let mut m_params = [
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(w_m).cast(),
+                        std::ptr::addr_of_mut!(y_c).cast(),
+                        std::ptr::addr_of_mut!(chunk_u).cast(),
+                        std::ptr::addr_of_mut!(r_m).cast(),
+                        std::ptr::addr_of_mut!(c_m).cast(),
+                        std::ptr::addr_of_mut!(q8_stride).cast(),
+                    ];
+                    // SAFETY: gemm_{q4k,q6k}_q8_1_mt8_bf16 computes 8 rows x 8 tokens per CTA.
+                    unsafe {
+                        func.launch(
+                            (r_u.div_ceil(8), chunk_u.div_ceil(8), 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            false,
+                            &mut m_params,
+                        )?;
+                    }
+                    t_off += chunk;
+                }
+                return Ok(());
+            }
             for ti in 0..t_count {
                 let x_ti = x + (ti * (c_u as usize) * 2) as u64;
                 let y_ti = out + (ti * (r_u as usize) * 2) as u64;
@@ -1863,21 +1947,86 @@ pub(crate) fn launch_gated_pair(
                 }
                 return Ok(());
             }
-            for ti in 0..t_count {
-                let x_ti = x + (ti * (c_u as usize) * 2) as u64;
-                let g_ti = out + (ti * (r_u as usize) * 2) as u64;
-                let u_ti = up_tmp + (ti * (r_u as usize) * 2) as u64;
-                if both_fast && x_q8_1_ptr != 0 {
-                    launch_quantize_x_q8_1(stream, kernels, x_ti, x_q8_1_ptr, c_u, pdl)?;
-                    launch_gguf_native_gemv_q8_1_t1(
-                        stream, kernels, *gate_kind, x_q8_1_ptr, gw_p, g_ti, r_u, c_u, pdl,
-                    )?;
-                    launch_gguf_native_gemv_q8_1_t1(
-                        stream, kernels, *up_kind, x_q8_1_ptr, uw_p, u_ti, r_u, c_u, pdl,
-                    )?;
-                } else {
-                    launch_gguf_native_gemv_t1(stream, kernels, *gate_kind, x_ti, gw_p, g_ti, r_u, c_u, pdl)?;
-                    launch_gguf_native_gemv_t1(stream, kernels, *up_kind, x_ti, uw_p, u_ti, r_u, c_u, pdl)?;
+            if t_count >= 2 && both_fast && x_q8_1_ptr != 0 {
+                let mut q8_stride = (c_u + (c_u / 32) * 8).div_ceil(256) * 256;
+                let mut t_off = 0usize;
+                while t_off < t_count {
+                    let chunk = (t_count - t_off).min(32);
+                    let mut chunk_u = chunk as u32;
+                    let mut x_c = x + (t_off * (c_u as usize) * 2) as u64;
+                    let mut g_c = out + (t_off * (r_u as usize) * 2) as u64;
+                    let mut u_c = up_tmp + (t_off * (r_u as usize) * 2) as u64;
+                    let mut q_p = x_q8_1_ptr;
+                    let mut c_m = c_u;
+                    let mut q_params = [
+                        std::ptr::addr_of_mut!(x_c).cast(),
+                        std::ptr::addr_of_mut!(q_p).cast(),
+                        std::ptr::addr_of_mut!(chunk_u).cast(),
+                        std::ptr::addr_of_mut!(c_m).cast(),
+                        std::ptr::addr_of_mut!(q8_stride).cast(),
+                    ];
+                    // SAFETY: quantize_x_bf16_to_q8_1_batch quantizes chunk_u tokens once for gate+up.
+                    unsafe {
+                        kernels.quantize_x_bf16_to_q8_1_batch.launch(
+                            (c_u.div_ceil(128), chunk_u, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            false,
+                            &mut q_params,
+                        )?;
+                    }
+                    let mut r_m = r_u;
+                    for (kind_p, w_ptr, y_ptr) in [
+                        (*gate_kind, gw_p, &mut g_c),
+                        (*up_kind, uw_p, &mut u_c),
+                    ] {
+                        let mut w_m = w_ptr;
+                        let func = if kind_p == GgufNativeKind::Q4K {
+                            &kernels.gemm_q4k_q8_1_mt8_bf16
+                        } else {
+                            &kernels.gemm_q6k_q8_1_mt8_bf16
+                        };
+                        let mut m_params = [
+                            std::ptr::addr_of_mut!(q_p).cast(),
+                            std::ptr::addr_of_mut!(w_m).cast(),
+                            std::ptr::addr_of_mut!(*y_ptr).cast(),
+                            std::ptr::addr_of_mut!(chunk_u).cast(),
+                            std::ptr::addr_of_mut!(r_m).cast(),
+                            std::ptr::addr_of_mut!(c_m).cast(),
+                            std::ptr::addr_of_mut!(q8_stride).cast(),
+                        ];
+                        // SAFETY: gemm_{q4k,q6k}_q8_1_mt8_bf16 computes 8 rows x 8 tokens per CTA.
+                        unsafe {
+                            func.launch(
+                                (r_u.div_ceil(8), chunk_u.div_ceil(8), 1),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                false,
+                                &mut m_params,
+                            )?;
+                        }
+                    }
+                    t_off += chunk;
+                }
+            } else {
+                for ti in 0..t_count {
+                    let x_ti = x + (ti * (c_u as usize) * 2) as u64;
+                    let g_ti = out + (ti * (r_u as usize) * 2) as u64;
+                    let u_ti = up_tmp + (ti * (r_u as usize) * 2) as u64;
+                    if both_fast && x_q8_1_ptr != 0 {
+                        launch_quantize_x_q8_1(stream, kernels, x_ti, x_q8_1_ptr, c_u, pdl)?;
+                        launch_gguf_native_gemv_q8_1_t1(
+                            stream, kernels, *gate_kind, x_q8_1_ptr, gw_p, g_ti, r_u, c_u, pdl,
+                        )?;
+                        launch_gguf_native_gemv_q8_1_t1(
+                            stream, kernels, *up_kind, x_q8_1_ptr, uw_p, u_ti, r_u, c_u, pdl,
+                        )?;
+                    } else {
+                        launch_gguf_native_gemv_t1(stream, kernels, *gate_kind, x_ti, gw_p, g_ti, r_u, c_u, pdl)?;
+                        launch_gguf_native_gemv_t1(stream, kernels, *up_kind, x_ti, uw_p, u_ti, r_u, c_u, pdl)?;
+                    }
                 }
             }
             let mut g_p = out;
