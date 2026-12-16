@@ -1012,6 +1012,7 @@ mod tests {
         assert!(streamer.is_resident(5));
         assert_eq!(streamer.stats().evictions, 1);
 
+        drop(streamer);
         std::fs::remove_file(&path).unwrap();
     }
 }

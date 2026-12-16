@@ -315,10 +315,22 @@ async fn ollama_version_handler() -> impl IntoResponse {
 
 async fn ollama_tags_handler(State(state): State<AppState>) -> impl IntoResponse {
     let now = format_utc_iso8601(SystemTime::now());
+    let expose_local = state.model_pool.exposes_discovered_local();
+    let discovered = if expose_local {
+        crate::local_models::discover_local_models()
+    } else {
+        Vec::new()
+    };
+    let has_discovered_primary = discovered.iter().any(|e| !e.is_draft);
     let pool_models = state.model_pool.list_models();
-    let mut models = Vec::with_capacity(pool_models.len());
+    let mut seen_ids = std::collections::HashSet::with_capacity(pool_models.len() + discovered.len());
+    let mut models = Vec::with_capacity(pool_models.len() + discovered.len());
 
     for info in pool_models {
+        if expose_local && has_discovered_primary && info.id == "danlu-unloaded" {
+            continue;
+        }
+        seen_ids.insert(info.id.clone());
         let sup = state.model_pool.supervisor_for(Some(&info.id));
         if let Some((active, _guard)) = sup.try_acquire_if_serving() {
             models.push(json!({
@@ -343,6 +355,29 @@ async fn ollama_tags_handler(State(state): State<AppState>) -> impl IntoResponse
                     "families": ["danlu"],
                     "parameter_size": "unknown",
                     "quantization_level": "AUTO",
+                },
+            }));
+        }
+    }
+
+    if expose_local {
+        for entry in discovered {
+            if entry.is_draft || !seen_ids.insert(entry.name.clone()) {
+                continue;
+            }
+            models.push(json!({
+                "name": entry.name,
+                "model": entry.name,
+                "modified_at": now,
+                "size": entry.size_bytes,
+                "digest": model_digest_hex(&entry.name),
+                "details": {
+                    "parent_model": "",
+                    "format": entry.format,
+                    "family": "danlu",
+                    "families": ["danlu"],
+                    "parameter_size": "unknown",
+                    "quantization_level": entry.format,
                 },
             }));
         }

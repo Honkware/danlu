@@ -174,9 +174,11 @@ fn probe_windows_host_hardware() -> (String, bool, bool, bool, u64, u64) {
     let (cpu_brand, avx2, avx512f, fma) = {
         let mut brand_bytes = [0u8; 48];
         // SAFETY: x86_64 always supports CPUID; check extended leaf support before reading 0x80000002..=4.
+        #[allow(unused_unsafe)]
         let max_ext = unsafe { std::arch::x86_64::__cpuid(0x8000_0000).eax };
         if max_ext >= 0x8000_0004 {
             for (idx, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].into_iter().enumerate() {
+                #[allow(unused_unsafe)]
                 let r = unsafe { std::arch::x86_64::__cpuid(leaf) };
                 let off = idx * 16;
                 brand_bytes[off..off + 4].copy_from_slice(&r.eax.to_le_bytes());

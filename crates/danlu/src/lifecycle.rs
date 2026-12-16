@@ -68,18 +68,42 @@ impl ModelTarget {
                 Self::Synthetic(ArchitectureKind::HybridAttentionGdn)
             }
             _ if force_synthetic => Self::Synthetic(ArchitectureKind::DenseTransformer),
-            other if parse_hf_spec(other).is_some() => Self::Hf(other.to_string()),
-            other => Self::Path(PathBuf::from(other)),
+            other => match crate::local_models::resolve_local_spec(other) {
+                Ok(crate::local_models::LocalResolution::Local { path, .. }) => Self::Path(path),
+                Ok(crate::local_models::LocalResolution::Passthrough(passthru)) => {
+                    if parse_hf_spec(&passthru).is_some() {
+                        Self::Hf(passthru)
+                    } else {
+                        Self::Path(PathBuf::from(passthru))
+                    }
+                }
+                Err(_) => {
+                    if parse_hf_spec(other).is_some() {
+                        Self::Hf(other.to_string())
+                    } else {
+                        Self::Path(PathBuf::from(other))
+                    }
+                }
+            },
         }
     }
 
     pub fn parse_with_draft(spec: &str, draft: Option<&str>, force_synthetic: bool) -> Self {
         let base = Self::parse(spec, force_synthetic);
         match draft.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(d) => Self::WithDraft {
-                target: Box::new(base),
-                draft: d.to_string(),
-            },
+            Some(d) => {
+                let resolved_d = match crate::local_models::resolve_local_spec(d) {
+                    Ok(crate::local_models::LocalResolution::Local { path, .. }) => {
+                        path.to_string_lossy().into_owned()
+                    }
+                    Ok(crate::local_models::LocalResolution::Passthrough(s)) => s,
+                    Err(_) => d.to_string(),
+                };
+                Self::WithDraft {
+                    target: Box::new(base),
+                    draft: resolved_d,
+                }
+            }
             None => base,
         }
     }
@@ -856,23 +880,35 @@ impl EngineSlot for LiveModelLoader {
                 }
             })?;
 
-            let draft_hf = parse_hf_spec(draft_raw);
-            let draft_meta_path = if let Some(ref dspec) = draft_hf {
-                block_on_async(fetch_hf_metadata_only(dspec, &self.resolve_opts))?.map_err(|e| {
-                    LifecycleError::PrepareFailed {
-                        id: id.to_string(),
-                        detail: format!("fetch draft metadata for {draft_raw}: {e}"),
-                    }
-                })?
-            } else {
-                let p = PathBuf::from(draft_raw);
-                if !p.exists() {
-                    return Err(LifecycleError::PrepareFailed {
-                        id: id.to_string(),
-                        detail: format!("draft path does not exist: {}", p.display()),
-                    });
+            let resolved_draft_input = crate::local_models::resolve_local_spec(draft_raw)
+                .map_err(|e| LifecycleError::PrepareFailed {
+                    id: id.to_string(),
+                    detail: e.to_string(),
+                })?;
+            let (draft_hf, draft_meta_path, draft_display_override) = match resolved_draft_input {
+                crate::local_models::LocalResolution::Local { path, display_name } => {
+                    (None, path, Some(display_name))
                 }
-                p
+                crate::local_models::LocalResolution::Passthrough(passthru) => {
+                    let draft_hf = parse_hf_spec(&passthru);
+                    let draft_meta_path = if let Some(ref dspec) = draft_hf {
+                        block_on_async(fetch_hf_metadata_only(dspec, &self.resolve_opts))?
+                            .map_err(|e| LifecycleError::PrepareFailed {
+                                id: id.to_string(),
+                                detail: format!("fetch draft metadata for {draft_raw}: {e}"),
+                            })?
+                    } else {
+                        let p = PathBuf::from(&passthru);
+                        if !p.exists() {
+                            return Err(LifecycleError::PrepareFailed {
+                                id: id.to_string(),
+                                detail: format!("draft path does not exist: {}", p.display()),
+                            });
+                        }
+                        p
+                    };
+                    (draft_hf, draft_meta_path, None)
+                }
             };
 
             // Validate compatibility and VRAM budget BEFORE downloading drafter weights.
@@ -915,7 +951,9 @@ impl EngineSlot for LiveModelLoader {
             } else {
                 draft_meta_path
             };
-            let draft_name = draft_hf.map(|s| s.repo_id).unwrap_or_else(|| draft_raw.to_string());
+            let draft_name = draft_display_override
+                .or_else(|| draft_hf.map(|s| s.repo_id))
+                .unwrap_or_else(|| draft_raw.to_string());
             Some((draft_name, draft_final_path, report.kind))
         } else if let Some(ref target_path) = resolved_target
             && let Some(mtp_path) = discover_companion_mtp_gguf(target_path)
@@ -1044,6 +1082,12 @@ impl EngineSlot for LiveModelLoader {
         } else {
             None
         };
+
+        if matches!(base_target, ModelTarget::Path(_))
+            && let Some(ref path) = prepared.resolved_target
+        {
+            crate::local_models::auto_remember_local_path(path);
+        }
 
         let mut active = ActiveModel::from_loaded_with_parts(
             prepared.id,
@@ -1683,6 +1727,8 @@ pub struct ModelPool {
     loader: Arc<dyn EngineSlot>,
     hw: HostHardwareProfile,
     max_models: usize,
+    on_demand_local: bool,
+    expose_discovered_local: bool,
     entries: Mutex<HashMap<String, PoolEntry>>,
 }
 
@@ -1716,8 +1762,22 @@ impl ModelPool {
             loader,
             hw,
             max_models: max_models.max(1),
+            on_demand_local: false,
+            expose_discovered_local: false,
             entries: Mutex::new(map),
         }
+    }
+
+    pub fn set_on_demand_local(&mut self, enabled: bool) {
+        self.on_demand_local = enabled;
+    }
+
+    pub fn set_expose_discovered_local(&mut self, enabled: bool) {
+        self.expose_discovered_local = enabled;
+    }
+
+    pub fn exposes_discovered_local(&self) -> bool {
+        self.expose_discovered_local
     }
 
     pub fn max_models(&self) -> usize {
@@ -1768,6 +1828,29 @@ impl ModelPool {
         Ok(sup)
     }
 
+    fn get_or_register_unloaded(&self, id: String, target: ModelTarget) -> ModelSupervisor {
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = guard.get_mut(&id) {
+            entry.last_used = Instant::now();
+            return entry.supervisor.clone();
+        }
+        let sup = ModelSupervisor::new_unloaded(
+            Arc::clone(&self.loader),
+            self.hw.clone(),
+            Some((id.clone(), target)),
+        );
+        guard.insert(
+            id.clone(),
+            PoolEntry {
+                id,
+                pinned: false,
+                supervisor: sup.clone(),
+                last_used: Instant::now(),
+            },
+        );
+        sup
+    }
+
     pub fn supervisor_for(&self, requested: Option<&str>) -> ModelSupervisor {
         let Some(name) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
             return self.primary.clone();
@@ -1787,7 +1870,42 @@ impl ModelPool {
         &self,
         requested: Option<&str>,
     ) -> Result<(Arc<ActiveModel>, InUseGuard), LifecycleError> {
-        let sup = self.supervisor_for(requested);
+        let mut sup = None;
+        if let Some(name) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+            if self.primary.active_model_id().as_deref() == Some(name) {
+                sup = Some(self.primary.clone());
+            } else {
+                {
+                    let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(entry) = guard.get_mut(name) {
+                        entry.last_used = Instant::now();
+                        sup = Some(entry.supervisor.clone());
+                    }
+                }
+                if sup.is_none() && self.on_demand_local {
+                    match crate::local_models::resolve_local_spec(name) {
+                        Ok(crate::local_models::LocalResolution::Local {
+                            path,
+                            display_name,
+                        }) => {
+                            if self.primary.active_model_id().as_deref()
+                                == Some(display_name.as_str())
+                            {
+                                sup = Some(self.primary.clone());
+                            } else {
+                                sup = Some(self.get_or_register_unloaded(
+                                    display_name,
+                                    ModelTarget::Path(path),
+                                ));
+                            }
+                        }
+                        Ok(crate::local_models::LocalResolution::Passthrough(_)) => {}
+                        Err(err) => return Err(LifecycleError::Failed(err.to_string())),
+                    }
+                }
+            }
+        }
+        let sup = sup.unwrap_or_else(|| self.primary.clone());
         let active_id = sup.active_model_id();
         let res = sup.acquire_for_request().await?;
         if let Some(id) = active_id.as_deref() {
