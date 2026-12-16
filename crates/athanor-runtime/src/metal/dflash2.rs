@@ -2,8 +2,9 @@ use crate::backend::layer_candidates;
 use crate::engine::RuntimeError;
 use crate::metal::MetalKernels;
 use crate::metal::forward::{
-    Exl3ScratchRefs, encode_gated_pair, encode_linear, encode_lm_head_logits, encode_lm_head_topk,
-    push_metal_gated_pair_bufs, push_metal_linear_bufs, tg_1d,
+    Exl3ScratchRefs, encode_gated_pair, encode_linear, encode_lm_head_logits,
+    encode_lm_head_topk_with_rot, lm_head_linear_supports_fused_topk, push_metal_gated_pair_bufs,
+    push_metal_linear_bufs, tg_1d,
 };
 use crate::metal::weights::{
     MetalGatedPair, MetalLinear, upload_metal_gated_pair_with_gguf, upload_metal_linear_with_gguf,
@@ -214,7 +215,7 @@ impl MetalDFlash2Scratch {
             v_buf: ctx.alloc_zeroed(max_t * kv_dim.max(hidden) * 2)?,
             attn_out: ctx.alloc_zeroed(block_size * q_dim.max(hidden) * 2)?,
             attn_proj: ctx.alloc_zeroed(block_size * hidden * 2)?,
-            mlp_mid: ctx.alloc_zeroed(block_size * hidden * 2)?,
+            mlp_mid: ctx.alloc_zeroed(block_size * inter.max(hidden) * 2)?,
             delta_conv: ctx.alloc_zeroed(block_size * conv_out_rows.max(16) * 2)?,
             final_h: ctx.alloc_zeroed(block_size * hidden * 2)?,
             selector_h: ctx.alloc_zeroed(n_slots * selector_rank.max(16) * 2)?,
@@ -375,6 +376,7 @@ struct MetalDFlash2Kernels {
     qk_norm_rope_kv_bf16: MetalPipeline,
     block_swa_attn_bf16: MetalPipeline,
     res_add_bf16: MetalPipeline,
+    tap_scatter_bf16: MetalPipeline,
 }
 
 impl MetalDFlash2Kernels {
@@ -386,6 +388,7 @@ impl MetalDFlash2Kernels {
             qk_norm_rope_kv_bf16: lib.pipeline("qwen4_dflash_qk_norm_rope_kv_bf16")?,
             block_swa_attn_bf16: lib.pipeline("qwen4_dflash_block_swa_attn_bf16")?,
             res_add_bf16: lib.pipeline("qwen4_dflash_res_add_bf16")?,
+            tap_scatter_bf16: lib.pipeline("qwen4_tap_scatter_bf16")?,
             _lib: lib,
         })
     }
@@ -481,6 +484,10 @@ impl MetalDFlash2Module {
 
     pub fn mask_token_id(&self) -> u32 {
         self.mask_token_id
+    }
+
+    pub fn tap_scatter_pipeline(&self) -> &MetalPipeline {
+        &self.df_kernels.tap_scatter_bf16
     }
 
     pub fn ingest_context_taps(
@@ -664,10 +671,7 @@ impl MetalDFlash2Module {
         let k_top = self.selector_top_k.clamp(1, 16);
         let vocab = self.vocab_size;
         let h_off = h * 2;
-        let use_gpu_topk = matches!(
-            lm_head,
-            MetalLinear::Bf16 { .. } | MetalLinear::Fp8 { .. } | MetalLinear::Nvfp4 { .. }
-        );
+        let use_gpu_topk = lm_head_linear_supports_fused_topk(lm_head);
         if !use_gpu_topk {
             self.scratch.ensure_logits_fallback(ctx, n_slots, vocab)?;
         }
@@ -870,14 +874,14 @@ impl MetalDFlash2Module {
                         h_dim: h as u32,
                         group_size: self.group_size as u32,
                         side: 1,
-                        has_acc: 1,
+                        has_acc: 0,
                         _pad0: 0,
                     };
                     enc.set_pipeline(&self.df_kernels.grouped_dyn_conv_bf16);
-                    enc.set_buffer(0, &self.scratch.x_norm, 0);
+                    enc.set_buffer(0, &self.scratch.attn_proj, 0);
                     enc.set_buffer(1, &self.scratch.delta_conv, 0);
                     enc.set_buffer(2, &conv.base_kernel_buf, 0);
-                    enc.set_buffer(3, &self.scratch.attn_proj, 0);
+                    enc.set_buffer(3, &self.scratch.dummy, 0);
                     enc.set_buffer(4, &self.scratch.x_prep, 0);
                     enc.set_bytes(5, &conv_p);
                     enc.dispatch_threadgroups(MtlSize::grid_2d(h.div_ceil(256), blk), tg_1d(256));
@@ -949,7 +953,7 @@ impl MetalDFlash2Module {
                     mlp_in_buf,
                     &self.scratch.mlp_mid,
                     blk,
-                    0,
+                    2,
                 );
                 enc.memory_barrier_buffers();
                 encode_linear(
@@ -973,14 +977,14 @@ impl MetalDFlash2Module {
                         h_dim: h as u32,
                         group_size: self.group_size as u32,
                         side: 1,
-                        has_acc: 1,
+                        has_acc: 0,
                         _pad0: 0,
                     };
                     enc.set_pipeline(&self.df_kernels.grouped_dyn_conv_bf16);
-                    enc.set_buffer(0, &self.scratch.x_norm, 0);
+                    enc.set_buffer(0, &self.scratch.attn_proj, 0);
                     enc.set_buffer(1, &self.scratch.delta_conv, 0);
                     enc.set_buffer(2, &conv.base_kernel_buf, 0);
-                    enc.set_buffer(3, &self.scratch.attn_proj, 0);
+                    enc.set_buffer(3, &self.scratch.dummy, 0);
                     enc.set_buffer(4, &self.scratch.x_prep, 0);
                     enc.set_bytes(5, &conv_p);
                     enc.dispatch_threadgroups(MtlSize::grid_2d(h.div_ceil(256), blk), tg_1d(256));
@@ -1019,11 +1023,13 @@ impl MetalDFlash2Module {
 
             if use_gpu_topk {
                 let n_parts = vocab.div_ceil(8).clamp(1, METAL_DFLASH_TOPK_PARTS_CAP);
-                encode_lm_head_topk(
+                encode_lm_head_topk_with_rot(
                     &mut enc,
                     kernels,
                     lm_head,
                     &self.scratch.final_h,
+                    Some(&self.scratch.exl3_x_rot),
+                    false,
                     h_off,
                     &self.scratch.topk_part_scores,
                     &self.scratch.topk_part_ids,

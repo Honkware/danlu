@@ -955,6 +955,9 @@ impl EngineSlot for LiveModelLoader {
             match kind {
                 DrafterKind::DFlash2 => {
                     qwen4_opts.dflash_dir = Some(draft_path.clone());
+                    if unified_opts.spec_enabled {
+                        unified_opts.dflash_dir = Some(draft_path.clone());
+                    }
                 }
                 DrafterKind::StandaloneLlm => {
                     standalone_draft_spec = Some((draft_name.clone(), draft_path.clone()));

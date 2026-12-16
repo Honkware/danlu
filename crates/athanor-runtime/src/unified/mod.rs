@@ -190,6 +190,7 @@ pub struct UnifiedOptions {
     pub memory_budget_bytes: Option<u64>,
     pub spec_enabled: bool,
     pub companion_mtp_path: Option<PathBuf>,
+    pub dflash_dir: Option<PathBuf>,
 }
 
 impl Default for UnifiedOptions {
@@ -205,6 +206,7 @@ impl Default for UnifiedOptions {
             memory_budget_bytes: None,
             spec_enabled: true,
             companion_mtp_path: None,
+            dflash_dir: None,
         }
     }
 }

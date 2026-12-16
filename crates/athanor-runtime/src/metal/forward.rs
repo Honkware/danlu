@@ -1,5 +1,10 @@
 use crate::engine::RuntimeError;
 use crate::loop_guard::{GuardAction, LoopGuard};
+use crate::metal::dflash2::{
+    MetalDFlash2Module, MetalDFlashSourcePaths, load_metal_dflash2_if_present,
+    resolve_metal_dflash_paths,
+};
+use crate::metal::qwen4::is_dflash_gguf_path;
 use crate::metal::weights::MetalLayerWeights;
 use crate::metal::{
     MetalExperts, MetalFfnWeights, MetalGatedPair, MetalGgufExpertFormat, MetalKernels,
@@ -33,7 +38,7 @@ use athanor_quant::{
     MetalPipeline, MetalResidencyGuard, MtlSize, QuantError, TQ_SINK_TOKENS, TQ_WINDOW_TOKENS,
     TensorSource, Tokenizer,
 };
-use athanor_sched::spec::SplitMix64;
+use athanor_sched::spec::{AdaptiveDraftConfig, AdaptiveDraftPolicy, SplitMix64};
 use athanor_sched::voi::{
     BayesianCeilingReport, BayesianVoiArbiter, MAX_SPEC_TREE_NODES, SpecDrafterSource,
     SpecTreeCandidate, SpecTreePlan,
@@ -4369,6 +4374,8 @@ pub(super) fn push_metal_ffn_bufs<'a>(ffn: &'a MetalFfnWeights, bufs: &mut Vec<&
 fn collect_unified_residency_bufs<'a>(
     weights: &'a MetalUnifiedWeights,
     mtp_head: Option<&'a MetalMtpEagleHead>,
+    dflash: Option<&'a MetalDFlash2Module>,
+    dflash_taps_dev: Option<&'a MetalBuffer>,
     kv_pool: &'a MetalPagedKvPool,
     gdn_pool: &'a MetalGdnStatePool,
     scratch: &'a MetalScratch,
@@ -4451,6 +4458,12 @@ fn collect_unified_residency_bufs<'a>(
     }
     if let Some(mtp) = mtp_head {
         mtp.push_residency_bufs(&mut bufs);
+    }
+    if let Some(df) = dflash {
+        df.push_residency_bufs(&mut bufs);
+    }
+    if let Some(taps) = dflash_taps_dev {
+        bufs.push(taps);
     }
     for lay in &kv_pool.layers {
         bufs.push(&lay.k_pool);
@@ -4554,6 +4567,15 @@ enum GdnCommitMode {
     DelayedVerify { ring_head: u32 },
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MslTapScatterParams {
+    t_count: u32,
+    h_dim: u32,
+    n_taps: u32,
+    tap_idx: u32,
+}
+
 pub struct UnifiedMetalEngine {
     // Drop residency guard before weights, KV/GDN pools, scratch, and MetalContext.
     _residency_guard: Option<MetalResidencyGuard>,
@@ -4566,6 +4588,10 @@ pub struct UnifiedMetalEngine {
     pub weights: MetalUnifiedWeights,
     pub mtp_head: Option<MetalMtpEagleHead>,
     pub mtp_is_companion: bool,
+    pub dflash: Option<MetalDFlash2Module>,
+    pub dflash_taps_dev: Option<MetalBuffer>,
+    pub dflash_taps_host: Vec<u16>,
+    pub adaptive_draft: AdaptiveDraftPolicy,
     pub spec_enabled: bool,
     pub quest_page_budget: usize,
     pub kv_pool: MetalPagedKvPool,
@@ -4609,23 +4635,60 @@ impl UnifiedMetalEngine {
             quant_mode,
             preserve_native_gguf,
         )?;
+        let companion_path = opts.companion_mtp_path.clone().or_else(|| {
+            std::env::var_os("ATHANOR_MTP_PATH")
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+        });
+        let explicit_dflash = opts
+            .dflash_dir
+            .as_deref()
+            .or_else(|| companion_path.as_deref().filter(|p| is_dflash_gguf_path(p)));
+        let dflash = if let Some(df_path) = explicit_dflash {
+            let preserve_dflash_gguf = matches!(
+                resolve_metal_dflash_paths(df_path, Some(df_path))?,
+                Some(MetalDFlashSourcePaths::Gguf(_))
+            );
+            load_metal_dflash2_if_present(
+                df_path,
+                Some(df_path),
+                &ctx,
+                &kernels,
+                &cfg,
+                quant_mode,
+                preserve_dflash_gguf,
+            )?
+        } else {
+            None
+        };
+        let dflash_taps_dev = if let Some(ref df) = dflash {
+            let n_taps = df.target_layer_ids().len();
+            let elems = METAL_T_CHUNK * n_taps * (cfg.hidden_size as usize);
+            Some(ctx.alloc_zeroed(elems.max(1) * 2)?)
+        } else {
+            None
+        };
+        let dflash_taps_host = if let Some(ref df) = dflash {
+            let n_taps = df.target_layer_ids().len();
+            vec![0u16; METAL_T_CHUNK * n_taps * (cfg.hidden_size as usize)]
+        } else {
+            Vec::new()
+        };
         let mut mtp_head = MetalMtpEagleHead::try_load(source, &cfg, &ctx, &kernels, quant_mode)?;
         let mut mtp_is_companion = false;
-        if mtp_head.is_none() {
-            let companion_path = opts.companion_mtp_path.clone().or_else(|| {
-                std::env::var_os("ATHANOR_MTP_PATH")
-                    .filter(|s| !s.is_empty())
-                    .map(std::path::PathBuf::from)
-            });
-            if let Some(ref cpath) = companion_path
-                && let Some(loaded) =
-                    MetalMtpEagleHead::try_load_gguf_path(cpath, &cfg, &ctx, &kernels, quant_mode)?
-            {
-                mtp_head = Some(loaded);
-                mtp_is_companion = true;
-            }
+        if mtp_head.is_none()
+            && dflash.is_none()
+            && let Some(ref cpath) = companion_path
+            && !is_dflash_gguf_path(cpath)
+            && let Some(loaded) =
+                MetalMtpEagleHead::try_load_gguf_path(cpath, &cfg, &ctx, &kernels, quant_mode)?
+        {
+            mtp_head = Some(loaded);
+            mtp_is_companion = true;
         }
         let mtp_bytes = mtp_head.as_ref().map_or(0, |m| m.total_vram_bytes);
+        let dflash_bytes = dflash.as_ref().map_or(0, |df| df.vram_bytes())
+            + dflash_taps_dev.as_ref().map_or(0, |b| b.bytes);
         let spec_enabled = opts.spec_enabled
             && !matches!(
                 std::env::var("ATHANOR_METAL_SPEC").as_deref().map(str::trim),
@@ -4650,7 +4713,12 @@ impl UnifiedMetalEngine {
         };
         let cap_bytes = budget_bytes.unwrap_or(working_set) as usize;
         let avail_kv_budget = cap_bytes.saturating_sub(
-            weights.total_bytes + mtp_bytes + scratch.total_bytes + gdn_state_bytes + headroom,
+            weights.total_bytes
+                + mtp_bytes
+                + dflash_bytes
+                + scratch.total_bytes
+                + gdn_state_bytes
+                + headroom,
         );
         let resolved_kv_mode = opts.kv_cache.resolve_for_metal_budget(
             &cfg,
@@ -4672,8 +4740,12 @@ impl UnifiedMetalEngine {
             max_slots,
             resolved_kv_mode,
         ) as usize;
-        let min_required_bytes =
-            weights.total_bytes + mtp_bytes + scratch.total_bytes + gdn_state_bytes + min_kv_bytes;
+        let min_required_bytes = weights.total_bytes
+            + mtp_bytes
+            + dflash_bytes
+            + scratch.total_bytes
+            + gdn_state_bytes
+            + min_kv_bytes;
         if let Some(budget) = budget_bytes
             && (min_required_bytes as u64) > budget
         {
@@ -4713,6 +4785,8 @@ impl UnifiedMetalEngine {
         let residency_bufs = collect_unified_residency_bufs(
             &weights,
             mtp_head.as_ref(),
+            dflash.as_ref(),
+            dflash_taps_dev.as_ref(),
             &kv_pool,
             &gdn_pool,
             &scratch,
@@ -4730,6 +4804,10 @@ impl UnifiedMetalEngine {
             weights,
             mtp_head,
             mtp_is_companion,
+            dflash,
+            dflash_taps_dev,
+            dflash_taps_host,
+            adaptive_draft: AdaptiveDraftPolicy::new(AdaptiveDraftConfig::default()),
             spec_enabled,
             quest_page_budget,
             kv_pool,
@@ -4812,6 +4890,8 @@ impl UnifiedMetalEngine {
         let residency_bufs = collect_unified_residency_bufs(
             &self.weights,
             self.mtp_head.as_ref(),
+            self.dflash.as_ref(),
+            self.dflash_taps_dev.as_ref(),
             &self.kv_pool,
             &self.gdn_pool,
             &self.scratch,
@@ -4857,12 +4937,104 @@ impl UnifiedMetalEngine {
         self.kv_mgr.reset_slot(slot)?;
         self.kv_pool.invalidate_slot_overlay(slot)?;
         self.gdn_pool.reset_slot(slot)?;
+        if slot == 0
+            && let Some(ref mut df) = self.dflash
+        {
+            df.reset();
+        }
         Ok(())
     }
 
     pub fn rewind_slot(&mut self, slot: usize, new_len: usize) -> Result<(), RuntimeError> {
         self.kv_pool.invalidate_slot_overlay(slot)?;
+        if slot == 0
+            && let Some(ref mut df) = self.dflash
+        {
+            df.truncate_kv(new_len);
+        }
         self.kv_mgr.rewind_slot(slot, new_len)
+    }
+
+    #[inline]
+    fn dflash_tap_target(&self) -> Option<(&MetalPipeline, &MetalBuffer, &[usize])> {
+        let df = self.dflash.as_ref()?;
+        let buf = self.dflash_taps_dev.as_ref()?;
+        let ids = df.target_layer_ids();
+        if ids.is_empty() {
+            return None;
+        }
+        Some((df.tap_scatter_pipeline(), buf, ids))
+    }
+
+    fn read_dflash_taps_to_host(&mut self, t_count: usize) -> Result<usize, RuntimeError> {
+        if t_count == 0 {
+            return Ok(0);
+        }
+        let Some(ref df) = self.dflash else {
+            return Ok(0);
+        };
+        let Some(ref taps_dev) = self.dflash_taps_dev else {
+            return Ok(0);
+        };
+        let n_taps = df.target_layer_ids().len();
+        if n_taps == 0 {
+            return Ok(0);
+        }
+        let stride = n_taps * (self.config.hidden_size as usize);
+        let taps_len = t_count * stride;
+        if taps_len > self.dflash_taps_host.len() {
+            return Err(RuntimeError::StateError(format!(
+                "dflash tap readback len {taps_len} exceeds buffer {}",
+                self.dflash_taps_host.len()
+            )));
+        }
+        taps_dev.read_pod(0, &mut self.dflash_taps_host[..taps_len])?;
+        Ok(stride)
+    }
+
+    fn ingest_dflash_chunk_taps(&mut self, t_count: usize) -> Result<(), RuntimeError> {
+        let stride = self.read_dflash_taps_to_host(t_count)?;
+        if stride == 0 {
+            return Ok(());
+        }
+        if let Some(ref mut df) = self.dflash {
+            df.ingest_context_taps(
+                &self.ctx,
+                &self.kernels,
+                &self.dflash_taps_host[..t_count * stride],
+                t_count,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn ingest_dflash_selected_taps(&mut self, selected_nodes: &[usize]) -> Result<(), RuntimeError> {
+        let c_len = selected_nodes.len();
+        if c_len == 0 {
+            return Ok(());
+        }
+        let Some(ref mut df) = self.dflash else {
+            return Ok(());
+        };
+        let n_taps = df.target_layer_ids().len();
+        if n_taps == 0 {
+            return Ok(());
+        }
+        let stride = n_taps * (self.config.hidden_size as usize);
+        for (dst_idx, &src_node) in selected_nodes.iter().enumerate() {
+            if src_node != dst_idx {
+                let src_off = src_node * stride;
+                let dst_off = dst_idx * stride;
+                self.dflash_taps_host
+                    .copy_within(src_off..src_off + stride, dst_off);
+            }
+        }
+        df.ingest_context_taps(
+            &self.ctx,
+            &self.kernels,
+            &self.dflash_taps_host[..c_len * stride],
+            c_len,
+        )
     }
 
     pub fn verify_tokens_with_logits(
@@ -5097,6 +5269,9 @@ impl UnifiedMetalEngine {
             cmd.commit_and_wait()?;
         }
         let verify_ms = verify_t0.elapsed().as_secs_f64() * 1000.0;
+        if slot == 0 {
+            self.read_dflash_taps_to_host(n_nodes)?;
+        }
 
         if use_fused_greedy {
             let mut targets = vec![0u32; n_nodes];
@@ -5401,6 +5576,7 @@ impl UnifiedMetalEngine {
         let mut suffix_drafter = SuffixDrafter::new(prompt_ids, 6);
         let has_gdn = self.config.gdn_layer_count() > 0;
         let spec_eligible = self.spec_enabled;
+        let mut prev_dflash_confs: Vec<f32> = Vec::new();
         self.voi_arbiter.reset_ceiling_tracker();
         let mut total_decode_rounds = 0usize;
         let mut total_spec_emitted = 0usize;
@@ -5466,6 +5642,7 @@ impl UnifiedMetalEngine {
 
                     let mut candidates: Vec<SpecTreeCandidate> = Vec::with_capacity(2);
                     let mut suffix_draft_ms = 0.0f64;
+                    let mut dflash_draft_ms = 0.0f64;
                     let mut mtp_draft_ms = 0.0f64;
                     let mut has_suf_strong = false;
 
@@ -5485,6 +5662,76 @@ impl UnifiedMetalEngine {
                     }
 
                     if !has_suf_strong
+                        && slot == 0
+                        && remaining >= 2
+                        && draft_cap >= 1
+                        && self.dflash.is_some()
+                    {
+                        let df_block_sub1 = self
+                            .dflash
+                            .as_ref()
+                            .map_or(0, |df| df.block_size().saturating_sub(1));
+                        let max_r = draft_cap.min(df_block_sub1);
+                        let probe_k = max_r.min(7);
+                        let probe_toks = [0u32; 7];
+                        let should_run_df = max_r >= 1
+                            && (step <= 2
+                                || step.is_multiple_of(32)
+                                || SpecTreeCandidate::from_linear(
+                                    ptok,
+                                    SpecDrafterSource::DFlash2,
+                                    &probe_toks[..probe_k],
+                                    None,
+                                )
+                                .is_ok_and(|probe_cand| {
+                                    !self
+                                        .voi_arbiter
+                                        .choose_optimal_plan(ptok, &[probe_cand])
+                                        .bypassed
+                                }));
+                        if should_run_df {
+                            // DFlash2 predicts all block slots in a single parallel pass; keep the full block width
+                            // so VOI prefix pruning can pick the exact optimal verification depth without starving future rounds.
+                            let want_r = max_r;
+                            let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
+                            if let Some(ref mut df) = self.dflash {
+                                let saved_df_kv = df.kv_len();
+                                let dt0 = Instant::now();
+                                let out = df.draft_block(
+                                    &self.ctx,
+                                    &self.kernels,
+                                    &self.weights.embed_bf16,
+                                    &self.weights.lm_head,
+                                    softcap,
+                                    ptok,
+                                    want_r,
+                                )?;
+                                dflash_draft_ms = dt0.elapsed().as_secs_f64() * 1000.0;
+                                df.truncate_kv(saved_df_kv);
+                                prev_dflash_confs = out.confidences;
+                                if !out.tokens.is_empty()
+                                    && let Ok(mut df_plan) = SpecTreePlan::from_linear(
+                                        ptok,
+                                        SpecDrafterSource::DFlash2,
+                                        &out.tokens,
+                                    )
+                                {
+                                    for (i, &c) in prev_dflash_confs.iter().enumerate() {
+                                        if i + 1 < df_plan.node_count {
+                                            df_plan.nodes[i + 1].cond_accept_prior =
+                                                c.clamp(0.01, 0.99);
+                                        }
+                                    }
+                                    let mut cand = SpecTreeCandidate::from_tree(df_plan);
+                                    cand.draft_cost_ms_override = Some(dflash_draft_ms);
+                                    candidates.push(cand);
+                                }
+                            }
+                        }
+                    }
+
+                    if !has_suf_strong
+                        && !(slot == 0 && self.dflash.is_some())
                         && let Some(ref mtp) = self.mtp_head
                         && remaining >= 2
                         && draft_cap >= 1
@@ -5632,7 +5879,9 @@ impl UnifiedMetalEngine {
                             .enumerate()
                             .all(|(i, &idx)| i == idx);
                         let keep_nodes = accepted_path.len().min(emitted_here);
+                        let mut did_recompute_accepted = false;
                         if !is_contiguous {
+                            did_recompute_accepted = true;
                             let accepted_toks: Vec<u32> = accepted_path[..keep_nodes]
                                 .iter()
                                 .map(|&idx| plan.nodes[idx].token_id)
@@ -5665,6 +5914,7 @@ impl UnifiedMetalEngine {
                             if keep_nodes == plan.node_count && !stopped {
                                 last_hidden_row = keep_nodes.saturating_sub(1);
                             } else {
+                                did_recompute_accepted = true;
                                 let snap = self.gdn_spec_snapshot.as_ref().ok_or_else(|| {
                                     RuntimeError::StateError("missing GDN snapshot".into())
                                 })?;
@@ -5690,14 +5940,24 @@ impl UnifiedMetalEngine {
                             }
                             last_hidden_row = keep_nodes.saturating_sub(1);
                         }
+                        if !did_recompute_accepted && keep_nodes > 0 && slot == 0 {
+                            self.ingest_dflash_selected_taps(&accepted_path[..keep_nodes])?;
+                        }
 
                         let obs_draft_ms = match plan.primary_source {
                             SpecDrafterSource::Mtp | SpecDrafterSource::CompanionDraft => {
                                 Some(mtp_draft_ms)
                             }
                             SpecDrafterSource::Suffix => Some(suffix_draft_ms),
-                            SpecDrafterSource::DFlash2 => None,
+                            SpecDrafterSource::DFlash2 => Some(dflash_draft_ms),
                         };
+                        if plan.primary_source == SpecDrafterSource::DFlash2 {
+                            self.adaptive_draft.observe_round(
+                                &prev_dflash_confs,
+                                accepted_draft,
+                                dflash_draft_ms + verify_ms,
+                            );
+                        }
                         self.voi_arbiter.observe_tree_round(
                             &plan,
                             &accepted_path,
@@ -5901,10 +6161,12 @@ impl UnifiedMetalEngine {
                 };
                 if let Some(ptok) = prev_tok {
                     last_hidden_row = 0;
+                    let plain_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+                    self.adaptive_draft.observe_plain_step(plain_ms);
                     self.voi_arbiter.observe_tree_round(
                         &SpecTreePlan::plain_decode(ptok),
                         &[0],
-                        step_t0.elapsed().as_secs_f64() * 1000.0,
+                        plain_ms,
                         None,
                         None,
                     );
@@ -5985,6 +6247,8 @@ impl UnifiedMetalEngine {
         };
         let vram_used = self.weights.total_bytes
             + self.mtp_head.as_ref().map_or(0, |m| m.total_vram_bytes)
+            + self.dflash.as_ref().map_or(0, |df| df.vram_bytes())
+            + self.dflash_taps_dev.as_ref().map_or(0, |b| b.bytes)
             + self.kv_pool.total_bytes
             + self.gdn_pool.total_bytes
             + self.scratch.total_bytes;
@@ -6030,13 +6294,29 @@ impl UnifiedMetalEngine {
         slot: usize,
         tokens: &[u32],
     ) -> Result<usize, RuntimeError> {
-        let matched = self.kv_mgr.prepare_prefill(slot, tokens)?;
+        let mut matched = self.kv_mgr.prepare_prefill(slot, tokens)?;
         self.kv_pool.invalidate_slot_overlay(slot)?;
         let pages = self.kv_mgr.slot_pages(slot)?;
         self.kv_pool.sync_slot_page_table(slot, pages)?;
         if self.config.gdn_layer_count() > 0 {
             self.gdn_pool.reset_slot(slot)?;
+            if slot == 0
+                && let Some(ref mut df) = self.dflash
+            {
+                df.reset();
+            }
             return Ok(0);
+        }
+        if slot == 0
+            && let Some(ref mut df) = self.dflash
+        {
+            if matched > df.kv_len() {
+                df.reset();
+                self.kv_mgr.rewind_slot(slot, 0)?;
+                matched = 0;
+            } else {
+                df.truncate_kv(matched);
+            }
         }
         Ok(matched)
     }
@@ -6445,6 +6725,9 @@ impl UnifiedMetalEngine {
             }
             cmd.commit_and_wait()?;
         }
+        if slot == 0 {
+            self.ingest_dflash_chunk_taps(t_count)?;
+        }
         Ok(t_count.saturating_sub(1))
     }
 
@@ -6581,6 +6864,10 @@ impl UnifiedMetalEngine {
             cmd.commit_and_wait()?;
         }
 
+        if slot == 0 && matches!(gdn_mode, GdnCommitMode::InPlace) {
+            self.ingest_dflash_chunk_taps(t_count)?;
+        }
+
         if use_fused_topk {
             let mut scores = vec![0.0f32; t_count * k_top];
             let mut ids = vec![0u32; t_count * k_top];
@@ -6715,6 +7002,10 @@ impl UnifiedMetalEngine {
             cmd.commit_and_wait()?;
         }
 
+        if slot == 0 {
+            self.ingest_dflash_chunk_taps(1)?;
+        }
+
         let mut logits = vec![0.0f32; vocab];
         self.scratch.lm_logits_dev.read_pod(0, &mut logits)?;
         Ok(logits)
@@ -6839,8 +7130,35 @@ impl UnifiedMetalEngine {
             PreppedLayerInput::None
         };
 
+        let tap_binding = if batch_info.is_none()
+            && slot == 0
+            && (tree_packed.is_some() || matches!(gdn_mode, GdnCommitMode::InPlace))
+        {
+            self.dflash_tap_target()
+        } else {
+            None
+        };
+
         let layer_end = layer_range.end;
         for l in layer_range {
+            if let Some((tap_pipe, tap_buf, tap_ids)) = tap_binding
+                && let Some(tap_idx) = tap_ids.iter().position(|&id| id == l)
+            {
+                let tap_p = MslTapScatterParams {
+                    t_count: t_count as u32,
+                    h_dim: hidden as u32,
+                    n_taps: tap_ids.len() as u32,
+                    tap_idx: tap_idx as u32,
+                };
+                enc.set_pipeline(tap_pipe);
+                enc.set_buffer(0, &self.scratch.x_res, 0);
+                enc.set_buffer(1, tap_buf, 0);
+                enc.set_bytes(2, &tap_p);
+                enc.dispatch_threadgroups(
+                    MtlSize::grid_2d(hidden.div_ceil(256), t_count),
+                    tg_1d(256),
+                );
+            }
             let lw = &self.weights.layers[l];
             let layer_prepped = next_prepped;
             let fuse_attn_res = layer_can_fuse_attn_residual(lw, hidden);
@@ -11170,6 +11488,206 @@ mod tests {
             step_by_step.push(engine.decode_step_greedy(0, tok).unwrap());
         }
         assert_eq!(batched, step_by_step);
+    }
+
+    #[test]
+    fn unified_gdn_dflash2_spec_matches_plain_greedy() {
+        if probe_metal_device(0).is_none() {
+            return;
+        }
+        let hidden = 64u64;
+        let inter = 128u64;
+        let vocab = 256u64;
+        let num_heads = 4u64;
+        let num_kv_heads = 2u64;
+        let head_dim = 32u64;
+        let qk_heads = 2u64;
+        let v_heads = 4u64;
+        let state_dim = 16u64;
+        let conv_ch = (2 * qk_heads + v_heads) * state_dim;
+        let v_dim = v_heads * state_dim;
+        let q_dim = num_heads * head_dim;
+        let kv_dim = num_kv_heads * head_dim;
+
+        let kv = vec![
+            ("general.architecture", GgufMetaValue::String("qwen35".into())),
+            ("qwen35.block_count", GgufMetaValue::U32(4)),
+            ("qwen35.embedding_length", GgufMetaValue::U32(hidden as u32)),
+            ("qwen35.feed_forward_length", GgufMetaValue::U32(inter as u32)),
+            ("qwen35.attention.head_count", GgufMetaValue::U32(num_heads as u32)),
+            ("qwen35.attention.head_count_kv", GgufMetaValue::U32(num_kv_heads as u32)),
+            ("qwen35.attention.key_length", GgufMetaValue::U32(head_dim as u32)),
+            ("qwen35.rope.dimension_count", GgufMetaValue::U32(8)),
+            ("qwen35.rope.freq_base", GgufMetaValue::F32(10_000.0)),
+            ("qwen35.attention.layer_norm_rms_epsilon", GgufMetaValue::F32(1e-6)),
+            ("qwen35.full_attention_interval", GgufMetaValue::U32(4)),
+            ("qwen35.ssm.conv_kernel", GgufMetaValue::U32(4)),
+            ("qwen35.ssm.state_size", GgufMetaValue::U32(state_dim as u32)),
+            ("qwen35.ssm.group_count", GgufMetaValue::U32(qk_heads as u32)),
+            ("qwen35.ssm.time_step_rank", GgufMetaValue::U32(v_heads as u32)),
+            ("qwen35.vocab_size", GgufMetaValue::U32(vocab as u32)),
+        ];
+        let mut seed = 0x5135_DF1A_0001u64;
+        let mut f32_tensors: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
+        let mut push_t = |name: &str, ne0: u64, ne1: u64, scale: f32, bias: f32| {
+            let shape = if ne1 == 1 { vec![ne0] } else { vec![ne0, ne1] };
+            let vals = det_f32_vec((ne0 * ne1) as usize, &mut seed, scale, bias);
+            f32_tensors.push((name.to_string(), shape, vals));
+        };
+        push_t("token_embd.weight", hidden, vocab, 0.25, 0.0);
+        push_t("output_norm.weight", hidden, 1, 0.05, 1.0);
+        push_t("output.weight", hidden, vocab, 0.5, 0.0);
+        for l in 0..4 {
+            push_t(&format!("blk.{l}.attn_norm.weight"), hidden, 1, 0.05, 1.0);
+            push_t(&format!("blk.{l}.ffn_norm.weight"), hidden, 1, 0.05, 1.0);
+            push_t(&format!("blk.{l}.ffn_gate.weight"), hidden, inter, 0.12, 0.0);
+            push_t(&format!("blk.{l}.ffn_up.weight"), hidden, inter, 0.12, 0.0);
+            push_t(&format!("blk.{l}.ffn_down.weight"), inter, hidden, 0.12, 0.0);
+            if l == 3 {
+                push_t(&format!("blk.{l}.attn_q.weight"), hidden, q_dim * 2, 0.12, 0.0);
+                push_t(&format!("blk.{l}.attn_k.weight"), hidden, kv_dim, 0.12, 0.0);
+                push_t(&format!("blk.{l}.attn_v.weight"), hidden, kv_dim, 0.12, 0.0);
+                push_t(&format!("blk.{l}.attn_output.weight"), q_dim, hidden, 0.12, 0.0);
+                push_t(&format!("blk.{l}.attn_q_norm.weight"), head_dim, 1, 0.05, 1.0);
+                push_t(&format!("blk.{l}.attn_k_norm.weight"), head_dim, 1, 0.05, 1.0);
+            } else {
+                push_t(&format!("blk.{l}.attn_qkv.weight"), hidden, conv_ch, 0.12, 0.0);
+                push_t(&format!("blk.{l}.attn_gate.weight"), hidden, v_dim, 0.12, 0.0);
+                push_t(&format!("blk.{l}.ssm_alpha.weight"), hidden, v_heads, 0.12, 0.0);
+                push_t(&format!("blk.{l}.ssm_beta.weight"), hidden, v_heads, 0.12, 0.0);
+                push_t(&format!("blk.{l}.ssm_out.weight"), v_dim, hidden, 0.12, 0.0);
+                push_t(&format!("blk.{l}.ssm_conv1d.weight"), 4, conv_ch, 0.15, 0.0);
+                push_t(&format!("blk.{l}.ssm_dt.bias"), v_heads, 1, 0.1, 0.05);
+                push_t(&format!("blk.{l}.ssm_a"), v_heads, 1, 0.05, -0.15);
+                push_t(&format!("blk.{l}.ssm_norm.weight"), state_dim, 1, 0.05, 1.0);
+            }
+        }
+
+        let df_hd = 16u64;
+        let df_q_dim = num_heads * df_hd;
+        let df_kv_dim = num_kv_heads * df_hd;
+        let df_gs = 16u64;
+        let df_groups = hidden / df_gs;
+        let df_rank = 32u64;
+        let df_layers_u32 = [1u32, 3u32];
+        let df_kv = vec![
+            ("general.architecture", GgufMetaValue::String("dflash".into())),
+            ("dflash.block_count", GgufMetaValue::U32(1)),
+            ("dflash.embedding_length", GgufMetaValue::U32(hidden as u32)),
+            ("dflash.feed_forward_length", GgufMetaValue::U32(inter as u32)),
+            ("dflash.attention.head_count", GgufMetaValue::U32(num_heads as u32)),
+            ("dflash.attention.head_count_kv", GgufMetaValue::U32(num_kv_heads as u32)),
+            ("dflash.attention.key_length", GgufMetaValue::U32(df_hd as u32)),
+            ("dflash.attention.value_length", GgufMetaValue::U32(df_hd as u32)),
+            ("dflash.rope.freq_base", GgufMetaValue::F32(10_000.0)),
+            ("dflash.attention.layer_norm_rms_epsilon", GgufMetaValue::F32(1e-6)),
+            ("dflash.attention.causal", GgufMetaValue::Bool(false)),
+            ("dflash.attention.sliding_window", GgufMetaValue::U32(64)),
+            ("dflash.block_size", GgufMetaValue::U32(4)),
+            ("dflash.conv_group_size", GgufMetaValue::U32(df_gs as u32)),
+            ("dflash.selector_rank", GgufMetaValue::U32(df_rank as u32)),
+            ("dflash.selector_top_k", GgufMetaValue::U32(4)),
+            ("dflash.target_layers", GgufMetaValue::U32Array(df_layers_u32.to_vec())),
+            ("tokenizer.ggml.mask_token_id", GgufMetaValue::U32(63)),
+        ];
+        let mut df_tensors: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
+        let mut push_df = |name: &str, shape: Vec<u64>, scale: f32, bias: f32| {
+            let len: usize = shape.iter().map(|&d| d as usize).product();
+            let vals = det_f32_vec(len, &mut seed, scale, bias);
+            df_tensors.push((name.to_string(), shape, vals));
+        };
+        push_df("fc.weight", vec![hidden * 2, hidden], 0.1, 0.0);
+        push_df("enc.output_norm.weight", vec![hidden], 0.05, 1.0);
+        push_df("output_norm.weight", vec![hidden], 0.05, 1.0);
+        push_df("selector_hidden.weight", vec![hidden, df_rank], 0.1, 0.0);
+        push_df("selector_predecessor.weight", vec![df_rank, vocab], 0.1, 0.0);
+        push_df("selector_successor.weight", vec![df_rank, vocab], 0.1, 0.0);
+        push_df("blk.0.attn_norm.weight", vec![hidden], 0.05, 1.0);
+        push_df("blk.0.ffn_norm.weight", vec![hidden], 0.05, 1.0);
+        push_df("blk.0.attn_q.weight", vec![hidden, df_q_dim], 0.12, 0.0);
+        push_df("blk.0.attn_k.weight", vec![hidden, df_kv_dim], 0.12, 0.0);
+        push_df("blk.0.attn_v.weight", vec![hidden, df_kv_dim], 0.12, 0.0);
+        push_df("blk.0.attn_output.weight", vec![df_q_dim, hidden], 0.12, 0.0);
+        push_df("blk.0.attn_q_norm.weight", vec![df_hd], 0.05, 1.0);
+        push_df("blk.0.attn_k_norm.weight", vec![df_hd], 0.05, 1.0);
+        push_df("blk.0.attn_conv_base", vec![hidden, 2, 2], 0.05, 0.5);
+        push_df("blk.0.attn_conv_proj.weight", vec![hidden, 4 * df_groups], 0.1, 0.0);
+        push_df("blk.0.ffn_gate.weight", vec![hidden, inter], 0.12, 0.0);
+        push_df("blk.0.ffn_up.weight", vec![hidden, inter], 0.12, 0.0);
+        push_df("blk.0.ffn_down.weight", vec![inter, hidden], 0.12, 0.0);
+        push_df("blk.0.ffn_conv_base", vec![hidden, 2, 2], 0.05, 0.5);
+        push_df("blk.0.ffn_conv_proj.weight", vec![hidden, 4 * df_groups], 0.1, 0.0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "athanor_metal_gdn_dflash2_{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_gguf = dir.join("model.gguf");
+        let df_gguf = dir.join("dflash.gguf");
+        let gg_refs: Vec<(&str, GgmlType, &[u64], &[u8])> = f32_tensors
+            .iter()
+            .map(|(n, s, vals)| {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), vals.len() * 4)
+                };
+                (n.as_str(), GgmlType::F32, s.as_slice(), bytes)
+            })
+            .collect();
+        write_gguf_file(&target_gguf, &kv, &gg_refs).unwrap();
+        let df_refs: Vec<(&str, GgmlType, &[u64], &[u8])> = df_tensors
+            .iter()
+            .map(|(n, s, vals)| {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), vals.len() * 4)
+                };
+                (n.as_str(), GgmlType::F32, s.as_slice(), bytes)
+            })
+            .collect();
+        write_gguf_file(&df_gguf, &df_kv, &df_refs).unwrap();
+
+        let gg_arch = GgufArchive::open(&target_gguf).unwrap();
+        let gdn_cfg = gg_arch.model_config().expect("qwen35 config").clone();
+        let gdn_opts = UnifiedOptions {
+            quant: UnifiedQuantPref::Bf16,
+            kv_cache: UnifiedKvCacheMode::Bf16,
+            max_slots: 1,
+            max_seq_len: 128,
+            dflash_dir: Some(df_gguf),
+            ..UnifiedOptions::default()
+        };
+        let mut engine = UnifiedMetalEngine::open_from_source(&gg_arch, gdn_cfg, gdn_opts).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(engine.dflash.is_some());
+
+        let prompt = [2u32, 7, 13, 19, 23, 29];
+        let greedy = SamplingParams::default();
+
+        engine.reset_slot(0).unwrap();
+        engine.set_spec_enabled(false);
+        let (plain_toks, _) = engine
+            .generate_stream(0, &prompt, 18, false, &greedy, None, None, |_| true)
+            .unwrap();
+        assert_eq!(
+            engine.dflash.as_ref().unwrap().kv_len(),
+            engine.slot_seq_len(0).unwrap()
+        );
+
+        engine.reset_slot(0).unwrap();
+        engine.set_spec_enabled(true);
+        let (spec_toks, _) = engine
+            .generate_stream(0, &prompt, 18, false, &greedy, None, None, |_| true)
+            .unwrap();
+        assert_eq!(
+            engine.dflash.as_ref().unwrap().kv_len(),
+            engine.slot_seq_len(0).unwrap()
+        );
+
+        assert_eq!(plain_toks.len(), 18);
+        assert_eq!(spec_toks, plain_toks);
     }
 
     #[test]
