@@ -3,7 +3,7 @@ use danlu::commands::{
     CliBackend, CliModelOptions, CliUnifiedQuant, bench_cmd, cache_list_cmd, cache_rm_cmd,
     chat_cmd, doctor_cmd, kernel_check_cmd, models_add_cmd, models_forget_cmd, models_ls_cmd,
     models_scan_cmd, parity_cmd, parse_ser_spec, pick_chat_model_interactive, probe_hardware,
-    pull_cmd, resolve_cli_model_target_and_id, run_once, tune_cmd,
+    ps_cmd, pull_cmd, resolve_cli_model_target_and_id, run_once, tune_cmd,
 };
 use danlu::config::{ServeOverrides, load_and_resolve_config};
 use danlu::eval_cli::{EvalSuite, eval_cmd};
@@ -14,7 +14,7 @@ use danlu::server::{AppState, ServerConfig, serve_listener};
 use danlu::top_ui::top_cmd;
 use danlu_ir::model::ArchitectureKind;
 use danlu_runtime::UnifiedOptions;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,12 +24,16 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "danlu",
     version,
-    about = "danlu: fast local LLM inference and serving in Rust"
+    about = "danlu: fast local LLM inference and serving in Rust",
+    after_help = "Examples:\n  danlu doctor                              Probe GPUs, RAM, and runtime backends\n  danlu ls                                  List local and cached models\n  danlu pull org/repo-GGUF:Q4_K_M           Download a quantized model\n  danlu run org/repo-GGUF -p \"Hello\"        Stream a one-shot completion (or pipe stdin)\n  danlu chat                                Pick a model and start interactive chat\n  danlu serve org/repo-GGUF --port 8080     Start OpenAI / Anthropic / Ollama API server\n  danlu ps                                  Show models loaded on a running server\n  danlu top                                 Open live terminal monitor for a server"
 )]
 struct Cli {
     /// Hub mirror (cn, hf, or custom base URL)
     #[arg(long, global = true, value_name = "MIRROR")]
     mirror: Option<String>,
+    /// Enable verbose info-level logs on stderr
+    #[arg(short = 'v', long, global = true)]
+    verbose: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -87,11 +91,11 @@ enum ModelsCommand {
 enum Command {
     /// Generate a completion or chat response for a single prompt
     Run {
-        /// Local path, Hugging Face repo, Ollama tag, or ms:// ModelScope repo
+        /// Local path, alias, Hugging Face repo (org/repo), or ms:// ModelScope repo
         model: String,
-        /// Input prompt text
-        #[arg(short = 'p', long, default_value = "Hello", help_heading = "Generation")]
-        prompt: String,
+        /// Input prompt text (reads from piped stdin when omitted)
+        #[arg(short = 'p', long, help_heading = "Generation")]
+        prompt: Option<String>,
         /// Maximum number of tokens to generate
         #[arg(short = 'n', long, default_value_t = 128, help_heading = "Generation")]
         max_tokens: u32,
@@ -147,7 +151,7 @@ enum Command {
     },
     /// Start an interactive multi-turn chat session in the terminal
     Chat {
-        /// Local path, alias, Hugging Face repo, Ollama tag, or ms:// ModelScope repo
+        /// Local path, alias, Hugging Face repo (org/repo), or ms:// ModelScope repo
         model: Option<String>,
         /// System prompt prepended to the conversation
         #[arg(long, help_heading = "Generation")]
@@ -308,6 +312,9 @@ enum Command {
         /// Also download companion MTP draft weights if present
         #[arg(long)]
         with_mtp: bool,
+        /// Output download summary as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// List discovered and remembered local models
     Ls {
@@ -382,6 +389,9 @@ enum Command {
         /// Maximum concurrent KV cache slots
         #[arg(long, default_value_t = 1, help_heading = "Hardware & Context")]
         max_slots: usize,
+        /// Output benchmark receipt as JSON
+        #[arg(long)]
+        json: bool,
         #[command(flatten)]
         qwen4: Qwen4CliArgs,
     },
@@ -444,6 +454,9 @@ enum Command {
         /// Fail if expected kernel manifest entries are missing
         #[arg(long)]
         require_manifest: bool,
+        /// Output check report as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Auto-tune configuration defaults for the current hardware
     Tune {
@@ -513,16 +526,43 @@ enum Command {
         #[arg(long)]
         once: bool,
     },
+    /// Show models currently loaded on a running danlu server
+    Ps {
+        /// Base URL of the running danlu server
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        /// Bearer API key if server authentication is enabled
+        #[arg(long, env = "DANLU_API_KEY")]
+        api_key: Option<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate shell completion script for bash, zsh, fish, or powershell
+    Completions {
+        /// Target shell
+        shell: clap_complete::Shell,
+    },
     /// Probe host CPUs, GPUs, memory bandwidth, and runtime libraries
-    Doctor,
+    Doctor {
+        /// Output hardware report as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let cli = Cli::parse();
+    let default_level = if cli.verbose || matches!(cli.command, Command::Serve { .. }) {
+        "info"
+    } else {
+        "warn"
+    };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init(); // ignore: subscriber may already be installed.
 
-    let cli = Cli::parse();
     danlu::pull::set_cli_mirror_override(cli.mirror.as_deref());
     match cli.command {
         Command::Run {
@@ -553,7 +593,7 @@ async fn main() -> Result<()> {
             }
             run_once(
                 &model,
-                &prompt,
+                prompt.as_deref(),
                 max_tokens,
                 temperature,
                 schema.as_deref(),
@@ -763,15 +803,32 @@ async fn main() -> Result<()> {
                 disk_cache_dir: resolved.disk_cache_dir,
                 ..ServerConfig::default()
             };
+            let auth_label = if srv_cfg.api_key.as_deref().is_some_and(|k| !k.is_empty()) {
+                "api-key"
+            } else {
+                "open"
+            };
+            let cors_label = if srv_cfg.cors_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            let model_label = resolved
+                .model
+                .clone()
+                .or_else(|| pool.primary().active_model_id())
+                .unwrap_or_else(|| "on-demand (local models)".to_string());
             let state = AppState::with_pool(pool, srv_cfg);
             let bind_addr = format!("{}:{}", resolved.host, resolved.port);
             let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-            tracing::info!(
-                addr = %listener.local_addr()?,
-                card_class = ?resolved.card_class,
-                idle_unload_sec = resolved.idle_unload_sec,
-                "danlu HTTP/WS server listening"
-            );
+            let bound = listener.local_addr()?;
+            eprintln!("danlu server listening on http://{bound}");
+            eprintln!("  Model:     {model_label} ({:?})", resolved.card_class);
+            eprintln!("  OpenAI:    http://{bound}/v1");
+            eprintln!("  Anthropic: http://{bound}/v1/messages");
+            eprintln!("  Ollama:    http://{bound}/api");
+            eprintln!("  Metrics:   http://{bound}/metrics  (auth={auth_label}, cors={cors_label})");
+            eprintln!("  Monitor:   danlu top --url http://{bound}");
             serve_listener(listener, state).await
         }
         Command::Pull {
@@ -783,6 +840,7 @@ async fn main() -> Result<()> {
             refresh,
             list,
             with_mtp,
+            json,
         } => {
             pull_cmd(
                 &spec,
@@ -793,6 +851,7 @@ async fn main() -> Result<()> {
                 refresh,
                 list,
                 with_mtp,
+                json,
             )
             .await
         }
@@ -835,6 +894,7 @@ async fn main() -> Result<()> {
             no_spec,
             ceiling,
             max_slots,
+            json,
             mut qwen4,
         } => {
             if no_spec {
@@ -866,6 +926,7 @@ async fn main() -> Result<()> {
                     ser,
                     ..CliModelOptions::default()
                 },
+                json,
             )
         }
         Command::Parity {
@@ -913,7 +974,8 @@ async fn main() -> Result<()> {
             fast,
             only,
             require_manifest,
-        } => kernel_check_cmd(fast, only.as_deref(), require_manifest),
+            json,
+        } => kernel_check_cmd(fast, only.as_deref(), require_manifest, json),
         Command::Tune {
             model_or_config_dir,
             vram_gb,
@@ -967,7 +1029,16 @@ async fn main() -> Result<()> {
             let api_key = api_key.filter(|s| !s.is_empty());
             top_cmd(&url, interval_ms, api_key.as_deref(), once).await
         }
-        Command::Doctor => doctor_cmd(),
+        Command::Ps { url, api_key, json } => {
+            let api_key = api_key.filter(|s| !s.is_empty());
+            ps_cmd(&url, api_key.as_deref(), json).await
+        }
+        Command::Completions { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(shell, &mut cmd, "danlu", &mut std::io::stdout());
+            Ok(())
+        }
+        Command::Doctor { json } => doctor_cmd(json),
     }
 }
 
@@ -1019,7 +1090,7 @@ mod tests {
         else {
             panic!("expected Run");
         };
-        assert_eq!(prompt, "hello");
+        assert_eq!(prompt.as_deref(), Some("hello"));
         assert_eq!(max_tokens, 64);
         assert_eq!(temperature, 0.7);
         assert_eq!(qwen4.max_seq, 8192);

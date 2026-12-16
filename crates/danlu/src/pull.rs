@@ -269,21 +269,21 @@ struct HfRefsResponse {
     branches: Vec<HfBranchRef>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct HfQuantOption {
     pub name: String,
     pub shards: usize,
     pub total_bytes: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct HfBranchOption {
     pub name: String,
     pub bpw: Option<f64>,
     pub is_default: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct HfRepoListing {
     pub repo_id: String,
     pub revision: String,
@@ -1777,18 +1777,37 @@ fn spawn_progress_reporter(
                     } else {
                         0
                     };
-                    let line = format!(
-                        "[pull] {done_files}/{} files | {:.2}/{:.2} GiB ({pct:.1}%) | {:.1} MB/s | ETA {eta_s}s",
-                        progress.total_files,
-                        (cur as f64) / gib,
-                        (tot as f64) / gib,
-                        rate_bps / mb,
-                    );
+                    let bar_width = 20usize;
+                    let filled = ((pct / 100.0) * (bar_width as f64)).round() as usize;
+                    let filled = filled.min(bar_width);
+                    let bar = if filled >= bar_width {
+                        "=".repeat(bar_width)
+                    } else {
+                        format!(
+                            "{}>{}",
+                            "=".repeat(filled),
+                            " ".repeat(bar_width.saturating_sub(filled + 1))
+                        )
+                    };
                     let mut err = std::io::stderr().lock();
                     if is_tty {
-                        let _ = write!(err, "\r{line:<84}"); // ignore: stderr progress write is best-effort.
+                        let line = format!(
+                            "[{bar}] {pct:5.1}% | {:.2}/{:.2} GiB | {:.1} MB/s | ETA {eta_s}s | {done_files}/{} files",
+                            (cur as f64) / gib,
+                            (tot as f64) / gib,
+                            rate_bps / mb,
+                            progress.total_files,
+                        );
+                        let _ = write!(err, "\r{line}\x1b[K"); // ignore: stderr progress write is best-effort.
                         let _ = err.flush(); // ignore: stderr flush is best-effort.
                     } else {
+                        let line = format!(
+                            "[pull] {done_files}/{} files | {:.2}/{:.2} GiB ({pct:.1}%) | {:.1} MB/s | ETA {eta_s}s",
+                            progress.total_files,
+                            (cur as f64) / gib,
+                            (tot as f64) / gib,
+                            rate_bps / mb,
+                        );
                         let _ = writeln!(err, "{line}"); // ignore: stderr progress write is best-effort.
                     }
                 }

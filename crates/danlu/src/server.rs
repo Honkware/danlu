@@ -644,7 +644,10 @@ async fn auth_and_cors_middleware(
         return resp;
     }
 
-    let requires_auth = path != "/health" && (path.starts_with("/v1/") || path == "/metrics");
+    let t_req = Instant::now();
+    let method = req.method().clone();
+    let requires_auth = path != "/health"
+        && (path.starts_with("/v1/") || path.starts_with("/api/") || path == "/metrics");
     if requires_auth
         && let Some(expected) = state.config.api_key.as_deref().filter(|k| !k.is_empty())
         && !check_api_key(req.headers(), expected)
@@ -675,6 +678,16 @@ async fn auth_and_cors_middleware(
     }
     if state.config.cors_enabled {
         apply_cors_headers(origin.as_deref(), allowed_origins, resp.headers_mut());
+    }
+    if path != "/health" && path != "/metrics" {
+        let elapsed_ms = t_req.elapsed().as_secs_f64() * 1000.0;
+        tracing::info!(
+            method = %method,
+            path = %path,
+            status = resp.status().as_u16(),
+            elapsed_ms = format_args!("{elapsed_ms:.1}"),
+            "http request"
+        );
     }
     resp
 }
@@ -854,6 +867,21 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
             tracker.cache_prompt_tokens_total,
         )
     };
+    let hw = crate::commands::probe_hardware(false);
+    let (vram_used, vram_total, dev_name) = if let Some(card) = hw.cards.first() {
+        (
+            card.total_vram_bytes.saturating_sub(card.free_vram_bytes),
+            card.total_vram_bytes,
+            card.name.as_str(),
+        )
+    } else {
+        (0, 0, hw.cpu_brand.as_str())
+    };
+    let model_name = state
+        .supervisor
+        .active_model_id()
+        .unwrap_or_else(|| "none".to_string());
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     body.push_str(&format!(
         "\n\
          # HELP danlu_cache_hits_total Total requests with prefix cache hit.\n\
@@ -867,7 +895,22 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
          danlu_cache_hit_tokens_total {hit_toks}\n\
          # HELP danlu_cache_prompt_tokens_total Cumulative prompt tokens evaluated for prefix cache.\n\
          # TYPE danlu_cache_prompt_tokens_total counter\n\
-         danlu_cache_prompt_tokens_total {prompt_toks}\n"
+         danlu_cache_prompt_tokens_total {prompt_toks}\n\
+         # HELP danlu_vram_used_bytes Estimated active GPU/unified memory used in bytes.\n\
+         # TYPE danlu_vram_used_bytes gauge\n\
+         danlu_vram_used_bytes {vram_used}\n\
+         # HELP danlu_vram_total_bytes Total GPU/unified memory capacity in bytes.\n\
+         # TYPE danlu_vram_total_bytes gauge\n\
+         danlu_vram_total_bytes {vram_total}\n\
+         # HELP danlu_host_ram_bytes Total host system RAM in bytes.\n\
+         # TYPE danlu_host_ram_bytes gauge\n\
+         danlu_host_ram_bytes {}\n\
+         # HELP danlu_device_info Static server device and active model labels.\n\
+         # TYPE danlu_device_info gauge\n\
+         danlu_device_info{{name=\"{}\",model=\"{}\"}} 1\n",
+        hw.total_ram_bytes,
+        esc(dev_name),
+        esc(&model_name),
     ));
     (
         StatusCode::OK,

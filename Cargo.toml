@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Honkware"]
@@ -23,6 +23,8 @@ anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
+crossterm = "0.28"
 futures-util = "0.3"
 half = { version = "2", features = ["bytemuck", "serde"] }
 libc = "0.2"
@@ -31,6 +33,7 @@ minijinja = { version = "3.1", features = ["json"] }
 minijinja-contrib = { version = "3.1", features = ["pycompat"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+rustyline = "15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

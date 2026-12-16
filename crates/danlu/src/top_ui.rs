@@ -1,12 +1,19 @@
 use crate::commands::probe_hardware;
-use anyhow::{Context, Result, bail};
-use danlu_ir::vram::HostHardwareProfile;
+use anyhow::{Result, bail};
 use axum::body::Body;
 use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE, VARY};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
+use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode,
+};
+use danlu_ir::vram::HostHardwareProfile;
 use std::collections::HashMap;
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal, Write as _};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -28,6 +35,16 @@ pub struct PrometheusSnapshot {
     pub cache_misses_total: u64,
     pub cache_hit_tokens_total: u64,
     pub cache_prompt_tokens_total: u64,
+    pub turn_cache_hits_total: u64,
+    pub turn_cache_misses_total: u64,
+    pub loop_thinking_broken_total: u64,
+    pub loop_thinking_budget_total: u64,
+    pub loop_repetition_stop_total: u64,
+    pub vram_used_bytes: u64,
+    pub vram_total_bytes: u64,
+    pub host_ram_bytes: u64,
+    pub device_name: Option<String>,
+    pub model_name: Option<String>,
 }
 
 impl PrometheusSnapshot {
@@ -60,19 +77,57 @@ impl PrometheusSnapshot {
             0.0
         }
     }
+
+    pub fn turn_cache_hit_pct(&self) -> f64 {
+        let total = self.turn_cache_hits_total + self.turn_cache_misses_total;
+        if total > 0 {
+            (self.turn_cache_hits_total as f64 * 100.0) / (total as f64)
+        } else {
+            0.0
+        }
+    }
+}
+
+fn parse_prom_label(labels: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=\"");
+    let start = labels.find(&needle)? + needle.len();
+    let rest = &labels[start..];
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
 }
 
 pub fn parse_prometheus_metrics(body: &str) -> PrometheusSnapshot {
     let mut vals: HashMap<&str, f64> = HashMap::new();
+    let mut device_name: Option<String> = None;
+    let mut model_name: Option<String> = None;
     for line in body.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        let Some((name_part, val_part)) = t.split_once(char::is_whitespace) else {
+        let Some((name_part, val_part)) = t.rsplit_once(char::is_whitespace) else {
             continue;
         };
-        let metric_name = name_part.split('{').next().unwrap_or(name_part);
+        let metric_name = name_part.split('{').next().unwrap_or(name_part).trim();
+        if metric_name == "danlu_device_info"
+            && let Some((_, labels)) = name_part.split_once('{')
+        {
+            device_name = parse_prom_label(labels, "name").filter(|s| !s.is_empty());
+            model_name = parse_prom_label(labels, "model").filter(|s| !s.is_empty() && s != "none");
+        }
         if let Ok(v) = val_part.trim().parse::<f64>() {
             vals.insert(metric_name, v);
         }
@@ -98,7 +153,24 @@ pub fn parse_prometheus_metrics(body: &str) -> PrometheusSnapshot {
         cache_misses_total: get_u64("danlu_cache_misses_total"),
         cache_hit_tokens_total: get_u64("danlu_cache_hit_tokens_total"),
         cache_prompt_tokens_total: get_u64("danlu_cache_prompt_tokens_total"),
+        turn_cache_hits_total: get_u64("danlu_turn_cache_hits_total"),
+        turn_cache_misses_total: get_u64("danlu_turn_cache_misses_total"),
+        loop_thinking_broken_total: get_u64("danlu_loop_thinking_broken_total"),
+        loop_thinking_budget_total: get_u64("danlu_loop_thinking_budget_total"),
+        loop_repetition_stop_total: get_u64("danlu_loop_repetition_stop_total"),
+        vram_used_bytes: get_u64("danlu_vram_used_bytes"),
+        vram_total_bytes: get_u64("danlu_vram_total_bytes"),
+        host_ram_bytes: get_u64("danlu_host_ram_bytes"),
+        device_name,
+        model_name,
     }
+}
+
+fn pct_bar(pct: f64, width: usize) -> String {
+    let clamped = pct.clamp(0.0, 100.0);
+    let filled = ((clamped / 100.0) * (width as f64)).round() as usize;
+    let filled = filled.min(width);
+    format!("{}{}", "#".repeat(filled), ".".repeat(width - filled))
 }
 
 pub fn render_top_frame(
@@ -115,25 +187,47 @@ pub fn render_top_frame(
         _ => 0.0,
     };
     let gib = 1024.0 * 1024.0 * 1024.0;
-    let ram_gib = (hw.total_ram_bytes as f64) / gib;
-    let (vram_free_gib, vram_total_gib, gpu_name) = match hw.cards.first() {
-        Some(c) => (
-            (c.free_vram_bytes as f64) / gib,
-            (c.total_vram_bytes as f64) / gib,
-            c.name.as_str(),
-        ),
-        None => (0.0, 0.0, "CPU-only"),
+    let ram_gib = if snap.host_ram_bytes > 0 {
+        (snap.host_ram_bytes as f64) / gib
+    } else {
+        (hw.total_ram_bytes as f64) / gib
     };
-    let vram_used_gib = (vram_total_gib - vram_free_gib).max(0.0);
+    let (vram_used_gib, vram_total_gib, gpu_name) = if snap.vram_total_bytes > 0 {
+        (
+            (snap.vram_used_bytes as f64) / gib,
+            (snap.vram_total_bytes as f64) / gib,
+            snap.device_name.as_deref().unwrap_or("GPU"),
+        )
+    } else if let Some(c) = hw.cards.first() {
+        let total = (c.total_vram_bytes as f64) / gib;
+        let free = (c.free_vram_bytes as f64) / gib;
+        ((total - free).max(0.0), total, c.name.as_str())
+    } else {
+        (0.0, 0.0, snap.device_name.as_deref().unwrap_or("CPU-only"))
+    };
+    let vram_pct = if vram_total_gib > 0.0 {
+        (vram_used_gib * 100.0 / vram_total_gib).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let model_label = snap.model_name.as_deref().unwrap_or("none");
 
-    let mut out = String::with_capacity(640);
+    let mut out = String::with_capacity(896);
     out.push_str(&format!("=== danlu top ({url}) ===\n"));
     out.push_str(&format!(
-        "Device: {gpu_name} | Unified/VRAM: {vram_used_gib:.2}/{vram_total_gib:.2} GiB | Host RAM: {ram_gib:.1} GiB\n"
+        "Model:      {model_label} ({})\n",
+        if snap.model_loaded { "SERVING" } else { "UNLOADED" }
     ));
     out.push_str(&format!(
-        "Engine: {} | Slots: {}/{} | Active Reqs: {} | Total Reqs: {} (err {})\n",
-        if snap.model_loaded { "SERVING" } else { "UNLOADED" },
+        "Device:     {gpu_name} | Host RAM: {ram_gib:.1} GiB\n"
+    ));
+    out.push_str(&format!(
+        "VRAM/Mem:   [{}] {:5.1}%  ({vram_used_gib:.2}/{vram_total_gib:.2} GiB)\n",
+        pct_bar(vram_pct, 20),
+        vram_pct
+    ));
+    out.push_str(&format!(
+        "Engine:     Slots {}/{} | Active Reqs {} | Total Reqs {} (err {})\n",
         snap.active_slots,
         snap.max_slots,
         snap.active_requests,
@@ -147,15 +241,54 @@ pub fn render_top_frame(
         snap.completion_tokens_total
     ));
     out.push_str(&format!(
-        "KV Prefix Hit: {:.1}% ({}/{} toks) | Spec Accept: {:.1}% ({}/{})\n",
+        "KV Prefix:  [{}] {:5.1}%  ({}/{} toks)\n",
+        pct_bar(snap.kv_hit_pct(), 20),
         snap.kv_hit_pct(),
         snap.cache_hit_tokens_total,
-        snap.cache_prompt_tokens_total,
+        snap.cache_prompt_tokens_total
+    ));
+    out.push_str(&format!(
+        "Spec/Turn:  Spec [{spec_bar}] {:5.1}% ({}/{}) | Turn [{turn_bar}] {:5.1}%\n",
         snap.spec_acceptance_pct(),
         snap.speculative_accepted_total,
-        snap.speculative_drafted_total
+        snap.speculative_drafted_total,
+        snap.turn_cache_hit_pct(),
+        spec_bar = pct_bar(snap.spec_acceptance_pct(), 12),
+        turn_bar = pct_bar(snap.turn_cache_hit_pct(), 12),
+    ));
+    out.push_str(&format!(
+        "LoopGuard:  think_broken={} think_budget={} rep_stop={}\n",
+        snap.loop_thinking_broken_total,
+        snap.loop_thinking_budget_total,
+        snap.loop_repetition_stop_total
     ));
     out
+}
+
+struct AltScreenGuard {
+    active: bool,
+}
+
+impl AltScreenGuard {
+    fn enter(enable: bool) -> Result<Self> {
+        if !enable {
+            return Ok(Self { active: false });
+        }
+        enable_raw_mode()?;
+        let mut out = io::stdout();
+        execute!(out, EnterAlternateScreen, Hide, Clear(ClearType::All))?;
+        Ok(Self { active: true })
+    }
+}
+
+impl Drop for AltScreenGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut out = io::stdout();
+            let _ = execute!(out, Show, LeaveAlternateScreen); // ignore: best-effort terminal restore on drop.
+            let _ = disable_raw_mode(); // ignore: best-effort raw-mode restore on drop.
+        }
+    }
 }
 
 pub async fn top_cmd(
@@ -171,42 +304,99 @@ pub async fn top_cmd(
         .build()?;
     let hw = probe_hardware(false);
     let interval = Duration::from_millis(interval_ms.clamp(100, 30_000));
+    let interactive = !once && io::stdout().is_terminal();
+    let _guard = AltScreenGuard::enter(interactive)?;
 
     let mut prev_comp: Option<u64> = None;
     let mut prev_at = Instant::now();
+    let mut last_snap: Option<PrometheusSnapshot> = None;
 
     loop {
         let mut req = client.get(&metrics_url);
         if let Some(key) = api_key.filter(|k| !k.is_empty()) {
             req = req.bearer_auth(key);
         }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("fetch {metrics_url}"))?;
-        if !resp.status().is_success() {
-            bail!("{} returned HTTP {}", metrics_url, resp.status());
+        let fetch_res: Result<String> = match req.send().await {
+            Ok(resp) if resp.status().is_success() => resp.text().await.map_err(Into::into),
+            Ok(resp) => Err(anyhow::anyhow!(
+                "{metrics_url} returned HTTP {}",
+                resp.status()
+            )),
+            Err(e) => Err(anyhow::anyhow!(e).context(format!("fetch {metrics_url}"))),
+        };
+
+        let mut frame = match fetch_res {
+            Ok(body) => {
+                let snap = parse_prometheus_metrics(&body);
+                let dt = prev_at.elapsed().as_secs_f64();
+                let rendered = render_top_frame(base, &snap, &hw, prev_comp, dt);
+                prev_comp = Some(snap.completion_tokens_total);
+                prev_at = Instant::now();
+                last_snap = Some(snap);
+                rendered
+            }
+            Err(err) => {
+                if once {
+                    bail!(err);
+                }
+                let mut f = if let Some(ref s) = last_snap {
+                    render_top_frame(base, s, &hw, prev_comp, 0.0)
+                } else {
+                    format!("=== danlu top ({base}) ===\n")
+                };
+                f.push_str(&format!("\nReconnecting... ({err})\n"));
+                f
+            }
+        };
+        if interactive {
+            frame.push_str("\nKeys: [q] quit   [r] refresh\n");
         }
-        let body = resp.text().await?;
-        let snap = parse_prometheus_metrics(&body);
-        let dt = prev_at.elapsed().as_secs_f64();
-        let frame = render_top_frame(base, &snap, &hw, prev_comp, dt);
-        prev_comp = Some(snap.completion_tokens_total);
-        prev_at = Instant::now();
 
         let mut stdout = io::stdout().lock();
-        if !once {
-            write!(stdout, "\x1b[2J\x1b[H")?;
+        if interactive {
+            execute!(stdout, MoveTo(0, 0), Clear(ClearType::All))?;
+            for line in frame.lines() {
+                write!(stdout, "{line}\r\n")?;
+            }
+        } else {
+            write!(stdout, "{frame}")?;
         }
-        write!(stdout, "{frame}")?;
         stdout.flush()?;
 
         if once {
             break;
         }
-        tokio::select! {
-            _ = tokio::time::sleep(interval) => {}
-            _ = tokio::signal::ctrl_c() => break,
+        if interactive {
+            let deadline = Instant::now() + interval;
+            let mut should_quit = false;
+            while Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let step = rem.min(Duration::from_millis(50));
+                if event::poll(step)?
+                    && let Event::Key(k) = event::read()?
+                {
+                    match (k.code, k.modifiers) {
+                        (KeyCode::Char('q') | KeyCode::Esc, _) => {
+                            should_quit = true;
+                            break;
+                        }
+                        (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => {
+                            should_quit = true;
+                            break;
+                        }
+                        (KeyCode::Char('r'), _) => break,
+                        _ => {}
+                    }
+                }
+            }
+            if should_quit {
+                break;
+            }
+        } else {
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = tokio::signal::ctrl_c() => break,
+            }
         }
     }
     Ok(())

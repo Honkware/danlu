@@ -23,19 +23,22 @@ harness = false
 default = []
 
 [dependencies]
-danlu-ir = { version = "0.1.0", path = "../danlu-ir" }
-danlu-quant = { version = "0.1.0", path = "../danlu-quant" }
-danlu-runtime = { version = "0.1.0", path = "../danlu-runtime" }
-danlu-sched = { version = "0.1.0", path = "../danlu-sched" }
-danlu-verify = { version = "0.1.0", path = "../danlu-verify" }
+danlu-ir = { version = "0.2.0", path = "../danlu-ir" }
+danlu-quant = { version = "0.2.0", path = "../danlu-quant" }
+danlu-runtime = { version = "0.2.0", path = "../danlu-runtime" }
+danlu-sched = { version = "0.2.0", path = "../danlu-sched" }
+danlu-verify = { version = "0.2.0", path = "../danlu-verify" }
 anyhow.workspace = true
 axum.workspace = true
 bytemuck.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
+crossterm.workspace = true
 futures-util.workspace = true
 minijinja.workspace = true
 minijinja-contrib.workspace = true
 reqwest.workspace = true
+rustyline.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

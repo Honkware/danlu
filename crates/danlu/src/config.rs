@@ -292,6 +292,21 @@ fn default_config_path_in(base: &Path) -> std::path::PathBuf {
     base.join("danlu.toml")
 }
 
+fn user_config_path() -> Option<std::path::PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("danlu").join("danlu.toml"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(appdata).join("danlu").join("danlu.toml"));
+    }
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(home).join(".config").join("danlu").join("danlu.toml"));
+        }
+    }
+    None
+}
+
 fn serve_overrides_from_env_with(get: impl Fn(&str) -> Option<String>) -> ServeOverrides {
     let env_origins = env_non_empty("DANLU_CORS_ORIGINS", &get)
         .map(|raw| {
@@ -338,7 +353,16 @@ pub fn load_and_resolve_config(
                 .filter(|v| !v.is_empty())
                 .map(|p| (p.into(), true))
         })
-        .unwrap_or_else(|| (default_config_path_in(Path::new(".")), false));
+        .unwrap_or_else(|| {
+            let local = default_config_path_in(Path::new("."));
+            if local.exists() {
+                (local, false)
+            } else if let Some(user_cfg) = user_config_path().filter(|p| p.exists()) {
+                (user_cfg, false)
+            } else {
+                (local, false)
+            }
+        });
 
     let (toml_cfg, auto_budget) = if candidate.0.exists() {
         let (cfg, budget) = load_toml_config(&candidate.0)?;

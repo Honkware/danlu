@@ -336,6 +336,7 @@ fn is_ignored_partial_file(name_lower: &str) -> bool {
     name_lower.ends_with(".part")
         || name_lower.ends_with(".bitmap")
         || name_lower.ends_with(".tmp")
+        || name_lower.starts_with("ggml-vocab-")
 }
 
 fn gguf_total_size(path: &Path, meta_len: u64) -> Option<u64> {
@@ -539,6 +540,7 @@ fn should_prune_child_dir(name: &str) -> bool {
             | ".pnpm-store"
             | ".gradle"
             | ".m2"
+            | ".work"
             | ".trash"
             | "trash"
             | "$recycle.bin"
@@ -1433,6 +1435,40 @@ fn ambiguous_local_error(spec: &str, matches: &[&LocalModelEntry]) -> anyhow::Er
     )
 }
 
+fn compact_home_path(raw: &str) -> String {
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(var)
+            && !home.is_empty()
+            && let Some(rest) = raw.strip_prefix(&home)
+        {
+            return format!("~{rest}");
+        }
+    }
+    raw.to_string()
+}
+
+fn truncate_end(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars || max_chars <= 3 {
+        return s.to_string();
+    }
+    let keep = max_chars - 3;
+    let prefix: String = s.chars().take(keep).collect();
+    format!("{prefix}...")
+}
+
+fn truncate_middle(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars || max_chars <= 5 {
+        return s.to_string();
+    }
+    let head = (max_chars - 3) / 2;
+    let tail = max_chars - 3 - head;
+    let left: String = s.chars().take(head).collect();
+    let right: String = s.chars().skip(count - tail).collect();
+    format!("{left}...{right}")
+}
+
 pub fn format_local_models_table(entries: &[LocalModelEntry]) -> String {
     if entries.is_empty() {
         return concat!(
@@ -1445,10 +1481,17 @@ pub fn format_local_models_table(entries: &[LocalModelEntry]) -> String {
         .to_string();
     }
 
+    const MAX_NAME_W: usize = 36;
+    const MAX_PATH_W: usize = 52;
+
+    let names: Vec<String> = entries
+        .iter()
+        .map(|e| truncate_end(&e.name, MAX_NAME_W))
+        .collect();
     let sizes: Vec<String> = entries.iter().map(|e| format_bytes(e.size_bytes)).collect();
     let paths: Vec<String> = entries
         .iter()
-        .map(|e| e.path.display().to_string())
+        .map(|e| truncate_middle(&compact_home_path(&e.path.display().to_string()), MAX_PATH_W))
         .collect();
 
     let mut w_name = "NAME".len();
@@ -1457,8 +1500,8 @@ pub fn format_local_models_table(entries: &[LocalModelEntry]) -> String {
     let mut w_src = "SOURCE".len();
     let mut w_path = "PATH".len();
 
-    for ((e, sz), p) in entries.iter().zip(&sizes).zip(&paths) {
-        w_name = w_name.max(e.name.len());
+    for (((e, name), sz), p) in entries.iter().zip(&names).zip(&sizes).zip(&paths) {
+        w_name = w_name.max(name.len());
         w_fmt = w_fmt.max(e.format.len());
         w_size = w_size.max(sz.len());
         w_src = w_src.max(e.source.tag().len());
@@ -1477,13 +1520,13 @@ pub fn format_local_models_table(entries: &[LocalModelEntry]) -> String {
     let _ = writeln!(out, "{}", "-".repeat(total_width));
 
     let mut total_bytes = 0u64;
-    for ((e, sz), p) in entries.iter().zip(&sizes).zip(&paths) {
+    for (((e, name), sz), p) in entries.iter().zip(&names).zip(&sizes).zip(&paths) {
         total_bytes = total_bytes.saturating_add(e.size_bytes);
         // ignore: fmt::Write for String is infallible
         let _ = writeln!(
             out,
             "{:<w_name$}  {:<w_fmt$}  {:>w_size$}  {:<w_src$}  {:<w_path$}",
-            e.name,
+            name,
             e.format,
             sz,
             e.source.tag(),

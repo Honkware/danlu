@@ -4,14 +4,37 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::time::Duration;
 
-pub const SLASH_HELP: &str = "\
-Commands:\n\
-  /clear           Clear conversation turns while keeping the system prompt\n\
-  /system <text>   Replace the active system prompt\n\
-  /thinking        Toggle thinking mode (or pass /thinking on|off)\n\
-  /verbosity <lvl> Set output verbosity (quiet|default|everything)\n\
-  /help            Show this command summary\n\
-  /exit, /quit     Leave interactive chat\n";
+pub const SLASH_HELP: &str = concat!(
+    "Commands:\n",
+    "  /clear           Clear conversation turns while keeping the system prompt\n",
+    "  /system <text>   Replace the active system prompt\n",
+    "  /thinking        Toggle thinking mode (or pass /thinking on|off)\n",
+    "  /verbosity <lvl> Set output verbosity (quiet|default|everything)\n",
+    "  /temp <val>      Set sampling temperature (e.g. /temp 0.6)\n",
+    "  /max-tokens <n>  Set maximum tokens generated per turn\n",
+    "  /retry           Regenerate the last assistant response\n",
+    "  /save <path>     Save conversation transcript to a JSON file\n",
+    "  /load <path>     Load conversation transcript from a JSON file\n",
+    "  /stats           Show active session settings and cumulative token stats\n",
+    "  /help            Show this command summary\n",
+    "  /exit, /quit     Leave interactive chat\n",
+);
+
+pub const SLASH_COMMAND_NAMES: &[&str] = &[
+    "/clear",
+    "/system",
+    "/thinking",
+    "/verbosity",
+    "/temp",
+    "/max-tokens",
+    "/retry",
+    "/save",
+    "/load",
+    "/stats",
+    "/help",
+    "/exit",
+    "/quit",
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChatVerbosity {
@@ -84,19 +107,31 @@ pub fn format_turn_footer(verbosity: ChatVerbosity, summary: &TurnSummary) -> Op
     Some(line)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SlashCommand {
     Clear,
     SetSystem(String),
     ToggleThinking(Option<bool>),
     SetVerbosity(ChatVerbosity),
+    SetTemp(f32),
+    SetMaxTokens(u32),
+    Retry,
+    Save(String),
+    Load(String),
+    Stats,
     Help,
     Exit,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SlashEffect {
     Output(String),
+    SetTemp(f32),
+    SetMaxTokens(u32),
+    Retry,
+    Save(String),
+    Load(String),
+    Stats,
     Exit,
 }
 
@@ -176,11 +211,85 @@ impl ChatSession {
                 self.verbosity = *level;
                 SlashEffect::Output(format!("Verbosity set to {}.", level.as_str()))
             }
+            SlashCommand::SetTemp(t) => SlashEffect::SetTemp(*t),
+            SlashCommand::SetMaxTokens(n) => SlashEffect::SetMaxTokens(*n),
+            SlashCommand::Retry => SlashEffect::Retry,
+            SlashCommand::Save(path) => SlashEffect::Save(path.clone()),
+            SlashCommand::Load(path) => SlashEffect::Load(path.clone()),
+            SlashCommand::Stats => SlashEffect::Stats,
             SlashCommand::Help => SlashEffect::Output(SLASH_HELP.trim_end().to_string()),
             SlashCommand::Exit => SlashEffect::Exit,
         }
     }
+
+    pub fn pop_last_exchange(&mut self) -> Option<String> {
+        if matches!(self.turns.last(), Some(m) if m.role == "assistant") {
+            self.turns.pop();
+        }
+        if matches!(self.turns.last(), Some(m) if m.role == "user") {
+            self.turns.pop().map(|m| m.content)
+        } else {
+            None
+        }
+    }
 }
+
+pub fn chat_history_path() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(dir).join("danlu").join("chat_history"));
+    }
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(dir).join("danlu").join("chat_history"));
+    }
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            return Some(
+                std::path::PathBuf::from(home)
+                    .join(".cache")
+                    .join("danlu")
+                    .join("chat_history"),
+            );
+        }
+    }
+    None
+}
+
+pub struct SlashCompleter;
+
+impl rustyline::completion::Completer for SlashCompleter {
+    type Candidate = rustyline::completion::Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &rustyline::Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Self::Candidate>)> {
+        let prefix = &line[..pos];
+        if !prefix.starts_with('/') || prefix.contains(char::is_whitespace) {
+            return Ok((0, Vec::new()));
+        }
+        let matches = SLASH_COMMAND_NAMES
+            .iter()
+            .filter(|cmd| cmd.starts_with(prefix))
+            .map(|cmd| rustyline::completion::Pair {
+                display: (*cmd).to_string(),
+                replacement: (*cmd).to_string(),
+            })
+            .collect();
+        Ok((0, matches))
+    }
+}
+
+impl rustyline::hint::Hinter for SlashCompleter {
+    type Hint = String;
+}
+
+impl rustyline::highlight::Highlighter for SlashCompleter {}
+
+impl rustyline::validate::Validator for SlashCompleter {}
+
+impl rustyline::Helper for SlashCompleter {}
 
 pub fn parse_slash_command(line: &str) -> Option<Result<SlashCommand, String>> {
     let trimmed = line.trim();
@@ -214,6 +323,30 @@ pub fn parse_slash_command(line: &str) -> Option<Result<SlashCommand, String>> {
             "everything" => Ok(SlashCommand::SetVerbosity(ChatVerbosity::Everything)),
             _ => Err("usage: /verbosity <quiet|default|everything>".to_string()),
         },
+        "/temp" | "/temperature" => match rest.parse::<f32>() {
+            Ok(v) if v.is_finite() && (0.0..=5.0).contains(&v) => Ok(SlashCommand::SetTemp(v)),
+            _ => Err("usage: /temp <0.0..5.0>".to_string()),
+        },
+        "/max-tokens" => match rest.parse::<u32>() {
+            Ok(n) if n > 0 => Ok(SlashCommand::SetMaxTokens(n)),
+            _ => Err("usage: /max-tokens <positive integer>".to_string()),
+        },
+        "/retry" => Ok(SlashCommand::Retry),
+        "/save" => {
+            if rest.is_empty() {
+                Err("usage: /save <path.json>".to_string())
+            } else {
+                Ok(SlashCommand::Save(rest.to_string()))
+            }
+        }
+        "/load" => {
+            if rest.is_empty() {
+                Err("usage: /load <path.json>".to_string())
+            } else {
+                Ok(SlashCommand::Load(rest.to_string()))
+            }
+        }
+        "/stats" => Ok(SlashCommand::Stats),
         "/help" => Ok(SlashCommand::Help),
         "/exit" | "/quit" => Ok(SlashCommand::Exit),
         other => Err(format!("unknown command {other} (try /help)")),
@@ -387,14 +520,48 @@ pub struct CacheTableRow {
     pub snapshot_path: String,
 }
 
+fn compact_cache_home(raw: &str) -> String {
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(var)
+            && !home.is_empty()
+            && let Some(rest) = raw.strip_prefix(&home)
+        {
+            return format!("~{rest}");
+        }
+    }
+    raw.to_string()
+}
+
+fn truncate_cache_col(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars || max_chars <= 5 {
+        return s.to_string();
+    }
+    let head = (max_chars - 3) / 2;
+    let tail = max_chars - 3 - head;
+    let left: String = s.chars().take(head).collect();
+    let right: String = s.chars().skip(count - tail).collect();
+    format!("{left}...{right}")
+}
+
 pub fn format_cache_table(rows: &[CacheTableRow]) -> String {
     if rows.is_empty() {
         return "No cached models.\n".to_string();
     }
 
-    let formatted: Vec<(String, String)> = rows
+    const MAX_REPO_W: usize = 38;
+    const MAX_PATH_W: usize = 48;
+
+    let formatted: Vec<(String, String, String, String)> = rows
         .iter()
-        .map(|r| (r.files.to_string(), format_bytes(r.total_bytes)))
+        .map(|r| {
+            (
+                truncate_cache_col(&r.repo_id, MAX_REPO_W),
+                r.files.to_string(),
+                format_bytes(r.total_bytes),
+                truncate_cache_col(&compact_cache_home(&r.snapshot_path), MAX_PATH_W),
+            )
+        })
         .collect();
 
     let mut w_repo = "MODEL".len();
@@ -403,12 +570,12 @@ pub fn format_cache_table(rows: &[CacheTableRow]) -> String {
     let mut w_size = "SIZE".len();
     let mut w_path = "PATH".len();
 
-    for (r, (files_s, size_s)) in rows.iter().zip(&formatted) {
-        w_repo = w_repo.max(r.repo_id.len());
+    for (r, (repo_s, files_s, size_s, path_s)) in rows.iter().zip(&formatted) {
+        w_repo = w_repo.max(repo_s.len());
         w_rev = w_rev.max(r.revision.len());
         w_files = w_files.max(files_s.len());
         w_size = w_size.max(size_s.len());
-        w_path = w_path.max(r.snapshot_path.len());
+        w_path = w_path.max(path_s.len());
     }
 
     let total_width = w_repo + w_rev + w_files + w_size + w_path + 8;
@@ -424,13 +591,13 @@ pub fn format_cache_table(rows: &[CacheTableRow]) -> String {
     let _ = writeln!(out, "{}", "-".repeat(total_width));
 
     let mut total_bytes = 0u64;
-    for (r, (files_s, size_s)) in rows.iter().zip(&formatted) {
+    for (r, (repo_s, files_s, size_s, path_s)) in rows.iter().zip(&formatted) {
         total_bytes = total_bytes.saturating_add(r.total_bytes);
         // ignore: fmt::Write for String is infallible.
         let _ = writeln!(
             out,
             "{:<w_repo$}  {:<w_rev$}  {:>w_files$}  {:>w_size$}  {:<w_path$}",
-            r.repo_id, r.revision, files_s, size_s, r.snapshot_path
+            repo_s, r.revision, files_s, size_s, path_s
         );
     }
 

@@ -1,6 +1,6 @@
 use crate::chat_cli::{
-    CacheTableRow, ChatSession, ChatStreamPrinter, SlashEffect, TurnSummary, format_cache_table,
-    parse_slash_command,
+    CacheTableRow, ChatSession, ChatStreamPrinter, ChatVerbosity, SlashEffect, TurnSummary,
+    format_bytes, format_cache_table, parse_slash_command,
 };
 use crate::chat_template::{
     ChatRenderOptions, encode_prompt_without_double_bos, prepare_run_prompt, render_chat_prompt,
@@ -879,10 +879,73 @@ pub fn load_suffix_corpus_for_cli(path: &Path, tok: &Tokenizer) -> Result<Suffix
     }
 }
 
+pub fn resolve_run_prompt(explicit: Option<&str>) -> Result<String> {
+    use std::io::Read as _;
+    if let Some(p) = explicit {
+        return Ok(p.to_string());
+    }
+    if !std::io::stdin().is_terminal() {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Ok(String::from("Hello"))
+}
+
+struct LoadSpinner {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LoadSpinner {
+    fn start(label: &str) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if !std::io::stderr().is_terminal() {
+            return Self { stop, handle: None };
+        }
+        let stop_bg = Arc::clone(&stop);
+        let msg = label.to_string();
+        let handle = std::thread::spawn(move || {
+            const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let start = Instant::now();
+            let mut idx = 0usize;
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                let elapsed = start.elapsed().as_secs_f32();
+                let frame = FRAMES[idx % FRAMES.len()];
+                let _ = write!(
+                    std::io::stderr(),
+                    "\r\x1b[2m{frame} Loading {msg} ({elapsed:.1}s)\x1b[0m\x1b[K"
+                ); // ignore: best-effort spinner frame on stderr.
+                let _ = std::io::stderr().flush(); // ignore: best-effort spinner flush on stderr.
+                idx = idx.wrapping_add(1);
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            let _ = write!(std::io::stderr(), "\r\x1b[K"); // ignore: best-effort spinner clear on stderr.
+            let _ = std::io::stderr().flush(); // ignore: best-effort spinner flush on stderr.
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for LoadSpinner {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join(); // ignore: spinner thread exit errors cannot propagate from Drop.
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_once(
     model_spec: &str,
-    prompt: &str,
+    prompt: Option<&str>,
     max_tokens: u32,
     temperature: f32,
     schema_arg: Option<&str>,
@@ -893,6 +956,8 @@ pub fn run_once(
     qwen4: &Qwen4CliArgs,
     cli_opts: &CliModelOptions,
 ) -> Result<()> {
+    let resolved_prompt = resolve_run_prompt(prompt)?;
+    let prompt = resolved_prompt.as_str();
     let hw = probe_hardware(synthetic);
     let unified_opts = UnifiedOptions {
         device_ordinal: 0,
@@ -907,15 +972,18 @@ pub fn run_once(
         companion_mtp_path: None,
         dflash_dir: None,
     };
-    let active = load_active_for_cli(
-        model_spec,
-        synthetic,
-        &hw,
-        backend,
-        &unified_opts,
-        qwen4,
-        cli_opts,
-    )?;
+    let active = {
+        let _spinner = LoadSpinner::start(model_spec);
+        load_active_for_cli(
+            model_spec,
+            synthetic,
+            &hw,
+            backend,
+            &unified_opts,
+            qwen4,
+            cli_opts,
+        )?
+    };
     if let Some(policy) = quant.smart_policy(probe_cuda_device(0).is_some()) {
         tracing::info!(
             bulk_fmt = ?policy.tier2_format,
@@ -994,6 +1062,20 @@ pub fn run_once(
             crate::qwen4_cli::default_dry_sequence_breakers(model.tokenizer());
     }
     let t_total = Instant::now();
+    let stdout_tty = std::io::stdout().is_terminal();
+    let mut emitter = if starts_in_thinking {
+        ToolStreamEmitter::new_in_thinking(
+            &active.thinking_tags.open_text,
+            &active.thinking_tags.close_text,
+        )
+    } else {
+        ToolStreamEmitter::with_thinking_tags(
+            &active.thinking_tags.open_text,
+            &active.thinking_tags.close_text,
+        )
+    };
+    let mut printer = ChatStreamPrinter::with_verbosity(stdout_tty, ChatVerbosity::Default);
+    let mut streamed_any = false;
     let summary = generate_cli_turn(
         &active,
         &prompt_tokens,
@@ -1002,11 +1084,30 @@ pub fn run_once(
         automaton.as_mut(),
         guard.as_mut(),
         &stop_seqs,
-        |_| Ok(true),
+        |piece| {
+            if !piece.is_empty() {
+                streamed_any = true;
+                let mut out = std::io::stdout().lock();
+                for ev in emitter.push_str(piece) {
+                    printer.push_event(&ev, &mut out)?;
+                }
+                out.flush()?;
+            }
+            Ok(true)
+        },
     )?;
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
-    println!("{}", summary.text);
+    if streamed_any {
+        let mut out = std::io::stdout().lock();
+        for ev in emitter.finish() {
+            printer.push_event(&ev, &mut out)?;
+        }
+        printer.finish(&mut out)?;
+        out.flush()?;
+    } else {
+        println!("{}", summary.text);
+    }
     if summary.drafted_tokens > 0 {
         eprintln!(
             "backend={} prompt_tokens={} generated_tokens={} drafted={} accepted={} ttft_ms={:.3} decode_tps={:.2} total_ms={:.3}",
@@ -1105,15 +1206,18 @@ pub fn chat_cmd(
         companion_mtp_path: None,
         dflash_dir: None,
     };
-    let active = load_active_for_cli(
-        model_spec,
-        synthetic,
-        &hw,
-        backend,
-        &unified_opts,
-        qwen4,
-        cli_opts,
-    )?;
+    let active = {
+        let _spinner = LoadSpinner::start(model_spec);
+        load_active_for_cli(
+            model_spec,
+            synthetic,
+            &hw,
+            backend,
+            &unified_opts,
+            qwen4,
+            cli_opts,
+        )?
+    };
     if let Some(policy) = quant.smart_policy(probe_cuda_device(0).is_some()) {
         tracing::info!(
             bulk_fmt = ?policy.tier2_format,
@@ -1153,35 +1257,148 @@ pub fn chat_cmd(
         model.backend_name()
     };
     eprintln!(
-        "danlu {} {} ({})",
+        "danlu {} {} ({})  [/help for commands, Ctrl-C to interrupt turn]",
         env!("CARGO_PKG_VERSION"),
         active.id,
         backend_label
     );
+    let mut active_temp = temperature;
+    let mut active_max_tokens = max_tokens;
+    let mut total_turns = 0usize;
+    let mut total_prompt_toks = 0usize;
+    let mut total_gen_toks = 0usize;
+
+    let history_path = crate::chat_cli::chat_history_path();
+    let mut rl_editor = if is_tty {
+        let mut ed = rustyline::Editor::<
+            crate::chat_cli::SlashCompleter,
+            rustyline::history::DefaultHistory,
+        >::new()?;
+        ed.set_helper(Some(crate::chat_cli::SlashCompleter));
+        if let Some(ref hp) = history_path {
+            let _ = ed.load_history(hp); // ignore: history file may not exist yet.
+        }
+        Some(ed)
+    } else {
+        None
+    };
+
     let stdin = io::stdin();
-    let mut reader = io::BufReader::new(stdin.lock());
+    let mut pipe_reader = (!is_tty).then(|| io::BufReader::new(stdin.lock()));
     let mut line = String::new();
+    let mut pending_prompt: Option<String> = None;
 
     loop {
-        if is_tty {
-            let mut err_out = io::stderr().lock();
-            write!(err_out, "> ")?;
-            err_out.flush()?;
-        }
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(cmd_res) = parse_slash_command(trimmed) {
+        let user_input = if let Some(retry_prompt) = pending_prompt.take() {
+            retry_prompt
+        } else if let Some(ref mut ed) = rl_editor {
+            match ed.readline("danlu> ") {
+                Ok(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let _ = ed.add_history_entry(trimmed); // ignore: history ring insert is best-effort.
+                    trimmed.to_string()
+                }
+                Err(rustyline::error::ReadlineError::Interrupted) => {
+                    eprintln!("^C");
+                    continue;
+                }
+                Err(rustyline::error::ReadlineError::Eof) => break,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            line.clear();
+            let Some(ref mut reader) = pipe_reader else {
+                break;
+            };
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            trimmed.to_string()
+        };
+
+        if let Some(cmd_res) = parse_slash_command(&user_input) {
             match cmd_res {
                 Ok(cmd) => match session.apply_command(&cmd) {
                     SlashEffect::Output(msg) => {
                         printer.set_verbosity(session.verbosity);
                         println!("{msg}");
+                    }
+                    SlashEffect::SetTemp(t) => {
+                        active_temp = t;
+                        sampling.temperature = t;
+                        println!("Temperature set to {active_temp:.2}.");
+                    }
+                    SlashEffect::SetMaxTokens(n) => {
+                        active_max_tokens = n;
+                        println!("Max tokens per turn set to {active_max_tokens}.");
+                    }
+                    SlashEffect::Retry => {
+                        if let Some(prev_user) = session.pop_last_exchange() {
+                            pending_prompt = Some(prev_user);
+                        } else {
+                            eprintln!("No previous user turn to retry.");
+                        }
+                    }
+                    SlashEffect::Save(path) => {
+                        let turns_json: Vec<serde_json::Value> = session
+                            .turns
+                            .iter()
+                            .map(|m| json!({ "role": m.role, "content": m.content }))
+                            .collect();
+                        let payload = json!({
+                            "model": active.id,
+                            "system_prompt": session.system_prompt,
+                            "enable_thinking": session.enable_thinking,
+                            "turns": turns_json,
+                        });
+                        if let Some(parent) = Path::new(&path).parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&path, serde_json::to_string_pretty(&payload)?)?;
+                        println!("Saved {} message(s) to {path}.", session.turns.len());
+                    }
+                    SlashEffect::Load(path) => {
+                        let raw = fs::read_to_string(&path)
+                            .with_context(|| format!("read chat transcript {path}"))?;
+                        let val: serde_json::Value = serde_json::from_str(&raw)?;
+                        session.clear();
+                        if let Some(sys) = val.get("system_prompt").and_then(|v| v.as_str()) {
+                            session.set_system(sys);
+                        }
+                        if let Some(turns) = val.get("turns").and_then(|v| v.as_array()) {
+                            for item in turns {
+                                let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                                let content = item.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                                if role == "assistant" {
+                                    session.push_assistant(content);
+                                } else if role == "user" {
+                                    session.push_user(content);
+                                }
+                            }
+                        }
+                        println!("Loaded {} message(s) from {path}.", session.turns.len());
+                    }
+                    SlashEffect::Stats => {
+                        println!(
+                            "Model: {} ({}) | Turns: {} | Prompt toks: {} | Gen toks: {} | Temp: {:.2} | Max toks: {} | Thinking: {}",
+                            active.id,
+                            backend_label,
+                            total_turns,
+                            total_prompt_toks,
+                            total_gen_toks,
+                            active_temp,
+                            active_max_tokens,
+                            if session.enable_thinking { "on" } else { "off" }
+                        );
                     }
                     SlashEffect::Exit => break,
                 },
@@ -1190,7 +1407,7 @@ pub fn chat_cmd(
             continue;
         }
 
-        session.push_user(trimmed);
+        session.push_user(&user_input);
         let prompt_str = render_chat_prompt(
             &active.chat_template,
             &session.messages(),
@@ -1217,7 +1434,7 @@ pub fn chat_cmd(
             );
             continue;
         }
-        let turn_max = max_tokens.min((max_ctx - prompt_tokens.len()) as u32);
+        let turn_max = active_max_tokens.min((max_ctx - prompt_tokens.len()) as u32);
 
         let mut emitter = if starts_in_thinking {
             ToolStreamEmitter::new_in_thinking(
@@ -1247,6 +1464,16 @@ pub fn chat_cmd(
             )
         });
 
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_watch = Arc::clone(&cancel_flag);
+        let cancel_task = tokio::runtime::Handle::try_current().ok().map(|handle| {
+            handle.spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    cancel_watch.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+        });
+
         let t_turn = Instant::now();
         let mut stdout = io::stdout().lock();
         let turn_res = generate_cli_turn(
@@ -1258,17 +1485,31 @@ pub fn chat_cmd(
             guard.as_mut(),
             &stop_seqs,
             |piece| {
+                if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(false);
+                }
                 for ev in emitter.push_str(piece) {
                     printer.push_event(&ev, &mut stdout)?;
                 }
-                Ok(true)
+                Ok(!cancel_flag.load(std::sync::atomic::Ordering::Relaxed))
             },
         )?;
+        if let Some(t) = cancel_task {
+            t.abort();
+        }
         for ev in emitter.finish() {
             printer.push_event(&ev, &mut stdout)?;
         }
         printer.finish(&mut stdout)?;
         drop(stdout);
+        let was_interrupted = cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
+        if was_interrupted {
+            eprintln!("[interrupted]");
+        }
+
+        total_turns += 1;
+        total_prompt_toks += prompt_tokens.len();
+        total_gen_toks += turn_res.generated_tokens as usize;
 
         if turn_res.hit_max_tokens {
             let mut err_out = io::stderr().lock();
@@ -1322,6 +1563,15 @@ pub fn chat_cmd(
         session.push_assistant(reply);
     }
 
+    if let (Some(ed), Some(hp)) = (rl_editor.as_mut(), history_path.as_ref()) {
+        if let Some(parent) = hp.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent); // ignore: history cache dir creation is best-effort.
+        }
+        let _ = ed.save_history(hp); // ignore: persisting chat history is best-effort.
+    }
+
     Ok(())
 }
 
@@ -1335,11 +1585,16 @@ pub async fn pull_cmd(
     refresh: bool,
     list: bool,
     with_mtp: bool,
+    json_out: bool,
 ) -> Result<()> {
     if list {
         let listing =
             inspect_hf_repo_options(spec_raw, revision, &PullOptions::default()).await?;
-        print!("{}", format_hf_repo_listing(&listing));
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&listing)?);
+        } else {
+            print!("{}", format_hf_repo_listing(&listing));
+        }
         return Ok(());
     }
 
@@ -1347,6 +1602,62 @@ pub async fn pull_cmd(
         if let Some(rev) = revision {
             validate_rel_path(rev)?;
             spec.revision = rev.to_string();
+        }
+        if spec.quant_tag.is_none()
+            && spec.filename.is_none()
+            && files.is_empty()
+            && !json_out
+            && !offline
+            && io::stdin().is_terminal()
+            && io::stdout().is_terminal()
+            && let Ok(listing) =
+                inspect_hf_repo_options(&spec.repo_id, Some(&spec.revision), &PullOptions::default())
+                    .await
+        {
+            let choices: Vec<(String, String)> = if listing.gguf_quants.len() >= 2 {
+                listing
+                    .gguf_quants
+                    .iter()
+                    .map(|q| {
+                        (
+                            q.name.clone(),
+                            format!(
+                                "{} ({}, {} shard(s))",
+                                q.name,
+                                format_bytes(q.total_bytes),
+                                q.shards
+                            ),
+                        )
+                    })
+                    .collect()
+            } else if listing.branches.len() >= 2 {
+                listing
+                    .branches
+                    .iter()
+                    .map(|b| (b.name.clone(), b.name.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if choices.len() >= 2 {
+                eprintln!("Available quantizations for {}:", spec.repo_id);
+                for (idx, (_, label)) in choices.iter().enumerate() {
+                    eprintln!("  [{:>2}] {label}", idx + 1);
+                }
+                eprint!("Select quantization [1-{}] (default 1): ", choices.len());
+                let _ = io::stderr().flush(); // ignore: prompt flush on stderr is best-effort.
+                let mut pick = String::new();
+                if io::stdin().read_line(&mut pick).is_ok() {
+                    let chosen = pick
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .and_then(|i| choices.get(i))
+                        .unwrap_or(&choices[0]);
+                    spec.quant_tag = Some(chosen.0.clone());
+                }
+            }
         }
         if out_dir.is_none() && files.is_empty() {
             let opts = ResolveHfOptions {
@@ -1356,18 +1667,29 @@ pub async fn pull_cmd(
                 refresh,
             };
             let snapshot_path = resolve_and_pull_hf_with_opts(&spec, &opts, with_mtp).await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "repo_id": spec.repo_id,
-                    "revision": spec.revision,
-                    "quant_tag": spec.quant_tag,
-                    "filename": spec.filename,
-                    "with_mtp": with_mtp,
-                    "snapshot_path": snapshot_path.display().to_string(),
-                    "cache_dir": opts.cache_dir.display().to_string(),
-                }))?
-            );
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "repo_id": spec.repo_id,
+                        "revision": spec.revision,
+                        "quant_tag": spec.quant_tag,
+                        "filename": spec.filename,
+                        "with_mtp": with_mtp,
+                        "snapshot_path": snapshot_path.display().to_string(),
+                        "cache_dir": opts.cache_dir.display().to_string(),
+                    }))?
+                );
+            } else {
+                let tag = spec
+                    .quant_tag
+                    .as_deref()
+                    .or(spec.filename.as_deref())
+                    .unwrap_or(spec.revision.as_str());
+                println!("Ready: {} ({tag})", spec.repo_id);
+                println!("  Path: {}", snapshot_path.display());
+                println!("  Next: danlu chat {spec_raw}");
+            }
             return Ok(());
         }
 
@@ -1382,6 +1704,7 @@ pub async fn pull_cmd(
                 resolve_hf_tree_and_files_with_opts(&hub_client, &pull_opts, &spec, with_mtp)
                     .await?;
             let mut summary = Vec::with_capacity(resolved.selected.len());
+            let mut total_bytes = 0u64;
             for entry in &resolved.selected {
                 let dest = safe_join_rel(&dir, &entry.path)?;
                 let url = hf_resolve_url(
@@ -1398,6 +1721,7 @@ pub async fn pull_cmd(
                     &pull_opts,
                 )
                 .await?;
+                total_bytes = total_bytes.saturating_add(o.total_bytes);
                 summary.push(json!({
                     "path": o.dest_path.display().to_string(),
                     "total_bytes": o.total_bytes,
@@ -1407,12 +1731,22 @@ pub async fn pull_cmd(
                     "sha256": o.sha256_hex,
                 }));
             }
-            println!("{}", serde_json::to_string_pretty(&summary)?);
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "Downloaded {} file(s) ({}) into {}",
+                    summary.len(),
+                    format_bytes(total_bytes),
+                    dir.display()
+                );
+            }
             return Ok(());
         }
 
         let outcomes =
             pull_hf_files(&spec.repo_id, &spec.revision, files, &dir, &pull_opts).await?;
+        let total_bytes: u64 = outcomes.iter().map(|o| o.total_bytes).sum();
         let summary: Vec<serde_json::Value> = outcomes
             .iter()
             .map(|o| {
@@ -1426,7 +1760,16 @@ pub async fn pull_cmd(
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&summary)?);
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        } else {
+            println!(
+                "Downloaded {} file(s) ({}) into {}",
+                outcomes.len(),
+                format_bytes(total_bytes),
+                dir.display()
+            );
+        }
         return Ok(());
     }
 
@@ -1437,6 +1780,7 @@ pub async fn pull_cmd(
         PathBuf::from("models").join(sanitized)
     });
     let outcomes = pull_hf_files(spec_raw, rev, files, &dir, &PullOptions::default()).await?;
+    let total_bytes: u64 = outcomes.iter().map(|o| o.total_bytes).sum();
     let summary: Vec<serde_json::Value> = outcomes
         .iter()
         .map(|o| {
@@ -1450,7 +1794,16 @@ pub async fn pull_cmd(
             })
         })
         .collect();
-    println!("{}", serde_json::to_string_pretty(&summary)?);
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!(
+            "Downloaded {} file(s) ({}) into {}",
+            outcomes.len(),
+            format_bytes(total_bytes),
+            dir.display()
+        );
+    }
     Ok(())
 }
 
@@ -1507,6 +1860,7 @@ pub fn bench_cmd(
     max_slots: usize,
     qwen4: &Qwen4CliArgs,
     cli_opts: &CliModelOptions,
+    json_out: bool,
 ) -> Result<()> {
     let reps = reps.max(1);
     let use_synth = synthetic || model_spec.is_none();
@@ -1660,14 +2014,17 @@ pub fn bench_cmd(
     }
     let cold_start_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
-    let prompt = "Explain quantized KV cache paging and radix prefix reuse briefly.";
+    let prompt = qwen4
+        .bench_prompt
+        .as_deref()
+        .unwrap_or("Explain quantized KV cache paging and radix prefix reuse briefly.");
     let mut prompt_tokens = model.tokenizer().encode(prompt, true);
     if prompt_tokens.is_empty() {
         prompt_tokens.push(model.config().bos_token_id.unwrap_or(0));
     }
 
     let bench_cfg = DecodeBenchConfig {
-        max_new_tokens: 16,
+        max_new_tokens: qwen4.bench_tokens.max(1) as u32,
         temperature: 0.0,
         top_p: 1.0,
         batch_size: 1,
@@ -1801,7 +2158,22 @@ pub fn bench_cmd(
         model.export_trace(&dir.join("runtime_trace.json"))?;
     }
 
-    println!("{receipt_json}");
+    if json_out {
+        println!("{receipt_json}");
+    } else {
+        let model_label = model_spec.unwrap_or("synthetic");
+        println!(
+            "Benchmark: {model_label} ({reps} reps, {} prompt toks, {} gen toks)",
+            prompt_tokens.len(),
+            bench_cfg.max_new_tokens
+        );
+        println!(
+            "  Prefill:    {:>8.2} tok/s  (mean TTFT {:.2} ms)",
+            receipt.mean_prefill_tps, receipt.mean_ttft_ms
+        );
+        println!("  Decode:     {:>8.2} tok/s", receipt.mean_decode_tps);
+        println!("  Cold start: {:>8.2} ms", receipt.mean_cold_start_ms);
+    }
 
     if model.is_cuda() {
         let slot = 0u32;
@@ -2121,7 +2493,12 @@ fn write_f32_le(path: &Path, vals: &[f32]) -> Result<()> {
     Ok(())
 }
 
-pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) -> Result<()> {
+pub fn kernel_check_cmd(
+    fast: bool,
+    only: Option<&str>,
+    require_manifest: bool,
+    json_out: bool,
+) -> Result<()> {
     let has_cuda_driver = danlu_quant::CudaDriverContext::open(0).is_ok();
     let has_metal_driver = danlu_quant::MetalContext::open(0).is_ok();
     let mut manifest = vec![
@@ -2475,7 +2852,43 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
     run_metal_checks(&mut tracker, &matches_filter, has_metal_driver)?;
 
     let report = tracker.finish()?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        for cell in &report.records {
+            match &cell.outcome {
+                danlu_verify::kernel_check::CellOutcome::Pass => {
+                    println!("[PASS] {:<42} ({:.1} ms)", cell.name, cell.duration_ms);
+                }
+                danlu_verify::kernel_check::CellOutcome::Fail(err) => {
+                    println!(
+                        "[FAIL] {:<42} ({:.1} ms) {err}",
+                        cell.name, cell.duration_ms
+                    );
+                }
+                danlu_verify::kernel_check::CellOutcome::Skipped(reason) => {
+                    println!(
+                        "[SKIP] {:<42} ({:.1} ms) {reason}",
+                        cell.name, cell.duration_ms
+                    );
+                }
+            }
+        }
+        if only.is_some() && !require_manifest {
+            println!(
+                "Summary: {} passed, {} failed, {} skipped",
+                report.passed, report.failed, report.skipped
+            );
+        } else {
+            println!(
+                "Summary: {} passed, {} failed, {} skipped, {} missing",
+                report.passed,
+                report.failed,
+                report.skipped,
+                report.missing_required.len()
+            );
+        }
+    }
     let ok = if only.is_some() && !require_manifest {
         report.failed == 0 && report.passed > 0
     } else {
@@ -2713,12 +3126,23 @@ pub fn tune_cmd(
     };
     let rendered = render_toml_with_auto_budget(&toml_cfg, budget_bytes)?;
 
+    if !profile_hw
+        && let Some(path) = out_path
+    {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, &rendered)?;
+        eprintln!("Wrote tuned config to {}", path.display());
+    }
     println!("{}", serde_json::to_string_pretty(&plan)?);
     println!("\n# Suggested danlu.toml\n{rendered}");
     Ok(())
 }
 
-pub fn doctor_cmd() -> Result<()> {
+pub fn doctor_cmd(json_out: bool) -> Result<()> {
     let hw = probe_hardware(false);
     let avx2 = Avx2Matmul::new();
     let mm = default_matmul();
@@ -2763,6 +3187,12 @@ pub fn doctor_cmd() -> Result<()> {
         }
     }
 
+    let cache_dir = resolve_hf_cache_dir();
+    let cached_models = list_cached_models(&cache_dir).unwrap_or_default();
+    let cached_bytes: u64 = cached_models.iter().map(|m| m.total_bytes).sum();
+    let hf_token_set = crate::pull::resolve_hf_token().is_some();
+    let vram_ready = !hw.cards.is_empty() || !cuda_devices.is_empty() || !metal_devices.is_empty();
+
     let report = json!({
         "cpu_brand": hw.cpu_brand,
         "cpu_cores": hw.cpu_cores,
@@ -2776,6 +3206,10 @@ pub fn doctor_cmd() -> Result<()> {
         "cards": hw.cards,
         "cuda_devices": cuda_devices,
         "metal_devices": metal_devices,
+        "cache_dir": cache_dir.display().to_string(),
+        "cached_models": cached_models.len(),
+        "cached_bytes": cached_bytes,
+        "hf_token_configured": hf_token_set,
         "ptx_runtime": {
             "mode": "pure-rust-ptx",
             "targets": ["sm_80", "sm_89", "sm_90a", "sm_120a"],
@@ -2786,9 +3220,150 @@ pub fn doctor_cmd() -> Result<()> {
             "modules": ["msl_linear", "msl_gguf_native", "msl_exl3", "msl_transformer", "msl_moe_lmhead", "msl_mla_quest", "msl_qwen4"],
             "xcode_required": false,
         },
-        "vram_ready": !hw.cards.is_empty() || !cuda_devices.is_empty() || !metal_devices.is_empty(),
+        "vram_ready": vram_ready,
     });
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    println!("danlu doctor");
+    println!(
+        "  CPU:     {} ({} cores, matmul={})",
+        hw.cpu_brand,
+        hw.cpu_cores,
+        mm.name()
+    );
+    println!(
+        "  RAM:     {:.1} GiB available / {:.1} GiB total",
+        (hw.available_ram_bytes as f64) / gib,
+        (hw.total_ram_bytes as f64) / gib
+    );
+    if cuda_devices.is_empty() && metal_devices.is_empty() {
+        println!("  GPU:     none detected (CPU fallback active)");
+        println!("  Hint:    install NVIDIA driver (libcuda.so.1 / nvcuda.dll) or run on Apple Silicon for GPU acceleration");
+    } else {
+        for dev in &cuda_devices {
+            println!(
+                "  CUDA {}:  {} (cc {}, {:.1}/{:.1} GiB free, {:.0} GB/s)",
+                dev["index"],
+                dev["name"].as_str().unwrap_or("GPU"),
+                dev["compute_capability"].as_str().unwrap_or("?"),
+                dev["free_vram_gib"].as_f64().unwrap_or(0.0),
+                dev["total_vram_gib"].as_f64().unwrap_or(0.0),
+                dev["theoretical_bw_gb_s"].as_f64().unwrap_or(0.0),
+            );
+        }
+        for dev in &metal_devices {
+            println!(
+                "  Metal {}: {} (Apple{}, working set {:.1} GiB, unified={})",
+                dev["index"],
+                dev["name"].as_str().unwrap_or("Apple GPU"),
+                dev["apple_gpu_family"].as_u64().unwrap_or(0),
+                dev["recommended_max_working_set_gib"].as_f64().unwrap_or(0.0),
+                dev["has_unified_memory"].as_bool().unwrap_or(true),
+            );
+        }
+    }
+    println!(
+        "  Cache:   {} ({} repos, {})",
+        cache_dir.display(),
+        cached_models.len(),
+        format_bytes(cached_bytes)
+    );
+    println!(
+        "  HF Auth: {}",
+        if hf_token_set {
+            "configured"
+        } else {
+            "not set (set HF_TOKEN for gated repos)"
+        }
+    );
+    println!(
+        "  Status:  {}",
+        if vram_ready {
+            "GPU ready (pure-Rust PTX/MSL JIT, no nvcc/Xcode required)"
+        } else {
+            "CPU-only mode"
+        }
+    );
+    Ok(())
+}
+
+pub async fn ps_cmd(url: &str, api_key: Option<&str>, json_out: bool) -> Result<()> {
+    let base = url.trim_end_matches('/');
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()?;
+    let mut ps_req = client.get(format!("{base}/api/ps"));
+    let mut met_req = client.get(format!("{base}/metrics"));
+    if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+        ps_req = ps_req.bearer_auth(key);
+        met_req = met_req.bearer_auth(key);
+    }
+    let ps_resp = ps_req
+        .send()
+        .await
+        .with_context(|| format!("failed to connect to danlu server at {base}"))?;
+    if !ps_resp.status().is_success() {
+        bail!("GET {base}/api/ps returned HTTP {}", ps_resp.status());
+    }
+    let ps_json: serde_json::Value = ps_resp.json().await?;
+    let snap = match met_req.send().await {
+        Ok(r) if r.status().is_success() => r
+            .text()
+            .await
+            .ok()
+            .map(|body| crate::top_ui::parse_prometheus_metrics(&body)),
+        _ => None,
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "url": base,
+                "ps": ps_json,
+                "active_requests": snap.as_ref().map(|s| s.active_requests),
+                "requests_total": snap.as_ref().map(|s| s.requests_total),
+                "kv_hit_pct": snap.as_ref().map(|s| s.kv_hit_pct()),
+            }))?
+        );
+        return Ok(());
+    }
+
+    let models = ps_json
+        .get("models")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if models.is_empty() {
+        println!("No models currently loaded on {base}.");
+        return Ok(());
+    }
+    println!("{:<42} {:<12} {:<12} {:<10}", "MODEL", "SIZE", "VRAM", "STATUS");
+    for m in &models {
+        let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("-");
+        let size = m.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let vram = m.get("size_vram").and_then(|v| v.as_u64()).unwrap_or(0);
+        println!(
+            "{:<42} {:<12} {:<12} {:<10}",
+            name,
+            format_bytes(size),
+            format_bytes(vram),
+            "loaded"
+        );
+    }
+    if let Some(s) = snap {
+        println!(
+            "Server: active_reqs={} total_reqs={} kv_hit={:.1}% mean_ttft={:.1}ms",
+            s.active_requests,
+            s.requests_total,
+            s.kv_hit_pct(),
+            s.mean_ttft_ms()
+        );
+    }
     Ok(())
 }
 
