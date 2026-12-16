@@ -41,8 +41,13 @@ inline half2 exl3_decode_pair_tpl(uint w0, uint w1, uint cb_id) {
     return half2(a0.x + a0.y, a1.x + a1.y);
 }
 
-// IEEE-754 O(1) range [1.0, 1.996] mul1 decoder (0x3C00u) avoiding half overflow in half2 FMAs.
-// Since half(0x6400u + u) == 1024.0 * half(0x3C00u + u), final fold scales acc by mul1_a * 1024.0f.
+// IEEE-754 O(1) zero-mean range [-0.5, +0.499] mul1 decoder (0x3C00u - 1.5h) avoiding half overflow in half2 FMAs.
+// Since half(0x6400u + u) == 1024.0 * half(0x3C00u + u), final fold scales acc by mul1_a * 1024.0f and
+// shifts mul1_b by +1.5 * mul1_a via exl3_o1_mul1_b(mul1_a).
+inline float exl3_o1_mul1_b(float mul1_a) {
+    return fma(1.5f, mul1_a, float(as_type<half>(ushort(0xc931u))));
+}
+
 template <bool IS_MUL1>
 inline half2 exl3_decode_pair_o1_tpl(uint w0, uint w1, uint cb_id) {
     uint m0 = w0 & 0xFFFFu;
@@ -54,9 +59,162 @@ inline half2 exl3_decode_pair_o1_tpl(uint w0, uint w1, uint cb_id) {
         uint t1 = (x1 & 0x00ff00ffu) + ((x1 >> 8u) & 0x00ff00ffu);
         ushort s0 = ushort(ushort(t0) + ushort(t0 >> 16u) + ushort(0x3C00u));
         ushort s1 = ushort(ushort(t1) + ushort(t1 >> 16u) + ushort(0x3C00u));
-        return half2(as_type<half>(s0), as_type<half>(s1));
+        return as_type<half2>(uint(s0) | (uint(s1) << 16u)) - half2(1.5h, 1.5h);
     }
     return exl3_decode_pair_tpl<false, false>(w0, w1, cb_id);
+}
+
+template <bool IS_MUL1>
+inline void exl3_stream_word4_o1_tpl(
+    uint b,
+    uint a,
+    uint cb_id,
+    half2 xl,
+    half2 xh,
+    thread half2& c_lo,
+    thread half2& c_hi
+) {
+    uint s = insert_bits(b >> 20u, a, 12u, 20u);
+    c_lo = fma(exl3_decode_pair_o1_tpl<IS_MUL1>(s >> 8u, s >> 4u, cb_id), xl, c_lo);
+    c_lo = fma(exl3_decode_pair_o1_tpl<IS_MUL1>(s, b >> 16u, cb_id), xh, c_lo);
+    c_hi = fma(exl3_decode_pair_o1_tpl<IS_MUL1>(b >> 12u, b >> 8u, cb_id), xl, c_hi);
+    c_hi = fma(exl3_decode_pair_o1_tpl<IS_MUL1>(b >> 4u, b, cb_id), xh, c_hi);
+}
+
+template <bool IS_MUL1>
+inline void exl3_stream_word4_f32_o1_tpl(
+    uint b,
+    uint a,
+    uint cb_id,
+    half2 xl,
+    half2 xh,
+    thread float& a_lo,
+    thread float& a_hi
+) {
+    uint s = insert_bits(b >> 20u, a, 12u, 20u);
+    half2 p0 = exl3_decode_pair_o1_tpl<IS_MUL1>(s >> 8u, s >> 4u, cb_id);
+    half2 p1 = exl3_decode_pair_o1_tpl<IS_MUL1>(s, b >> 16u, cb_id);
+    half2 p2 = exl3_decode_pair_o1_tpl<IS_MUL1>(b >> 12u, b >> 8u, cb_id);
+    half2 p3 = exl3_decode_pair_o1_tpl<IS_MUL1>(b >> 4u, b, cb_id);
+    a_lo = fma(float(p0.x), float(xl.x), a_lo);
+    a_lo = fma(float(p0.y), float(xl.y), a_lo);
+    a_lo = fma(float(p1.x), float(xh.x), a_lo);
+    a_lo = fma(float(p1.y), float(xh.y), a_lo);
+    a_hi = fma(float(p2.x), float(xl.x), a_hi);
+    a_hi = fma(float(p2.y), float(xl.y), a_hi);
+    a_hi = fma(float(p3.x), float(xh.x), a_hi);
+    a_hi = fma(float(p3.y), float(xh.y), a_hi);
+}
+
+template <uint K_BITS, bool IS_MUL1>
+inline void exl3_stream_lane8_o1_tpl(
+    device const uint* tile_u32,
+    uint l8,
+    uint prev_lane,
+    uint cb_id,
+    half2 xl0, half2 xh0,
+    half2 xl1, half2 xh1,
+    half2 xl2, half2 xh2,
+    half2 xl3, half2 xh3,
+    thread float& a_lo,
+    thread float& a_hi
+) {
+    if (K_BITS == 4u) {
+        uint4 v = *(reinterpret_cast<device const uint4*>(tile_u32 + (l8 << 2u)));
+        uint prev_w = simd_shuffle(v.w, ushort(prev_lane));
+        if (IS_MUL1) {
+            exl3_stream_word4_f32_o1_tpl<IS_MUL1>(v.x, prev_w, cb_id, xl0, xh0, a_lo, a_hi);
+            exl3_stream_word4_f32_o1_tpl<IS_MUL1>(v.y, v.x, cb_id, xl1, xh1, a_lo, a_hi);
+            exl3_stream_word4_f32_o1_tpl<IS_MUL1>(v.z, v.y, cb_id, xl2, xh2, a_lo, a_hi);
+            exl3_stream_word4_f32_o1_tpl<IS_MUL1>(v.w, v.z, cb_id, xl3, xh3, a_lo, a_hi);
+        } else {
+            half2 c_lo0 = half2(0.0h), c_hi0 = half2(0.0h);
+            exl3_stream_word4_o1_tpl<IS_MUL1>(v.x, prev_w, cb_id, xl0, xh0, c_lo0, c_hi0);
+            exl3_stream_word4_o1_tpl<IS_MUL1>(v.y, v.x, cb_id, xl1, xh1, c_lo0, c_hi0);
+            a_lo += float(c_lo0.x) + float(c_lo0.y);
+            a_hi += float(c_hi0.x) + float(c_hi0.y);
+            half2 c_lo1 = half2(0.0h), c_hi1 = half2(0.0h);
+            exl3_stream_word4_o1_tpl<IS_MUL1>(v.z, v.y, cb_id, xl2, xh2, c_lo1, c_hi1);
+            exl3_stream_word4_o1_tpl<IS_MUL1>(v.w, v.z, cb_id, xl3, xh3, c_lo1, c_hi1);
+            a_lo += float(c_lo1.x) + float(c_lo1.y);
+            a_hi += float(c_hi1.x) + float(c_hi1.y);
+        }
+        return;
+    }
+    uint d_ext[K_BITS + 1u];
+    device const uint* lane_p = tile_u32 + l8 * K_BITS;
+    if (K_BITS == 2u) {
+        uint2 u = *(reinterpret_cast<device const uint2*>(lane_p));
+        d_ext[1] = u.x;
+        d_ext[2] = u.y;
+    } else if (K_BITS == 6u) {
+        device const uint2* p2 = reinterpret_cast<device const uint2*>(lane_p);
+        uint2 u0 = p2[0];
+        uint2 u1 = p2[1];
+        uint2 u2 = p2[2];
+        d_ext[1] = u0.x; d_ext[2] = u0.y;
+        d_ext[3] = u1.x; d_ext[4] = u1.y;
+        d_ext[5] = u2.x; d_ext[6] = u2.y;
+    } else if (K_BITS == 8u) {
+        device const uint4* p4 = reinterpret_cast<device const uint4*>(lane_p);
+        uint4 u0 = p4[0];
+        uint4 u1 = p4[1];
+        d_ext[1] = u0.x; d_ext[2] = u0.y; d_ext[3] = u0.z; d_ext[4] = u0.w;
+        d_ext[5] = u1.x; d_ext[6] = u1.y; d_ext[7] = u1.z; d_ext[8] = u1.w;
+    } else {
+        #pragma unroll
+        for (uint i = 0u; i < K_BITS; ++i) {
+            d_ext[i + 1u] = lane_p[i];
+        }
+    }
+    d_ext[0] = simd_shuffle(d_ext[K_BITS], ushort(prev_lane));
+
+    half2 c_lo = half2(0.0h), c_hi = half2(0.0h);
+    #pragma unroll
+    for (uint t4 = 0u; t4 < 4u; ++t4) {
+        half2 xl = (t4 == 0u) ? xl0 : ((t4 == 1u) ? xl1 : ((t4 == 2u) ? xl2 : xl3));
+        half2 xh = (t4 == 0u) ? xh0 : ((t4 == 1u) ? xh1 : ((t4 == 2u) ? xh2 : xh3));
+        uint bit_t = (3u - t4) * (8u * K_BITS);
+        uint w[8];
+        #pragma unroll
+        for (uint q = 0u; q < 8u; ++q) {
+            uint bit = bit_t + q * K_BITS;
+            uint idx_lo = K_BITS - (bit >> 5u);
+            uint b = bit & 31u;
+            uint v_lo = d_ext[idx_lo];
+            if (b <= 16u) {
+                w[7u - q] = v_lo >> b;
+            } else {
+                uint v_hi = d_ext[idx_lo - 1u];
+                w[7u - q] = (v_lo >> b) | (v_hi << (32u - b));
+            }
+        }
+        half2 p0 = exl3_decode_pair_o1_tpl<IS_MUL1>(w[0], w[1], cb_id);
+        half2 p1 = exl3_decode_pair_o1_tpl<IS_MUL1>(w[2], w[3], cb_id);
+        half2 p2 = exl3_decode_pair_o1_tpl<IS_MUL1>(w[4], w[5], cb_id);
+        half2 p3 = exl3_decode_pair_o1_tpl<IS_MUL1>(w[6], w[7], cb_id);
+        if (IS_MUL1) {
+            a_lo = fma(float(p0.x), float(xl.x), a_lo);
+            a_lo = fma(float(p0.y), float(xl.y), a_lo);
+            a_lo = fma(float(p1.x), float(xh.x), a_lo);
+            a_lo = fma(float(p1.y), float(xh.y), a_lo);
+            a_hi = fma(float(p2.x), float(xl.x), a_hi);
+            a_hi = fma(float(p2.y), float(xl.y), a_hi);
+            a_hi = fma(float(p3.x), float(xh.x), a_hi);
+            a_hi = fma(float(p3.y), float(xh.y), a_hi);
+        } else {
+            c_lo = fma(p0, xl, c_lo);
+            c_lo = fma(p1, xh, c_lo);
+            c_hi = fma(p2, xl, c_hi);
+            c_hi = fma(p3, xh, c_hi);
+            if ((t4 & 1u) == 1u) {
+                a_lo += float(c_lo.x) + float(c_lo.y);
+                a_hi += float(c_hi.x) + float(c_hi.y);
+                c_lo = half2(0.0h);
+                c_hi = half2(0.0h);
+            }
+        }
+    }
 }
 
 template <bool IS_MUL1>
@@ -3090,8 +3248,8 @@ kernel void exl3_finish_gated_silu_prep_down_h16(
         as_type<ushort4>(half4(clamp(out_v, -65504.0f, 65504.0f)));
 }
 
-// Round 4 h16 EXL3 GEMV implementation reading x_rot_h16 (half) with O(1) 0x3C00u mul1 +
-// half2 vector FMAs flushed to FP32 every 2 K-tiles.
+// Round 6 8-lane streaming h16 EXL3 GEMV implementation reading x_rot_h16 (half) with O(1) zero-mean
+// (w - 1.5h) half2 FMAs flushed to FP32 every 4 K-tiles (zero live w[4] arrays, zero xor(1,2) shuffles).
 // k_splits <= 1: grid=(rows/128, 1, 1), TG=(128, 1, 1).
 // k_splits > 1:  grid=(ceil(n_tiles/2), k_splits, 1), TG=(128, 1, 1) -> 2 N-tiles/TG reusing x 2x.
 template <uint K_BITS, bool IS_MUL1>
@@ -3111,10 +3269,12 @@ inline void exl3_v12_gemv_coal_h16_impl(
 ) {
     uint n_tiles = p.rows >> 4u;
     uint k_tiles = p.cols >> 4u;
-    uint g = lane >> 2u;
-    uint t4 = lane & 3u;
-    uint t4_x2 = t4 << 1u;
+    uint sub = lane >> 3u;
+    uint l8 = lane & 7u;
+    uint prev_lane = (lane & ~7u) | ((l8 + 7u) & 7u);
     constexpr uint tile_words = K_BITS << 3u;
+    const float mul1_a = float(as_type<half>(ushort(0x1eeeu))) * 1024.0f;
+    const float mul1_b = exl3_o1_mul1_b(mul1_a);
 
     if (p.k_splits <= 1u) {
         uint row_blk = tg_pos.x;
@@ -3132,71 +3292,48 @@ inline void exl3_v12_gemv_coal_h16_impl(
         float acc0_a = 0.0f, acc1_a = 0.0f;
         float acc0_b = 0.0f, acc1_b = 0.0f;
         float x_sum = 0.0f;
-        uint tk = 0u;
-        for (; tk + 1u < k_tiles; tk += 2u) {
-            device const ushort* xp0 = x_rot_h16 + ulong(tk << 4u) + ulong(t4_x2);
-            half2 xl0 = *(reinterpret_cast<device const half2*>(xp0));
-            half2 xh0 = *(reinterpret_cast<device const half2*>(xp0 + 8u));
-            half2 xl1 = *(reinterpret_cast<device const half2*>(xp0 + 16u));
-            half2 xh1 = *(reinterpret_cast<device const half2*>(xp0 + 24u));
+        for (uint tk = sub; tk < k_tiles; tk += 4u) {
+            device const uint4* xp = reinterpret_cast<device const uint4*>(x_rot_h16 + ulong(tk << 4u));
+            uint4 x0 = xp[0];
+            uint4 x1 = xp[1];
+            half2 xl0 = as_type<half2>(x0.x), xl1 = as_type<half2>(x0.y), xl2 = as_type<half2>(x0.z), xl3 = as_type<half2>(x0.w);
+            half2 xh0 = as_type<half2>(x1.x), xh1 = as_type<half2>(x1.y), xh2 = as_type<half2>(x1.z), xh3 = as_type<half2>(x1.w);
             if (IS_MUL1) {
-                float2 xs = (float2(xl0) + float2(xh0)) + (float2(xl1) + float2(xh1));
-                x_sum += xs.x + xs.y;
-            }
-            if (has0) {
-                half2 w0[4], w1[4];
-                exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base0 + ulong(tk) * ulong(tile_words), lane, p.cb_id, w0);
-                exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base0 + ulong(tk + 1u) * ulong(tile_words), lane, p.cb_id, w1);
-                exl3_tile_accum2_h16<IS_MUL1>(w0, w1, xl0, xh0, xl1, xh1, acc0_a, acc1_a);
-            }
-            if (has1) {
-                half2 w0[4], w1[4];
-                exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base1 + ulong(tk) * ulong(tile_words), lane, p.cb_id, w0);
-                exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base1 + ulong(tk + 1u) * ulong(tile_words), lane, p.cb_id, w1);
-                exl3_tile_accum2_h16<IS_MUL1>(w0, w1, xl0, xh0, xl1, xh1, acc0_b, acc1_b);
-            }
-        }
-        for (; tk < k_tiles; ++tk) {
-            device const ushort* xp = x_rot_h16 + ulong(tk << 4u) + ulong(t4_x2);
-            half2 xl = *(reinterpret_cast<device const half2*>(xp));
-            half2 xh = *(reinterpret_cast<device const half2*>(xp + 8u));
-            if (IS_MUL1) {
-                float2 xs = float2(xl) + float2(xh);
+                float2 xs = (float2(xl0) + float2(xl1)) + (float2(xl2) + float2(xl3))
+                          + (float2(xh0) + float2(xh1)) + (float2(xh2) + float2(xh3));
                 x_sum += xs.x + xs.y;
             }
             ulong t_off = ulong(tk) * ulong(tile_words);
             if (has0) {
-                half2 wa[4];
-                exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base0 + t_off, lane, p.cb_id, wa);
-                exl3_tile_accum1_h16<IS_MUL1>(wa, xl, xh, acc0_a, acc1_a);
+                exl3_stream_lane8_o1_tpl<K_BITS, IS_MUL1>(
+                    base0 + t_off, l8, prev_lane, p.cb_id,
+                    xl0, xh0, xl1, xh1, xl2, xh2, xl3, xh3, acc0_a, acc1_a
+                );
             }
             if (has1) {
-                half2 wb[4];
-                exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base1 + t_off, lane, p.cb_id, wb);
-                exl3_tile_accum1_h16<IS_MUL1>(wb, xl, xh, acc0_b, acc1_b);
+                exl3_stream_lane8_o1_tpl<K_BITS, IS_MUL1>(
+                    base1 + t_off, l8, prev_lane, p.cb_id,
+                    xl0, xh0, xl1, xh1, xl2, xh2, xl3, xh3, acc0_b, acc1_b
+                );
             }
         }
         if (IS_MUL1) {
-            const float mul1_a = float(as_type<half>(ushort(0x1eeeu))) * 1024.0f;
-            const float mul1_b = float(as_type<half>(ushort(0xc931u)));
             float bx = mul1_b * x_sum;
             acc0_a = fma(acc0_a, mul1_a, bx);
             acc1_a = fma(acc1_a, mul1_a, bx);
             acc0_b = fma(acc0_b, mul1_a, bx);
             acc1_b = fma(acc1_b, mul1_a, bx);
         }
-        for (uint mask = 1u; mask <= 2u; mask <<= 1u) {
-            acc0_a += simd_shuffle_xor(acc0_a, ushort(mask));
-            acc1_a += simd_shuffle_xor(acc1_a, ushort(mask));
-            acc0_b += simd_shuffle_xor(acc0_b, ushort(mask));
-            acc1_b += simd_shuffle_xor(acc1_b, ushort(mask));
-        }
-        if (t4 == 0u) {
+        acc0_a += simd_shuffle_xor(acc0_a, 8u); acc0_a += simd_shuffle_xor(acc0_a, 16u);
+        acc1_a += simd_shuffle_xor(acc1_a, 8u); acc1_a += simd_shuffle_xor(acc1_a, 16u);
+        acc0_b += simd_shuffle_xor(acc0_b, 8u); acc0_b += simd_shuffle_xor(acc0_b, 16u);
+        acc1_b += simd_shuffle_xor(acc1_b, 8u); acc1_b += simd_shuffle_xor(acc1_b, 16u);
+        if (sub == 0u) {
             uint base = sg_id << 5u;
-            sm[base + g] = acc0_a;
-            sm[base + g + 8u] = acc1_a;
-            sm[base + g + 16u] = acc0_b;
-            sm[base + g + 24u] = acc1_b;
+            sm[base + l8] = acc0_a;
+            sm[base + l8 + 8u] = acc1_a;
+            sm[base + l8 + 16u] = acc0_b;
+            sm[base + l8 + 24u] = acc1_b;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg_id == 0u) {
@@ -3234,67 +3371,46 @@ inline void exl3_v12_gemv_coal_h16_impl(
     float acc0_a = 0.0f, acc1_a = 0.0f;
     float acc0_b = 0.0f, acc1_b = 0.0f;
     float x_sum = 0.0f;
-    uint tk = tk_begin + sg_id;
-    for (; tk + 4u < tk_end; tk += 8u) {
-        device const ushort* xp0 = x_rot_h16 + ulong(tk << 4u) + ulong(t4_x2);
-        device const ushort* xp1 = x_rot_h16 + ulong((tk + 4u) << 4u) + ulong(t4_x2);
-        half2 xl0 = *(reinterpret_cast<device const half2*>(xp0));
-        half2 xh0 = *(reinterpret_cast<device const half2*>(xp0 + 8u));
-        half2 xl1 = *(reinterpret_cast<device const half2*>(xp1));
-        half2 xh1 = *(reinterpret_cast<device const half2*>(xp1 + 8u));
+    for (uint tk = tk_begin + sg_id * 4u + sub; tk < tk_end; tk += 16u) {
+        device const uint4* xp = reinterpret_cast<device const uint4*>(x_rot_h16 + ulong(tk << 4u));
+        uint4 x0 = xp[0];
+        uint4 x1 = xp[1];
+        half2 xl0 = as_type<half2>(x0.x), xl1 = as_type<half2>(x0.y), xl2 = as_type<half2>(x0.z), xl3 = as_type<half2>(x0.w);
+        half2 xh0 = as_type<half2>(x1.x), xh1 = as_type<half2>(x1.y), xh2 = as_type<half2>(x1.z), xh3 = as_type<half2>(x1.w);
         if (IS_MUL1) {
-            float2 xs = (float2(xl0) + float2(xh0)) + (float2(xl1) + float2(xh1));
+            float2 xs = (float2(xl0) + float2(xl1)) + (float2(xl2) + float2(xl3))
+                      + (float2(xh0) + float2(xh1)) + (float2(xh2) + float2(xh3));
             x_sum += xs.x + xs.y;
         }
-        half2 wa0[4], wa1[4];
-        exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(tn0_base + ulong(tk) * ulong(tile_words), lane, p.cb_id, wa0);
-        exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(tn0_base + ulong(tk + 4u) * ulong(tile_words), lane, p.cb_id, wa1);
-        exl3_tile_accum2_h16<IS_MUL1>(wa0, wa1, xl0, xh0, xl1, xh1, acc0_a, acc1_a);
+        ulong t_off = ulong(tk) * ulong(tile_words);
+        exl3_stream_lane8_o1_tpl<K_BITS, IS_MUL1>(
+            tn0_base + t_off, l8, prev_lane, p.cb_id,
+            xl0, xh0, xl1, xh1, xl2, xh2, xl3, xh3, acc0_a, acc1_a
+        );
         if (has1) {
-            half2 wb0[4], wb1[4];
-            exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(tn1_base + ulong(tk) * ulong(tile_words), lane, p.cb_id, wb0);
-            exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(tn1_base + ulong(tk + 4u) * ulong(tile_words), lane, p.cb_id, wb1);
-            exl3_tile_accum2_h16<IS_MUL1>(wb0, wb1, xl0, xh0, xl1, xh1, acc0_b, acc1_b);
-        }
-    }
-    for (; tk < tk_end; tk += 4u) {
-        device const ushort* xp = x_rot_h16 + ulong(tk << 4u) + ulong(t4_x2);
-        half2 xl = *(reinterpret_cast<device const half2*>(xp));
-        half2 xh = *(reinterpret_cast<device const half2*>(xp + 8u));
-        if (IS_MUL1) {
-            float2 xs = float2(xl) + float2(xh);
-            x_sum += xs.x + xs.y;
-        }
-        half2 wa[4];
-        exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(tn0_base + ulong(tk) * ulong(tile_words), lane, p.cb_id, wa);
-        exl3_tile_accum1_h16<IS_MUL1>(wa, xl, xh, acc0_a, acc1_a);
-        if (has1) {
-            half2 wb[4];
-            exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(tn1_base + ulong(tk) * ulong(tile_words), lane, p.cb_id, wb);
-            exl3_tile_accum1_h16<IS_MUL1>(wb, xl, xh, acc0_b, acc1_b);
+            exl3_stream_lane8_o1_tpl<K_BITS, IS_MUL1>(
+                tn1_base + t_off, l8, prev_lane, p.cb_id,
+                xl0, xh0, xl1, xh1, xl2, xh2, xl3, xh3, acc0_b, acc1_b
+            );
         }
     }
     if (IS_MUL1) {
-        const float mul1_a = float(as_type<half>(ushort(0x1eeeu))) * 1024.0f;
-        const float mul1_b = float(as_type<half>(ushort(0xc931u)));
         float bx = mul1_b * x_sum;
         acc0_a = fma(acc0_a, mul1_a, bx);
         acc1_a = fma(acc1_a, mul1_a, bx);
         acc0_b = fma(acc0_b, mul1_a, bx);
         acc1_b = fma(acc1_b, mul1_a, bx);
     }
-    for (uint mask = 1u; mask <= 2u; mask <<= 1u) {
-        acc0_a += simd_shuffle_xor(acc0_a, ushort(mask));
-        acc1_a += simd_shuffle_xor(acc1_a, ushort(mask));
-        acc0_b += simd_shuffle_xor(acc0_b, ushort(mask));
-        acc1_b += simd_shuffle_xor(acc1_b, ushort(mask));
-    }
-    if (t4 == 0u) {
+    acc0_a += simd_shuffle_xor(acc0_a, 8u); acc0_a += simd_shuffle_xor(acc0_a, 16u);
+    acc1_a += simd_shuffle_xor(acc1_a, 8u); acc1_a += simd_shuffle_xor(acc1_a, 16u);
+    acc0_b += simd_shuffle_xor(acc0_b, 8u); acc0_b += simd_shuffle_xor(acc0_b, 16u);
+    acc1_b += simd_shuffle_xor(acc1_b, 8u); acc1_b += simd_shuffle_xor(acc1_b, 16u);
+    if (sub == 0u) {
         uint base = sg_id << 5u;
-        sm[base + g] = acc0_a;
-        sm[base + g + 8u] = acc1_a;
-        sm[base + g + 16u] = acc0_b;
-        sm[base + g + 24u] = acc1_b;
+        sm[base + l8] = acc0_a;
+        sm[base + l8 + 8u] = acc1_a;
+        sm[base + l8 + 16u] = acc0_b;
+        sm[base + l8 + 24u] = acc1_b;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < 32u) {
@@ -3305,6 +3421,136 @@ inline void exl3_v12_gemv_coal_h16_impl(
             float sum = sm[off] + sm[32u + off] + sm[64u + off] + sm[96u + off];
             out_f32[ulong(ks) * ulong(p.rows) + ulong((tn0 + tn_loc) * 16u + r_loc)] = sum;
         }
+    }
+}
+
+// Round 6 TG=256 1-N-tile/TG winner (87.6% DRAM roof on mcg, 1024 occ on mul1):
+// k_splits <= 1: grid=(rows/128, 1, 1), TG=(256, 1, 1) -> 1 SG per N-tile, 8 lanes/K-tile.
+// k_splits > 1:  grid=(n_tiles, k_splits, 1), TG=(256, 1, 1) -> 1 N-tile/TG, 32 K-tiles/step.
+template <uint K_BITS, bool IS_MUL1>
+inline void exl3_v12_gemv_u4_1nt_impl(
+    device const ushort* x_rot_h16,
+    device const uint* trellis_tn_u32,
+    device const ushort* svh_f16,
+    device ushort* out_bf16,
+    device float* out_f32,
+    device const ushort* res_bf16,
+    constant MslExl3LinearParams& p,
+    threadgroup float* sm,
+    uint tid,
+    uint2 tg_pos,
+    uint sg_id,
+    uint lane
+) {
+    uint n_tiles = p.rows >> 4u;
+    uint k_tiles = p.cols >> 4u;
+    uint sub = lane >> 3u;
+    uint l8 = lane & 7u;
+    uint prev_lane = (lane & ~7u) | ((l8 + 7u) & 7u);
+    constexpr uint tile_words = K_BITS << 3u;
+    const float mul1_a = float(as_type<half>(ushort(0x1eeeu))) * 1024.0f;
+    const float mul1_b = exl3_o1_mul1_b(mul1_a);
+
+    if (p.k_splits <= 1u) {
+        uint row_blk = tg_pos.x;
+        uint r_base = row_blk << 7u;
+        if (r_base >= p.rows) {
+            return;
+        }
+        uint tn = (row_blk << 3u) + sg_id;
+        float a_lo = 0.0f, a_hi = 0.0f, x_sum = 0.0f;
+        if (tn < n_tiles) {
+            device const uint* row_base = trellis_tn_u32 + ulong(tn) * ulong(k_tiles) * ulong(tile_words);
+            for (uint tk = sub; tk < k_tiles; tk += 4u) {
+                device const uint4* xp = reinterpret_cast<device const uint4*>(x_rot_h16 + ulong(tk << 4u));
+                uint4 x0 = xp[0];
+                uint4 x1 = xp[1];
+                half2 xl0 = as_type<half2>(x0.x), xl1 = as_type<half2>(x0.y), xl2 = as_type<half2>(x0.z), xl3 = as_type<half2>(x0.w);
+                half2 xh0 = as_type<half2>(x1.x), xh1 = as_type<half2>(x1.y), xh2 = as_type<half2>(x1.z), xh3 = as_type<half2>(x1.w);
+                if (IS_MUL1) {
+                    float2 xs = (float2(xl0) + float2(xl1)) + (float2(xl2) + float2(xl3))
+                              + (float2(xh0) + float2(xh1)) + (float2(xh2) + float2(xh3));
+                    x_sum += xs.x + xs.y;
+                }
+                exl3_stream_lane8_o1_tpl<K_BITS, IS_MUL1>(
+                    row_base + ulong(tk) * ulong(tile_words), l8, prev_lane, p.cb_id,
+                    xl0, xh0, xl1, xh1, xl2, xh2, xl3, xh3, a_lo, a_hi
+                );
+            }
+            if (IS_MUL1) {
+                float bx = mul1_b * x_sum;
+                a_lo = fma(a_lo, mul1_a, bx);
+                a_hi = fma(a_hi, mul1_a, bx);
+            }
+            a_lo += simd_shuffle_xor(a_lo, 8u); a_lo += simd_shuffle_xor(a_lo, 16u);
+            a_hi += simd_shuffle_xor(a_hi, 8u); a_hi += simd_shuffle_xor(a_hi, 16u);
+        }
+        if (sub == 0u) {
+            sm[(sg_id << 4u) + l8] = a_lo;
+            sm[(sg_id << 4u) + l8 + 8u] = a_hi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0u) {
+            uint r_glob = r_base + (lane << 2u);
+            float4 yv = *(reinterpret_cast<threadgroup const float4*>(sm + (lane << 2u)));
+            warp_fwht128_4x(lane, yv);
+            float4 sv = float4(as_type<half4>(*(reinterpret_cast<device const ushort4*>(svh_f16 + r_glob))));
+            yv *= sv;
+            if (p.epilogue == 1u) {
+                *(reinterpret_cast<device float4*>(out_f32 + r_glob)) = yv;
+            } else if (p.epilogue == 4u) {
+                float4 rv = bf16x4_to_f32x4(*(reinterpret_cast<device const ushort4*>(res_bf16 + r_glob)));
+                store_bf16x4(out_bf16, r_glob, yv + rv);
+            } else {
+                store_bf16x4(out_bf16, r_glob, yv);
+            }
+        }
+        return;
+    }
+
+    uint tn = tg_pos.x;
+    uint ks = tg_pos.y;
+    if (tn >= n_tiles || ks >= p.k_splits) {
+        return;
+    }
+    uint tiles_per_split = (k_tiles + p.k_splits - 1u) / p.k_splits;
+    uint tk_begin = ks * tiles_per_split;
+    uint tk_end = min(tk_begin + tiles_per_split, k_tiles);
+    device const uint* row_base = trellis_tn_u32 + ulong(tn) * ulong(k_tiles) * ulong(tile_words);
+
+    float a_lo = 0.0f, a_hi = 0.0f, x_sum = 0.0f;
+    for (uint tk = tk_begin + sg_id * 4u + sub; tk < tk_end; tk += 32u) {
+        device const uint4* xp = reinterpret_cast<device const uint4*>(x_rot_h16 + ulong(tk << 4u));
+        uint4 x0 = xp[0];
+        uint4 x1 = xp[1];
+        half2 xl0 = as_type<half2>(x0.x), xl1 = as_type<half2>(x0.y), xl2 = as_type<half2>(x0.z), xl3 = as_type<half2>(x0.w);
+        half2 xh0 = as_type<half2>(x1.x), xh1 = as_type<half2>(x1.y), xh2 = as_type<half2>(x1.z), xh3 = as_type<half2>(x1.w);
+        if (IS_MUL1) {
+            float2 xs = (float2(xl0) + float2(xl1)) + (float2(xl2) + float2(xl3))
+                      + (float2(xh0) + float2(xh1)) + (float2(xh2) + float2(xh3));
+            x_sum += xs.x + xs.y;
+        }
+        exl3_stream_lane8_o1_tpl<K_BITS, IS_MUL1>(
+            row_base + ulong(tk) * ulong(tile_words), l8, prev_lane, p.cb_id,
+            xl0, xh0, xl1, xh1, xl2, xh2, xl3, xh3, a_lo, a_hi
+        );
+    }
+    if (IS_MUL1) {
+        float bx = mul1_b * x_sum;
+        a_lo = fma(a_lo, mul1_a, bx);
+        a_hi = fma(a_hi, mul1_a, bx);
+    }
+    a_lo += simd_shuffle_xor(a_lo, 8u); a_lo += simd_shuffle_xor(a_lo, 16u);
+    a_hi += simd_shuffle_xor(a_hi, 8u); a_hi += simd_shuffle_xor(a_hi, 16u);
+    if (sub == 0u) {
+        sm[(sg_id << 4u) + l8] = a_lo;
+        sm[(sg_id << 4u) + l8 + 8u] = a_hi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 16u) {
+        float tot = sm[tid] + sm[16u + tid] + sm[32u + tid] + sm[48u + tid]
+                  + sm[64u + tid] + sm[80u + tid] + sm[96u + tid] + sm[112u + tid];
+        out_f32[ulong(ks) * ulong(p.rows) + ulong(tn * 16u + tid)] = tot;
     }
 }
 "#,
@@ -3329,6 +3575,26 @@ kernel void exl3_v12_gemv_coal_h16_k{k}_m{m}(
 ) {{
     threadgroup float sm[128];
     exl3_v12_gemv_coal_h16_impl<{k}u, {is_mul1}>(
+        x_rot_h16, trellis_tn_u32, svh_f16, out_bf16, out_f32, res_bf16,
+        p, sm, tid, tg_pos, sg_id, lane
+    );
+}}
+
+kernel void exl3_v12_gemv_u4_1nt_k{k}_m{m}(
+    device const ushort* x_rot_h16 [[buffer(0)]],
+    device const uint* trellis_tn_u32 [[buffer(1)]],
+    device const ushort* svh_f16 [[buffer(2)]],
+    device ushort* out_bf16 [[buffer(3)]],
+    device float* out_f32 [[buffer(4)]],
+    device const ushort* res_bf16 [[buffer(5)]],
+    constant MslExl3LinearParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {{
+    threadgroup float sm[128];
+    exl3_v12_gemv_u4_1nt_impl<{k}u, {is_mul1}>(
         x_rot_h16, trellis_tn_u32, svh_f16, out_bf16, out_f32, res_bf16,
         p, sm, tid, tg_pos, sg_id, lane
     );
@@ -3484,12 +3750,14 @@ kernel void exl3_v12_gemv_coal_h16_generic(
     }
 }
 
-// Round 4 T=1 interleaved [tn, tk, 2] gate+up implementation with x_rot_h16 + O(1) 0x3C00u mul1.
+// Round 6 8-lane streaming T=1 interleaved [tn, tk, 2] gate+up implementation with x_rot_h16 + O(1)
+// zero-mean (w - 1.5h) half2 FMAs (0 live w[4] arrays, 0 xor(1,2)).
 // p._pad0 <= 1: grid=(inter/128, 1, 1), TG=(256, 1, 1). If p._pad1 != 0, also fuses down_suh +
 // WHT-128 directly into out_bf16 (as down_x_rot_h16 half4); else writes BF16 SiLU/GeLU(g)*u.
-// p._pad0 > 1:  grid=(inter/16, k_splits, 1), TG=(128, 1, 1) -> writes gate_part_f32 / up_part_f32.
-template <uint K_BITS, bool IS_MUL1>
-inline void exl3_gated_coal_t1_interleaved_impl(
+// p._pad0 > 1 (coal_t1_interleaved): grid=(inter/16, k_splits, 1), TG=(128, 1, 1).
+// p._pad0 > 1 (gated_u4_1nt):        grid=(inter/16, k_splits, 1), TG=(256, 1, 1) -> Round 6 winner.
+template <uint K_BITS, bool IS_MUL1, uint SPLIT_SG>
+inline void exl3_gated_coal_t1_interleaved_tpl(
     device const ushort* x_gate_rot_h16,
     device const ushort* x_up_rot_h16,
     device const uint* gate_up_trellis_tn,
@@ -3510,12 +3778,14 @@ inline void exl3_gated_coal_t1_interleaved_impl(
     uint k_splits = max(p._pad0, 1u);
     uint n_tiles = p.inter >> 4u;
     uint k_tiles = p.cols >> 4u;
-    uint g = lane >> 2u;
-    uint t4 = lane & 3u;
-    uint t4_x2 = t4 << 1u;
+    uint sub = lane >> 3u;
+    uint l8 = lane & 7u;
+    uint prev_lane = (lane & ~7u) | ((l8 + 7u) & 7u);
     constexpr uint tile_words = K_BITS << 3u;
     constexpr uint pair_words = tile_words << 1u;
     uint act_kind = (p.epilogue == 2u) ? 0u : ((p.epilogue == 3u) ? 1u : 2u);
+    const float mul1_a = float(as_type<half>(ushort(0x1eeeu))) * 1024.0f;
+    const float mul1_b = exl3_o1_mul1_b(mul1_a);
 
     if (k_splits <= 1u) {
         uint row_blk = tg_pos.x;
@@ -3528,57 +3798,34 @@ inline void exl3_gated_coal_t1_interleaved_impl(
         float xg_sum = 0.0f, xu_sum = 0.0f;
         if (tn < n_tiles) {
             device const uint* row_base = gate_up_trellis_tn + ulong(tn) * ulong(k_tiles) * ulong(pair_words);
-            uint tk = 0u;
-            for (; tk + 1u < k_tiles; tk += 2u) {
-                ulong x_off0 = ulong(tk << 4u) + ulong(t4_x2);
-                half2 xgl0 = *(reinterpret_cast<device const half2*>(x_gate_rot_h16 + x_off0));
-                half2 xgh0 = *(reinterpret_cast<device const half2*>(x_gate_rot_h16 + x_off0 + 8u));
-                half2 xul0 = *(reinterpret_cast<device const half2*>(x_up_rot_h16 + x_off0));
-                half2 xuh0 = *(reinterpret_cast<device const half2*>(x_up_rot_h16 + x_off0 + 8u));
-                half2 xgl1 = *(reinterpret_cast<device const half2*>(x_gate_rot_h16 + x_off0 + 16u));
-                half2 xgh1 = *(reinterpret_cast<device const half2*>(x_gate_rot_h16 + x_off0 + 24u));
-                half2 xul1 = *(reinterpret_cast<device const half2*>(x_up_rot_h16 + x_off0 + 16u));
-                half2 xuh1 = *(reinterpret_cast<device const half2*>(x_up_rot_h16 + x_off0 + 24u));
-
-                device const uint* p0 = row_base + ulong(tk) * ulong(pair_words);
-                device const uint* p1 = p0 + pair_words;
-                half2 wg0[4], wg1[4], wu0[4], wu1[4];
-                exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(p0, lane, p.gate_cb_id, wg0);
-                exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(p0 + tile_words, lane, p.up_cb_id, wu0);
-                exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(p1, lane, p.gate_cb_id, wg1);
-                exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(p1 + tile_words, lane, p.up_cb_id, wu1);
-
-                exl3_tile_accum2_h16<IS_MUL1>(wg0, wg1, xgl0, xgh0, xgl1, xgh1, ag0, ag1);
-                exl3_tile_accum2_h16<IS_MUL1>(wu0, wu1, xul0, xuh0, xul1, xuh1, au0, au1);
+            for (uint tk = sub; tk < k_tiles; tk += 4u) {
+                device const uint4* xg4 = reinterpret_cast<device const uint4*>(x_gate_rot_h16 + ulong(tk << 4u));
+                device const uint4* xu4 = reinterpret_cast<device const uint4*>(x_up_rot_h16 + ulong(tk << 4u));
+                uint4 gx0 = xg4[0], gx1 = xg4[1];
+                uint4 ux0 = xu4[0], ux1 = xu4[1];
+                half2 xgl0 = as_type<half2>(gx0.x), xgl1 = as_type<half2>(gx0.y), xgl2 = as_type<half2>(gx0.z), xgl3 = as_type<half2>(gx0.w);
+                half2 xgh0 = as_type<half2>(gx1.x), xgh1 = as_type<half2>(gx1.y), xgh2 = as_type<half2>(gx1.z), xgh3 = as_type<half2>(gx1.w);
+                half2 xul0 = as_type<half2>(ux0.x), xul1 = as_type<half2>(ux0.y), xul2 = as_type<half2>(ux0.z), xul3 = as_type<half2>(ux0.w);
+                half2 xuh0 = as_type<half2>(ux1.x), xuh1 = as_type<half2>(ux1.y), xuh2 = as_type<half2>(ux1.z), xuh3 = as_type<half2>(ux1.w);
                 if (IS_MUL1) {
-                    float2 xgs = (float2(xgl0) + float2(xgh0)) + (float2(xgl1) + float2(xgh1));
-                    float2 xus = (float2(xul0) + float2(xuh0)) + (float2(xul1) + float2(xuh1));
+                    float2 xgs = (float2(xgl0) + float2(xgl1)) + (float2(xgl2) + float2(xgl3))
+                               + (float2(xgh0) + float2(xgh1)) + (float2(xgh2) + float2(xgh3));
+                    float2 xus = (float2(xul0) + float2(xul1)) + (float2(xul2) + float2(xul3))
+                               + (float2(xuh0) + float2(xuh1)) + (float2(xuh2) + float2(xuh3));
                     xg_sum += xgs.x + xgs.y;
                     xu_sum += xus.x + xus.y;
                 }
-            }
-            for (; tk < k_tiles; ++tk) {
-                ulong x_off = ulong(tk << 4u) + ulong(t4_x2);
-                half2 xgl = *(reinterpret_cast<device const half2*>(x_gate_rot_h16 + x_off));
-                half2 xgh = *(reinterpret_cast<device const half2*>(x_gate_rot_h16 + x_off + 8u));
-                half2 xul = *(reinterpret_cast<device const half2*>(x_up_rot_h16 + x_off));
-                half2 xuh = *(reinterpret_cast<device const half2*>(x_up_rot_h16 + x_off + 8u));
                 device const uint* tp = row_base + ulong(tk) * ulong(pair_words);
-                half2 wg[4], wu[4];
-                exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(tp, lane, p.gate_cb_id, wg);
-                exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(tp + tile_words, lane, p.up_cb_id, wu);
-                exl3_tile_accum1_h16<IS_MUL1>(wg, xgl, xgh, ag0, ag1);
-                exl3_tile_accum1_h16<IS_MUL1>(wu, xul, xuh, au0, au1);
-                if (IS_MUL1) {
-                    float2 xgs = float2(xgl) + float2(xgh);
-                    float2 xus = float2(xul) + float2(xuh);
-                    xg_sum += xgs.x + xgs.y;
-                    xu_sum += xus.x + xus.y;
-                }
+                exl3_stream_lane8_o1_tpl<K_BITS, IS_MUL1>(
+                    tp, l8, prev_lane, p.gate_cb_id,
+                    xgl0, xgh0, xgl1, xgh1, xgl2, xgh2, xgl3, xgh3, ag0, ag1
+                );
+                exl3_stream_lane8_o1_tpl<K_BITS, IS_MUL1>(
+                    tp + tile_words, l8, prev_lane, p.up_cb_id,
+                    xul0, xuh0, xul1, xuh1, xul2, xuh2, xul3, xuh3, au0, au1
+                );
             }
             if (IS_MUL1) {
-                const float mul1_a = float(as_type<half>(ushort(0x1eeeu))) * 1024.0f;
-                const float mul1_b = float(as_type<half>(ushort(0xc931u)));
                 float bg = mul1_b * xg_sum;
                 float bu = mul1_b * xu_sum;
                 ag0 = fma(ag0, mul1_a, bg);
@@ -3587,18 +3834,16 @@ inline void exl3_gated_coal_t1_interleaved_impl(
                 au1 = fma(au1, mul1_a, bu);
             }
         }
-        for (uint mask = 1u; mask <= 2u; mask <<= 1u) {
-            ag0 += simd_shuffle_xor(ag0, ushort(mask));
-            ag1 += simd_shuffle_xor(ag1, ushort(mask));
-            au0 += simd_shuffle_xor(au0, ushort(mask));
-            au1 += simd_shuffle_xor(au1, ushort(mask));
-        }
-        if (t4 == 0u) {
+        ag0 += simd_shuffle_xor(ag0, 8u); ag0 += simd_shuffle_xor(ag0, 16u);
+        ag1 += simd_shuffle_xor(ag1, 8u); ag1 += simd_shuffle_xor(ag1, 16u);
+        au0 += simd_shuffle_xor(au0, 8u); au0 += simd_shuffle_xor(au0, 16u);
+        au1 += simd_shuffle_xor(au1, 8u); au1 += simd_shuffle_xor(au1, 16u);
+        if (sub == 0u) {
             uint row_off = sg_id << 4u;
-            sm_g[row_off + g] = ag0;
-            sm_g[row_off + g + 8u] = ag1;
-            sm_u[row_off + g] = au0;
-            sm_u[row_off + g + 8u] = au1;
+            sm_g[row_off + l8] = ag0;
+            sm_g[row_off + l8 + 8u] = ag1;
+            sm_u[row_off + l8] = au0;
+            sm_u[row_off + l8 + 8u] = au1;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg_id == 0u) {
@@ -3639,58 +3884,35 @@ inline void exl3_gated_coal_t1_interleaved_impl(
 
     float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
     float xg_sum = 0.0f, xu_sum = 0.0f;
-    uint tk = tk_begin + sg_id;
-    for (; tk + 4u < tk_end; tk += 8u) {
-        ulong x_off0 = ulong(tk << 4u) + ulong(t4_x2);
-        ulong x_off1 = ulong((tk + 4u) << 4u) + ulong(t4_x2);
-        half2 xgl0 = *(reinterpret_cast<device const half2*>(x_gate_rot_h16 + x_off0));
-        half2 xgh0 = *(reinterpret_cast<device const half2*>(x_gate_rot_h16 + x_off0 + 8u));
-        half2 xul0 = *(reinterpret_cast<device const half2*>(x_up_rot_h16 + x_off0));
-        half2 xuh0 = *(reinterpret_cast<device const half2*>(x_up_rot_h16 + x_off0 + 8u));
-        half2 xgl1 = *(reinterpret_cast<device const half2*>(x_gate_rot_h16 + x_off1));
-        half2 xgh1 = *(reinterpret_cast<device const half2*>(x_gate_rot_h16 + x_off1 + 8u));
-        half2 xul1 = *(reinterpret_cast<device const half2*>(x_up_rot_h16 + x_off1));
-        half2 xuh1 = *(reinterpret_cast<device const half2*>(x_up_rot_h16 + x_off1 + 8u));
-
-        device const uint* p0 = row_base + ulong(tk) * ulong(pair_words);
-        device const uint* p1 = row_base + ulong(tk + 4u) * ulong(pair_words);
-        half2 wg0[4], wg1[4], wu0[4], wu1[4];
-        exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(p0, lane, p.gate_cb_id, wg0);
-        exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(p0 + tile_words, lane, p.up_cb_id, wu0);
-        exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(p1, lane, p.gate_cb_id, wg1);
-        exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(p1 + tile_words, lane, p.up_cb_id, wu1);
-
-        exl3_tile_accum2_h16<IS_MUL1>(wg0, wg1, xgl0, xgh0, xgl1, xgh1, ag0, ag1);
-        exl3_tile_accum2_h16<IS_MUL1>(wu0, wu1, xul0, xuh0, xul1, xuh1, au0, au1);
+    constexpr uint stride_k = SPLIT_SG << 2u;
+    for (uint tk = tk_begin + sg_id * 4u + sub; tk < tk_end; tk += stride_k) {
+        device const uint4* xg4 = reinterpret_cast<device const uint4*>(x_gate_rot_h16 + ulong(tk << 4u));
+        device const uint4* xu4 = reinterpret_cast<device const uint4*>(x_up_rot_h16 + ulong(tk << 4u));
+        uint4 gx0 = xg4[0], gx1 = xg4[1];
+        uint4 ux0 = xu4[0], ux1 = xu4[1];
+        half2 xgl0 = as_type<half2>(gx0.x), xgl1 = as_type<half2>(gx0.y), xgl2 = as_type<half2>(gx0.z), xgl3 = as_type<half2>(gx0.w);
+        half2 xgh0 = as_type<half2>(gx1.x), xgh1 = as_type<half2>(gx1.y), xgh2 = as_type<half2>(gx1.z), xgh3 = as_type<half2>(gx1.w);
+        half2 xul0 = as_type<half2>(ux0.x), xul1 = as_type<half2>(ux0.y), xul2 = as_type<half2>(ux0.z), xul3 = as_type<half2>(ux0.w);
+        half2 xuh0 = as_type<half2>(ux1.x), xuh1 = as_type<half2>(ux1.y), xuh2 = as_type<half2>(ux1.z), xuh3 = as_type<half2>(ux1.w);
         if (IS_MUL1) {
-            float2 xgs = (float2(xgl0) + float2(xgh0)) + (float2(xgl1) + float2(xgh1));
-            float2 xus = (float2(xul0) + float2(xuh0)) + (float2(xul1) + float2(xuh1));
+            float2 xgs = (float2(xgl0) + float2(xgl1)) + (float2(xgl2) + float2(xgl3))
+                       + (float2(xgh0) + float2(xgh1)) + (float2(xgh2) + float2(xgh3));
+            float2 xus = (float2(xul0) + float2(xul1)) + (float2(xul2) + float2(xul3))
+                       + (float2(xuh0) + float2(xuh1)) + (float2(xuh2) + float2(xuh3));
             xg_sum += xgs.x + xgs.y;
             xu_sum += xus.x + xus.y;
         }
-    }
-    for (; tk < tk_end; tk += 4u) {
-        ulong x_off = ulong(tk << 4u) + ulong(t4_x2);
-        half2 xgl = *(reinterpret_cast<device const half2*>(x_gate_rot_h16 + x_off));
-        half2 xgh = *(reinterpret_cast<device const half2*>(x_gate_rot_h16 + x_off + 8u));
-        half2 xul = *(reinterpret_cast<device const half2*>(x_up_rot_h16 + x_off));
-        half2 xuh = *(reinterpret_cast<device const half2*>(x_up_rot_h16 + x_off + 8u));
         device const uint* tp = row_base + ulong(tk) * ulong(pair_words);
-        half2 wg[4], wu[4];
-        exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(tp, lane, p.gate_cb_id, wg);
-        exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(tp + tile_words, lane, p.up_cb_id, wu);
-        exl3_tile_accum1_h16<IS_MUL1>(wg, xgl, xgh, ag0, ag1);
-        exl3_tile_accum1_h16<IS_MUL1>(wu, xul, xuh, au0, au1);
-        if (IS_MUL1) {
-            float2 xgs = float2(xgl) + float2(xgh);
-            float2 xus = float2(xul) + float2(xuh);
-            xg_sum += xgs.x + xgs.y;
-            xu_sum += xus.x + xus.y;
-        }
+        exl3_stream_lane8_o1_tpl<K_BITS, IS_MUL1>(
+            tp, l8, prev_lane, p.gate_cb_id,
+            xgl0, xgh0, xgl1, xgh1, xgl2, xgh2, xgl3, xgh3, ag0, ag1
+        );
+        exl3_stream_lane8_o1_tpl<K_BITS, IS_MUL1>(
+            tp + tile_words, l8, prev_lane, p.up_cb_id,
+            xul0, xuh0, xul1, xuh1, xul2, xuh2, xul3, xuh3, au0, au1
+        );
     }
     if (IS_MUL1) {
-        const float mul1_a = float(as_type<half>(ushort(0x1eeeu))) * 1024.0f;
-        const float mul1_b = float(as_type<half>(ushort(0xc931u)));
         float bg = mul1_b * xg_sum;
         float bu = mul1_b * xu_sum;
         ag0 = fma(ag0, mul1_a, bg);
@@ -3698,23 +3920,26 @@ inline void exl3_gated_coal_t1_interleaved_impl(
         au0 = fma(au0, mul1_a, bu);
         au1 = fma(au1, mul1_a, bu);
     }
-    for (uint mask = 1u; mask <= 2u; mask <<= 1u) {
-        ag0 += simd_shuffle_xor(ag0, ushort(mask));
-        ag1 += simd_shuffle_xor(ag1, ushort(mask));
-        au0 += simd_shuffle_xor(au0, ushort(mask));
-        au1 += simd_shuffle_xor(au1, ushort(mask));
-    }
-    if (t4 == 0u) {
+    ag0 += simd_shuffle_xor(ag0, 8u); ag0 += simd_shuffle_xor(ag0, 16u);
+    ag1 += simd_shuffle_xor(ag1, 8u); ag1 += simd_shuffle_xor(ag1, 16u);
+    au0 += simd_shuffle_xor(au0, 8u); au0 += simd_shuffle_xor(au0, 16u);
+    au1 += simd_shuffle_xor(au1, 8u); au1 += simd_shuffle_xor(au1, 16u);
+    if (sub == 0u) {
         uint row_off = sg_id << 4u;
-        sm_g[row_off + g] = ag0;
-        sm_g[row_off + g + 8u] = ag1;
-        sm_u[row_off + g] = au0;
-        sm_u[row_off + g + 8u] = au1;
+        sm_g[row_off + l8] = ag0;
+        sm_g[row_off + l8 + 8u] = ag1;
+        sm_u[row_off + l8] = au0;
+        sm_u[row_off + l8 + 8u] = au1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < 16u) {
-        float sg_sum = sm_g[tid] + sm_g[16u + tid] + sm_g[32u + tid] + sm_g[48u + tid];
-        float su_sum = sm_u[tid] + sm_u[16u + tid] + sm_u[32u + tid] + sm_u[48u + tid];
+        float sg_sum = 0.0f;
+        float su_sum = 0.0f;
+        #pragma unroll
+        for (uint s = 0u; s < SPLIT_SG; ++s) {
+            sg_sum += sm_g[(s << 4u) + tid];
+            su_sum += sm_u[(s << 4u) + tid];
+        }
         ulong dst_idx = ulong(ks) * ulong(p.inter) + ulong(tn * 16u + tid);
         gate_part_f32[dst_idx] = sg_sum;
         up_part_f32[dst_idx] = su_sum;
@@ -3745,7 +3970,32 @@ kernel void exl3_gated_coal_t1_interleaved_k{k}_m{m}(
 ) {{
     threadgroup float sm_g[128];
     threadgroup float sm_u[128];
-    exl3_gated_coal_t1_interleaved_impl<{k}u, {is_mul1}>(
+    exl3_gated_coal_t1_interleaved_tpl<{k}u, {is_mul1}, 4u>(
+        x_gate_rot_h16, x_up_rot_h16, gate_up_trellis_tn, gate_svh, up_svh,
+        down_suh, out_bf16, gate_part_f32, up_part_f32,
+        p, sm_g, sm_u, tid, tg_pos, sg_id, lane
+    );
+}}
+
+kernel void exl3_gated_u4_1nt_k{k}_m{m}(
+    device const ushort* x_gate_rot_h16 [[buffer(0)]],
+    device const ushort* x_up_rot_h16 [[buffer(1)]],
+    device const uint* gate_up_trellis_tn [[buffer(2)]],
+    device const ushort* gate_svh [[buffer(3)]],
+    device const ushort* up_svh [[buffer(4)]],
+    device const ushort* down_suh [[buffer(5)]],
+    device ushort* out_bf16 [[buffer(6)]],
+    device float* gate_part_f32 [[buffer(7)]],
+    device float* up_part_f32 [[buffer(8)]],
+    constant MslExl3GatedParams& p [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {{
+    threadgroup float sm_g[128];
+    threadgroup float sm_u[128];
+    exl3_gated_coal_t1_interleaved_tpl<{k}u, {is_mul1}, 8u>(
         x_gate_rot_h16, x_up_rot_h16, gate_up_trellis_tn, gate_svh, up_svh,
         down_suh, out_bf16, gate_part_f32, up_part_f32,
         p, sm_g, sm_u, tid, tg_pos, sg_id, lane
@@ -3879,7 +4129,7 @@ kernel void exl3_mma_few_coal_h16(
     }
 
     const float mul1_a = float(as_type<half>(ushort(0x1eeeu))) * 1024.0f;
-    const float mul1_b = float(as_type<half>(ushort(0xc931u)));
+    const float mul1_b = exl3_o1_mul1_b(mul1_a);
     uint out_elems = t_n << 4u;
     for (uint idx = tid; idx < out_elems; idx += 128u) {
         uint m = idx >> 4u;
@@ -4065,7 +4315,7 @@ kernel void exl3_gated_coal_interleaved_mt(
     }
 
     const float mul1_a = float(as_type<half>(ushort(0x1eeeu))) * 1024.0f;
-    const float mul1_b = float(as_type<half>(ushort(0xc931u)));
+    const float mul1_b = exl3_o1_mul1_b(mul1_a);
     uint out_elems = t_n << 4u;
     for (uint idx = tid; idx < out_elems; idx += 128u) {
         uint m = idx >> 4u;
@@ -4151,7 +4401,7 @@ inline void exl3_v12_gemm_coal_h16_mt_chunk_tpl(
     }
 
     const float mul1_a = float(as_type<half>(ushort(0x1eeeu))) * 1024.0f;
-    const float mul1_b = float(as_type<half>(ushort(0xc931u)));
+    const float mul1_b = exl3_o1_mul1_b(mul1_a);
     constexpr uint sg_stride = 32u * CHUNK_T;
     uint sg_off = sg_id * sg_stride;
     #pragma unroll
@@ -4365,7 +4615,7 @@ inline void exl3_gated_coal_interleaved_mt_reg_chunk_tpl(
     }
 
     const float mul1_a = float(as_type<half>(ushort(0x1eeeu))) * 1024.0f;
-    const float mul1_b = float(as_type<half>(ushort(0xc931u)));
+    const float mul1_b = exl3_o1_mul1_b(mul1_a);
     constexpr uint sg_stride = 16u * CHUNK_T;
     uint sg_off = sg_id * sg_stride;
     #pragma unroll
@@ -4592,6 +4842,9 @@ inline void exl3_lm_head_topk_stage1_impl(
     uint k_tiles = p.h_dim >> 4u;
     uint n_tiles = (p.vocab + 15u) >> 4u;
     uint r_blks = (p.vocab + 127u) >> 7u;
+    uint sub = lane >> 3u;
+    uint l8 = lane & 7u;
+    uint prev_lane = (lane & ~7u) | ((l8 + 7u) & 7u);
     uint g = lane >> 2u;
     uint t4 = lane & 3u;
     uint t4_x2 = t4 << 1u;
@@ -4612,25 +4865,18 @@ inline void exl3_lm_head_topk_stage1_impl(
 
     device const ushort* x_tok = x_rot_h16 + ulong(t_idx) * ulong(p.h_dim);
     float mul1_a = float(as_type<half>(ushort(0x1eeeu))) * 1024.0f;
-    float mul1_b = float(as_type<half>(ushort(0xc931u)));
+    float mul1_b = exl3_o1_mul1_b(mul1_a);
     float bx = 0.0f;
     if (K_BITS != 0u && IS_MUL1) {
         float x_sum = 0.0f;
-        uint tk = 0u;
-        for (; tk + 1u < k_tiles; tk += 2u) {
-            device const ushort* xp = x_tok + ulong(tk << 4u) + ulong(t4_x2);
-            half2 xl0 = *(reinterpret_cast<device const half2*>(xp));
-            half2 xh0 = *(reinterpret_cast<device const half2*>(xp + 8u));
-            half2 xl1 = *(reinterpret_cast<device const half2*>(xp + 16u));
-            half2 xh1 = *(reinterpret_cast<device const half2*>(xp + 24u));
-            float2 xs = (float2(xl0) + float2(xh0)) + (float2(xl1) + float2(xh1));
-            x_sum += xs.x + xs.y;
-        }
-        for (; tk < k_tiles; ++tk) {
-            device const ushort* xp = x_tok + ulong(tk << 4u) + ulong(t4_x2);
-            half2 xl = *(reinterpret_cast<device const half2*>(xp));
-            half2 xh = *(reinterpret_cast<device const half2*>(xp + 8u));
-            float2 xs = float2(xl) + float2(xh);
+        for (uint tk = sub; tk < k_tiles; tk += 4u) {
+            device const uint4* xp = reinterpret_cast<device const uint4*>(x_tok + ulong(tk << 4u));
+            uint4 x0 = xp[0];
+            uint4 x1 = xp[1];
+            half2 xl0 = as_type<half2>(x0.x), xl1 = as_type<half2>(x0.y), xl2 = as_type<half2>(x0.z), xl3 = as_type<half2>(x0.w);
+            half2 xh0 = as_type<half2>(x1.x), xh1 = as_type<half2>(x1.y), xh2 = as_type<half2>(x1.z), xh3 = as_type<half2>(x1.w);
+            float2 xs = (float2(xl0) + float2(xl1)) + (float2(xl2) + float2(xl3))
+                      + (float2(xh0) + float2(xh1)) + (float2(xh2) + float2(xh3));
             x_sum += xs.x + xs.y;
         }
         bx = mul1_b * x_sum;
@@ -4648,78 +4894,74 @@ inline void exl3_lm_head_topk_stage1_impl(
 
         float acc0_a = 0.0f, acc1_a = 0.0f;
         float acc0_b = 0.0f, acc1_b = 0.0f;
-        uint tk = 0u;
-        for (; tk + 1u < k_tiles; tk += 2u) {
-            device const ushort* xp0 = x_tok + ulong(tk << 4u) + ulong(t4_x2);
-            half2 xl0 = *(reinterpret_cast<device const half2*>(xp0));
-            half2 xh0 = *(reinterpret_cast<device const half2*>(xp0 + 8u));
-            half2 xl1 = *(reinterpret_cast<device const half2*>(xp0 + 16u));
-            half2 xh1 = *(reinterpret_cast<device const half2*>(xp0 + 24u));
-            if (has0) {
-                half2 w0[4], w1[4];
-                if (K_BITS == 0u) {
-                    exl3_dq8_kbit(base0 + ulong(tk) * ulong(tile_words), lane, k_bits, cb_id, w0);
-                    exl3_dq8_kbit(base0 + ulong(tk + 1u) * ulong(tile_words), lane, k_bits, cb_id, w1);
-                } else {
-                    exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base0 + ulong(tk) * ulong(tile_words), lane, cb_id, w0);
-                    exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base0 + ulong(tk + 1u) * ulong(tile_words), lane, cb_id, w1);
+        if (K_BITS != 0u) {
+            for (uint tk = sub; tk < k_tiles; tk += 4u) {
+                device const uint4* xp = reinterpret_cast<device const uint4*>(x_tok + ulong(tk << 4u));
+                uint4 x0 = xp[0];
+                uint4 x1 = xp[1];
+                half2 xl0 = as_type<half2>(x0.x), xl1 = as_type<half2>(x0.y), xl2 = as_type<half2>(x0.z), xl3 = as_type<half2>(x0.w);
+                half2 xh0 = as_type<half2>(x1.x), xh1 = as_type<half2>(x1.y), xh2 = as_type<half2>(x1.z), xh3 = as_type<half2>(x1.w);
+                ulong t_off = ulong(tk) * ulong(tile_words);
+                if (has0) {
+                    exl3_stream_lane8_o1_tpl<K_BITS, IS_MUL1>(
+                        base0 + t_off, l8, prev_lane, cb_id,
+                        xl0, xh0, xl1, xh1, xl2, xh2, xl3, xh3, acc0_a, acc1_a
+                    );
                 }
-                exl3_tile_accum2_h16<IS_MUL1>(w0, w1, xl0, xh0, xl1, xh1, acc0_a, acc1_a);
-            }
-            if (has1) {
-                half2 w0[4], w1[4];
-                if (K_BITS == 0u) {
-                    exl3_dq8_kbit(base1 + ulong(tk) * ulong(tile_words), lane, k_bits, cb_id, w0);
-                    exl3_dq8_kbit(base1 + ulong(tk + 1u) * ulong(tile_words), lane, k_bits, cb_id, w1);
-                } else {
-                    exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base1 + ulong(tk) * ulong(tile_words), lane, cb_id, w0);
-                    exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base1 + ulong(tk + 1u) * ulong(tile_words), lane, cb_id, w1);
+                if (has1) {
+                    exl3_stream_lane8_o1_tpl<K_BITS, IS_MUL1>(
+                        base1 + t_off, l8, prev_lane, cb_id,
+                        xl0, xh0, xl1, xh1, xl2, xh2, xl3, xh3, acc0_b, acc1_b
+                    );
                 }
-                exl3_tile_accum2_h16<IS_MUL1>(w0, w1, xl0, xh0, xl1, xh1, acc0_b, acc1_b);
             }
-        }
-        for (; tk < k_tiles; ++tk) {
-            device const ushort* xp = x_tok + ulong(tk << 4u) + ulong(t4_x2);
-            half2 xl = *(reinterpret_cast<device const half2*>(xp));
-            half2 xh = *(reinterpret_cast<device const half2*>(xp + 8u));
-            ulong t_off = ulong(tk) * ulong(tile_words);
-            if (has0) {
-                half2 wa[4];
-                if (K_BITS == 0u) {
+            if (IS_MUL1) {
+                acc0_a = fma(acc0_a, mul1_a, bx);
+                acc1_a = fma(acc1_a, mul1_a, bx);
+                acc0_b = fma(acc0_b, mul1_a, bx);
+                acc1_b = fma(acc1_b, mul1_a, bx);
+            }
+            acc0_a += simd_shuffle_xor(acc0_a, 8u); acc0_a += simd_shuffle_xor(acc0_a, 16u);
+            acc1_a += simd_shuffle_xor(acc1_a, 8u); acc1_a += simd_shuffle_xor(acc1_a, 16u);
+            acc0_b += simd_shuffle_xor(acc0_b, 8u); acc0_b += simd_shuffle_xor(acc0_b, 16u);
+            acc1_b += simd_shuffle_xor(acc1_b, 8u); acc1_b += simd_shuffle_xor(acc1_b, 16u);
+            if (sub == 0u) {
+                uint base = sg_id << 5u;
+                sm[base + l8] = acc0_a;
+                sm[base + l8 + 8u] = acc1_a;
+                sm[base + l8 + 16u] = acc0_b;
+                sm[base + l8 + 24u] = acc1_b;
+            }
+        } else {
+            for (uint tk = 0u; tk < k_tiles; ++tk) {
+                device const ushort* xp = x_tok + ulong(tk << 4u) + ulong(t4_x2);
+                half2 xl = *(reinterpret_cast<device const half2*>(xp));
+                half2 xh = *(reinterpret_cast<device const half2*>(xp + 8u));
+                ulong t_off = ulong(tk) * ulong(tile_words);
+                if (has0) {
+                    half2 wa[4];
                     exl3_dq8_kbit(base0 + t_off, lane, k_bits, cb_id, wa);
-                } else {
-                    exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base0 + t_off, lane, cb_id, wa);
+                    exl3_tile_accum1_h16<false>(wa, xl, xh, acc0_a, acc1_a);
                 }
-                exl3_tile_accum1_h16<IS_MUL1>(wa, xl, xh, acc0_a, acc1_a);
-            }
-            if (has1) {
-                half2 wb[4];
-                if (K_BITS == 0u) {
+                if (has1) {
+                    half2 wb[4];
                     exl3_dq8_kbit(base1 + t_off, lane, k_bits, cb_id, wb);
-                } else {
-                    exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base1 + t_off, lane, cb_id, wb);
+                    exl3_tile_accum1_h16<false>(wb, xl, xh, acc0_b, acc1_b);
                 }
-                exl3_tile_accum1_h16<IS_MUL1>(wb, xl, xh, acc0_b, acc1_b);
             }
-        }
-        if (K_BITS != 0u && IS_MUL1) {
-            acc0_a = fma(acc0_a, mul1_a, bx);
-            acc1_a = fma(acc1_a, mul1_a, bx);
-            acc0_b = fma(acc0_b, mul1_a, bx);
-            acc1_b = fma(acc1_b, mul1_a, bx);
-        }
-        for (uint mask = 1u; mask <= 2u; mask <<= 1u) {
-            acc0_a += simd_shuffle_xor(acc0_a, ushort(mask));
-            acc1_a += simd_shuffle_xor(acc1_a, ushort(mask));
-            acc0_b += simd_shuffle_xor(acc0_b, ushort(mask));
-            acc1_b += simd_shuffle_xor(acc1_b, ushort(mask));
-        }
-        if (t4 == 0u) {
-            uint base = sg_id << 5u;
-            sm[base + g] = acc0_a;
-            sm[base + g + 8u] = acc1_a;
-            sm[base + g + 16u] = acc0_b;
-            sm[base + g + 24u] = acc1_b;
+            for (uint mask = 1u; mask <= 2u; mask <<= 1u) {
+                acc0_a += simd_shuffle_xor(acc0_a, ushort(mask));
+                acc1_a += simd_shuffle_xor(acc1_a, ushort(mask));
+                acc0_b += simd_shuffle_xor(acc0_b, ushort(mask));
+                acc1_b += simd_shuffle_xor(acc1_b, ushort(mask));
+            }
+            if (t4 == 0u) {
+                uint base = sg_id << 5u;
+                sm[base + g] = acc0_a;
+                sm[base + g + 8u] = acc1_a;
+                sm[base + g + 16u] = acc0_b;
+                sm[base + g + 24u] = acc1_b;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg_id == 0u) {
@@ -4884,10 +5126,12 @@ mod tests {
             for m in [0u32, 1] {
                 assert!(src.contains(&format!("kernel void exl3_v12_gemv_coal_k{k}_m{m}(")));
                 assert!(src.contains(&format!("kernel void exl3_v12_gemv_coal_h16_k{k}_m{m}(")));
+                assert!(src.contains(&format!("kernel void exl3_v12_gemv_u4_1nt_k{k}_m{m}(")));
                 assert!(src.contains(&format!("kernel void exl3_gated_coal_t1_k{k}_m{m}(")));
                 assert!(src.contains(&format!(
                     "kernel void exl3_gated_coal_t1_interleaved_k{k}_m{m}("
                 )));
+                assert!(src.contains(&format!("kernel void exl3_gated_u4_1nt_k{k}_m{m}(")));
                 assert!(src.contains(&format!("kernel void exl3_v12_gemm_coal_h16_t4_k{k}_m{m}(")));
                 assert!(src.contains(&format!("kernel void exl3_v12_gemm_coal_h16_t8_k{k}_m{m}(")));
                 assert!(src.contains(&format!(
@@ -6439,5 +6683,255 @@ mod tests {
         logits_ref_dev.read_pod(0, &mut gemv_logits0).unwrap();
         let ref_top1 = (0..vocab).max_by(|&a, &b| gemv_logits0[a].total_cmp(&gemv_logits0[b])).unwrap();
         assert_eq!(best_id1 as usize, ref_top1, "exl3_lm_head_topk_stage1 k_top=1 mismatch");
+
+        // 7. Verify Round 6 TG=256 1-N-tile kernels (exl3_v12_gemv_u4_1nt, exl3_gated_u4_1nt) + k_bits=6 parity.
+        let mut out_f32_r = vec![0f32; rows];
+        let mut out_f32_t = vec![0f32; rows];
+        let f32_ref_dev = ctx.alloc_zeroed(rows * 4).unwrap();
+        let f32_tst_dev = ctx.alloc_zeroed(rows * 4).unwrap();
+        for (m, cb_id) in [(0u32, 0u32), (1u32, 2u32)] {
+            let ref_pso = lib.pipeline(&format!("exl3_v12_gemv_coal_k4_m{m}")).unwrap();
+            let u4_pso = lib.pipeline(&format!("exl3_v12_gemv_u4_1nt_k4_m{m}")).unwrap();
+            let p_ks1 = MslExl3LinearParams {
+                t_count: 1,
+                rows: rows as u32,
+                cols: cols as u32,
+                k_bits: 4,
+                cb_id,
+                epilogue: 1,
+                k_splits: 1,
+                _pad0: 0,
+            };
+            let p_ks4 = MslExl3LinearParams { epilogue: 0, k_splits: 4, ..p_ks1 };
+            let mut cmd_u4 = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd_u4.compute_encoder().unwrap();
+                enc.set_pipeline(&ref_pso);
+                enc.set_buffer(0, &xa_h16_as_f32_dev, 0);
+                enc.set_buffer(1, &tr_g_dev, 0);
+                enc.set_buffer(2, &svh_dev, 0);
+                enc.set_buffer(3, &out_ref_dev, 0);
+                enc.set_buffer(4, &f32_ref_dev, 0);
+                enc.set_buffer(5, &res_dev, 0);
+                enc.set_bytes(6, &p_ks1);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(128));
+
+                enc.set_pipeline(&u4_pso);
+                enc.set_buffer(0, &xa_h16_dev, 0);
+                enc.set_buffer(1, &tr_g_dev, 0);
+                enc.set_buffer(2, &svh_dev, 0);
+                enc.set_buffer(3, &out_test_dev, 0);
+                enc.set_buffer(4, &f32_tst_dev, 0);
+                enc.set_buffer(5, &res_dev, 0);
+                enc.set_bytes(6, &p_ks1);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(256));
+
+                enc.set_pipeline(&u4_pso);
+                enc.set_buffer(4, &part_g_dev, 0);
+                enc.set_bytes(6, &p_ks4);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(n_tiles, 4), MtlSize::grid_1d(256));
+                enc.memory_barrier_buffers();
+
+                enc.set_pipeline(&finish_pso);
+                enc.set_buffer(0, &part_g_dev, 0);
+                enc.set_buffer(1, &svh_dev, 0);
+                enc.set_buffer(2, &out_test_dev, 0);
+                enc.set_buffer(3, &dummy_f32_dev, 0);
+                enc.set_bytes(4, &MslExl3LinearParams { epilogue: 0, k_splits: 4, ..p_ks1 });
+                enc.set_buffer(5, &res_dev, 0);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(32));
+                enc.end();
+            }
+            cmd_u4.commit_and_wait().unwrap();
+            f32_ref_dev.read_pod(0, &mut out_f32_r).unwrap();
+            f32_tst_dev.read_pod(0, &mut out_f32_t).unwrap();
+            let mut bf_t = vec![0u16; rows];
+            out_test_dev.read_pod(0, &mut bf_t).unwrap();
+            for i in 0..rows {
+                let tol = out_f32_r[i].abs() * 0.005 + 5e-3;
+                assert!((out_f32_r[i] - out_f32_t[i]).abs() <= tol, "u4_1nt ks=1 m={m} idx={i}: ref={} got={}", out_f32_r[i], out_f32_t[i]);
+                let bt = half::bf16::from_bits(bf_t[i]).to_f32();
+                assert!((out_f32_r[i] - bt).abs() <= out_f32_r[i].abs() * 0.01 + 5e-3, "u4_1nt ks=4 m={m} idx={i}: ref={} got={bt}", out_f32_r[i]);
+            }
+
+            let gated_ref = lib.pipeline(&format!("exl3_gated_coal_t1_interleaved_k4_m{m}")).unwrap();
+            let gated_u4 = lib.pipeline(&format!("exl3_gated_u4_1nt_k4_m{m}")).unwrap();
+            let gp_ks4 = MslExl3GatedParams {
+                t_count: 1,
+                cols: cols as u32,
+                inter: rows as u32,
+                gate_k_bits: 4,
+                up_k_bits: 4,
+                gate_cb_id: cb_id,
+                up_cb_id: cb_id,
+                epilogue: 2,
+                _pad0: 4,
+                _pad1: 0,
+            };
+            let mut cmd_gu = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd_gu.compute_encoder().unwrap();
+                enc.set_pipeline(&gated_ref);
+                enc.set_buffer(0, &xa_h16_dev, 0);
+                enc.set_buffer(1, &xa_h16_dev, 0);
+                enc.set_buffer(2, &tr_gu_dev, 0);
+                enc.set_buffer(3, &svh_dev, 0);
+                enc.set_buffer(4, &svh_dev, 0);
+                enc.set_buffer(5, &down_suh_dev, 0);
+                enc.set_buffer(6, &out_ref_dev, 0);
+                enc.set_buffer(7, &part_g_dev, 0);
+                enc.set_buffer(8, &part_u_dev, 0);
+                enc.set_bytes(9, &gp_ks4);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(n_tiles, 4), MtlSize::grid_1d(128));
+                enc.memory_barrier_buffers();
+
+                enc.set_pipeline(&finish_down);
+                enc.set_buffer(0, &part_g_dev, 0);
+                enc.set_buffer(1, &part_u_dev, 0);
+                enc.set_buffer(2, &svh_dev, 0);
+                enc.set_buffer(3, &svh_dev, 0);
+                enc.set_buffer(4, &down_suh_dev, 0);
+                enc.set_buffer(5, &down_ref_h16_dev, 0);
+                enc.set_bytes(6, &gp_ks4);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(32));
+
+                enc.set_pipeline(&gated_u4);
+                enc.set_buffer(0, &xa_h16_dev, 0);
+                enc.set_buffer(1, &xa_h16_dev, 0);
+                enc.set_buffer(2, &tr_gu_dev, 0);
+                enc.set_buffer(3, &svh_dev, 0);
+                enc.set_buffer(4, &svh_dev, 0);
+                enc.set_buffer(5, &down_suh_dev, 0);
+                enc.set_buffer(6, &out_test_dev, 0);
+                enc.set_buffer(7, &part_g_dev, 0);
+                enc.set_buffer(8, &part_u_dev, 0);
+                enc.set_bytes(9, &gp_ks4);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(n_tiles, 4), MtlSize::grid_1d(256));
+                enc.memory_barrier_buffers();
+
+                enc.set_pipeline(&finish_down);
+                enc.set_buffer(0, &part_g_dev, 0);
+                enc.set_buffer(1, &part_u_dev, 0);
+                enc.set_buffer(2, &svh_dev, 0);
+                enc.set_buffer(3, &svh_dev, 0);
+                enc.set_buffer(4, &down_suh_dev, 0);
+                enc.set_buffer(5, &down_test_h16_dev, 0);
+                enc.set_bytes(6, &gp_ks4);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(32));
+                enc.end();
+            }
+            cmd_gu.commit_and_wait().unwrap();
+            let mut dr = vec![0u16; rows];
+            let mut dt = vec![0u16; rows];
+            down_ref_h16_dev.read_pod(0, &mut dr).unwrap();
+            down_test_h16_dev.read_pod(0, &mut dt).unwrap();
+            for i in 0..rows {
+                let fr = half::f16::from_bits(dr[i]).to_f32();
+                let ft = half::f16::from_bits(dt[i]).to_f32();
+                assert!((fr - ft).abs() <= fr.abs() * 0.005 + 5e-3, "gated_u4_1nt m={m} idx={i}: ref={fr} got={ft}");
+            }
+        }
+
+        // k_bits=6 parity (gemv_h16, gemv_u4_1nt, lm_head_topk_stage1_k6_m{0,1}) matching Qwen3.8-27B lm_head.
+        let tw6 = 6usize * 8;
+        let tr6_g: Vec<u32> = (0..(n_tiles * k_tiles * tw6))
+            .map(|i| ((i as u32).wrapping_mul(0x9E37_79B9).wrapping_add(0x45D9_F3B1)) ^ (i as u32))
+            .collect();
+        let tr6_g_dev = ctx.upload_pod(&tr6_g).unwrap();
+        for (m, cb_id) in [(0u32, 0u32), (1u32, 2u32)] {
+            let ref6 = lib.pipeline(&format!("exl3_v12_gemv_coal_k6_m{m}")).unwrap();
+            let h16_6 = lib.pipeline(&format!("exl3_v12_gemv_coal_h16_k6_m{m}")).unwrap();
+            let u4_6 = lib.pipeline(&format!("exl3_v12_gemv_u4_1nt_k6_m{m}")).unwrap();
+            let topk6 = lib.pipeline(&format!("exl3_lm_head_topk_stage1_k6_m{m}")).unwrap();
+            let p6 = MslExl3LinearParams {
+                t_count: 1,
+                rows: rows as u32,
+                cols: cols as u32,
+                k_bits: 6,
+                cb_id,
+                epilogue: 1,
+                k_splits: 1,
+                _pad0: 0,
+            };
+            let lm6 = MslLmHeadParams {
+                t_count: 1,
+                vocab: vocab as u32,
+                h_dim: cols as u32,
+                n_parts: n_parts as u32,
+                k_top: 1,
+                use_hadamard: cb_id | (6 << 4),
+                softcap: 0.0,
+                tensor_scale: 1.0,
+            };
+            let mut cmd6 = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd6.compute_encoder().unwrap();
+                enc.set_pipeline(&ref6);
+                enc.set_buffer(0, &xa_h16_as_f32_dev, 0);
+                enc.set_buffer(1, &tr6_g_dev, 0);
+                enc.set_buffer(2, &svh_dev, 0);
+                enc.set_buffer(3, &out_ref_dev, 0);
+                enc.set_buffer(4, &f32_ref_dev, 0);
+                enc.set_buffer(5, &res_dev, 0);
+                enc.set_bytes(6, &p6);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(128));
+
+                enc.set_pipeline(&h16_6);
+                enc.set_buffer(0, &xa_h16_dev, 0);
+                enc.set_buffer(3, &out_test_dev, 0);
+                enc.set_buffer(4, &f32_tst_dev, 0);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(128));
+
+                enc.set_pipeline(&topk6);
+                enc.set_buffer(0, &xa_h16_dev, 0);
+                enc.set_buffer(1, &tr6_g_dev, 0);
+                enc.set_buffer(2, &svh_dev, 0);
+                enc.set_buffer(3, &part_scores_dev, 0);
+                enc.set_buffer(4, &part_ids_dev, 0);
+                enc.set_bytes(5, &lm6);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(n_parts, 1), MtlSize::grid_1d(128));
+                enc.end();
+            }
+            cmd6.commit_and_wait().unwrap();
+            f32_ref_dev.read_pod(0, &mut out_f32_r).unwrap();
+            f32_tst_dev.read_pod(0, &mut out_f32_t).unwrap();
+            for i in 0..rows {
+                let tol = out_f32_r[i].abs() * 0.005 + 5e-3;
+                assert!((out_f32_r[i] - out_f32_t[i]).abs() <= tol, "k6 gemv_h16 m={m} idx={i}: ref={} got={}", out_f32_r[i], out_f32_t[i]);
+            }
+            let mut ps = vec![0f32; n_parts * 16];
+            let mut pi = vec![0u32; n_parts * 16];
+            part_scores_dev.read_pod(0, &mut ps).unwrap();
+            part_ids_dev.read_pod(0, &mut pi).unwrap();
+            let topk_best = (0..n_parts * 16)
+                .filter(|&i| pi[i] != u32::MAX)
+                .max_by(|&a, &b| ps[a].total_cmp(&ps[b]))
+                .map(|i| pi[i] as usize)
+                .unwrap();
+            let ref_top = (0..vocab).max_by(|&a, &b| out_f32_r[a].total_cmp(&out_f32_r[b])).unwrap();
+            assert_eq!(topk_best, ref_top, "k6 lm_head_topk_stage1 m={m} top1 mismatch");
+
+            let mut cmd6u = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd6u.compute_encoder().unwrap();
+                enc.set_pipeline(&u4_6);
+                enc.set_buffer(0, &xa_h16_dev, 0);
+                enc.set_buffer(1, &tr6_g_dev, 0);
+                enc.set_buffer(2, &svh_dev, 0);
+                enc.set_buffer(3, &out_test_dev, 0);
+                enc.set_buffer(4, &f32_tst_dev, 0);
+                enc.set_buffer(5, &res_dev, 0);
+                enc.set_bytes(6, &p6);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(256));
+                enc.end();
+            }
+            cmd6u.commit_and_wait().unwrap();
+            f32_tst_dev.read_pod(0, &mut out_f32_t).unwrap();
+            for i in 0..rows {
+                let tol = out_f32_r[i].abs() * 0.005 + 5e-3;
+                assert!((out_f32_r[i] - out_f32_t[i]).abs() <= tol, "k6 u4_1nt m={m} idx={i}: ref={} got={}", out_f32_r[i], out_f32_t[i]);
+            }
+        }
     }
+
 }
