@@ -498,6 +498,7 @@ async fn main() -> Result<()> {
                 memory_budget_bytes: qwen4.memory_budget_bytes(),
                 spec_enabled: !no_spec && qwen4.spec != CliSpecMode::Off,
                 companion_mtp_path: None,
+                dflash_dir: None,
             };
             let resolve_opts = ResolveHfOptions {
                 offline: resolved.offline,

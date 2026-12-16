@@ -498,6 +498,7 @@ pub fn eval_cmd(
         memory_budget_bytes: qwen4.memory_budget_bytes(),
         spec_enabled: !cli_opts.no_spec && qwen4.spec != crate::qwen4_cli::CliSpecMode::Off,
         companion_mtp_path: None,
+        dflash_dir: None,
     };
     let mut model = load_model_for_cli_opts(
         Some(model_spec),

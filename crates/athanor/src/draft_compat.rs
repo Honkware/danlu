@@ -198,9 +198,17 @@ fn classify_config_json(val: &Value) -> DrafterKind {
 }
 
 fn inspect_draft_endpoint(path: &Path) -> Result<(DrafterKind, DraftInspect), String> {
+    let classify_model = |model: LoadedModelInspect| -> (DrafterKind, DraftInspect) {
+        let kind = if model.cfg.dflash.is_some() || model.cfg.model_type.eq_ignore_ascii_case("dflash") {
+            DrafterKind::DFlash2
+        } else {
+            DrafterKind::StandaloneLlm
+        };
+        (kind, DraftInspect::Model(Box::new(model)))
+    };
     if path.is_file() {
         let model = inspect_model_endpoint(path)?;
-        return Ok((DrafterKind::StandaloneLlm, DraftInspect::Model(Box::new(model))));
+        return Ok(classify_model(model));
     }
     if !path.is_dir() {
         return Err(format!("draft path does not exist: {}", path.display()));
@@ -233,7 +241,7 @@ fn inspect_draft_endpoint(path: &Path) -> Result<(DrafterKind, DraftInspect), St
         }
     }
     let model = inspect_model_endpoint(path)?;
-    Ok((DrafterKind::StandaloneLlm, DraftInspect::Model(Box::new(model))))
+    Ok(classify_model(model))
 }
 
 fn tokenizer_stride_fingerprint(tok: &Tokenizer, vocab_size: usize) -> [u8; 32] {
@@ -259,6 +267,38 @@ fn vram_budget_bytes(hw: &HostHardwareProfile) -> Option<u64> {
     }
     let headroom = DEFAULT_VRAM_HEADROOM_BYTES.min(free / 8);
     Some(free.saturating_sub(headroom))
+}
+
+fn push_dflash_vram_warnings(
+    hw: &HostHardwareProfile,
+    target_vram_bytes: u64,
+    target_kv_bytes: u64,
+    draft_vram_bytes: u64,
+    df_kv_bytes: u64,
+    warnings: &mut Vec<String>,
+) {
+    if let Some(budget) = vram_budget_bytes(hw) {
+        let combined = target_vram_bytes.saturating_add(draft_vram_bytes);
+        if combined > budget {
+            warnings.push(format!(
+                "combined target + DFlash2 VRAM ({:.2} GiB) exceeds GPU budget ({:.2} GiB)",
+                combined as f64 / (1024.0 * 1024.0 * 1024.0),
+                budget as f64 / (1024.0 * 1024.0 * 1024.0),
+            ));
+        } else if combined > (budget * 85) / 100 {
+            warnings.push(format!(
+                "combined target + DFlash2 VRAM is tight ({:.2} / {:.2} GiB)",
+                combined as f64 / (1024.0 * 1024.0 * 1024.0),
+                budget as f64 / (1024.0 * 1024.0 * 1024.0),
+            ));
+        }
+        if combined.saturating_add(target_kv_bytes) > budget {
+            warnings.push(format!(
+                "dense DFlash2 KV cache ({:.1} MiB) shrinks shared target KV pool",
+                df_kv_bytes as f64 / (1024.0 * 1024.0),
+            ));
+        }
+    }
 }
 
 fn estimate_dflash_vram_bytes(
@@ -493,28 +533,85 @@ pub fn validate_draft_compatibility(
             );
             draft_vram_bytes = est_total;
 
-            if let Some(budget) = vram_budget_bytes(hw) {
-                let combined = target_vram_bytes.saturating_add(draft_vram_bytes);
-                if combined > budget {
-                    warnings.push(format!(
-                        "combined target + DFlash2 VRAM ({:.2} GiB) exceeds GPU budget ({:.2} GiB)",
-                        combined as f64 / (1024.0 * 1024.0 * 1024.0),
-                        budget as f64 / (1024.0 * 1024.0 * 1024.0),
-                    ));
-                } else if combined > (budget * 85) / 100 {
-                    warnings.push(format!(
-                        "combined target + DFlash2 VRAM is tight ({:.2} / {:.2} GiB)",
-                        combined as f64 / (1024.0 * 1024.0 * 1024.0),
-                        budget as f64 / (1024.0 * 1024.0 * 1024.0),
-                    ));
-                }
-                if combined.saturating_add(target_plan.kv_pool_bytes) > budget {
-                    warnings.push(format!(
-                        "dense DFlash2 KV cache ({:.1} MiB) shrinks shared target KV pool",
-                        df_kv_bytes as f64 / (1024.0 * 1024.0),
-                    ));
+            push_dflash_vram_warnings(
+                hw,
+                target_vram_bytes,
+                target_plan.kv_pool_bytes,
+                draft_vram_bytes,
+                df_kv_bytes,
+                &mut warnings,
+            );
+        }
+        (DrafterKind::DFlash2, DraftInspect::Model(draft_model)) => {
+            let dc = &draft_model.cfg;
+            if dc.hidden_size != target.cfg.hidden_size {
+                errors.push(format!(
+                    "DFlash2 hidden_size {} != target hidden_size {}",
+                    dc.hidden_size, target.cfg.hidden_size
+                ));
+            }
+            if dc.vocab_size != target.cfg.vocab_size {
+                errors.push(format!(
+                    "DFlash2 vocab_size {} != target vocab_size {}",
+                    dc.vocab_size, target.cfg.vocab_size
+                ));
+            }
+            let Some(df) = dc.dflash.as_ref() else {
+                errors.push("DFlash2 GGUF is missing dflash metadata".into());
+                return Ok(DraftPreflightReport {
+                    kind,
+                    errors,
+                    warnings,
+                    target_vram_bytes,
+                    draft_vram_bytes: 0,
+                });
+            };
+            if df.target_layer_ids.is_empty() && df.target_layers_count == 0 {
+                errors.push("DFlash2 GGUF has empty or missing target_layers".into());
+            } else {
+                for &lid in &df.target_layer_ids {
+                    if lid > target.cfg.num_layers {
+                        errors.push(format!(
+                            "DFlash2 target_layer_id {lid} > target num_hidden_layers {}",
+                            target.cfg.num_layers
+                        ));
+                    }
                 }
             }
+            if let Some(mask_token_id) = df.mask_token_id
+                && mask_token_id >= target.cfg.vocab_size
+            {
+                errors.push(format!(
+                    "DFlash2 mask_token_id {mask_token_id} >= target vocab_size {}",
+                    target.cfg.vocab_size
+                ));
+            }
+            let taps = (df.target_layer_ids.len() as u64)
+                .max(df.target_layers_count as u64)
+                .max(1);
+            let hidden = dc.hidden_size as u64;
+            let n_q = dc.num_heads as u64;
+            let n_kv = dc.num_kv_heads as u64;
+            let head_dim = dc.head_dim as u64;
+            let inter = dc.intermediate_size as u64;
+            let sel_rank = df.selector_rank as u64;
+            let fc_bytes = (hidden * hidden * taps * 9) / 16;
+            let per_layer_proj =
+                (hidden * (n_q * head_dim * 2 + n_kv * head_dim * 2 + inter * 3) * 9) / 16;
+            let sel_bytes = (2 * (target.cfg.vocab_size as u64) * sel_rank * 9) / 16;
+            let df_kv_bytes = (dc.num_layers as u64) * DFLASH_KV_CAP_TOKENS * n_kv * head_dim * 2 * 2;
+            draft_vram_bytes = fc_bytes
+                + (dc.num_layers as u64) * per_layer_proj
+                + sel_bytes
+                + df_kv_bytes;
+            push_dflash_vram_warnings(
+                hw,
+                target_vram_bytes,
+                target_plan.kv_pool_bytes,
+                draft_vram_bytes,
+                df_kv_bytes,
+                &mut warnings,
+            );
         }
         (DrafterKind::Eagle3, DraftInspect::ConfigJson { raw, .. }) => {
             let text = raw.get("text_config").unwrap_or(&raw);
@@ -915,6 +1012,102 @@ mod tests {
             "expected DFlash2 VRAM/KV warning, got {:?}",
             tight_rep.warnings
         );
+
+        let _ = fs::remove_dir_all(&root); // ignore: cleanup temp directory.
+    }
+
+    #[test]
+    fn dflash2_gguf_preflight_accepts_hybrid_qwen35_target_and_checks_bounds() {
+        let root = temp_dir("dflash2_gguf");
+        let target_dir = root.join("qwen35_target");
+        fs::create_dir_all(&target_dir).unwrap();
+        let target_cfg = json!({
+            "model_type": "qwen3_5",
+            "hidden_size": 64,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "intermediate_size": 128,
+            "vocab_size": 256,
+            "linear_num_value_heads": 4,
+            "full_attention_interval": 4,
+            "bos_token_id": 1,
+            "eos_token_id": 2
+        });
+        fs::write(target_dir.join("config.json"), target_cfg.to_string()).unwrap();
+        write_hf_tokenizer(&target_dir, 256, "<s>", "</s>", None);
+        let draft_gguf = root.join("Qwen3.8-DFlash2-Q4_K_M.gguf");
+        let vocab: Vec<String> = (0..256).map(|i| format!("t{i}")).collect();
+        let vocab_refs: Vec<&str> = vocab.iter().map(String::as_str).collect();
+        athanor_quant::checkpoint::write_gguf_file_with_arrays(
+            &draft_gguf,
+            &[
+                ("general.architecture", GgufMetaValue::String("dflash".into())),
+                ("dflash.block_count", GgufMetaValue::U32(2)),
+                ("dflash.context_length", GgufMetaValue::U32(4096)),
+                ("dflash.embedding_length", GgufMetaValue::U32(64)),
+                ("dflash.feed_forward_length", GgufMetaValue::U32(128)),
+                ("dflash.attention.head_count", GgufMetaValue::U32(4)),
+                ("dflash.attention.head_count_kv", GgufMetaValue::U32(2)),
+                ("dflash.attention.key_length", GgufMetaValue::U32(16)),
+                ("dflash.block_size", GgufMetaValue::U32(8)),
+                ("dflash.mask_token_id", GgufMetaValue::U32(200)),
+                ("dflash.selector_rank", GgufMetaValue::U32(16)),
+                (
+                    "dflash.target_layers",
+                    GgufMetaValue::U32Array(vec![1, 3]),
+                ),
+            ],
+            &[("tokenizer.ggml.tokens", &vocab_refs)],
+            &[(
+                "fc.weight",
+                athanor_quant::GgmlType::F32,
+                &[4],
+                &[0u8; 16],
+            )],
+        )
+        .unwrap();
+
+        let hw = SyntheticHardwareProbe::with_single_card(0, 64, (0, 0))
+            .probe()
+            .unwrap();
+        let rep = validate_draft_compatibility(&target_dir, &draft_gguf, &hw).unwrap();
+        assert_eq!(rep.kind, DrafterKind::DFlash2);
+        assert!(rep.is_ok(), "expected compatible GGUF DFlash2, got {:?}", rep.errors);
+
+        // Out-of-bounds target layer id and mask_token_id fail cleanly.
+        let bad_gguf = root.join("Bad-DFlash2.gguf");
+        athanor_quant::checkpoint::write_gguf_file_with_arrays(
+            &bad_gguf,
+            &[
+                ("general.architecture", GgufMetaValue::String("dflash".into())),
+                ("dflash.block_count", GgufMetaValue::U32(2)),
+                ("dflash.context_length", GgufMetaValue::U32(4096)),
+                ("dflash.embedding_length", GgufMetaValue::U32(64)),
+                ("dflash.feed_forward_length", GgufMetaValue::U32(128)),
+                ("dflash.attention.head_count", GgufMetaValue::U32(4)),
+                ("dflash.attention.head_count_kv", GgufMetaValue::U32(2)),
+                ("dflash.attention.key_length", GgufMetaValue::U32(16)),
+                ("dflash.mask_token_id", GgufMetaValue::U32(300)),
+                (
+                    "dflash.target_layers",
+                    GgufMetaValue::U32Array(vec![9]),
+                ),
+            ],
+            &[("tokenizer.ggml.tokens", &vocab_refs)],
+            &[(
+                "fc.weight",
+                athanor_quant::GgmlType::F32,
+                &[4],
+                &[0u8; 16],
+            )],
+        )
+        .unwrap();
+        let bad_rep = validate_draft_compatibility(&target_dir, &bad_gguf, &hw).unwrap();
+        assert_eq!(bad_rep.kind, DrafterKind::DFlash2);
+        assert!(bad_rep.errors.iter().any(|e| e.contains("target_layer_id")));
+        assert!(bad_rep.errors.iter().any(|e| e.contains("mask_token_id")));
 
         let _ = fs::remove_dir_all(&root); // ignore: cleanup temp directory.
     }

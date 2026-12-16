@@ -851,6 +851,7 @@ pub fn run_once(
         memory_budget_bytes: qwen4.memory_budget_bytes(),
         spec_enabled: !cli_opts.no_spec && qwen4.spec != CliSpecMode::Off,
         companion_mtp_path: None,
+        dflash_dir: None,
     };
     let active = load_active_for_cli(
         model_spec,
@@ -1048,6 +1049,7 @@ pub fn chat_cmd(
         memory_budget_bytes: qwen4.memory_budget_bytes(),
         spec_enabled: !cli_opts.no_spec && qwen4.spec != CliSpecMode::Off,
         companion_mtp_path: None,
+        dflash_dir: None,
     };
     let active = load_active_for_cli(
         model_spec,
@@ -1496,20 +1498,49 @@ pub fn bench_cmd(
         memory_budget_bytes: qwen4.memory_budget_bytes(),
         spec_enabled: !cli_opts.no_spec && qwen4.spec != CliSpecMode::Off,
         companion_mtp_path: None,
+        dflash_dir: None,
     };
 
     let t_load = Instant::now();
-    let mut model = load_model_for_cli_opts(
-        spec_str.as_deref(),
-        use_synth,
-        &hw,
-        backend,
-        &unified_opts,
-        cli_opts.offline,
-        cli_opts.refresh,
-    )?;
+    let active_opt = if !use_synth
+        && cli_opts.draft.is_some()
+        && let Some(spec) = model_spec
+    {
+        Some(load_active_for_cli(
+            spec,
+            false,
+            &hw,
+            backend,
+            &unified_opts,
+            qwen4,
+            cli_opts,
+        )?)
+    } else {
+        None
+    };
+    let mut owned_model = if active_opt.is_none() {
+        Some(load_model_for_cli_opts(
+            spec_str.as_deref(),
+            use_synth,
+            &hw,
+            backend,
+            &unified_opts,
+            cli_opts.offline,
+            cli_opts.refresh,
+        )?)
+    } else {
+        None
+    };
+    let mut guard_opt = active_opt
+        .as_ref()
+        .map(|a| a.model.lock().unwrap_or_else(|p| p.into_inner()));
+    let model: &mut LoadedModel = match (&mut guard_opt, &mut owned_model) {
+        (Some(g), _) => g,
+        (None, Some(m)) => m,
+        _ => unreachable!(),
+    };
     if cli_opts.bench_ceiling {
-        let report = run_ceiling_benchmark(&mut model, reps, 32)?;
+        let report = run_ceiling_benchmark(model, reps, 32)?;
         let report_json = serde_json::to_string_pretty(&report)?;
         if let Some(path) = out_json {
             if let Some(parent) = path.parent()
@@ -1796,6 +1827,7 @@ pub fn parity_cmd(
         memory_budget_bytes: qwen4.memory_budget_bytes(),
         spec_enabled: !cli_opts.no_spec && qwen4.spec != CliSpecMode::Off,
         companion_mtp_path: None,
+        dflash_dir: None,
     };
 
     if compare_cpu_gpu {
