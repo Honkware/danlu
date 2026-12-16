@@ -566,7 +566,7 @@ pub fn resolve_hf_cache_dir() -> PathBuf {
     resolve_hf_cache_dir_with(|key| std::env::var(key).ok())
 }
 
-fn resolve_hf_cache_dir_with(get_env: impl Fn(&str) -> Option<String>) -> PathBuf {
+pub(crate) fn resolve_hf_cache_dir_with(get_env: impl Fn(&str) -> Option<String>) -> PathBuf {
     let non_empty = |k: &str| {
         get_env(k)
             .map(|v| v.trim().to_string())

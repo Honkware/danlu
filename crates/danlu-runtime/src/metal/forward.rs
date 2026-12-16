@@ -11212,9 +11212,10 @@ mod tests {
         let bytes = crate::engine::build_synthetic_gguf_bytes(&ModelConfig::tiny_dense(), 1).unwrap();
         std::fs::write(&dir, bytes).unwrap();
         let gguf = GgufArchive::open(&dir).unwrap();
-        std::fs::remove_file(&dir).unwrap();
         let res = UnifiedMetalEngine::open_from_source(&gguf, cfg, UnifiedOptions::default());
         assert!(res.is_err(), "expected missing MLA tensors to return an error");
+        drop(gguf);
+        std::fs::remove_file(&dir).unwrap();
     }
 
     #[test]

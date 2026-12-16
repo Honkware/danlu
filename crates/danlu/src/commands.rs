@@ -219,23 +219,67 @@ pub fn probe_hardware(synthetic: bool) -> HostHardwareProfile {
     hw
 }
 
+pub fn resolve_cli_model_target_and_id(
+    spec: &str,
+    draft: Option<&str>,
+    synthetic: bool,
+) -> Result<(String, ModelTarget)> {
+    let trimmed = spec.trim();
+    if synthetic || trimmed.starts_with("synthetic") {
+        let target = ModelTarget::parse_with_draft(trimmed, draft, synthetic);
+        return Ok((target.display_id(), target));
+    }
+    let resolved_draft = match draft.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => match crate::local_models::resolve_local_spec(d)? {
+            crate::local_models::LocalResolution::Local { path, .. } => {
+                Some(path.to_string_lossy().into_owned())
+            }
+            crate::local_models::LocalResolution::Passthrough(s) => Some(s),
+        },
+        None => None,
+    };
+    match crate::local_models::resolve_local_spec(trimmed)? {
+        crate::local_models::LocalResolution::Local { path, display_name } => {
+            let base = ModelTarget::Path(path);
+            let target = match resolved_draft {
+                Some(d) => ModelTarget::WithDraft {
+                    target: Box::new(base),
+                    draft: d,
+                },
+                None => base,
+            };
+            Ok((display_name, target))
+        }
+        crate::local_models::LocalResolution::Passthrough(passthru) => {
+            let target =
+                ModelTarget::parse_with_draft(&passthru, resolved_draft.as_deref(), synthetic);
+            Ok((target.display_id(), target))
+        }
+    }
+}
+
 fn resolve_hf_target_for_cli(
     spec: &str,
     offline: bool,
     refresh: bool,
 ) -> Result<PathBuf> {
-    if let Some(hf) = parse_hf_spec(spec) {
-        let opts = ResolveHfOptions {
-            offline,
-            refresh,
-            ..ResolveHfOptions::default()
-        };
-        let path = block_on_async(resolve_and_pull_hf(&hf, &opts))
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        Ok(path)
-    } else {
-        Ok(PathBuf::from(spec))
+    match crate::local_models::resolve_local_spec(spec)? {
+        crate::local_models::LocalResolution::Local { path, .. } => Ok(path),
+        crate::local_models::LocalResolution::Passthrough(passthru) => {
+            if let Some(hf) = parse_hf_spec(&passthru) {
+                let opts = ResolveHfOptions {
+                    offline,
+                    refresh,
+                    ..ResolveHfOptions::default()
+                };
+                let path = block_on_async(resolve_and_pull_hf(&hf, &opts))
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(path)
+            } else {
+                Ok(PathBuf::from(passthru))
+            }
+        }
     }
 }
 
@@ -254,13 +298,19 @@ fn resolve_dflash_for_cli(
         refresh,
         ..ResolveHfOptions::default()
     };
-    let draft_hf = parse_hf_spec(raw);
-    let draft_meta = if let Some(ref spec) = draft_hf {
-        block_on_async(fetch_hf_metadata_only(spec, &resolve_opts))
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-    } else {
-        PathBuf::from(raw)
+    let (draft_hf, draft_meta) = match crate::local_models::resolve_local_spec(raw)? {
+        crate::local_models::LocalResolution::Local { path, .. } => (None, path),
+        crate::local_models::LocalResolution::Passthrough(passthru) => {
+            let hf = parse_hf_spec(&passthru);
+            let meta = if let Some(ref spec) = hf {
+                block_on_async(fetch_hf_metadata_only(spec, &resolve_opts))
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+            } else {
+                PathBuf::from(passthru)
+            };
+            (hf, meta)
+        }
     };
     let report = validate_draft_compatibility(target_path, &draft_meta, hw)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -308,8 +358,8 @@ fn load_active_for_cli(
             qwen4.draft_policy.into()
         },
     };
-    let target = ModelTarget::parse_with_draft(model_spec, cli_opts.draft.as_deref(), synthetic);
-    let id = target.display_id();
+    let (id, target) =
+        resolve_cli_model_target_and_id(model_spec, cli_opts.draft.as_deref(), synthetic)?;
     let prepared = loader.prepare(&id, &target, hw).map_err(|e| anyhow::anyhow!("{e}"))?;
     loader.load(prepared, hw).map_err(|e| anyhow::anyhow!("{e}"))
 }
@@ -350,7 +400,7 @@ pub(crate) fn load_model_for_cli_opts(
 ) -> Result<LoadedModel> {
     let pref = backend.to_pref();
     let target = match model_spec {
-        Some(spec) => ModelTarget::parse(spec, synthetic),
+        Some(spec) => resolve_cli_model_target_and_id(spec, None, synthetic)?.1,
         None => ModelTarget::Synthetic(ArchitectureKind::DenseTransformer),
     };
     let loaded = match target {
@@ -377,7 +427,9 @@ pub(crate) fn load_model_for_cli_opts(
                 )?
             } else {
                 let opts = attach_companion_mtp(&path, unified_opts);
-                LoadedModel::open_path_with_options(&path, hw, pref, opts)?
+                let model = LoadedModel::open_path_with_options(&path, hw, pref, opts)?;
+                crate::local_models::auto_remember_local_path(&path);
+                model
             }
         }
         ModelTarget::WithDraft { target, .. } => match *target {
@@ -389,7 +441,9 @@ pub(crate) fn load_model_for_cli_opts(
             }
             ModelTarget::Path(path) => {
                 let opts = attach_companion_mtp(&path, unified_opts);
-                LoadedModel::open_path_with_options(&path, hw, pref, opts)?
+                let model = LoadedModel::open_path_with_options(&path, hw, pref, opts)?;
+                crate::local_models::auto_remember_local_path(&path);
+                model
             }
             ModelTarget::WithDraft { .. } => bail!("nested draft target is unsupported"),
         },
@@ -2541,20 +2595,31 @@ pub fn tune_cmd(
     let model_or_dir = model_or_dir
         .context("model_or_config_dir is required unless --profile-hw is specified")?;
     let hw = probe_hardware(false);
-    let path = Path::new(model_or_dir);
+    let mut display_spec = model_or_dir.to_string();
     let cfg = if model_or_dir.starts_with("synthetic") {
         match model_or_dir {
             "synthetic:moe" => ModelConfig::tiny_moe(),
             "synthetic:hybrid" | "synthetic:gdn" => ModelConfig::tiny_hybrid_gdn(),
             _ => ModelConfig::tiny_dense(),
         }
-    } else if path.is_dir() {
-        load_config_from_dir(path)?
-    } else if path.is_file() {
-        let gguf = GgufArchive::open(path)?;
-        ModelConfig::from_gguf_kv(gguf.kv_metadata())?
     } else {
-        bail!("tune target not found: {model_or_dir}");
+        let resolved_path = match crate::local_models::resolve_local_spec(model_or_dir)? {
+            crate::local_models::LocalResolution::Local { path, display_name } => {
+                display_spec = display_name;
+                path
+            }
+            crate::local_models::LocalResolution::Passthrough(passthru) => {
+                PathBuf::from(passthru)
+            }
+        };
+        if resolved_path.is_dir() {
+            load_config_from_dir(&resolved_path)?
+        } else if resolved_path.is_file() {
+            let gguf = GgufArchive::open(&resolved_path)?;
+            ModelConfig::from_gguf_kv(gguf.kv_metadata())?
+        } else {
+            bail!("tune target not found: {model_or_dir}");
+        }
     };
 
     let vram_override = vram_gb.map(|g| g * 1024 * 1024 * 1024);
@@ -2565,7 +2630,7 @@ pub fn tune_cmd(
         + plan.gdn_state_bytes_per_slot;
 
     let toml_cfg = DanluConfig {
-        model: Some(model_or_dir.to_string()),
+        model: Some(display_spec),
         host: Some("127.0.0.1".into()),
         port: Some(8080),
         idle_unload_sec: Some(if plan.fits_in_vram { 300 } else { 60 }),
@@ -2655,6 +2720,169 @@ pub fn doctor_cmd() -> Result<()> {
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+pub fn models_ls_cmd(json_out: bool) -> Result<()> {
+    let entries = crate::local_models::discover_local_models();
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+    } else {
+        print!("{}", crate::local_models::format_local_models_table(&entries));
+    }
+    Ok(())
+}
+
+pub fn models_add_cmd(path: &Path, alias: Option<&str>) -> Result<()> {
+    let reg_path = crate::local_models::default_registry_path();
+    match crate::local_models::add_local_path(&reg_path, path, alias)? {
+        crate::local_models::AddOutcome::Aliased {
+            alias,
+            entry,
+            registry_path,
+        } => {
+            println!(
+                "Aliased {} -> {} ({}) in {}",
+                alias,
+                entry.path.display(),
+                entry.format,
+                registry_path.display()
+            );
+        }
+        crate::local_models::AddOutcome::Remembered {
+            entry,
+            registry_path,
+        } => {
+            println!(
+                "Remembered {} ({}) -> {} in {}",
+                entry.name,
+                entry.format,
+                entry.path.display(),
+                registry_path.display()
+            );
+        }
+        crate::local_models::AddOutcome::AddedSearchDir {
+            dir,
+            discovered,
+            registry_path,
+        } => {
+            println!(
+                "Added model folder {} ({} model(s) found) in {}",
+                dir.display(),
+                discovered.len(),
+                registry_path.display()
+            );
+            if !discovered.is_empty() {
+                print!(
+                    "{}",
+                    crate::local_models::format_local_models_table(&discovered)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn models_scan_cmd(dir: Option<&Path>, dry_run: bool, max_depth: usize) -> Result<()> {
+    let reg_path = crate::local_models::default_registry_path();
+    let report = crate::local_models::scan_and_register(&reg_path, dir, max_depth, dry_run)?;
+    if report.scanned_roots.is_empty() {
+        println!(
+            "No default folders found (checked ~/Models, ~/models, ~/Downloads, ~/Documents).\n\
+             Pass a directory explicitly: danlu models scan <DIR>"
+        );
+        return Ok(());
+    }
+    println!("Scanned {} root(s):", report.scanned_roots.len());
+    for root in &report.scanned_roots {
+        println!("  {}", root.display());
+    }
+    print!(
+        "{}",
+        crate::local_models::format_local_models_table(&report.entries)
+    );
+    if !dry_run {
+        if let Some(ref added_dir) = report.added_search_dir {
+            println!(
+                "Saved folder {} to {}",
+                added_dir.display(),
+                report.registry_path.display()
+            );
+        } else if report.newly_remembered > 0 {
+            println!(
+                "Remembered {} new model(s) in {}",
+                report.newly_remembered,
+                report.registry_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn models_forget_cmd(target: &str) -> Result<()> {
+    let reg_path = crate::local_models::default_registry_path();
+    let removed = crate::local_models::forget_local_entry(&reg_path, target)?;
+    println!(
+        "Forgot {} entry(s) from {} (files on disk were not modified):",
+        removed.len(),
+        reg_path.display()
+    );
+    for item in removed {
+        println!("  - {item}");
+    }
+    Ok(())
+}
+
+pub fn pick_chat_model_interactive() -> Result<String> {
+    if !io::stdin().is_terminal() {
+        bail!(
+            "no model specified for `danlu chat` on non-interactive stdin; pass a model name or run `danlu ls`"
+        );
+    }
+    let entries: Vec<crate::local_models::LocalModelEntry> =
+        crate::local_models::discover_local_models()
+            .into_iter()
+            .filter(|e| !e.is_draft)
+            .collect();
+    if entries.is_empty() {
+        bail!(
+            "no local models found; run `danlu models scan`, `danlu models add <path>`, or `danlu chat <owner/repo>`"
+        );
+    }
+    println!("Available local models:");
+    for (idx, entry) in entries.iter().enumerate() {
+        println!(
+            "  [{idx_1}] {name}  ({fmt}, {sz}, {src})",
+            idx_1 = idx + 1,
+            name = entry.name,
+            fmt = entry.format,
+            sz = crate::chat_cli::format_bytes(entry.size_bytes),
+            src = entry.source.tag(),
+        );
+    }
+    print!("Select model [1-{}]: ", entries.len());
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    let choice = line.trim();
+    if choice.is_empty() {
+        if entries.len() == 1 {
+            let chosen = &entries[0];
+            return Ok(chosen.name.clone());
+        }
+        bail!("selection cancelled");
+    }
+    if let Ok(num) = choice.parse::<usize>()
+        && num >= 1
+        && num <= entries.len()
+    {
+        let chosen = &entries[num - 1];
+        let count = entries.iter().filter(|e| e.name == chosen.name).count();
+        if count == 1 {
+            return Ok(chosen.name.clone());
+        }
+        return Ok(chosen.path.to_string_lossy().into_owned());
+    }
+    Ok(choice.to_string())
 }
 
 #[cfg(test)]

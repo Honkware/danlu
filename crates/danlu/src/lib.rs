@@ -5,6 +5,7 @@ pub mod config;
 pub mod draft_compat;
 pub mod eval_cli;
 pub mod lifecycle;
+pub mod local_models;
 pub mod metal_checks;
 pub mod metrics;
 pub mod ollama;

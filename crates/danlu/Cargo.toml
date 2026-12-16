@@ -16,18 +16,18 @@ path = "src/main.rs"
 
 [[bench]]
 name = "sweep"
-path = "../../benches/sweep.rs"
+path = "benches/sweep.rs"
 harness = false
 
 [features]
 default = []
 
 [dependencies]
-danlu-ir = { path = "../danlu-ir" }
-danlu-quant = { path = "../danlu-quant" }
-danlu-runtime = { path = "../danlu-runtime" }
-danlu-sched = { path = "../danlu-sched" }
-danlu-verify = { path = "../danlu-verify" }
+danlu-ir = { version = "0.1.0", path = "../danlu-ir" }
+danlu-quant = { version = "0.1.0", path = "../danlu-quant" }
+danlu-runtime = { version = "0.1.0", path = "../danlu-runtime" }
+danlu-sched = { version = "0.1.0", path = "../danlu-sched" }
+danlu-verify = { version = "0.1.0", path = "../danlu-verify" }
 anyhow.workspace = true
 axum.workspace = true
 bytemuck.workspace = true
