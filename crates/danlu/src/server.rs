@@ -669,22 +669,65 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
 
 async fn list_models_handler(State(state): State<AppState>) -> impl IntoResponse {
     let created = unix_timestamp();
+    let expose_local = state.model_pool.exposes_discovered_local();
+    let discovered = if expose_local {
+        crate::local_models::discover_local_models()
+    } else {
+        Vec::new()
+    };
+    let has_discovered_primary = discovered.iter().any(|e| !e.is_draft);
     let pool_models = state.model_pool.list_models();
-    let data: Vec<Value> = pool_models
-        .into_iter()
-        .map(|m| {
-            json!({
-                "id": m.id,
+    let mut seen_ids = std::collections::HashSet::with_capacity(pool_models.len() + discovered.len());
+    let mut data: Vec<Value> = Vec::with_capacity(pool_models.len() + discovered.len());
+
+    for m in pool_models {
+        if expose_local && has_discovered_primary && m.id == "danlu-unloaded" {
+            continue;
+        }
+        seen_ids.insert(m.id.clone());
+        data.push(json!({
+            "id": m.id,
+            "object": "model",
+            "created": created,
+            "owned_by": "danlu",
+            "state": m.state,
+            "pinned": m.pinned,
+            "mode": "chat",
+            "max_model_len": m.max_seq_len,
+            "context_length": m.max_seq_len,
+            "context_window": m.max_seq_len,
+            "meta": { "n_ctx": m.max_seq_len },
+            "input_modalities": ["text"],
+            "output_modalities": ["text"],
+            "supported_parameters": [
+                "tools",
+                "tool_choice",
+                "reasoning_effort",
+                "structured_outputs",
+                "parallel_tool_calls"
+            ],
+        }));
+    }
+
+    if expose_local {
+        for entry in discovered {
+            if entry.is_draft || !seen_ids.insert(entry.name.clone()) {
+                continue;
+            }
+            data.push(json!({
+                "id": entry.name,
                 "object": "model",
                 "created": created,
                 "owned_by": "danlu",
-                "state": m.state,
-                "pinned": m.pinned,
+                "state": "unloaded",
+                "pinned": false,
+                "source": entry.source.tag(),
+                "format": entry.format,
                 "mode": "chat",
-                "max_model_len": m.max_seq_len,
-                "context_length": m.max_seq_len,
-                "context_window": m.max_seq_len,
-                "meta": { "n_ctx": m.max_seq_len },
+                "max_model_len": serde_json::Value::Null,
+                "context_length": serde_json::Value::Null,
+                "context_window": serde_json::Value::Null,
+                "meta": {},
                 "input_modalities": ["text"],
                 "output_modalities": ["text"],
                 "supported_parameters": [
@@ -694,9 +737,10 @@ async fn list_models_handler(State(state): State<AppState>) -> impl IntoResponse
                     "structured_outputs",
                     "parallel_tool_calls"
                 ],
-            })
-        })
-        .collect();
+            }));
+        }
+    }
+
     Json(json!({
         "object": "list",
         "data": data,
@@ -717,8 +761,55 @@ async fn switch_model_handler(
     State(state): State<AppState>,
     Json(req): Json<SwitchRequest>,
 ) -> Response {
-    let target = ModelTarget::parse_with_draft(&req.model, req.draft.as_deref(), req.synthetic);
-    let model_id = req.id.unwrap_or_else(|| target.display_id());
+    let (target, model_id) = match crate::local_models::resolve_local_spec(&req.model) {
+        Ok(crate::local_models::LocalResolution::Local { path, display_name }) => {
+            let resolved_draft = match req.draft.as_deref() {
+                Some(d) => match crate::local_models::resolve_local_spec(d) {
+                    Ok(crate::local_models::LocalResolution::Local { path: dp, .. }) => {
+                        Some(dp.to_string_lossy().into_owned())
+                    }
+                    Ok(crate::local_models::LocalResolution::Passthrough(s)) => Some(s),
+                    Err(err) => {
+                        let mut resp = (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": err.to_string() })),
+                        )
+                            .into_response();
+                        attach_retry_headers(&mut resp, StatusCode::BAD_REQUEST);
+                        return resp;
+                    }
+                },
+                None => None,
+            };
+            let base = ModelTarget::Path(path);
+            let tgt = match resolved_draft {
+                Some(d) => ModelTarget::WithDraft {
+                    target: Box::new(base),
+                    draft: d,
+                },
+                None => base,
+            };
+            (tgt, req.id.unwrap_or(display_name))
+        }
+        Ok(crate::local_models::LocalResolution::Passthrough(passthru)) => {
+            let target = ModelTarget::parse_with_draft(
+                &passthru,
+                req.draft.as_deref(),
+                req.synthetic,
+            );
+            let id = req.id.unwrap_or_else(|| target.display_id());
+            (target, id)
+        }
+        Err(err) => {
+            let mut resp = (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+            attach_retry_headers(&mut resp, StatusCode::BAD_REQUEST);
+            return resp;
+        }
+    };
     match state.supervisor.switch_model(model_id.clone(), target).await {
         Ok(active) => (
             StatusCode::OK,

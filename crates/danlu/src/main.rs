@@ -1,8 +1,9 @@
 use anyhow::Result;
 use danlu::commands::{
     CliBackend, CliModelOptions, CliUnifiedQuant, bench_cmd, cache_list_cmd, cache_rm_cmd,
-    chat_cmd, doctor_cmd, kernel_check_cmd, parity_cmd, parse_ser_spec, probe_hardware, pull_cmd,
-    run_once, tune_cmd,
+    chat_cmd, doctor_cmd, kernel_check_cmd, models_add_cmd, models_forget_cmd, models_ls_cmd,
+    models_scan_cmd, parity_cmd, parse_ser_spec, pick_chat_model_interactive, probe_hardware,
+    pull_cmd, resolve_cli_model_target_and_id, run_once, tune_cmd,
 };
 use danlu::config::{ServeOverrides, load_and_resolve_config};
 use danlu::eval_cli::{EvalSuite, eval_cmd};
@@ -44,6 +45,40 @@ enum CacheCommand {
     /// Remove a cached model repository
     Rm {
         /// Repository ID or cache target to remove
+        target: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelsCommand {
+    /// List discovered and remembered local models (alias: `danlu ls`)
+    Ls {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remember a local model file, checkpoint directory, or folder of models
+    Add {
+        /// Path to a GGUF file, checkpoint directory, or folder containing models
+        path: PathBuf,
+        /// Optional short alias name for a single model (e.g. --as fast)
+        #[arg(long = "as")]
+        alias: Option<String>,
+    },
+    /// Scan common folders (or DIR) for GGUF / Safetensors / EXL3 checkpoints
+    Scan {
+        /// Directory to scan (defaults to ~/Models, ~/models, ~/Downloads, ~/Documents)
+        dir: Option<PathBuf>,
+        /// Show discovered models without updating ~/.config/danlu/models.toml
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum subdirectory depth to descend
+        #[arg(long, default_value_t = 6)]
+        max_depth: usize,
+    },
+    /// Forget a remembered model, alias, or search directory (never deletes files on disk)
+    Forget {
+        /// Model name, alias, or path to forget
         target: String,
     },
 }
@@ -112,8 +147,8 @@ enum Command {
     },
     /// Start an interactive multi-turn chat session in the terminal
     Chat {
-        /// Local path, Hugging Face repo, Ollama tag, or ms:// ModelScope repo
-        model: String,
+        /// Local path, alias, Hugging Face repo, Ollama tag, or ms:// ModelScope repo
+        model: Option<String>,
         /// System prompt prepended to the conversation
         #[arg(long, help_heading = "Generation")]
         system: Option<String>,
@@ -267,6 +302,17 @@ enum Command {
         /// Also download companion MTP draft weights if present
         #[arg(long)]
         with_mtp: bool,
+    },
+    /// List discovered and remembered local models
+    Ls {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Discover, remember, alias, or forget local models on disk
+    Models {
+        #[command(subcommand)]
+        action: Option<ModelsCommand>,
     },
     /// Inspect or clean cached model files
     Cache {
@@ -552,8 +598,12 @@ async fn main() -> Result<()> {
             if no_spec {
                 qwen4.spec = CliSpecMode::Off;
             }
+            let model_spec = match model {
+                Some(m) => m,
+                None => pick_chat_model_interactive()?,
+            };
             chat_cmd(
-                &model,
+                &model_spec,
                 system,
                 max_tokens,
                 temperature,
@@ -657,12 +707,12 @@ async fn main() -> Result<()> {
             });
             let pool_loader: Arc<dyn danlu::lifecycle::EngineSlot> = loader.clone();
             let supervisor = if let Some(spec) = &resolved.model {
-                let target = ModelTarget::parse_with_draft(
+                let (model_id, target) = resolve_cli_model_target_and_id(
                     spec,
                     resolved.draft.as_deref(),
                     resolved.synthetic,
-                );
-                ModelSupervisor::start_with(loader, hw.clone(), target.display_id(), target).await?
+                )?;
+                ModelSupervisor::start_with(loader, hw.clone(), model_id, target).await?
             } else if resolved.synthetic {
                 let target = ModelTarget::Synthetic(ArchitectureKind::DenseTransformer);
                 ModelSupervisor::start_with(loader, hw.clone(), target.display_id(), target).await?
@@ -671,16 +721,21 @@ async fn main() -> Result<()> {
             };
 
             let effective_models_max = models_max.unwrap_or(1).max(1);
-            let pool = Arc::new(ModelPool::new(
+            let mut pool_val = ModelPool::new(
                 supervisor,
                 pool_loader,
                 hw,
                 effective_models_max,
-            ));
+            );
+            pool_val.set_on_demand_local(true);
+            if resolved.model.is_none() && pin_models.is_empty() && !resolved.synthetic {
+                pool_val.set_expose_discovered_local(true);
+            }
+            let pool = Arc::new(pool_val);
             for pin_spec in &pin_models {
-                let target = ModelTarget::parse(pin_spec, resolved.synthetic);
-                pool.register_model(target.display_id(), target, true, true)
-                    .await?;
+                let (pin_id, target) =
+                    resolve_cli_model_target_and_id(pin_spec, None, resolved.synthetic)?;
+                pool.register_model(pin_id, target, true, true).await?;
             }
 
             let srv_cfg = ServerConfig {
@@ -729,6 +784,20 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Command::Ls { json } => models_ls_cmd(json),
+        Command::Models { action } => match action {
+            Some(ModelsCommand::Ls { json }) => models_ls_cmd(json),
+            Some(ModelsCommand::Add { path, alias }) => {
+                models_add_cmd(&path, alias.as_deref())
+            }
+            Some(ModelsCommand::Scan {
+                dir,
+                dry_run,
+                max_depth,
+            }) => models_scan_cmd(dir.as_deref(), dry_run, max_depth),
+            Some(ModelsCommand::Forget { target }) => models_forget_cmd(&target),
+            None => models_ls_cmd(false),
+        },
         Command::Cache { action } => match action {
             CacheCommand::List { json } => cache_list_cmd(json),
             CacheCommand::Rm { target } => cache_rm_cmd(&target),
@@ -966,5 +1035,31 @@ mod tests {
             Cli::try_parse_from(["danlu", "bench", "org/model", "--bench-tokens", "32"]).is_ok(),
             "bench-tokens must be accepted on danlu bench"
         );
+
+        assert!(
+            Cli::try_parse_from(["danlu", "ls"]).is_ok(),
+            "danlu ls must parse"
+        );
+        assert!(
+            Cli::try_parse_from(["danlu", "models"]).is_ok(),
+            "bare danlu models must parse"
+        );
+        assert!(
+            Cli::try_parse_from(["danlu", "models", "add", "/tmp/m.gguf", "--as", "fast"]).is_ok(),
+            "danlu models add --as must parse"
+        );
+        assert!(
+            Cli::try_parse_from(["danlu", "models", "scan", "--dry-run", "--max-depth", "4"]).is_ok(),
+            "danlu models scan must parse"
+        );
+        assert!(
+            Cli::try_parse_from(["danlu", "models", "forget", "fast"]).is_ok(),
+            "danlu models forget must parse"
+        );
+        let bare_chat = Cli::try_parse_from(["danlu", "chat"]).expect("bare danlu chat must parse");
+        assert!(matches!(
+            bare_chat.command,
+            Command::Chat { model: None, .. }
+        ));
     }
 }

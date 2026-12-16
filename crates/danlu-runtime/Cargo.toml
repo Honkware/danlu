@@ -14,10 +14,10 @@ categories.workspace = true
 default = []
 
 [dependencies]
-danlu-ir = { path = "../danlu-ir" }
-danlu-quant = { path = "../danlu-quant" }
-danlu-sched = { path = "../danlu-sched" }
-danlu-verify = { path = "../danlu-verify" }
+danlu-ir = { version = "0.1.0", path = "../danlu-ir" }
+danlu-quant = { version = "0.1.0", path = "../danlu-quant" }
+danlu-sched = { version = "0.1.0", path = "../danlu-sched" }
+danlu-verify = { version = "0.1.0", path = "../danlu-verify" }
 bytemuck.workspace = true
 half.workspace = true
 libc.workspace = true

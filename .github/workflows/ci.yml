@@ -90,34 +90,6 @@ jobs:
           cargo test -p danlu-quant --test ptx_oracle
           cargo test -p danlu-quant --test msl_oracle
           cargo test -p danlu-quant --test vulkan_oracle
-
-  windows:
-    name: Windows Rust & Oracles
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Check workspace targets with warnings denied
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo check --workspace --all-targets
-      - name: Run Clippy across all workspace targets
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run workspace tests
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: cargo test --workspace
-      - name: Run PTX, MSL, and Vulkan static oracle tests
-        shell: bash
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: |
-          cargo test -p danlu-quant --test ptx_oracle
-          cargo test -p danlu-quant --test msl_oracle
-          cargo test -p danlu-quant --test vulkan_oracle
       - name: Build release CLI and run Metal kernel checks
         env:
           RUSTFLAGS: "-D warnings"

@@ -71,6 +71,8 @@ jobs:
           cat SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
+          body: ""
+          generate_release_notes: false
           files: |
             artifacts/danlu-*.tar.gz
             artifacts/danlu-*.zip
