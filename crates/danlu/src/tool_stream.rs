@@ -2,12 +2,44 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-pub const STOPS: &[&str] = &["</parameter>", "</function>", "</tool_call>", "</think>"];
+pub const STOPS: &[&str] = &[
+    "</parameter>",
+    "</function>",
+    "</tool_call>",
+    "</arg_value>",
+    "</｜DSML｜parameter>",
+    "</|DSML|parameter>",
+    "}|>",
+    "</think>",
+];
 const TOOL_OPEN_TAG: &str = "<tool_call>";
 const MISTRAL_OPEN_TAG: &str = "[TOOL_CALLS]";
-const TOOL_BODY_TAGS: &[&str] = &["</tool_call>", "<function="];
+const DSML_OPEN_FW: &str = "<\u{FF5C}DSML\u{FF5C}function_calls>";
+const DSML_OPEN_ASCII: &str = "<|DSML|function_calls>";
+const GEMMA_OPEN_TAG: &str = "<|call:";
+const GEMMA_STR_DELIM: &str = "<|\"|>";
+const GEMMA_CLOSE_TAG: &str = "}|>";
+const TOOL_BODY_TAGS: &[&str] = &["</tool_call>", "<function=", "<arg_key>"];
 const FN_BODY_TAGS: &[&str] = &["</function>", "<parameter="];
+const GLM_BODY_TAGS: &[&str] = &["</tool_call>", "<arg_key>"];
+const DSML_INVOKE_OPEN_FW: &str = "<\u{FF5C}DSML\u{FF5C}invoke";
+const DSML_INVOKE_OPEN_ASCII: &str = "<|DSML|invoke";
+const DSML_CALLS_CLOSE_FW: &str = "</\u{FF5C}DSML\u{FF5C}function_calls>";
+const DSML_CALLS_CLOSE_ASCII: &str = "</|DSML|function_calls>";
+const DSML_INVOKE_CLOSE_FW: &str = "</\u{FF5C}DSML\u{FF5C}invoke>";
+const DSML_INVOKE_CLOSE_ASCII: &str = "</|DSML|invoke>";
+const DSML_PARAM_OPEN_FW: &str = "<\u{FF5C}DSML\u{FF5C}parameter";
+const DSML_PARAM_OPEN_ASCII: &str = "<|DSML|parameter";
+const DSML_PARAM_CLOSE_FW: &str = "</\u{FF5C}DSML\u{FF5C}parameter>";
+const DSML_PARAM_CLOSE_ASCII: &str = "</|DSML|parameter>";
 const STRAY_THINK_CLOSE: &str = "</think>";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallError {
+    pub name: Option<String>,
+    pub raw_arguments: String,
+    pub reason: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolStreamEvent {
@@ -25,6 +57,7 @@ pub enum ToolStreamEvent {
     ToolCallEnd {
         index: usize,
     },
+    ToolCallError(ToolCallError),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,8 +81,16 @@ enum ParseMode {
     InToolCall,
     InFunction,
     InParameter,
+    InGlmFunction,
+    InGlmArgKey,
+    InGlmArgWaitValue,
+    InGlmArgValue,
+    InDsmlCalls,
+    InDsmlInvoke,
+    InDsmlParam,
     InMistralStart,
     InToolJson { from_mistral: bool },
+    InGemmaCall,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,12 +102,41 @@ struct JsonScanState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParamKind {
+    String,
+    NullableString,
+    TypedJson,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ParamEncoding {
     /// Stream immediately as a JSON string value (`"..."`).
     StreamString,
-    /// Buffer until `</parameter>` so numeric/boolean/object/array JSON literals
+    /// Buffer until close tag and emit quoted string unless literal `"null"`.
+    BufferNullableString,
+    /// Buffer until close tag so numeric/boolean/object/array JSON literals
     /// can be emitted unquoted when valid JSON.
     BufferTypedJson,
+}
+
+impl ParamKind {
+    fn to_encoding(self) -> ParamEncoding {
+        match self {
+            ParamKind::String => ParamEncoding::StreamString,
+            ParamKind::NullableString => ParamEncoding::BufferNullableString,
+            ParamKind::TypedJson => ParamEncoding::BufferTypedJson,
+        }
+    }
+}
+
+#[derive(Default)]
+struct GemmaCallState {
+    containers: Vec<char>,
+    in_string: bool,
+    expect_key: bool,
+    key_buf: String,
+    cur_key: Option<String>,
+    val_buf: String,
 }
 
 struct ActiveToolCall {
@@ -77,6 +147,7 @@ struct ActiveToolCall {
     param_count: usize,
     current_param_value: String,
     param_encoding: ParamEncoding,
+    strip_framing_nl: bool,
     strip_leading_nl: bool,
     pending_leading_cr: bool,
     pending_trailing_nl: String,
@@ -87,17 +158,144 @@ pub struct ToolStreamEmitter {
     buf: String,
     active: Option<ActiveToolCall>,
     completed: Vec<ParsedToolCall>,
+    errors: Vec<ToolCallError>,
     think_open: String,
     think_close: String,
     tools_enabled: bool,
     json_scan: JsonScanState,
-    typed_params: HashMap<(String, String), bool>,
+    known_tools: HashSet<String>,
+    strict_validation: bool,
+    param_kinds: HashMap<(String, String), ParamKind>,
+    pending_glm_key: Option<String>,
+    pending_named_json: Option<String>,
+    gemma: Option<GemmaCallState>,
 }
 
 impl Default for ToolStreamEmitter {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn classify_type_name(t: &str) -> Option<(bool, bool)> {
+    match t {
+        "string" => Some((true, false)),
+        "integer" | "number" | "boolean" | "array" | "object" => Some((false, true)),
+        "null" => Some((false, false)),
+        _ => None,
+    }
+}
+
+fn classify_param_schema(schema: &Value) -> ParamKind {
+    let Some(obj) = schema.as_object() else {
+        return ParamKind::String;
+    };
+    if let Some(tval) = obj.get("type") {
+        match tval {
+            Value::String(s) => match s.as_str() {
+                "integer" | "number" | "boolean" | "array" | "object" | "null" => {
+                    return ParamKind::TypedJson;
+                }
+                _ => return ParamKind::String,
+            },
+            Value::Array(arr) => {
+                let mut has_string = false;
+                let mut has_null = false;
+                let mut has_non_string = false;
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        if s == "null" {
+                            has_null = true;
+                        } else if let Some((is_str, is_non_str)) = classify_type_name(s) {
+                            has_string |= is_str;
+                            has_non_string |= is_non_str;
+                        }
+                    }
+                }
+                if has_string && !has_non_string {
+                    return if has_null {
+                        ParamKind::NullableString
+                    } else {
+                        ParamKind::String
+                    };
+                }
+                if !has_string && (has_non_string || has_null) {
+                    return ParamKind::TypedJson;
+                }
+                return ParamKind::String;
+            }
+            _ => {}
+        }
+    }
+    for union_key in ["anyOf", "oneOf"] {
+        if let Some(branches) = obj.get(union_key).and_then(Value::as_array) {
+            let mut has_string = false;
+            let mut has_null = false;
+            let mut has_non_string = false;
+            for br in branches {
+                match classify_param_schema(br) {
+                    ParamKind::String => has_string = true,
+                    ParamKind::NullableString => {
+                        has_string = true;
+                        has_null = true;
+                    }
+                    ParamKind::TypedJson => {
+                        let is_null_only = br
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s == "null");
+                        if is_null_only {
+                            has_null = true;
+                        } else {
+                            has_non_string = true;
+                        }
+                    }
+                }
+            }
+            if has_string && !has_non_string {
+                return if has_null {
+                    ParamKind::NullableString
+                } else {
+                    ParamKind::String
+                };
+            }
+            if !has_string && (has_non_string || has_null) {
+                return ParamKind::TypedJson;
+            }
+            return ParamKind::String;
+        }
+    }
+    ParamKind::String
+}
+
+fn parse_xml_attr(attrs: &str, attr_name: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let needle = attr_name.as_bytes();
+    let mut i = 0usize;
+    while i + needle.len() < bytes.len() {
+        let boundary_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        if boundary_ok && &bytes[i..i + needle.len()] == needle {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let quote = bytes[j];
+                    let val_start = j + 1;
+                    if let Some(rel_end) = attrs[val_start..].find(quote as char) {
+                        return Some(attrs[val_start..val_start + rel_end].to_string());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 impl ToolStreamEmitter {
@@ -111,11 +309,17 @@ impl ToolStreamEmitter {
             buf: String::new(),
             active: None,
             completed: Vec::new(),
+            errors: Vec::new(),
             think_open: open.into(),
             think_close: close.into(),
             tools_enabled: true,
             json_scan: JsonScanState::default(),
-            typed_params: HashMap::new(),
+            known_tools: HashSet::new(),
+            strict_validation: false,
+            param_kinds: HashMap::new(),
+            pending_glm_key: None,
+            pending_named_json: None,
+            gemma: None,
         }
     }
 
@@ -132,11 +336,17 @@ impl ToolStreamEmitter {
             buf: String::new(),
             active: None,
             completed: Vec::new(),
+            errors: Vec::new(),
             think_open: open,
             think_close: close,
             tools_enabled: true,
             json_scan: JsonScanState::default(),
-            typed_params: HashMap::new(),
+            known_tools: HashSet::new(),
+            strict_validation: false,
+            param_kinds: HashMap::new(),
+            pending_glm_key: None,
+            pending_named_json: None,
+            gemma: None,
         }
     }
 
@@ -144,27 +354,144 @@ impl ToolStreamEmitter {
         self.tools_enabled = enabled;
     }
 
-    /// Register OpenAI or Anthropic tool schemas so non-string XML parameter values
-    /// (integers, numbers, booleans, arrays, objects) are emitted as native JSON literals.
+    /// Register OpenAI or Anthropic tool schemas so non-string parameter values
+    /// (integers, numbers, booleans, arrays, objects) are emitted as native JSON literals,
+    /// declared string / nullable-string fields stay quoted, and unknown tools fail closed.
     pub fn set_tool_schemas(&mut self, tools: &[Value]) {
-        self.typed_params.clear();
+        self.param_kinds.clear();
+        self.known_tools.clear();
         for tool in tools {
-            let Some((tool_name, Some(params))) = extract_tool_spec(tool) else {
+            let Some((tool_name, params_opt)) = extract_tool_spec(tool) else {
+                continue;
+            };
+            self.known_tools.insert(tool_name.to_string());
+            let Some(params) = params_opt else {
                 continue;
             };
             let Some(props) = params.get("properties").and_then(Value::as_object) else {
                 continue;
             };
             for (param_name, prop_schema) in props {
-                let is_non_string = matches!(
-                    prop_schema.get("type").and_then(Value::as_str),
-                    Some("integer" | "number" | "boolean" | "array" | "object" | "null")
-                );
-                if is_non_string {
-                    self.typed_params
-                        .insert((tool_name.to_string(), param_name.clone()), true);
-                }
+                let kind = classify_param_schema(prop_schema);
+                self.param_kinds
+                    .insert((tool_name.to_string(), param_name.clone()), kind);
             }
+        }
+        self.strict_validation = !self.known_tools.is_empty();
+    }
+
+    fn is_valid_tool_name(&self, name: &str) -> bool {
+        let trimmed = name.trim();
+        !trimmed.is_empty() && (!self.strict_validation || self.known_tools.contains(trimmed))
+    }
+
+    fn record_error(
+        &mut self,
+        name: Option<String>,
+        raw_arguments: impl Into<String>,
+        reason: impl Into<String>,
+        events: &mut Vec<ToolStreamEvent>,
+    ) {
+        let err = ToolCallError {
+            name,
+            raw_arguments: raw_arguments.into(),
+            reason: reason.into(),
+        };
+        self.errors.push(err.clone());
+        events.push(ToolStreamEvent::ToolCallError(err));
+    }
+
+    fn param_kind_for(&self, tool_name: &str, key: &str) -> Option<ParamKind> {
+        self.param_kinds
+            .get(&(tool_name.to_string(), key.to_string()))
+            .copied()
+    }
+
+    fn begin_active_call(
+        &mut self,
+        name: String,
+        strip_framing_nl: bool,
+        events: &mut Vec<ToolStreamEvent>,
+    ) -> bool {
+        let clean = name.trim().to_string();
+        if !self.is_valid_tool_name(&clean) {
+            self.record_error(
+                (!clean.is_empty()).then_some(clean.clone()),
+                "",
+                format!("unknown or disallowed tool name: {clean}"),
+                events,
+            );
+            self.active = None;
+            return false;
+        }
+        let index = self.completed.len();
+        let id = format!("call_{index}");
+        events.push(ToolStreamEvent::ToolCallStart {
+            index,
+            id: id.clone(),
+            name: clean.clone(),
+        });
+        events.push(ToolStreamEvent::ToolArgumentsDelta {
+            index,
+            delta: "{".to_string(),
+        });
+        self.active = Some(ActiveToolCall {
+            index,
+            id,
+            name: clean,
+            args_json: "{".to_string(),
+            param_count: 0,
+            current_param_value: String::new(),
+            param_encoding: ParamEncoding::StreamString,
+            strip_framing_nl,
+            strip_leading_nl: false,
+            pending_leading_cr: false,
+            pending_trailing_nl: String::new(),
+        });
+        true
+    }
+
+    fn open_active_param(
+        &mut self,
+        key: String,
+        dsml_string_attr: Option<bool>,
+        events: &mut Vec<ToolStreamEvent>,
+    ) {
+        let encoding = if let Some(active) = self.active.as_ref() {
+            match self.param_kind_for(&active.name, &key) {
+                Some(kind) => kind.to_encoding(),
+                None => match dsml_string_attr {
+                    Some(false) => ParamEncoding::BufferTypedJson,
+                    Some(true) | None => ParamEncoding::StreamString,
+                },
+            }
+        } else {
+            return;
+        };
+
+        if let Some(active) = self.active.as_mut() {
+            let quoted_key = serde_json::to_string(&key).unwrap_or_default();
+            let mut delta = String::with_capacity(quoted_key.len() + 4);
+            if active.param_count > 0 {
+                delta.push(',');
+            }
+            delta.push_str(&quoted_key);
+            if encoding == ParamEncoding::StreamString {
+                delta.push_str(":\"");
+            } else {
+                delta.push(':');
+            }
+            active.param_encoding = encoding;
+            active.args_json.push_str(&delta);
+            active.param_count += 1;
+            active.current_param_value.clear();
+            active.strip_leading_nl = active.strip_framing_nl;
+            active.pending_leading_cr = false;
+            active.pending_trailing_nl.clear();
+            events.push(ToolStreamEvent::ToolArgumentsDelta {
+                index: active.index,
+                delta,
+            });
         }
     }
 
@@ -210,6 +537,51 @@ impl ToolStreamEmitter {
                                 Some(ParseMode::InMistralStart),
                             ));
                         }
+                        if let Some(idx) = self.buf.find(DSML_OPEN_FW)
+                            && earliest.is_none_or(|(best, _, _)| idx < best)
+                        {
+                            earliest =
+                                Some((idx, DSML_OPEN_FW.len(), Some(ParseMode::InDsmlCalls)));
+                        }
+                        if let Some(idx) = self.buf.find(DSML_OPEN_ASCII)
+                            && earliest.is_none_or(|(best, _, _)| idx < best)
+                        {
+                            earliest = Some((
+                                idx,
+                                DSML_OPEN_ASCII.len(),
+                                Some(ParseMode::InDsmlCalls),
+                            ));
+                        }
+                        if let Some(idx) = self.buf.find(GEMMA_OPEN_TAG)
+                            && earliest.is_none_or(|(best, _, _)| idx < best)
+                        {
+                            if let Some(rel_brace) =
+                                self.buf[idx + GEMMA_OPEN_TAG.len()..].find('{')
+                            {
+                                let fn_name = self.buf
+                                    [idx + GEMMA_OPEN_TAG.len()..idx + GEMMA_OPEN_TAG.len() + rel_brace]
+                                    .to_string();
+                                if idx > 0 {
+                                    events.push(ToolStreamEvent::TextDelta(
+                                        self.buf[..idx].to_string(),
+                                    ));
+                                }
+                                let drain_len = idx + GEMMA_OPEN_TAG.len() + rel_brace + 1;
+                                self.buf.drain(..drain_len);
+                                self.begin_active_call(fn_name, false, &mut events);
+                                self.gemma = Some(GemmaCallState {
+                                    expect_key: true,
+                                    ..GemmaCallState::default()
+                                });
+                                self.mode = ParseMode::InGemmaCall;
+                                continue;
+                            }
+                            if idx > 0 {
+                                events.push(ToolStreamEvent::TextDelta(self.buf[..idx].to_string()));
+                                self.buf.drain(..idx);
+                            }
+                            break;
+                        }
                     }
 
                     if let Some((idx, tag_len, next_mode)) = earliest {
@@ -224,7 +596,7 @@ impl ToolStreamEmitter {
                         continue;
                     }
 
-                    let mut open_tags: [&str; 5] = ["", "", "", "", ""];
+                    let mut open_tags: [&str; 8] = [""; 8];
                     let mut tag_count = 0usize;
                     if think_active {
                         open_tags[tag_count] = self.think_open.as_str();
@@ -239,10 +611,16 @@ impl ToolStreamEmitter {
                         tag_count += 1;
                     }
                     if self.tools_enabled {
-                        open_tags[tag_count] = TOOL_OPEN_TAG;
-                        tag_count += 1;
-                        open_tags[tag_count] = MISTRAL_OPEN_TAG;
-                        tag_count += 1;
+                        for tag in [
+                            TOOL_OPEN_TAG,
+                            MISTRAL_OPEN_TAG,
+                            DSML_OPEN_FW,
+                            DSML_OPEN_ASCII,
+                            GEMMA_OPEN_TAG,
+                        ] {
+                            open_tags[tag_count] = tag;
+                            tag_count += 1;
+                        }
                     }
                     let hold = trailing_prefix_len(&self.buf, &open_tags[..tag_count]);
                     let safe_end = self.buf.len() - hold;
@@ -306,8 +684,20 @@ impl ToolStreamEmitter {
                     if lead == b'{' || lead == b'[' {
                         self.buf.drain(..pos);
                         self.json_scan = JsonScanState::default();
+                        self.pending_named_json = None;
                         self.mode = ParseMode::InToolJson { from_mistral: true };
                         continue;
+                    }
+                    if let Some(args_rel) = after_ws.find("[ARGS]") {
+                        let fn_name = after_ws[..args_rel].trim().to_string();
+                        self.buf.drain(..pos + args_rel + "[ARGS]".len());
+                        self.json_scan = JsonScanState::default();
+                        self.pending_named_json = Some(fn_name);
+                        self.mode = ParseMode::InToolJson { from_mistral: true };
+                        continue;
+                    }
+                    if after_ws.len() < 128 && !after_ws.contains(char::is_whitespace) {
+                        break;
                     }
                     let mut literal = String::with_capacity(MISTRAL_OPEN_TAG.len() + pos);
                     literal.push_str(MISTRAL_OPEN_TAG);
@@ -335,29 +725,7 @@ impl ToolStreamEmitter {
                             let name = after[..rel_gt].trim().to_string();
                             let drain_len = "<function=".len() + rel_gt + 1;
                             self.buf.drain(..drain_len);
-                            let index = self.completed.len();
-                            let id = format!("call_{index}");
-                            events.push(ToolStreamEvent::ToolCallStart {
-                                index,
-                                id: id.clone(),
-                                name: name.clone(),
-                            });
-                            events.push(ToolStreamEvent::ToolArgumentsDelta {
-                                index,
-                                delta: "{".to_string(),
-                            });
-                            self.active = Some(ActiveToolCall {
-                                index,
-                                id,
-                                name,
-                                args_json: "{".to_string(),
-                                param_count: 0,
-                                current_param_value: String::new(),
-                                param_encoding: ParamEncoding::StreamString,
-                                strip_leading_nl: false,
-                                pending_leading_cr: false,
-                                pending_trailing_nl: String::new(),
-                            });
+                            self.begin_active_call(name, true, &mut events);
                             self.mode = ParseMode::InFunction;
                             continue;
                         }
@@ -365,26 +733,49 @@ impl ToolStreamEmitter {
                     }
                     if self.buf.starts_with('{') || self.buf.starts_with('[') {
                         self.json_scan = JsonScanState::default();
+                        self.pending_named_json = None;
                         self.mode = ParseMode::InToolJson {
                             from_mistral: false,
                         };
                         continue;
                     }
+                    // GLM-4.5/4.7/5.x embeds `<tool_call>func_name\n<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`.
+                    if let Some(ak_pos) = self.buf.find("<arg_key>") {
+                        let fn_name = self.buf[..ak_pos].trim().to_string();
+                        self.buf.drain(..ak_pos);
+                        if !fn_name.is_empty() {
+                            self.begin_active_call(fn_name, true, &mut events);
+                        }
+                        self.mode = ParseMode::InGlmFunction;
+                        continue;
+                    }
+                    if let Some(close_pos) = self.buf.find("</tool_call>") {
+                        let body = self.buf[..close_pos].trim().to_string();
+                        self.buf.drain(..close_pos + "</tool_call>".len());
+                        if !body.is_empty() && self.is_valid_tool_name(&body) {
+                            if self.begin_active_call(body, true, &mut events) {
+                                self.close_active_function(&mut events);
+                            }
+                        } else if !body.is_empty() && self.strict_validation {
+                            self.record_error(
+                                Some(body.clone()),
+                                "",
+                                format!("unknown or malformed tool call: {body}"),
+                                &mut events,
+                            );
+                        }
+                        self.mode = ParseMode::Text;
+                        continue;
+                    }
                     if is_prefix_of_any(&self.buf, TOOL_BODY_TAGS)
                         || self.is_stray_think_prefix(&self.buf)
+                        || self.buf.find('<').is_some_and(|i| i > 0)
+                        || !self.buf.contains('<')
                     {
                         break;
                     }
-                    if let Some(pos) = self.buf.find(['<', '{', '[']) {
-                        if pos > 0 {
-                            self.buf.drain(..pos);
-                            continue;
-                        }
-                        self.buf.drain(..1);
-                        continue;
-                    }
-                    self.buf.clear();
-                    break;
+                    self.buf.drain(..1);
+                    continue;
                 }
                 ParseMode::InToolJson { from_mistral } => {
                     let bytes = self.buf.as_bytes();
@@ -417,14 +808,51 @@ impl ToolStreamEmitter {
                     }
 
                     let Some(end) = completed_end else {
+                        if let Some(close_pos) = self.buf.find("</tool_call>")
+                            && !from_mistral
+                        {
+                            let bad_raw = self.buf[..close_pos].trim().to_string();
+                            self.buf.drain(..close_pos + "</tool_call>".len());
+                            self.json_scan = JsonScanState::default();
+                            let named = self.pending_named_json.take();
+                            if let Some(val) = parse_json_with_salvage(&bad_raw, true) {
+                                if let Some(fn_name) = named {
+                                    self.emit_named_json_tool_call(&fn_name, &val, &mut events);
+                                } else {
+                                    self.emit_json_tool_calls(&val, &mut events);
+                                }
+                            } else if self.strict_validation {
+                                self.record_error(
+                                    named,
+                                    bad_raw,
+                                    "malformed JSON tool call payload",
+                                    &mut events,
+                                );
+                            }
+                            self.mode = ParseMode::Text;
+                            continue;
+                        }
                         break;
                     };
 
-                    if let Some(val) = parse_json_with_salvage(&self.buf[..end], false) {
-                        self.emit_json_tool_calls(&val, &mut events);
-                    }
+                    let raw_slice = self.buf[..end].to_string();
                     self.buf.drain(..end);
                     self.json_scan = JsonScanState::default();
+                    let named = self.pending_named_json.take();
+                    if let Some(val) = parse_json_with_salvage(&raw_slice, false) {
+                        if let Some(fn_name) = named {
+                            self.emit_named_json_tool_call(&fn_name, &val, &mut events);
+                        } else {
+                            self.emit_json_tool_calls(&val, &mut events);
+                        }
+                    } else if self.strict_validation {
+                        self.record_error(
+                            named,
+                            raw_slice,
+                            "unparseable JSON tool call arguments",
+                            &mut events,
+                        );
+                    }
                     self.mode = if from_mistral {
                         ParseMode::Text
                     } else {
@@ -451,36 +879,7 @@ impl ToolStreamEmitter {
                             let key = after[..rel_gt].trim().to_string();
                             let drain_len = "<parameter=".len() + rel_gt + 1;
                             self.buf.drain(..drain_len);
-
-                            let is_typed_json = self.active.as_ref().is_some_and(|active| {
-                                self.typed_params
-                                    .contains_key(&(active.name.clone(), key.clone()))
-                            });
-                            if let Some(active) = self.active.as_mut() {
-                                let quoted_key = serde_json::to_string(&key).unwrap_or_default();
-                                let mut delta = String::with_capacity(quoted_key.len() + 4);
-                                if active.param_count > 0 {
-                                    delta.push(',');
-                                }
-                                delta.push_str(&quoted_key);
-                                if is_typed_json {
-                                    delta.push(':');
-                                    active.param_encoding = ParamEncoding::BufferTypedJson;
-                                } else {
-                                    delta.push_str(":\"");
-                                    active.param_encoding = ParamEncoding::StreamString;
-                                }
-                                active.args_json.push_str(&delta);
-                                active.param_count += 1;
-                                active.current_param_value.clear();
-                                active.strip_leading_nl = true;
-                                active.pending_leading_cr = false;
-                                active.pending_trailing_nl.clear();
-                                events.push(ToolStreamEvent::ToolArgumentsDelta {
-                                    index: active.index,
-                                    delta,
-                                });
-                            }
+                            self.open_active_param(key, None, &mut events);
                             self.mode = ParseMode::InParameter;
                             continue;
                         }
@@ -536,13 +935,7 @@ impl ToolStreamEmitter {
                         continue;
                     }
 
-                    let mut stop_pats: [&str; 5] = [
-                        STOPS[0],
-                        STOPS[1],
-                        STOPS[2],
-                        STOPS[3],
-                        "",
-                    ];
+                    let mut stop_pats: [&str; 5] = [STOPS[0], STOPS[1], STOPS[2], STOPS[7], ""];
                     let pat_len = if !self.think_close.is_empty()
                         && self.think_close != STRAY_THINK_CLOSE
                     {
@@ -560,10 +953,478 @@ impl ToolStreamEmitter {
                     }
                     break;
                 }
+                ParseMode::InGlmFunction => {
+                    trim_leading_ascii_ws(&mut self.buf);
+                    if self.buf.is_empty() {
+                        break;
+                    }
+                    if self.strip_leading_stray_think() {
+                        continue;
+                    }
+                    if self.buf.starts_with("</tool_call>") {
+                        self.buf.drain(.."</tool_call>".len());
+                        self.close_active_function(&mut events);
+                        self.mode = ParseMode::Text;
+                        continue;
+                    }
+                    if self.buf.starts_with("<arg_key>") {
+                        self.buf.drain(.."<arg_key>".len());
+                        self.mode = ParseMode::InGlmArgKey;
+                        continue;
+                    }
+                    if is_prefix_of_any(&self.buf, GLM_BODY_TAGS)
+                        || self.is_stray_think_prefix(&self.buf)
+                    {
+                        break;
+                    }
+                    if let Some(lt) = self.buf.find('<') {
+                        if lt > 0 {
+                            self.buf.drain(..lt);
+                            continue;
+                        }
+                        self.buf.drain(..1);
+                        continue;
+                    }
+                    self.buf.clear();
+                    break;
+                }
+                ParseMode::InGlmArgKey => {
+                    if let Some(pos) = self.buf.find("</arg_key>") {
+                        let key = self.buf[..pos].trim().to_string();
+                        self.buf.drain(..pos + "</arg_key>".len());
+                        self.pending_glm_key = Some(key);
+                        self.mode = ParseMode::InGlmArgWaitValue;
+                        continue;
+                    }
+                    break;
+                }
+                ParseMode::InGlmArgWaitValue => {
+                    trim_leading_ascii_ws(&mut self.buf);
+                    if self.buf.is_empty() {
+                        break;
+                    }
+                    if self.strip_leading_stray_think() {
+                        continue;
+                    }
+                    if self.buf.starts_with("<arg_value>") {
+                        self.buf.drain(.."<arg_value>".len());
+                        let key = self.pending_glm_key.take().unwrap_or_default();
+                        self.open_active_param(key, None, &mut events);
+                        self.mode = ParseMode::InGlmArgValue;
+                        continue;
+                    }
+                    if self.buf.starts_with("</tool_call>") {
+                        self.pending_glm_key = None;
+                        self.mode = ParseMode::InGlmFunction;
+                        continue;
+                    }
+                    if is_prefix_of_any(&self.buf, &["<arg_value>", "</tool_call>"])
+                        || self.is_stray_think_prefix(&self.buf)
+                    {
+                        break;
+                    }
+                    self.buf.drain(..1);
+                    continue;
+                }
+                ParseMode::InGlmArgValue => {
+                    let close_pos = self.buf.find("</arg_value>");
+                    let mut think_hit: Option<(usize, usize)> = None;
+                    if let Some(idx) = self.buf.find(STRAY_THINK_CLOSE)
+                        && close_pos.is_none_or(|p| idx < p)
+                    {
+                        think_hit = Some((idx, STRAY_THINK_CLOSE.len()));
+                    }
+                    if let Some((idx, len)) = think_hit {
+                        if idx > 0 {
+                            let raw_val = self.buf[..idx].to_string();
+                            self.emit_param_fragment(&raw_val, &mut events);
+                        }
+                        self.buf.drain(..idx + len);
+                        continue;
+                    }
+                    if let Some(idx) = close_pos {
+                        let raw_val = self.buf[..idx].to_string();
+                        self.emit_param_fragment(&raw_val, &mut events);
+                        self.close_active_param(true, &mut events);
+                        self.buf.drain(..idx + "</arg_value>".len());
+                        self.mode = ParseMode::InGlmFunction;
+                        continue;
+                    }
+                    let hold = trailing_prefix_len(&self.buf, &["</arg_value>", STRAY_THINK_CLOSE]);
+                    let safe_end = self.buf.len() - hold;
+                    if safe_end > 0 {
+                        let raw_val = self.buf[..safe_end].to_string();
+                        self.emit_param_fragment(&raw_val, &mut events);
+                        self.buf.drain(..safe_end);
+                    }
+                    break;
+                }
+                ParseMode::InDsmlCalls => {
+                    trim_leading_ascii_ws(&mut self.buf);
+                    if self.buf.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = self
+                        .buf
+                        .strip_prefix(DSML_CALLS_CLOSE_FW)
+                        .or_else(|| self.buf.strip_prefix(DSML_CALLS_CLOSE_ASCII))
+                    {
+                        let drain_len = self.buf.len() - rest.len();
+                        self.buf.drain(..drain_len);
+                        self.mode = ParseMode::Text;
+                        continue;
+                    }
+                    let invoke_tag_len = if self.buf.starts_with(DSML_INVOKE_OPEN_FW) {
+                        Some(DSML_INVOKE_OPEN_FW.len())
+                    } else if self.buf.starts_with(DSML_INVOKE_OPEN_ASCII) {
+                        Some(DSML_INVOKE_OPEN_ASCII.len())
+                    } else {
+                        None
+                    };
+                    if let Some(pfx_len) = invoke_tag_len {
+                        let after = &self.buf[pfx_len..];
+                        if let Some(rel_gt) = after.find('>') {
+                            let attrs = &after[..rel_gt];
+                            let fn_name = parse_xml_attr(attrs, "name").unwrap_or_default();
+                            self.buf.drain(..pfx_len + rel_gt + 1);
+                            self.begin_active_call(fn_name, false, &mut events);
+                            self.mode = ParseMode::InDsmlInvoke;
+                            continue;
+                        }
+                        break;
+                    }
+                    if is_prefix_of_any(
+                        &self.buf,
+                        &[
+                            DSML_CALLS_CLOSE_FW,
+                            DSML_CALLS_CLOSE_ASCII,
+                            DSML_INVOKE_OPEN_FW,
+                            DSML_INVOKE_OPEN_ASCII,
+                        ],
+                    ) {
+                        break;
+                    }
+                    if let Some(lt) = self.buf.find('<') {
+                        if lt > 0 {
+                            self.buf.drain(..lt);
+                            continue;
+                        }
+                        self.buf.drain(..1);
+                        continue;
+                    }
+                    self.buf.clear();
+                    break;
+                }
+                ParseMode::InDsmlInvoke => {
+                    trim_leading_ascii_ws(&mut self.buf);
+                    if self.buf.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = self
+                        .buf
+                        .strip_prefix(DSML_INVOKE_CLOSE_FW)
+                        .or_else(|| self.buf.strip_prefix(DSML_INVOKE_CLOSE_ASCII))
+                    {
+                        let drain_len = self.buf.len() - rest.len();
+                        self.buf.drain(..drain_len);
+                        self.close_active_function(&mut events);
+                        self.mode = ParseMode::InDsmlCalls;
+                        continue;
+                    }
+                    let param_tag_len = if self.buf.starts_with(DSML_PARAM_OPEN_FW) {
+                        Some(DSML_PARAM_OPEN_FW.len())
+                    } else if self.buf.starts_with(DSML_PARAM_OPEN_ASCII) {
+                        Some(DSML_PARAM_OPEN_ASCII.len())
+                    } else {
+                        None
+                    };
+                    if let Some(pfx_len) = param_tag_len {
+                        let after = &self.buf[pfx_len..];
+                        if let Some(rel_gt) = after.find('>') {
+                            let attrs = &after[..rel_gt];
+                            let key = parse_xml_attr(attrs, "name").unwrap_or_default();
+                            let str_attr = parse_xml_attr(attrs, "string")
+                                .map(|s| s.eq_ignore_ascii_case("true"));
+                            self.buf.drain(..pfx_len + rel_gt + 1);
+                            self.open_active_param(key, str_attr, &mut events);
+                            self.mode = ParseMode::InDsmlParam;
+                            continue;
+                        }
+                        break;
+                    }
+                    if is_prefix_of_any(
+                        &self.buf,
+                        &[
+                            DSML_INVOKE_CLOSE_FW,
+                            DSML_INVOKE_CLOSE_ASCII,
+                            DSML_PARAM_OPEN_FW,
+                            DSML_PARAM_OPEN_ASCII,
+                        ],
+                    ) {
+                        break;
+                    }
+                    if let Some(lt) = self.buf.find('<') {
+                        if lt > 0 {
+                            self.buf.drain(..lt);
+                            continue;
+                        }
+                        self.buf.drain(..1);
+                        continue;
+                    }
+                    self.buf.clear();
+                    break;
+                }
+                ParseMode::InDsmlParam => {
+                    let close_hit = self
+                        .buf
+                        .find(DSML_PARAM_CLOSE_FW)
+                        .map(|p| (p, DSML_PARAM_CLOSE_FW.len()))
+                        .or_else(|| {
+                            self.buf
+                                .find(DSML_PARAM_CLOSE_ASCII)
+                                .map(|p| (p, DSML_PARAM_CLOSE_ASCII.len()))
+                        });
+                    if let Some((idx, close_len)) = close_hit {
+                        let raw_val = self.buf[..idx].to_string();
+                        self.emit_param_fragment(&raw_val, &mut events);
+                        self.close_active_param(true, &mut events);
+                        self.buf.drain(..idx + close_len);
+                        self.mode = ParseMode::InDsmlInvoke;
+                        continue;
+                    }
+                    let hold = trailing_prefix_len(
+                        &self.buf,
+                        &[DSML_PARAM_CLOSE_FW, DSML_PARAM_CLOSE_ASCII],
+                    );
+                    let safe_end = self.buf.len() - hold;
+                    if safe_end > 0 {
+                        let raw_val = self.buf[..safe_end].to_string();
+                        self.emit_param_fragment(&raw_val, &mut events);
+                        self.buf.drain(..safe_end);
+                    }
+                    break;
+                }
+                ParseMode::InGemmaCall => {
+                    if self.step_gemma_call(&mut events) {
+                        continue;
+                    }
+                    break;
+                }
             }
         }
 
         events
+    }
+
+    fn emit_gemma_delta(&mut self, piece: &str, events: &mut Vec<ToolStreamEvent>) {
+        if piece.is_empty() {
+            return;
+        }
+        if let Some(active) = self.active.as_mut() {
+            active.args_json.push_str(piece);
+            events.push(ToolStreamEvent::ToolArgumentsDelta {
+                index: active.index,
+                delta: piece.to_string(),
+            });
+        }
+    }
+
+    fn flush_gemma_primitive(&mut self, events: &mut Vec<ToolStreamEvent>) {
+        let Some(ref mut g) = self.gemma else {
+            return;
+        };
+        let raw = std::mem::take(&mut g.val_buf);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let cur_key = g.cur_key.clone();
+        let top_level = g.containers.is_empty();
+        let rendered = if top_level
+            && let Some(ref key) = cur_key
+            && let Some(ref active) = self.active
+            && let Some(kind) = self.param_kind_for(&active.name, key)
+        {
+            match kind {
+                ParamKind::String => serde_json::to_string(trimmed).unwrap_or_default(),
+                ParamKind::NullableString => {
+                    if trimmed == "null" {
+                        "null".to_string()
+                    } else {
+                        serde_json::to_string(trimmed).unwrap_or_default()
+                    }
+                }
+                ParamKind::TypedJson => trimmed.to_string(),
+            }
+        } else {
+            trimmed.to_string()
+        };
+        self.emit_gemma_delta(&rendered, events);
+    }
+
+    fn step_gemma_call(&mut self, events: &mut Vec<ToolStreamEvent>) -> bool {
+        let in_string = self.gemma.as_ref().is_some_and(|g| g.in_string);
+        if in_string {
+            if let Some(end_idx) = self.buf.find(GEMMA_STR_DELIM) {
+                let raw = self.buf[..end_idx].to_string();
+                self.buf.drain(..end_idx + GEMMA_STR_DELIM.len());
+                let escaped = escape_json_str_inner(&raw);
+                let mut piece = String::with_capacity(escaped.len() + 1);
+                piece.push_str(&escaped);
+                piece.push('"');
+                self.emit_gemma_delta(&piece, events);
+                if let Some(ref mut g) = self.gemma {
+                    g.in_string = false;
+                }
+                return true;
+            }
+            let hold = trailing_prefix_len(&self.buf, &[GEMMA_STR_DELIM]);
+            let safe_end = self.buf.len() - hold;
+            if safe_end > 0 {
+                let raw = self.buf[..safe_end].to_string();
+                self.buf.drain(..safe_end);
+                let escaped = escape_json_str_inner(&raw);
+                self.emit_gemma_delta(&escaped, events);
+            }
+            return false;
+        }
+
+        if self.buf.is_empty() {
+            return false;
+        }
+        let containers_empty = self.gemma.as_ref().is_none_or(|g| g.containers.is_empty());
+
+        if containers_empty && self.buf.starts_with(GEMMA_CLOSE_TAG) {
+            self.flush_gemma_primitive(events);
+            self.buf.drain(..GEMMA_CLOSE_TAG.len());
+            self.gemma = None;
+            self.close_active_function(events);
+            self.mode = ParseMode::Text;
+            return true;
+        }
+        if self.buf.starts_with(GEMMA_STR_DELIM) {
+            self.flush_gemma_primitive(events);
+            self.buf.drain(..GEMMA_STR_DELIM.len());
+            if let Some(ref mut g) = self.gemma {
+                g.in_string = true;
+                g.expect_key = false;
+            }
+            self.emit_gemma_delta("\"", events);
+            return true;
+        }
+
+        let hold = trailing_prefix_len(&self.buf, &[GEMMA_STR_DELIM, GEMMA_CLOSE_TAG]);
+        let next_delim = self
+            .buf
+            .find(GEMMA_STR_DELIM)
+            .into_iter()
+            .chain(self.buf.find(GEMMA_CLOSE_TAG))
+            .min();
+        let mut safe_end = match next_delim {
+            Some(pos) => pos,
+            None => self.buf.len() - hold,
+        };
+        if safe_end == 0 && !containers_empty && self.buf.starts_with(GEMMA_CLOSE_TAG) {
+            safe_end = self.buf.chars().next().map_or(1, char::len_utf8);
+        }
+        if safe_end == 0 {
+            return false;
+        }
+
+        let chunk = self.buf[..safe_end].to_string();
+        self.buf.drain(..safe_end);
+        for ch in chunk.chars() {
+            let (expect_key, last_container) = self
+                .gemma
+                .as_ref()
+                .map_or((false, None), |g| (g.expect_key, g.containers.last().copied()));
+            if expect_key {
+                match ch {
+                    c if c.is_ascii_whitespace() => {}
+                    ':' => {
+                        let key = if let Some(ref mut g) = self.gemma {
+                            let k = g.key_buf.trim().to_string();
+                            g.key_buf.clear();
+                            if g.containers.is_empty() {
+                                g.cur_key = Some(k.clone());
+                            }
+                            g.expect_key = false;
+                            k
+                        } else {
+                            String::new()
+                        };
+                        let mut delta = serde_json::to_string(&key).unwrap_or_default();
+                        delta.push(':');
+                        self.emit_gemma_delta(&delta, events);
+                    }
+                    '}' if last_container == Some('{') => {
+                        if let Some(ref mut g) = self.gemma {
+                            g.key_buf.clear();
+                            g.containers.pop();
+                            g.expect_key = false;
+                        }
+                        self.emit_gemma_delta("}", events);
+                    }
+                    _ => {
+                        if let Some(ref mut g) = self.gemma {
+                            g.key_buf.push(ch);
+                        }
+                    }
+                }
+            } else {
+                match ch {
+                    c if c.is_ascii_whitespace() => {}
+                    '{' => {
+                        self.flush_gemma_primitive(events);
+                        if let Some(ref mut g) = self.gemma {
+                            g.containers.push('{');
+                            g.expect_key = true;
+                        }
+                        self.emit_gemma_delta("{", events);
+                    }
+                    '[' => {
+                        self.flush_gemma_primitive(events);
+                        if let Some(ref mut g) = self.gemma {
+                            g.containers.push('[');
+                            g.expect_key = false;
+                        }
+                        self.emit_gemma_delta("[", events);
+                    }
+                    '}' if last_container == Some('{') => {
+                        self.flush_gemma_primitive(events);
+                        if let Some(ref mut g) = self.gemma {
+                            g.containers.pop();
+                            g.expect_key = false;
+                        }
+                        self.emit_gemma_delta("}", events);
+                    }
+                    ']' if last_container == Some('[') => {
+                        self.flush_gemma_primitive(events);
+                        if let Some(ref mut g) = self.gemma {
+                            g.containers.pop();
+                            g.expect_key = false;
+                        }
+                        self.emit_gemma_delta("]", events);
+                    }
+                    ',' => {
+                        self.flush_gemma_primitive(events);
+                        if let Some(ref mut g) = self.gemma {
+                            g.expect_key = g.containers.last() != Some(&'[');
+                            if g.containers.is_empty() {
+                                g.cur_key = None;
+                            }
+                        }
+                        self.emit_gemma_delta(",", events);
+                    }
+                    _ => {
+                        if let Some(ref mut g) = self.gemma {
+                            g.val_buf.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn strip_leading_stray_think(&mut self) -> bool {
@@ -609,25 +1470,58 @@ impl ToolStreamEmitter {
             ParseMode::InToolJson { .. } => {
                 let raw = std::mem::take(&mut self.buf);
                 let cleaned = raw.replace(STRAY_THINK_CLOSE, "");
+                let named = self.pending_named_json.take();
                 if let Some(val) = parse_json_with_salvage(cleaned.trim(), true) {
-                    self.emit_json_tool_calls(&val, &mut events);
+                    if let Some(fn_name) = named {
+                        self.emit_named_json_tool_call(&fn_name, &val, &mut events);
+                    } else {
+                        self.emit_json_tool_calls(&val, &mut events);
+                    }
+                } else if self.strict_validation && !cleaned.trim().is_empty() {
+                    self.record_error(
+                        named,
+                        cleaned,
+                        "truncated or malformed JSON tool call payload",
+                        &mut events,
+                    );
                 }
                 self.json_scan = JsonScanState::default();
                 self.mode = ParseMode::Text;
             }
-            ParseMode::InParameter => {
+            ParseMode::InParameter | ParseMode::InGlmArgValue | ParseMode::InDsmlParam => {
                 let tail = std::mem::take(&mut self.buf);
                 self.emit_param_fragment(&tail, &mut events);
                 self.close_active_param(false, &mut events);
                 self.close_active_function(&mut events);
                 self.mode = ParseMode::Text;
             }
-            ParseMode::InFunction => {
+            ParseMode::InFunction
+            | ParseMode::InGlmFunction
+            | ParseMode::InGlmArgKey
+            | ParseMode::InGlmArgWaitValue
+            | ParseMode::InDsmlInvoke => {
                 self.buf.clear();
+                self.pending_glm_key = None;
                 self.close_active_function(&mut events);
                 self.mode = ParseMode::Text;
             }
-            ParseMode::InToolCall => {
+            ParseMode::InGemmaCall => {
+                let in_str = self.gemma.as_ref().is_some_and(|g| g.in_string);
+                if in_str {
+                    let tail = std::mem::take(&mut self.buf);
+                    let escaped = escape_json_str_inner(&tail);
+                    let mut piece = escaped;
+                    piece.push('"');
+                    self.emit_gemma_delta(&piece, &mut events);
+                } else {
+                    self.flush_gemma_primitive(&mut events);
+                    self.buf.clear();
+                }
+                self.gemma = None;
+                self.close_active_function(&mut events);
+                self.mode = ParseMode::Text;
+            }
+            ParseMode::InToolCall | ParseMode::InDsmlCalls => {
                 self.buf.clear();
                 self.mode = ParseMode::Text;
             }
@@ -639,15 +1533,46 @@ impl ToolStreamEmitter {
         &self.completed
     }
 
+    pub fn errors(&self) -> &[ToolCallError] {
+        &self.errors
+    }
+
     pub fn into_completed_calls(self) -> Vec<ParsedToolCall> {
         self.completed
+    }
+
+    pub fn into_results(self) -> (Vec<ParsedToolCall>, Vec<ToolCallError>) {
+        (self.completed, self.errors)
+    }
+
+    fn emit_named_json_tool_call(
+        &mut self,
+        fn_name: &str,
+        args_val: &Value,
+        events: &mut Vec<ToolStreamEvent>,
+    ) {
+        let synthetic = json!({
+            "name": fn_name,
+            "arguments": args_val,
+        });
+        self.emit_json_tool_calls(&synthetic, events);
     }
 
     fn emit_json_tool_calls(&mut self, val: &Value, events: &mut Vec<ToolStreamEvent>) {
         let items: &[Value] = match val {
             Value::Array(arr) => arr.as_slice(),
             Value::Object(_) => std::slice::from_ref(val),
-            _ => return,
+            _ => {
+                if self.strict_validation {
+                    self.record_error(
+                        None,
+                        val.to_string(),
+                        "expected JSON tool call object or array",
+                        events,
+                    );
+                }
+                return;
+            }
         };
         for item in items {
             let Some(obj) = item.as_object() else {
@@ -660,9 +1585,23 @@ impl ToolStreamEmitter {
             {
                 (n, func.get("arguments"))
             } else {
+                if self.strict_validation {
+                    self.record_error(
+                        None,
+                        item.to_string(),
+                        "tool call object missing function name",
+                        events,
+                    );
+                }
                 continue;
             };
-            if name.trim().is_empty() {
+            if !self.is_valid_tool_name(name) {
+                self.record_error(
+                    (!name.trim().is_empty()).then(|| name.trim().to_string()),
+                    raw_args.map_or_else(String::new, Value::to_string),
+                    format!("unknown or disallowed tool name: {}", name.trim()),
+                    events,
+                );
                 continue;
             }
 
@@ -672,15 +1611,53 @@ impl ToolStreamEmitter {
                     let trimmed = s.trim();
                     if trimmed.is_empty() {
                         "{}".to_string()
-                    } else if serde_json::from_str::<Value>(trimmed).is_ok() {
+                    } else if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                        if self.strict_validation && !v.is_object() {
+                            self.record_error(
+                                Some(name.trim().to_string()),
+                                s.clone(),
+                                "tool call arguments must be a JSON object",
+                                events,
+                            );
+                            continue;
+                        }
                         trimmed.to_string()
-                    } else if let Some(val) = parse_json_with_salvage(trimmed, true) {
-                        val.to_string()
+                    } else if let Some(v) = parse_json_with_salvage(trimmed, !self.strict_validation)
+                    {
+                        if self.strict_validation && !v.is_object() {
+                            self.record_error(
+                                Some(name.trim().to_string()),
+                                s.clone(),
+                                "tool call arguments must be a JSON object",
+                                events,
+                            );
+                            continue;
+                        }
+                        v.to_string()
+                    } else if self.strict_validation {
+                        self.record_error(
+                            Some(name.trim().to_string()),
+                            s.clone(),
+                            "unparseable tool call JSON arguments",
+                            events,
+                        );
+                        continue;
                     } else {
                         Value::String(s.clone()).to_string()
                     }
                 }
-                Some(other) => other.to_string(),
+                Some(other) => {
+                    if self.strict_validation && !other.is_object() {
+                        self.record_error(
+                            Some(name.trim().to_string()),
+                            other.to_string(),
+                            "tool call arguments must be a JSON object",
+                            events,
+                        );
+                        continue;
+                    }
+                    other.to_string()
+                }
             };
 
             let index = self.completed.len();
@@ -694,7 +1671,7 @@ impl ToolStreamEmitter {
             events.push(ToolStreamEvent::ToolCallStart {
                 index,
                 id: id.clone(),
-                name: name.to_string(),
+                name: name.trim().to_string(),
             });
             events.push(ToolStreamEvent::ToolArgumentsDelta {
                 index,
@@ -704,7 +1681,7 @@ impl ToolStreamEmitter {
             self.completed.push(ParsedToolCall {
                 index,
                 id,
-                name: name.to_string(),
+                name: name.trim().to_string(),
                 arguments,
             });
         }
@@ -749,8 +1726,13 @@ impl ToolStreamEmitter {
             return;
         }
 
-        // Hold at most one trailing `\r`, `\n`, or `\r\n` so Qwen4's framing
-        // newline before `</parameter>` can be dropped without breaking streaming.
+        if !active.strip_framing_nl {
+            Self::push_param_payload(active, s, events);
+            return;
+        }
+
+        // Hold at most one trailing `\r`, `\n`, or `\r\n` so framing
+        // newline before close tag can be dropped without breaking streaming.
         if active.pending_trailing_nl == "\r" && s.starts_with('\n') {
             active.pending_trailing_nl.push('\n');
             s = &s[1..];
@@ -821,6 +1803,20 @@ impl ToolStreamEmitter {
                     delta: "\"".to_string(),
                 });
             }
+            ParamEncoding::BufferNullableString => {
+                let trimmed = active.current_param_value.trim();
+                let rendered = if trimmed == "null" {
+                    "null".to_string()
+                } else {
+                    serde_json::to_string(&active.current_param_value)
+                        .unwrap_or_else(|_| "\"\"".to_string())
+                };
+                active.args_json.push_str(&rendered);
+                events.push(ToolStreamEvent::ToolArgumentsDelta {
+                    index: active.index,
+                    delta: rendered,
+                });
+            }
             ParamEncoding::BufferTypedJson => {
                 let trimmed = active.current_param_value.trim();
                 let rendered = match parse_json_with_salvage(trimmed, false) {
@@ -842,13 +1838,23 @@ impl ToolStreamEmitter {
     fn close_active_function(&mut self, events: &mut Vec<ToolStreamEvent>) {
         if let Some(mut active) = self.active.take() {
             active.args_json.push('}');
-            let final_args = if serde_json::from_str::<Value>(&active.args_json).is_ok() {
-                active.args_json.clone()
-            } else if let Some(salvaged) = parse_json_with_salvage(&active.args_json, true) {
-                salvaged.to_string()
-            } else {
-                active.args_json.clone()
+            let (final_args, valid_obj) = match serde_json::from_str::<Value>(&active.args_json) {
+                Ok(v) => (active.args_json.clone(), v.is_object()),
+                Err(_) => match parse_json_with_salvage(&active.args_json, !self.strict_validation)
+                {
+                    Some(v) => (v.to_string(), v.is_object()),
+                    None => (active.args_json.clone(), false),
+                },
             };
+            if self.strict_validation && !valid_obj {
+                self.record_error(
+                    Some(active.name),
+                    active.args_json,
+                    "unparseable structured tool call arguments",
+                    events,
+                );
+                return;
+            }
             events.push(ToolStreamEvent::ToolArgumentsDelta {
                 index: active.index,
                 delta: "}".to_string(),
@@ -1634,5 +2640,273 @@ mod tests {
             &schema,
             r#"{"name":"apply_patch","arguments":{"input":"*** Begin Patch"}}"#
         ));
+    }
+
+    fn collect_char_stream(
+        mut emitter: ToolStreamEmitter,
+        raw: &str,
+        chunk_chars: usize,
+    ) -> (String, String, Vec<ParsedToolCall>, Vec<ToolCallError>) {
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut errors = Vec::new();
+        let chars: Vec<char> = raw.chars().collect();
+        for group in chars.chunks(chunk_chars.max(1)) {
+            let chunk: String = group.iter().collect();
+            for ev in emitter.push_str(&chunk) {
+                match ev {
+                    ToolStreamEvent::TextDelta(t) => text.push_str(&t),
+                    ToolStreamEvent::ReasoningDelta(r) => reasoning.push_str(&r),
+                    ToolStreamEvent::ToolCallError(err) => errors.push(err),
+                    _ => {}
+                }
+            }
+        }
+        for ev in emitter.finish() {
+            match ev {
+                ToolStreamEvent::TextDelta(t) => text.push_str(&t),
+                ToolStreamEvent::ReasoningDelta(r) => reasoning.push_str(&r),
+                ToolStreamEvent::ToolCallError(err) => errors.push(err),
+                _ => {}
+            }
+        }
+        let (calls, stored_errors) = emitter.into_results();
+        assert_eq!(errors, stored_errors);
+        (text, reasoning, calls, stored_errors)
+    }
+
+    #[test]
+    fn glm_xml_kv_tool_calls_across_chunk_splits() {
+        let schema = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "search_files",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "max_results": { "type": "integer" },
+                        "case_sensitive": { "type": "boolean" }
+                    }
+                }
+            }
+        })];
+        let raw = "checking\n<tool_call>search_files\n\
+                   <arg_key>query</arg_key><arg_value>fn main\n\t042</arg_value>\n\
+                   <arg_key>max_results</arg_key><arg_value>15</arg_value>\n\
+                   <arg_key>case_sensitive</arg_key><arg_value>false</arg_value>\n\
+                   </tool_call>done";
+        for cs in [1usize, 2, 5, raw.len()] {
+            let mut em = ToolStreamEmitter::new();
+            em.set_tool_schemas(&schema);
+            let (t, r, calls, errs) = collect_char_stream(em, raw, cs);
+            assert!(errs.is_empty(), "cs={cs}: {errs:?}");
+            assert_eq!(r, "", "cs={cs}");
+            assert_eq!(t, "checking\ndone", "cs={cs}");
+            assert_eq!(calls.len(), 1, "cs={cs}");
+            assert_eq!(calls[0].name, "search_files");
+            assert_eq!(
+                calls[0].arguments_value().unwrap(),
+                json!({
+                    "query": "fn main\n\t042",
+                    "max_results": 15,
+                    "case_sensitive": false
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek_dsml_fullwidth_and_ascii_with_multibyte_char_chunks() {
+        let schema = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "run_cmd",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "cmd": { "type": "string" },
+                        "timeout_s": { "type": "integer" },
+                        "dry_run": { "type": "boolean" }
+                    }
+                }
+            }
+        })];
+        let fw = "pre<｜DSML｜function_calls>\
+                  <｜DSML｜invoke name=\"run_cmd\">\
+                  <｜DSML｜parameter name=\"cmd\" string=\"true\">007</｜DSML｜parameter>\
+                  <｜DSML｜parameter name=\"timeout_s\" string=\"false\">30</｜DSML｜parameter>\
+                  <｜DSML｜parameter name=\"dry_run\" string=\"false\">true</｜DSML｜parameter>\
+                  </｜DSML｜invoke></｜DSML｜function_calls>post";
+        let ascii = "pre<|DSML|function_calls>\
+                     <|DSML|invoke name=\"run_cmd\">\
+                     <|DSML|parameter name=\"cmd\" string=\"true\">007</|DSML|parameter>\
+                     <|DSML|parameter name=\"timeout_s\" string=\"false\">30</|DSML|parameter>\
+                     <|DSML|parameter name=\"dry_run\" string=\"false\">true</|DSML|parameter>\
+                     </|DSML|invoke></|DSML|function_calls>post";
+
+        for raw in [fw, ascii] {
+            for cs in [1usize, 3, 7, raw.chars().count()] {
+                let mut em = ToolStreamEmitter::new();
+                em.set_tool_schemas(&schema);
+                let (t, _, calls, errs) = collect_char_stream(em, raw, cs);
+                assert!(errs.is_empty(), "cs={cs}: {errs:?}");
+                assert_eq!(t, "prepost", "cs={cs}");
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "run_cmd");
+                assert_eq!(
+                    calls[0].arguments_value().unwrap(),
+                    json!({ "cmd": "007", "timeout_s": 30, "dry_run": true })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mistral_args_and_array_across_chunk_splits() {
+        let named = "start[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Boston\",\"days\":3}end";
+        let arr = "[TOOL_CALLS][{\"name\":\"ping\",\"arguments\":{\"n\":1}}]";
+        for cs in [1usize, 2, 7, named.len()] {
+            let (t, _, calls, errs) = collect_char_stream(ToolStreamEmitter::new(), named, cs);
+            assert!(errs.is_empty(), "cs={cs}: {errs:?}");
+            assert_eq!(t, "startend");
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "get_weather");
+            assert_eq!(
+                calls[0].arguments_value().unwrap(),
+                json!({ "city": "Boston", "days": 3 })
+            );
+
+            let (t2, _, c2, e2) = collect_char_stream(ToolStreamEmitter::new(), arr, cs);
+            assert!(e2.is_empty());
+            assert_eq!(t2, "");
+            assert_eq!(c2.len(), 1);
+            assert_eq!(c2[0].name, "ping");
+            assert_eq!(c2[0].arguments_value().unwrap(), json!({ "n": 1 }));
+        }
+    }
+
+    #[test]
+    fn gemma4_call_nested_containers_and_schema_string_preservation() {
+        let schema = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "edit",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "zip": { "type": "string" },
+                        "edits": { "type": "array" },
+                        "count": { "type": "integer" }
+                    }
+                }
+            }
+        })];
+        let raw = "before<|call:edit{zip:02138,edits:[{old:<|\"|>a<|\"|>,new:<|\"|>b<|\"|>}],count:2}|>after";
+        for cs in [1usize, 2, 5, raw.len()] {
+            let mut em = ToolStreamEmitter::new();
+            em.set_tool_schemas(&schema);
+            let (t, _, calls, errs) = collect_char_stream(em, raw, cs);
+            assert!(errs.is_empty(), "cs={cs}: {errs:?}");
+            assert_eq!(t, "beforeafter", "cs={cs}");
+            assert_eq!(calls.len(), 1, "cs={cs}");
+            assert_eq!(calls[0].name, "edit");
+            assert_eq!(
+                calls[0].arguments_value().unwrap(),
+                json!({
+                    "zip": "02138",
+                    "edits": [{ "old": "a", "new": "b" }],
+                    "count": 2
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn json_schema_type_arrays_and_union_classification() {
+        let schema = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "record_item",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": { "type": ["string"] },
+                        "note": { "type": ["string", "null"] },
+                        "limit": { "type": ["integer", "null"] },
+                        "tag": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+                        "alt_id": { "oneOf": [{ "type": "string" }, { "type": "integer" }] }
+                    }
+                }
+            }
+        })];
+        let raw = "<tool_call><function=record_item>\
+                   <parameter=code>0042</parameter>\
+                   <parameter=note>null</parameter>\
+                   <parameter=limit>9</parameter>\
+                   <parameter=tag>123</parameter>\
+                   <parameter=alt_id>456</parameter>\
+                   </function></tool_call>";
+        let mut em = ToolStreamEmitter::new();
+        em.set_tool_schemas(&schema);
+        let (t, _, calls, errs) = collect_char_stream(em, raw, 4);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(t, "");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].arguments_value().unwrap(),
+            json!({
+                "code": "0042",
+                "note": null,
+                "limit": 9,
+                "tag": "123",
+                "alt_id": "456"
+            })
+        );
+    }
+
+    #[test]
+    fn strict_validation_fails_closed_without_text_leakage() {
+        let schema = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" }
+                    }
+                }
+            }
+        })];
+
+        // 1. Unknown tool name
+        let unknown_xml = "ok <tool_call><function=rm_rf><parameter=path>/</parameter></function></tool_call> done";
+        let mut em1 = ToolStreamEmitter::new();
+        em1.set_tool_schemas(&schema);
+        let (t1, _, c1, e1) = collect_char_stream(em1, unknown_xml, 3);
+        assert_eq!(t1, "ok  done");
+        assert!(c1.is_empty());
+        assert_eq!(e1.len(), 1);
+        assert_eq!(e1[0].name.as_deref(), Some("rm_rf"));
+
+        // 2. Unparseable JSON args inside known tool
+        let bad_json = "ok <tool_call>{\"name\":\"read_file\",\"arguments\":\"{not valid json\"}</tool_call> done";
+        let mut em2 = ToolStreamEmitter::new();
+        em2.set_tool_schemas(&schema);
+        let (t2, _, c2, e2) = collect_char_stream(em2, bad_json, 4);
+        assert_eq!(t2, "ok  done");
+        assert!(c2.is_empty());
+        assert_eq!(e2.len(), 1);
+        assert_eq!(e2[0].name.as_deref(), Some("read_file"));
+
+        // 3. Non-object JSON arguments
+        let non_obj = "<tool_call>{\"name\":\"read_file\",\"arguments\":[1,2,3]}</tool_call>";
+        let mut em3 = ToolStreamEmitter::new();
+        em3.set_tool_schemas(&schema);
+        let (t3, _, c3, e3) = collect_char_stream(em3, non_obj, 5);
+        assert_eq!(t3, "");
+        assert!(c3.is_empty());
+        assert_eq!(e3.len(), 1);
     }
 }

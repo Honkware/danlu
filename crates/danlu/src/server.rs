@@ -7,10 +7,12 @@ use crate::lifecycle::{
 };
 use crate::metrics::{ServerMetrics, apply_cors_headers, check_api_key};
 use crate::tool_stream::{
-    ToolStreamEmitter, ToolStreamEvent, Utf8ChunkDecoder, build_tool_choice_schema,
+    ToolCallError, ToolStreamEmitter, ToolStreamEvent, Utf8ChunkDecoder, build_tool_choice_schema,
 };
+use crate::turn_cache::TurnTokenCache;
 use crate::top_ui::serve_ui_html;
 use danlu_quant::Tokenizer;
+use danlu_runtime::disk_checkpoint::DiskCheckpointStore;
 use danlu_runtime::loop_guard::{
     GuardAction, LoopEvent, LoopGuard, LoopGuardConfig, prompt_opens_thinking,
 };
@@ -34,12 +36,13 @@ use axum::http::{Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -59,6 +62,8 @@ const CACHE_HIT_TOKENS_HEADER: HeaderName = HeaderName::from_static("x-danlu-cac
 const CACHE_MISS_POS_HEADER: HeaderName = HeaderName::from_static("x-danlu-cache-miss-pos");
 const CACHE_MISS_REASON_HEADER: HeaderName = HeaderName::from_static("x-danlu-cache-miss-reason");
 const CACHE_SECTION_HEADER: HeaderName = HeaderName::from_static("x-danlu-cache-section");
+const TURN_CACHE_HEADER: HeaderName = HeaderName::from_static("x-danlu-turn-cache");
+const CACHE_CLASS_HEADER: HeaderName = HeaderName::from_static("x-danlu-cache-class");
 
 /// Stream wrapper that sets `cancel` to `true` when dropped (for example on HTTP client disconnect).
 pub struct CancelStream<S> {
@@ -103,6 +108,8 @@ pub struct ServerConfig {
     pub ui_enabled: bool,
     pub ctx_checkpoints: bool,
     pub ser_config: Option<(usize, f32)>,
+    pub disk_cache_gb: u64,
+    pub disk_cache_dir: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -120,7 +127,35 @@ impl Default for ServerConfig {
             ui_enabled: false,
             ctx_checkpoints: false,
             ser_config: None,
+            disk_cache_gb: 0,
+            disk_cache_dir: None,
         }
+    }
+}
+
+pub(crate) fn default_disk_cache_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local_app).join("danlu").join("kv");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return PathBuf::from(profile)
+                .join(".cache")
+                .join("danlu")
+                .join("kv");
+        }
+        std::env::temp_dir().join("danlu-kv")
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("danlu").join("kv");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home).join(".cache").join("danlu").join("kv");
+        }
+        std::env::temp_dir().join("danlu-kv")
     }
 }
 
@@ -140,6 +175,18 @@ pub struct ServerCacheTracker {
 }
 
 impl ServerCacheTracker {
+    pub fn has_warm_prefix(&self, model_id: &str, min_tokens: usize) -> bool {
+        self.trees
+            .get(model_id)
+            .is_some_and(|tree| tree.radix.max_cached_prefix_tokens() >= min_tokens)
+    }
+
+    pub fn cached_prefix_tokens(&self, model_id: &str) -> usize {
+        self.trees
+            .get(model_id)
+            .map_or(0, |tree| tree.radix.max_cached_prefix_tokens())
+    }
+
     pub fn diagnose_and_record(
         &mut self,
         model_id: &str,
@@ -171,6 +218,9 @@ impl ServerCacheTracker {
         }
 
         let diag = tree.radix.diagnose_text_prefix(tokens);
+        if priority == CachePriority::Ephemeral {
+            return diag;
+        }
         let page_toks = KV_PAGE_TOKENS as usize;
         let need_pages = tokens.len() / page_toks;
         if need_pages > 0 {
@@ -216,10 +266,33 @@ fn cache_miss_reason_slug(reason: CacheMissReason) -> &'static str {
     }
 }
 
+fn classify_ephemeral(
+    headers: &HeaderMap,
+    prompt_len: usize,
+    has_tools: bool,
+    has_cache_hint: bool,
+    warm_session_present: bool,
+) -> bool {
+    if let Some(raw) = headers.get(CACHE_CLASS_HEADER).and_then(|v| v.to_str().ok()) {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("ephemeral") {
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("normal") || trimmed.eq_ignore_ascii_case("pinned") {
+            return false;
+        }
+    }
+    warm_session_present && prompt_len < 512 && !has_tools && !has_cache_hint
+}
+
 fn resolve_cache_priority(
     prompt_cache_key: Option<&str>,
     has_cache_control: bool,
+    is_ephemeral: bool,
 ) -> (CachePriority, Option<&str>) {
+    if is_ephemeral {
+        return (CachePriority::Ephemeral, None);
+    }
     let session = prompt_cache_key.map(str::trim).filter(|s| !s.is_empty());
     let priority = if has_cache_control {
         CachePriority::CacheControl
@@ -291,6 +364,17 @@ fn attach_cache_diag_headers(resp: &mut Response, diag: &CacheDiffDiag) {
     );
 }
 
+fn attach_turn_and_class_headers(resp: &mut Response, turn_hit: bool, is_ephemeral: bool) {
+    resp.headers_mut().insert(
+        TURN_CACHE_HEADER,
+        HeaderValue::from_static(if turn_hit { "hit" } else { "miss" }),
+    );
+    resp.headers_mut().insert(
+        CACHE_CLASS_HEADER,
+        HeaderValue::from_static(if is_ephemeral { "ephemeral" } else { "normal" }),
+    );
+}
+
 #[derive(Default)]
 pub struct ResponseHistory {
     order: VecDeque<String>,
@@ -345,6 +429,38 @@ impl ResponseHistory {
     }
 }
 
+fn init_disk_checkpoints(config: &ServerConfig) -> Option<Arc<Mutex<DiskCheckpointStore>>> {
+    if config.disk_cache_gb == 0 {
+        return None;
+    }
+    let dir = config
+        .disk_cache_dir
+        .clone()
+        .unwrap_or_else(default_disk_cache_dir);
+    let budget_bytes = config.disk_cache_gb.saturating_mul(1024 * 1024 * 1024);
+    match DiskCheckpointStore::open(&dir, budget_bytes) {
+        Ok(store) => Some(Arc::new(Mutex::new(store))),
+        Err(err) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %err,
+                "failed to initialize disk checkpoint store; disabling disk checkpoints"
+            );
+            None
+        }
+    }
+}
+
+pub(crate) fn ensure_disk_checkpoints_attached(state: &AppState, active: &ActiveModel) {
+    let Some(store) = state.disk_checkpoints.as_ref() else {
+        return;
+    };
+    let mut model = active.model.lock().unwrap_or_else(|p| p.into_inner());
+    if !model.has_disk_checkpoints() {
+        model.attach_disk_checkpoints(active.id.clone(), Arc::clone(store));
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub supervisor: ModelSupervisor,
@@ -354,11 +470,14 @@ pub struct AppState {
     pub req_counter: Arc<AtomicU64>,
     pub metrics: Arc<ServerMetrics>,
     pub cache_tracker: Arc<Mutex<ServerCacheTracker>>,
+    pub turn_cache: Arc<Mutex<TurnTokenCache>>,
+    pub disk_checkpoints: Option<Arc<Mutex<DiskCheckpointStore>>>,
 }
 
 impl AppState {
     pub fn new(supervisor: ModelSupervisor, config: ServerConfig) -> Self {
         let model_pool = Arc::new(ModelPool::single(supervisor.clone()));
+        let disk_checkpoints = init_disk_checkpoints(&config);
         Self {
             supervisor,
             model_pool,
@@ -367,11 +486,14 @@ impl AppState {
             req_counter: Arc::new(AtomicU64::new(1)),
             metrics: Arc::new(ServerMetrics::new()),
             cache_tracker: Arc::new(Mutex::new(ServerCacheTracker::default())),
+            turn_cache: Arc::new(Mutex::new(TurnTokenCache::default())),
+            disk_checkpoints,
         }
     }
 
     pub fn with_pool(model_pool: Arc<ModelPool>, config: ServerConfig) -> Self {
         let supervisor = model_pool.primary().clone();
+        let disk_checkpoints = init_disk_checkpoints(&config);
         Self {
             supervisor,
             model_pool,
@@ -380,6 +502,8 @@ impl AppState {
             req_counter: Arc::new(AtomicU64::new(1)),
             metrics: Arc::new(ServerMetrics::new()),
             cache_tracker: Arc::new(Mutex::new(ServerCacheTracker::default())),
+            turn_cache: Arc::new(Mutex::new(TurnTokenCache::default())),
+            disk_checkpoints,
         }
     }
 
@@ -399,6 +523,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/models/switch", post(switch_model_handler))
         .route("/v1/models/unload", post(unload_model_handler))
         .route("/v1/models/reload", post(reload_model_handler))
+        .route(
+            "/v1/cache/checkpoints",
+            get(list_disk_checkpoints_handler).delete(clear_disk_checkpoints_handler),
+        )
+        .route(
+            "/v1/cache/checkpoints/{id}",
+            delete(delete_disk_checkpoint_handler),
+        )
         .route("/v1/chat/completions", post(openai_chat_completions))
         .route("/v1/completions", post(openai_completions))
         .route("/v1/embeddings", post(openai_embeddings_handler))
@@ -410,6 +542,71 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::ollama::ollama_routes())
         .layer(middleware::from_fn_with_state(state.clone(), auth_and_cors_middleware))
         .with_state(state)
+}
+
+async fn list_disk_checkpoints_handler(State(state): State<AppState>) -> Response {
+    let Some(store_arc) = state.disk_checkpoints.as_ref() else {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "enabled": false,
+                "root_dir": Value::Null,
+                "budget_bytes": 0,
+                "used_bytes": 0,
+                "count": 0,
+                "checkpoints": []
+            })),
+        )
+            .into_response();
+    };
+    let summary = store_arc.lock().unwrap_or_else(|p| p.into_inner()).list();
+    (StatusCode::OK, Json(summary)).into_response()
+}
+
+async fn clear_disk_checkpoints_handler(State(state): State<AppState>) -> Response {
+    let Some(store_arc) = state.disk_checkpoints.as_ref() else {
+        return (StatusCode::OK, Json(json!({ "cleared": 0 }))).into_response();
+    };
+    let mut store = store_arc.lock().unwrap_or_else(|p| p.into_inner());
+    match store.clear() {
+        Ok(cleared) => (StatusCode::OK, Json(json!({ "cleared": cleared }))).into_response(),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            err.to_string(),
+        ),
+    }
+}
+
+async fn delete_disk_checkpoint_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(store_arc) = state.disk_checkpoints.as_ref() else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("disk checkpoint not found: {id}"),
+        );
+    };
+    let mut store = store_arc.lock().unwrap_or_else(|p| p.into_inner());
+    match store.delete(&id) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "deleted": true, "id": id })),
+        )
+            .into_response(),
+        Ok(false) => json_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("disk checkpoint not found: {id}"),
+        ),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            err.to_string(),
+        ),
+    }
 }
 
 async fn ui_page_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -624,7 +821,23 @@ async fn health_handler(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
+pub(crate) fn sync_disk_checkpoint_metrics(state: &AppState) {
+    let Some(store_arc) = state.disk_checkpoints.as_ref() else {
+        return;
+    };
+    let (hits, spills) = store_arc.lock().unwrap_or_else(|p| p.into_inner()).io_stats();
+    state
+        .metrics
+        .disk_checkpoint_hits_total
+        .store(hits, Ordering::Relaxed);
+    state
+        .metrics
+        .disk_checkpoint_spills_total
+        .store(spills, Ordering::Relaxed);
+}
+
 async fn metrics_handler(State(state): State<AppState>) -> Response {
+    sync_disk_checkpoint_metrics(&state);
     let (active_slots, max_slots, model_loaded) = state.supervisor.slot_metrics();
     let mut body = state
         .metrics
@@ -1518,13 +1731,7 @@ pub fn normalize_tool_history(messages: &[ChatMessage]) -> Vec<ChatMessage> {
     out
 }
 
-pub(crate) fn format_openai_prompt(
-    active: &ActiveModel,
-    messages: &[ChatMessageInput],
-    tools: Option<&[Value]>,
-    enable_thinking: Option<bool>,
-    reasoning_effort: Option<&str>,
-) -> String {
+fn build_openai_chat_messages(messages: &[ChatMessageInput]) -> Vec<ChatMessage> {
     let raw_msgs: Vec<ChatMessage> = messages
         .iter()
         .map(|msg| ChatMessage {
@@ -1536,7 +1743,17 @@ pub(crate) fn format_openai_prompt(
             name: msg.name.clone(),
         })
         .collect();
-    let chat_msgs = normalize_tool_history(&raw_msgs);
+    normalize_tool_history(&raw_msgs)
+}
+
+pub(crate) fn format_openai_prompt(
+    active: &ActiveModel,
+    messages: &[ChatMessageInput],
+    tools: Option<&[Value]>,
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+) -> String {
+    let chat_msgs = build_openai_chat_messages(messages);
     let normalized_tools = tools.map(normalize_tools_for_template);
     render_chat_prompt(
         &active.chat_template,
@@ -1548,6 +1765,80 @@ pub(crate) fn format_openai_prompt(
             add_generation_prompt: true,
         },
     )
+}
+
+fn resolve_turn_cached_prompt(
+    state: &AppState,
+    active: &ActiveModel,
+    chat_msgs: &[ChatMessage],
+    tools: Option<&[Value]>,
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+) -> (Vec<u32>, bool, bool) {
+    let normalized_tools = tools.map(normalize_tools_for_template);
+    let opts = ChatRenderOptions {
+        tools: normalized_tools.as_deref(),
+        enable_thinking,
+        reasoning_effort,
+        add_generation_prompt: true,
+    };
+    let tail_slice = &chat_msgs[chat_msgs.len().saturating_sub(2)..];
+    let tail_str = if active.thinking_tags.open_text.is_empty() {
+        String::new()
+    } else {
+        render_chat_prompt(&active.chat_template, tail_slice, &opts)
+    };
+    let starts_in_thinking =
+        !tail_str.is_empty() && prompt_opens_thinking(&tail_str, &active.thinking_tags);
+    let (tokens, hit) = {
+        let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
+        let turn_cache = state.turn_cache.lock().unwrap_or_else(|p| p.into_inner());
+        turn_cache.resolve_prompt_tokens(
+            &active.id,
+            chat_msgs,
+            &active.chat_template,
+            &opts,
+            model.tokenizer(),
+        )
+    };
+    if hit {
+        state
+            .metrics
+            .turn_cache_hits_total
+            .fetch_add(1, Ordering::Relaxed);
+    } else {
+        state
+            .metrics
+            .turn_cache_misses_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    (tokens, hit, starts_in_thinking)
+}
+
+fn tool_call_error_response(errors: &[ToolCallError], anthropic: bool) -> Response {
+    let first_reason = errors
+        .first()
+        .map_or("tool call validation failed", |e| e.reason.as_str());
+    let message = format!("tool call validation failed: {first_reason}");
+    let body = if anthropic {
+        json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_tool_call",
+                "message": message,
+                "errors": errors,
+            }
+        })
+    } else {
+        json!({
+            "error": {
+                "type": "invalid_tool_call",
+                "message": message,
+                "errors": errors,
+            }
+        })
+    };
+    (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
 }
 
 fn anthropic_messages_to_chat_messages(
@@ -1822,6 +2113,7 @@ pub(crate) struct GenerationRequestCfg<'a> {
     pub(crate) thinking_budget: Option<usize>,
     pub(crate) starts_in_thinking: bool,
     pub(crate) cancel: Option<&'a AtomicBool>,
+    pub(crate) ephemeral: bool,
 }
 
 pub(crate) struct GenerationOutcome {
@@ -1836,6 +2128,9 @@ pub(crate) struct GenerationOutcome {
     pub(crate) accepted_tokens: usize,
     pub(crate) loop_events: Vec<LoopEvent>,
     pub(crate) loop_event_header: Option<&'static str>,
+    pub(crate) generated_tokens: Vec<u32>,
+    pub(crate) prefill_cancelled: bool,
+    pub(crate) prefill_partial_saved_tokens: usize,
 }
 
 fn count_reasoning_tokens(
@@ -1871,6 +2166,16 @@ pub(crate) fn record_outcome_metrics(metrics: &ServerMetrics, out: &GenerationOu
         metrics
             .speculative_accepted_total
             .fetch_add(out.accepted_tokens as u64, Ordering::Relaxed);
+    }
+    if out.prefill_cancelled {
+        metrics
+            .prefill_cancelled_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if out.prefill_partial_saved_tokens > 0 {
+        metrics
+            .prefill_partial_saved_tokens_total
+            .fetch_add(out.prefill_partial_saved_tokens as u64, Ordering::Relaxed);
     }
     for &ev in &out.loop_events {
         match ev {
@@ -2008,14 +2313,21 @@ impl ToolFeed {
         }
     }
 
-    pub(crate) fn finish(mut self) -> (Vec<ToolStreamEvent>, Vec<crate::tool_stream::ParsedToolCall>) {
+    pub(crate) fn finish(
+        mut self,
+    ) -> (
+        Vec<ToolStreamEvent>,
+        Vec<crate::tool_stream::ParsedToolCall>,
+        Vec<ToolCallError>,
+    ) {
         let mut evs = if !self.ws_buf.is_empty() {
             self.emitter.push_str(&std::mem::take(&mut self.ws_buf))
         } else {
             Vec::new()
         };
         evs.extend(self.emitter.finish());
-        (evs, self.emitter.into_completed_calls())
+        let (calls, errors) = self.emitter.into_results();
+        (evs, calls, errors)
     }
 }
 
@@ -2074,6 +2386,9 @@ pub(crate) fn run_generation_sync(
             accepted_tokens: 0,
             loop_events,
             loop_event_header,
+            generated_tokens: Vec::new(),
+            prefill_cancelled: false,
+            prefill_partial_saved_tokens: 0,
         });
     }
 
@@ -2086,12 +2401,14 @@ pub(crate) fn run_generation_sync(
 
     if let Some(ref draft_mutex) = active.draft_model {
         let bos_id = active.config.bos_token_id;
+        let mut generated_tokens = Vec::new();
         let (spec_stats, local_stop, prefix_cached_tokens) = {
             let mut target_model = active.model.lock().unwrap_or_else(|p| p.into_inner());
             let mut draft_model = draft_mutex.lock().unwrap_or_else(|p| p.into_inner());
             let prefix_cached_tokens = target_model
                 .cache_probe(&effective_prompt)
                 .min(req_cfg.prompt_tokens.len());
+            target_model.set_next_turn_ephemeral(req_cfg.ephemeral);
             let mut local_stop = StopReason::Length;
             let (_toks, stats) = generate_speculative_stream_deferred_with_policy(
                 &mut target_model,
@@ -2133,6 +2450,7 @@ pub(crate) fn run_generation_sync(
                         local_stop = reason;
                         return false;
                     }
+                    generated_tokens.push(tok);
                     true
                 },
             )
@@ -2175,6 +2493,9 @@ pub(crate) fn run_generation_sync(
             accepted_tokens: spec_stats.accepted_tokens,
             loop_events: spec_stats.events,
             loop_event_header,
+            generated_tokens,
+            prefill_cancelled: false,
+            prefill_partial_saved_tokens: 0,
         });
     }
 
@@ -2211,6 +2532,7 @@ pub(crate) fn run_generation_sync(
         let mut ttft_ms = 0.0f64;
         let mut prefix_cached_tokens = 0usize;
         let mut cur_tok = 0u32;
+        let mut generated_tokens = Vec::new();
 
         for step in 0..req_cfg.max_new_tokens {
             if req_cfg.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -2241,7 +2563,11 @@ pub(crate) fn run_generation_sync(
                     let (matched, probed) = active.run_prefill_turn(|model| {
                         let probed = model.cache_probe(&effective_prompt);
                         let matched = model
-                            .prefill_prepare_range(slot, &effective_prompt)
+                            .prefill_prepare_range_with_policy(
+                                slot,
+                                &effective_prompt,
+                                req_cfg.ephemeral,
+                            )
                             .map_err(|e| e.to_string())?;
                         Ok((matched, probed))
                     })?;
@@ -2249,10 +2575,44 @@ pub(crate) fn run_generation_sync(
                         .unwrap_or(0)
                         .max(probed)
                         .min(req_cfg.prompt_tokens.len());
-                    let mut cursor = matched.unwrap_or(0);
+                    let matched_initial = matched.unwrap_or(0);
+                    let mut cursor = matched_initial;
                     let total_len = effective_prompt.len();
                     let mut final_tok = 0u32;
                     while cursor < total_len {
+                        if req_cfg.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            let saved_partial = if cursor > matched_initial && !req_cfg.ephemeral {
+                                active
+                                    .run_prefill_turn(|model| {
+                                        Ok(model.commit_partial_prefill(
+                                            slot,
+                                            &effective_prompt[..cursor],
+                                            req_cfg.ephemeral,
+                                        ))
+                                    })
+                                    .unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            return Ok(GenerationOutcome {
+                                text: String::new(),
+                                prompt_tokens: req_cfg.prompt_tokens.len(),
+                                prefix_cached_tokens: prefix_cached_tokens
+                                    .max(saved_partial)
+                                    .min(req_cfg.prompt_tokens.len()),
+                                completion_tokens: 0,
+                                stop_reason: StopReason::Cancelled,
+                                matched_stop_sequence: None,
+                                ttft_ms: t_req.elapsed().as_secs_f64() * 1000.0,
+                                drafted_tokens: 0,
+                                accepted_tokens: 0,
+                                loop_events: Vec::new(),
+                                loop_event_header: None,
+                                generated_tokens: Vec::new(),
+                                prefill_cancelled: true,
+                                prefill_partial_saved_tokens: saved_partial,
+                            });
+                        }
                         let slice_end = (cursor + PREFILL_INTERLEAVE_SLICE).min(total_len);
                         let is_last = slice_end == total_len;
                         let slice_res = active.run_prefill_turn(|model| {
@@ -2262,6 +2622,7 @@ pub(crate) fn run_generation_sync(
                             if !is_last {
                                 return Ok(None);
                             }
+                            model.set_next_turn_ephemeral(req_cfg.ephemeral);
                             let picked = if let Some(ft) = forced_guard {
                                 let _ignored = model
                                     .finish_prefill_greedy(slot, &effective_prompt, last_row)
@@ -2316,8 +2677,27 @@ pub(crate) fn run_generation_sync(
                     }
                     final_tok
                 } else {
+                    if req_cfg.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Ok(GenerationOutcome {
+                            text: String::new(),
+                            prompt_tokens: req_cfg.prompt_tokens.len(),
+                            prefix_cached_tokens: 0,
+                            completion_tokens: 0,
+                            stop_reason: StopReason::Cancelled,
+                            matched_stop_sequence: None,
+                            ttft_ms: t_req.elapsed().as_secs_f64() * 1000.0,
+                            drafted_tokens: 0,
+                            accepted_tokens: 0,
+                            loop_events: Vec::new(),
+                            loop_event_header: None,
+                            generated_tokens: Vec::new(),
+                            prefill_cancelled: true,
+                            prefill_partial_saved_tokens: 0,
+                        });
+                    }
                     let (tok, probed) = active.run_prefill_turn(|model| {
                         let probed = model.cache_probe(&effective_prompt);
+                        model.set_next_turn_ephemeral(req_cfg.ephemeral);
                         let tok = if let Some(ft) = forced_guard {
                             let _ignored = model
                                 .prefill_greedy(slot, &effective_prompt)
@@ -2444,6 +2824,7 @@ pub(crate) fn run_generation_sync(
                 stop_reason = reason;
                 break;
             }
+            generated_tokens.push(chosen);
             cur_tok = chosen;
         }
 
@@ -2472,6 +2853,9 @@ pub(crate) fn run_generation_sync(
             accepted_tokens: 0,
             loop_events,
             loop_event_header,
+            generated_tokens,
+            prefill_cancelled: false,
+            prefill_partial_saved_tokens: 0,
         });
     }
 
@@ -2482,6 +2866,8 @@ pub(crate) fn run_generation_sync(
             .min(req_cfg.prompt_tokens.len());
         if model.supports_gpu_stream() {
             let bos_id = active.config.bos_token_id;
+            let mut generated_tokens = Vec::new();
+            model.set_next_turn_ephemeral(req_cfg.ephemeral);
             let res = model
                 .try_generate_stream_with_guard(
                     slot,
@@ -2520,6 +2906,7 @@ pub(crate) fn run_generation_sync(
                             stop_reason = reason;
                             return false;
                         }
+                        generated_tokens.push(tok);
                         true
                     },
                 )
@@ -2562,11 +2949,40 @@ pub(crate) fn run_generation_sync(
                     accepted_tokens,
                     loop_events: report.events,
                     loop_event_header,
+                    generated_tokens,
+                    prefill_cancelled: false,
+                    prefill_partial_saved_tokens: 0,
                 });
             }
         }
         let t0 = Instant::now();
-        let pre = model.prefill(slot, &effective_prompt).map_err(|e| e.to_string())?;
+        let initial_probe = model.cache_probe(&effective_prompt);
+        let pre = match model
+            .prefill_cancellable(slot, &effective_prompt, req_cfg.cancel, req_cfg.ephemeral)
+            .map_err(|e| e.to_string())?
+        {
+            Some(pre) => pre,
+            None => {
+                let after_probe = model.cache_probe(&effective_prompt);
+                let saved_partial = after_probe.saturating_sub(initial_probe);
+                return Ok(GenerationOutcome {
+                    text: String::new(),
+                    prompt_tokens: req_cfg.prompt_tokens.len(),
+                    prefix_cached_tokens: after_probe.min(req_cfg.prompt_tokens.len()),
+                    completion_tokens: 0,
+                    stop_reason: StopReason::Cancelled,
+                    matched_stop_sequence: None,
+                    ttft_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    drafted_tokens: 0,
+                    accepted_tokens: 0,
+                    loop_events: Vec::new(),
+                    loop_event_header: None,
+                    generated_tokens: Vec::new(),
+                    prefill_cancelled: true,
+                    prefill_partial_saved_tokens: saved_partial,
+                });
+            }
+        };
         (pre, t0.elapsed().as_secs_f64() * 1000.0, prefix_cached_tokens)
     };
 
@@ -2590,6 +3006,7 @@ pub(crate) fn run_generation_sync(
     };
 
     let mut cur_tok = 0u32;
+    let mut generated_tokens = Vec::new();
     for step in 0..req_cfg.max_new_tokens {
         if req_cfg.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             stop_reason = StopReason::Cancelled;
@@ -2724,6 +3141,7 @@ pub(crate) fn run_generation_sync(
             stop_reason = reason;
             break;
         }
+        generated_tokens.push(cur_tok);
 
         if let Some(g) = guard.as_mut()
             && g.observe_token(cur_tok, &piece, is_forced_schema) == GuardAction::StopRepetition
@@ -2769,6 +3187,9 @@ pub(crate) fn run_generation_sync(
         accepted_tokens: 0,
         loop_events,
         loop_event_header,
+        generated_tokens,
+        prefill_cancelled: false,
+        prefill_partial_saved_tokens: 0,
     })
 }
 
@@ -2938,6 +3359,8 @@ fn push_openai_tool_events(
     created: u64,
     model_name: &str,
     tx: &mpsc::Sender<Result<Event, Infallible>>,
+    metrics: &ServerMetrics,
+    saw_tool_error: &mut bool,
 ) -> bool {
     for ev in events {
         let sent = match ev {
@@ -3019,6 +3442,23 @@ fn push_openai_tool_events(
                 },
             ),
             ToolStreamEvent::ToolCallEnd { .. } => continue,
+            ToolStreamEvent::ToolCallError(ref err) => {
+                *saw_tool_error = true;
+                metrics
+                    .tool_call_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let payload = json!({
+                    "error": {
+                        "type": "invalid_tool_call",
+                        "message": format!("tool call validation failed: {}", err.reason),
+                        "tool": err.name,
+                        "raw_arguments": err.raw_arguments,
+                    }
+                })
+                .to_string();
+                tx.blocking_send(Ok(Event::default().event("error").data(payload)))
+                    .is_ok()
+            }
         };
         if !sent {
             return false;
@@ -3029,6 +3469,7 @@ fn push_openai_tool_events(
 
 async fn openai_chat_completions(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
     let mut req_metrics = MetricsRequestGuard::start(&state.metrics);
@@ -3044,6 +3485,7 @@ async fn openai_chat_completions(
             return lifecycle_err_response(err, false);
         }
     };
+    ensure_disk_checkpoints_attached(&state, &active);
 
     let tool_choice = match parse_tool_choice(req.tool_choice.as_ref(), false) {
         Ok(tc) => tc,
@@ -3118,18 +3560,15 @@ async fn openai_chat_completions(
                 .and_then(Value::as_str),
         )
     });
-    let prompt_str = format_openai_prompt(
+    let chat_msgs = build_openai_chat_messages(&req.messages);
+    let (prompt_tokens, turn_cache_hit, starts_in_thinking) = resolve_turn_cached_prompt(
+        &state,
         &active,
-        &req.messages,
+        &chat_msgs,
         effective_tools,
         enable_thinking,
         reasoning_effort,
     );
-    let starts_in_thinking = prompt_opens_thinking(&prompt_str, &active.thinking_tags);
-    let prompt_tokens = {
-        let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
-        model.tokenizer().encode(&prompt_str, true)
-    };
     let max_ctx = active.config.max_seq_len as usize;
     if prompt_tokens.len() > max_ctx {
         req_metrics.mark_error();
@@ -3197,7 +3636,33 @@ async fn openai_chat_completions(
             .messages
             .iter()
             .any(|m| value_has_cache_control(&m.content));
-    let (cache_prio, cache_sess) = resolve_cache_priority(req.prompt_cache_key.as_deref(), has_cc);
+    let warm_session_present = {
+        let tracker = state
+            .cache_tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        tracker.has_warm_prefix(&active.id, 4096)
+    };
+    let has_cache_hint = has_cc
+        || req
+            .prompt_cache_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let is_ephemeral = classify_ephemeral(
+        &headers,
+        prompt_tokens.len(),
+        effective_tools.is_some(),
+        has_cache_hint,
+        warm_session_present,
+    );
+    if is_ephemeral {
+        state
+            .metrics
+            .ephemeral_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    let (cache_prio, cache_sess) =
+        resolve_cache_priority(req.prompt_cache_key.as_deref(), has_cc, is_ephemeral);
     let cache_diag = record_and_diagnose_cache(&state, &active, &prompt_tokens, cache_prio, cache_sess);
 
     if req.stream.unwrap_or(false) {
@@ -3208,8 +3673,10 @@ async fn openai_chat_completions(
         let cancel_worker = Arc::clone(&cancel);
         let active_c = Arc::clone(&active);
         let model_c = model_name.clone();
+        let model_id_c = active.id.clone();
         let chat_c = chat_id.clone();
         let metrics_c = Arc::clone(&state.metrics);
+        let turn_cache_c = Arc::clone(&state.turn_cache);
 
         tokio::task::spawn_blocking(move || {
             let mut req_guard = req_metrics;
@@ -3235,7 +3702,9 @@ async fn openai_chat_completions(
                 tool_choice_forced,
                 tools_owned.as_deref(),
             );
+            let mut visible_text = String::new();
             let mut reasoning = String::new();
+            let mut saw_tool_error = false;
             let cfg = GenerationRequestCfg {
                 prompt_tokens: &prompt_tokens,
                 max_new_tokens: max_new,
@@ -3248,30 +3717,71 @@ async fn openai_chat_completions(
                 thinking_budget,
                 starts_in_thinking,
                 cancel: Some(cancel_worker.as_ref()),
+                ephemeral: is_ephemeral,
             };
             let gen_res = run_generation_sync(&active_c, &cfg, |piece| {
                 let evs = feed.push_str(piece);
                 for ev in &evs {
-                    if let ToolStreamEvent::ReasoningDelta(r) = ev {
-                        reasoning.push_str(r);
+                    match ev {
+                        ToolStreamEvent::TextDelta(t) => visible_text.push_str(t),
+                        ToolStreamEvent::ReasoningDelta(r) => reasoning.push_str(r),
+                        _ => {}
                     }
                 }
-                push_openai_tool_events(evs, &chat_c, created, &model_c, &tx)
+                push_openai_tool_events(
+                    evs,
+                    &chat_c,
+                    created,
+                    &model_c,
+                    &tx,
+                    &metrics_c,
+                    &mut saw_tool_error,
+                )
             });
 
-            let (tail_evs, completed) = feed.finish();
+            let (tail_evs, completed, tool_errors) = feed.finish();
             for ev in &tail_evs {
-                if let ToolStreamEvent::ReasoningDelta(r) = ev {
-                    reasoning.push_str(r);
+                match ev {
+                    ToolStreamEvent::TextDelta(t) => visible_text.push_str(t),
+                    ToolStreamEvent::ReasoningDelta(r) => reasoning.push_str(r),
+                    _ => {}
                 }
             }
-            let _ = push_openai_tool_events(tail_evs, &chat_c, created, &model_c, &tx); // ignore: receiver may close early.
+            let _ = push_openai_tool_events(
+                tail_evs,
+                &chat_c,
+                created,
+                &model_c,
+                &tx,
+                &metrics_c,
+                &mut saw_tool_error,
+            ); // ignore: receiver may close early.
 
-            let (finish_reason, usage_tuple) = match &gen_res {
+            let has_tool_err = saw_tool_error || !tool_errors.is_empty();
+            let (finish_reason, usage_tuple) = match gen_res {
                 Ok(out) => {
-                    record_outcome_metrics(&metrics_c, out);
+                    record_outcome_metrics(&metrics_c, &out);
+                    if !is_ephemeral
+                        && !has_tool_err
+                        && out.stop_reason != StopReason::Cancelled
+                        && !out.generated_tokens.is_empty()
+                    {
+                        let mut cache = turn_cache_c.lock().unwrap_or_else(|p| p.into_inner());
+                        cache.record(
+                            &model_id_c,
+                            prompt_tokens,
+                            out.generated_tokens,
+                            &visible_text,
+                            &completed,
+                        );
+                    }
+                    if has_tool_err {
+                        req_guard.mark_error();
+                    }
                     let reason = if !completed.is_empty() {
                         "tool_calls"
+                    } else if has_tool_err {
+                        "error"
                     } else if out.stop_reason == StopReason::RepetitionDetected {
                         "repetition_detected"
                     } else if out.stop_reason == StopReason::Length {
@@ -3341,6 +3851,7 @@ async fn openai_chat_completions(
             .into_response();
         attach_loop_event_header(&mut resp, pre_loop_header);
         attach_cache_diag_headers(&mut resp, &cache_diag);
+        attach_turn_and_class_headers(&mut resp, turn_cache_hit, is_ephemeral);
         return resp;
     }
 
@@ -3359,13 +3870,14 @@ async fn openai_chat_completions(
             thinking_budget,
             starts_in_thinking,
             cancel: None,
+            ephemeral: is_ephemeral,
         };
-        run_generation_sync(&active_c, &cfg, |_| true)
+        run_generation_sync(&active_c, &cfg, |_| true).map(|out| (out, prompt_tokens))
     })
     .await;
 
-    let outcome = match gen_res {
-        Ok(Ok(out)) => out,
+    let (outcome, used_prompt_tokens) = match gen_res {
+        Ok(Ok(pair)) => pair,
         Ok(Err(msg)) => {
             req_metrics.mark_error();
             return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
@@ -3391,7 +3903,7 @@ async fn openai_chat_completions(
     let mut text = String::new();
     let mut reasoning = String::new();
     let head_evs = feed.push_str(&outcome.text);
-    let (tail_evs, tool_calls) = feed.finish();
+    let (tail_evs, tool_calls, tool_errors) = feed.finish();
     for ev in head_evs.into_iter().chain(tail_evs) {
         match ev {
             ToolStreamEvent::TextDelta(t) => text.push_str(&t),
@@ -3399,6 +3911,31 @@ async fn openai_chat_completions(
             _ => {}
         }
     }
+    if !tool_errors.is_empty() {
+        state
+            .metrics
+            .tool_call_errors_total
+            .fetch_add(tool_errors.len() as u64, Ordering::Relaxed);
+        req_metrics.mark_error();
+        let mut resp = tool_call_error_response(&tool_errors, false);
+        attach_cache_diag_headers(&mut resp, &cache_diag);
+        attach_turn_and_class_headers(&mut resp, turn_cache_hit, is_ephemeral);
+        return resp;
+    }
+    if !is_ephemeral
+        && outcome.stop_reason != StopReason::Cancelled
+        && !outcome.generated_tokens.is_empty()
+    {
+        let mut cache = state.turn_cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.record(
+            &active.id,
+            used_prompt_tokens,
+            outcome.generated_tokens.clone(),
+            &text,
+            &tool_calls,
+        );
+    }
+
     let finish_reason = if !tool_calls.is_empty() {
         "tool_calls"
     } else if outcome.stop_reason == StopReason::RepetitionDetected {
@@ -3460,6 +3997,7 @@ async fn openai_chat_completions(
         .into_response();
     attach_loop_event_header(&mut resp, outcome.loop_event_header);
     attach_cache_diag_headers(&mut resp, &cache_diag);
+    attach_turn_and_class_headers(&mut resp, turn_cache_hit, is_ephemeral);
     resp
 }
 
@@ -3480,6 +4018,7 @@ async fn openai_completions(
             return lifecycle_err_response(err, false);
         }
     };
+    ensure_disk_checkpoints_attached(&state, &active);
 
     let prompt_str = req.prompt.into_vec().join("\n");
     let starts_in_thinking = prompt_opens_thinking(&prompt_str, &active.thinking_tags);
@@ -3570,6 +4109,7 @@ async fn openai_completions(
                 thinking_budget,
                 starts_in_thinking,
                 cancel: Some(cancel_worker.as_ref()),
+                ephemeral: false,
             };
             let res = run_generation_sync(&active_c, &cfg, |piece| {
                 send_sse_json(
@@ -3673,6 +4213,7 @@ async fn openai_completions(
             thinking_budget,
             starts_in_thinking,
             cancel: None,
+            ephemeral: false,
         };
         run_generation_sync(&active, &cfg, |_| true)
     })
@@ -4116,6 +4657,7 @@ fn send_anthropic_event<T: Serialize>(
 
 async fn anthropic_messages(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<AnthropicMessagesRequest>,
 ) -> Response {
     let mut req_metrics = MetricsRequestGuard::start(&state.metrics);
@@ -4131,6 +4673,7 @@ async fn anthropic_messages(
             return lifecycle_err_response(err, true);
         }
     };
+    ensure_disk_checkpoints_attached(&state, &active);
 
     let tool_choice = match parse_tool_choice(req.tool_choice.as_ref(), true) {
         Ok(tc) => tc,
@@ -4182,18 +4725,16 @@ async fn anthropic_messages(
             _ => t.budget_tokens.map(|_| true),
         })
     });
-    let prompt_str = format_anthropic_prompt(
+    let raw_msgs = anthropic_messages_to_chat_messages(req.system.as_ref(), &req.messages);
+    let chat_msgs = normalize_tool_history(&raw_msgs);
+    let (prompt_tokens, turn_cache_hit, starts_in_thinking) = resolve_turn_cached_prompt(
+        &state,
         &active,
-        req.system.as_ref(),
-        &req.messages,
+        &chat_msgs,
         effective_tools,
         enable_thinking,
+        None,
     );
-    let starts_in_thinking = prompt_opens_thinking(&prompt_str, &active.thinking_tags);
-    let prompt_tokens = {
-        let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
-        model.tokenizer().encode(&prompt_str, true)
-    };
     let max_ctx = active.config.max_seq_len as usize;
     if prompt_tokens.len() > max_ctx {
         req_metrics.mark_error();
@@ -4253,7 +4794,27 @@ async fn anthropic_messages(
             .messages
             .iter()
             .any(|m| value_has_cache_control(&m.content));
-    let (cache_prio, cache_sess) = resolve_cache_priority(None, has_cc);
+    let warm_session_present = {
+        let tracker = state
+            .cache_tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        tracker.has_warm_prefix(&active.id, 4096)
+    };
+    let is_ephemeral = classify_ephemeral(
+        &headers,
+        prompt_tokens.len(),
+        effective_tools.is_some(),
+        has_cc,
+        warm_session_present,
+    );
+    if is_ephemeral {
+        state
+            .metrics
+            .ephemeral_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    let (cache_prio, cache_sess) = resolve_cache_priority(None, has_cc, is_ephemeral);
     let cache_diag = record_and_diagnose_cache(&state, &active, &prompt_tokens, cache_prio, cache_sess);
 
     if req.stream.unwrap_or(false) {
@@ -4264,9 +4825,11 @@ async fn anthropic_messages(
         let cancel_worker = Arc::clone(&cancel);
         let active_c = Arc::clone(&active);
         let model_c = model_name.clone();
+        let model_id_c = active.id.clone();
         let id_c = msg_id.clone();
         let input_tokens = prompt_tokens.len();
         let metrics_c = Arc::clone(&state.metrics);
+        let turn_cache_c = Arc::clone(&state.turn_cache);
 
         tokio::task::spawn_blocking(move || {
             let mut req_guard = req_metrics;
@@ -4305,6 +4868,8 @@ async fn anthropic_messages(
 
             let mut block_kind = BlockKind::None;
             let mut block_index = 0usize;
+            let mut visible_text = String::new();
+            let mut saw_tool_error = false;
             let mut feed = ToolFeed::new(
                 &active_c,
                 starts_in_thinking,
@@ -4362,6 +4927,7 @@ async fn anthropic_messages(
                             }
                         }
                         ToolStreamEvent::TextDelta(t) => {
+                            visible_text.push_str(&t);
                             if block_kind != BlockKind::Text {
                                 if !close_block(&mut block_kind, &mut block_index) {
                                     return false;
@@ -4431,6 +4997,27 @@ async fn anthropic_messages(
                                 return false;
                             }
                         }
+                        ToolStreamEvent::ToolCallError(err) => {
+                            saw_tool_error = true;
+                            metrics_c
+                                .tool_call_errors_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            if !close_block(&mut block_kind, &mut block_index) {
+                                return false;
+                            }
+                            let err_ev = json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "invalid_tool_call",
+                                    "message": format!("tool call validation failed: {}", err.reason),
+                                    "tool": err.name,
+                                    "raw_arguments": err.raw_arguments,
+                                }
+                            });
+                            if !send_anthropic_event(&tx, "error", err_ev) {
+                                return false;
+                            }
+                        }
                     }
                 }
                 true
@@ -4448,13 +5035,14 @@ async fn anthropic_messages(
                 thinking_budget,
                 starts_in_thinking,
                 cancel: Some(cancel_worker.as_ref()),
+                ephemeral: is_ephemeral,
             };
             let gen_res = run_generation_sync(&active_c, &cfg, |piece| emit_evs(feed.push_str(piece)));
 
-            let (tail_evs, completed) = feed.finish();
+            let (tail_evs, completed, tool_errors) = feed.finish();
             let _ = emit_evs(tail_evs); // ignore: client disconnect checked on terminal event.
 
-            if block_kind == BlockKind::None && block_index == 0 {
+            if block_kind == BlockKind::None && block_index == 0 && !saw_tool_error {
                 let open_ev = json!({
                     "type": "content_block_start",
                     "index": 0,
@@ -4475,15 +5063,35 @@ async fn anthropic_messages(
                 }
             }
 
+            let has_tool_err = saw_tool_error || !tool_errors.is_empty();
             let has_tools = !completed.is_empty();
             let (stop_reason, stop_seq_out, output_tokens, cached_tokens) = match gen_res {
                 Ok(out) => {
                     record_outcome_metrics(&metrics_c, &out);
+                    if !is_ephemeral
+                        && !has_tool_err
+                        && out.stop_reason != StopReason::Cancelled
+                        && !out.generated_tokens.is_empty()
+                    {
+                        let mut cache = turn_cache_c.lock().unwrap_or_else(|p| p.into_inner());
+                        cache.record(
+                            &model_id_c,
+                            prompt_tokens,
+                            out.generated_tokens,
+                            &visible_text,
+                            &completed,
+                        );
+                    }
+                    if has_tool_err {
+                        req_guard.mark_error();
+                    }
                     let user_matched = out
                         .matched_stop_sequence
                         .filter(|s| user_stop_seqs.iter().any(|u| u == s));
                     let (reason, matched) = if has_tools {
                         ("tool_use", None)
+                    } else if has_tool_err {
+                        ("error", None)
                     } else if out.stop_reason == StopReason::Length {
                         ("max_tokens", None)
                     } else if out.stop_reason == StopReason::StopSequence && user_matched.is_some()
@@ -4521,6 +5129,7 @@ async fn anthropic_messages(
             .into_response();
         attach_loop_event_header(&mut resp, pre_loop_header);
         attach_cache_diag_headers(&mut resp, &cache_diag);
+        attach_turn_and_class_headers(&mut resp, turn_cache_hit, is_ephemeral);
         return resp;
     }
 
@@ -4539,13 +5148,14 @@ async fn anthropic_messages(
             thinking_budget,
             starts_in_thinking,
             cancel: None,
+            ephemeral: is_ephemeral,
         };
-        run_generation_sync(&active_c, &cfg, |_| true)
+        run_generation_sync(&active_c, &cfg, |_| true).map(|out| (out, prompt_tokens))
     })
     .await;
 
-    let outcome = match gen_res {
-        Ok(Ok(out)) => out,
+    let (outcome, used_prompt_tokens) = match gen_res {
+        Ok(Ok(pair)) => pair,
         Ok(Err(msg)) => {
             req_metrics.mark_error();
             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
@@ -4567,7 +5177,7 @@ async fn anthropic_messages(
     let mut text = String::new();
     let mut reasoning = String::new();
     let head_evs = feed.push_str(&outcome.text);
-    let (tail_evs, tool_calls) = feed.finish();
+    let (tail_evs, tool_calls, tool_errors) = feed.finish();
     for ev in head_evs.into_iter().chain(tail_evs) {
         match ev {
             ToolStreamEvent::TextDelta(t) => text.push_str(&t),
@@ -4575,6 +5185,31 @@ async fn anthropic_messages(
             _ => {}
         }
     }
+    if !tool_errors.is_empty() {
+        state
+            .metrics
+            .tool_call_errors_total
+            .fetch_add(tool_errors.len() as u64, Ordering::Relaxed);
+        req_metrics.mark_error();
+        let mut resp = tool_call_error_response(&tool_errors, true);
+        attach_cache_diag_headers(&mut resp, &cache_diag);
+        attach_turn_and_class_headers(&mut resp, turn_cache_hit, is_ephemeral);
+        return resp;
+    }
+    if !is_ephemeral
+        && outcome.stop_reason != StopReason::Cancelled
+        && !outcome.generated_tokens.is_empty()
+    {
+        let mut cache = state.turn_cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.record(
+            &active.id,
+            used_prompt_tokens,
+            outcome.generated_tokens.clone(),
+            &text,
+            &tool_calls,
+        );
+    }
+
     let mut blocks = Vec::new();
     if !reasoning.is_empty() {
         blocks.push(json!({ "type": "thinking", "thinking": reasoning }));
@@ -4624,6 +5259,7 @@ async fn anthropic_messages(
         .into_response();
     attach_loop_event_header(&mut resp, outcome.loop_event_header);
     attach_cache_diag_headers(&mut resp, &cache_diag);
+    attach_turn_and_class_headers(&mut resp, turn_cache_hit, is_ephemeral);
     resp
 }
 
@@ -5141,6 +5777,7 @@ async fn run_responses_ws(mut socket: WebSocket, state: AppState) {
                                 }).await;
                                 return;
                             };
+                            ensure_disk_checkpoints_attached(&state_c, &active);
 
                             let model_name = req_model.unwrap_or_else(|| active.id.clone());
                             let created_json = json!({
@@ -5189,6 +5826,7 @@ async fn run_responses_ws(mut socket: WebSocket, state: AppState) {
                                     thinking_budget,
                                     starts_in_thinking,
                                     cancel: Some(&cancel_blocking),
+                                    ephemeral: false,
                                 };
                                 run_generation_sync(&active, &cfg, |piece| {
                                     let delta_msg = json!({
@@ -5644,6 +6282,7 @@ async fn http_responses_create(
             return lifecycle_err_response(err, false);
         }
     };
+    ensure_disk_checkpoints_attached(&state, &active);
 
     let prior_msgs = if let Some(pid) = req.previous_response_id.as_deref() {
         let found = {
@@ -5811,7 +6450,8 @@ async fn http_responses_create(
     let should_store = req.store.unwrap_or(true);
     let tools_owned: Option<Vec<Value>> = effective_tools.map(|t| t.to_vec());
     let has_cc = req.cache_control.is_some() || value_has_cache_control(&req.input);
-    let (cache_prio, cache_sess) = resolve_cache_priority(req.prompt_cache_key.as_deref(), has_cc);
+    let (cache_prio, cache_sess) =
+        resolve_cache_priority(req.prompt_cache_key.as_deref(), has_cc, false);
     let cache_diag = record_and_diagnose_cache(&state, &active, &prompt_tokens, cache_prio, cache_sess);
 
     if req.stream.unwrap_or(false) {
@@ -5978,6 +6618,26 @@ async fn http_responses_create(
                         ToolStreamEvent::ToolCallEnd { .. } => {
                             active_call_idx = None;
                         }
+                        ToolStreamEvent::ToolCallError(err) => {
+                            metrics_c
+                                .tool_call_errors_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            if !send_anthropic_event(
+                                &tx,
+                                "error",
+                                json!({
+                                    "type": "error",
+                                    "error": {
+                                        "type": "invalid_tool_call",
+                                        "message": format!("tool call validation failed: {}", err.reason),
+                                        "tool": err.name,
+                                        "raw_arguments": err.raw_arguments,
+                                    }
+                                }),
+                            ) {
+                                return false;
+                            }
+                        }
                     }
                 }
                 true
@@ -5995,9 +6655,10 @@ async fn http_responses_create(
                 thinking_budget,
                 starts_in_thinking,
                 cancel: Some(cancel_worker.as_ref()),
+                ephemeral: false,
             };
             let gen_res = run_generation_sync(&active_c, &cfg, |piece| emit_evs(feed.push_str(piece)));
-            let (tail_evs, completed_calls) = feed.finish();
+            let (tail_evs, completed_calls, _tool_errors) = feed.finish();
             let _ = emit_evs(tail_evs); // ignore: client disconnect handled on terminal event.
 
             if text_item_open {
@@ -6150,6 +6811,7 @@ async fn http_responses_create(
             thinking_budget,
             starts_in_thinking,
             cancel: None,
+            ephemeral: false,
         };
         run_generation_sync(&active_c, &cfg, |_| true)
     })
@@ -6182,7 +6844,7 @@ async fn http_responses_create(
     let mut text = String::new();
     let mut reasoning = String::new();
     let head_evs = feed.push_str(&outcome.text);
-    let (tail_evs, tool_calls) = feed.finish();
+    let (tail_evs, tool_calls, _tool_errors) = feed.finish();
     for ev in head_evs.into_iter().chain(tail_evs) {
         match ev {
             ToolStreamEvent::TextDelta(t) => text.push_str(&t),
@@ -6241,7 +6903,17 @@ async fn http_responses_create(
 
 #[cfg(test)]
 mod tests {
-    use super::SamplingOverrides;
+    use super::{
+        SamplingOverrides, ServerMetrics, ToolCallError, push_openai_tool_events,
+        tool_call_error_response,
+    };
+    use crate::tool_stream::{ToolStreamEmitter, ToolStreamEvent};
+    use axum::http::StatusCode;
+    use serde_json::{Value, json};
+    use std::convert::Infallible;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::mpsc;
 
     #[test]
     fn sampling_overrides_plumb_xtc_and_adaptive_p() {
@@ -6258,5 +6930,79 @@ mod tests {
         assert_eq!(params.xtc_threshold, 0.15);
         assert_eq!(params.adaptive_target, 0.55);
         assert_eq!(params.adaptive_decay, 0.88);
+    }
+
+    #[tokio::test]
+    async fn tool_call_errors_emit_422_and_sse_error_event() {
+        let mut em = ToolStreamEmitter::new();
+        em.set_tools_enabled(true);
+        em.set_tool_schemas(&[json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } }
+                }
+            }
+        })]);
+        let mut evs = em.push_str(
+            "<tool_call><function=unknown_fn><parameter=x>1</parameter></function></tool_call>",
+        );
+        evs.extend(em.finish());
+        let (calls, errors) = em.into_results();
+        assert!(calls.is_empty());
+        assert_eq!(errors.len(), 1);
+
+        // Non-streaming HTTP 422 response checks for both OpenAI and Anthropic payloads.
+        let oai_resp = tool_call_error_response(&errors, false);
+        assert_eq!(oai_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let oai_bytes = axum::body::to_bytes(oai_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let oai_json: Value = serde_json::from_slice(&oai_bytes).unwrap();
+        assert_eq!(oai_json["error"]["type"], "invalid_tool_call");
+        assert_eq!(oai_json["error"]["errors"][0]["name"], "unknown_fn");
+
+        let ant_resp = tool_call_error_response(&errors, true);
+        assert_eq!(ant_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let ant_bytes = axum::body::to_bytes(ant_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let ant_json: Value = serde_json::from_slice(&ant_bytes).unwrap();
+        assert_eq!(ant_json["type"], "error");
+        assert_eq!(ant_json["error"]["type"], "invalid_tool_call");
+
+        // Streaming SSE error check.
+        let (tx, mut rx) = mpsc::channel::<Result<axum::response::sse::Event, Infallible>>(8);
+        let metrics = Arc::new(ServerMetrics::new());
+        let tx_bg = tx.clone();
+        let metrics_bg = Arc::clone(&metrics);
+        let sse_evs = vec![ToolStreamEvent::ToolCallError(ToolCallError {
+            name: Some("unknown_fn".to_string()),
+            raw_arguments: String::new(),
+            reason: "unknown tool".to_string(),
+        })];
+        let (ok, saw_error) = tokio::task::spawn_blocking(move || {
+            let mut saw_error = false;
+            let ok = push_openai_tool_events(
+                sse_evs,
+                "chat_1",
+                1,
+                "m1",
+                &tx_bg,
+                &metrics_bg,
+                &mut saw_error,
+            );
+            (ok, saw_error)
+        })
+        .await
+        .unwrap();
+        assert!(ok);
+        assert!(saw_error);
+        assert_eq!(metrics.tool_call_errors_total.load(Ordering::Relaxed), 1);
+        let ev = rx.recv().await.expect("sse event").unwrap();
+        let debug_str = format!("{ev:?}");
+        assert!(debug_str.contains("invalid_tool_call"), "{debug_str}");
     }
 }

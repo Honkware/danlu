@@ -594,6 +594,7 @@ async fn ollama_chat_handler(
                 thinking_budget,
                 starts_in_thinking,
                 cancel: Some(cancel_worker.as_ref()),
+                ephemeral: false,
             };
 
             let gen_res = run_generation_sync(&active_c, &cfg, |piece| {
@@ -609,6 +610,11 @@ async fn ollama_chat_handler(
                             "content": "",
                             "thinking": r,
                         })),
+                        ToolStreamEvent::ToolCallError(ref err) => {
+                            let name = err.name.as_deref().unwrap_or("unknown");
+                            tracing::warn!(tool = name, reason = %err.reason, "ollama stream tool call error");
+                            None
+                        }
                         _ => None,
                     };
                     if let Some(m) = msg_val {
@@ -626,7 +632,7 @@ async fn ollama_chat_handler(
                 true
             });
 
-            let (tail_evs, completed_calls) = feed.finish();
+            let (tail_evs, completed_calls, _tool_errors) = feed.finish();
             for ev in tail_evs {
                 let msg_val = match ev {
                     ToolStreamEvent::TextDelta(t) => Some(json!({
@@ -728,6 +734,7 @@ async fn ollama_chat_handler(
             thinking_budget,
             starts_in_thinking,
             cancel: None,
+            ephemeral: false,
         };
         run_generation_sync(&active_c, &cfg, |_| true)
     })
@@ -767,7 +774,7 @@ async fn ollama_chat_handler(
             _ => {}
         }
     }
-    let (tail_evs, completed_calls) = feed.finish();
+    let (tail_evs, completed_calls, _tool_errors) = feed.finish();
     for ev in tail_evs {
         match ev {
             ToolStreamEvent::TextDelta(t) => text.push_str(&t),
@@ -924,6 +931,7 @@ async fn ollama_generate_handler(
                 thinking_budget,
                 starts_in_thinking,
                 cancel: Some(cancel_worker.as_ref()),
+                ephemeral: false,
             };
 
             let gen_res = run_generation_sync(&active_c, &cfg, |piece| {
@@ -953,7 +961,7 @@ async fn ollama_generate_handler(
                 true
             });
 
-            let (tail_evs, _) = feed.finish();
+            let (tail_evs, _, _) = feed.finish();
             for ev in tail_evs {
                 let chunk_opt = match ev {
                     ToolStreamEvent::TextDelta(t) => Some(json!({
@@ -1043,6 +1051,7 @@ async fn ollama_generate_handler(
             thinking_budget,
             starts_in_thinking,
             cancel: None,
+            ephemeral: false,
         };
         run_generation_sync(&active_c, &cfg, |_| true)
     })
@@ -1076,7 +1085,7 @@ async fn ollama_generate_handler(
             _ => {}
         }
     }
-    let (tail_evs, _) = feed.finish();
+    let (tail_evs, _, _) = feed.finish();
     for ev in tail_evs {
         match ev {
             ToolStreamEvent::TextDelta(t) => text.push_str(&t),

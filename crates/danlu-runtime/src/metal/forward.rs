@@ -18,7 +18,7 @@ use crate::sampling::{
 };
 use crate::suffix_spec::SuffixDrafter;
 use crate::unified::forward::decode_guard_piece;
-use crate::unified::kv_cache::{SlotPageTable, UNIFIED_KV_PAGE_TOKENS};
+use crate::unified::kv_cache::{CachePriority, SlotPageTable, UNIFIED_KV_PAGE_TOKENS};
 use crate::unified::{
     UnifiedKvCacheMode, UnifiedOptions, estimate_kv_cache_bytes_for_mode,
 };
@@ -6592,7 +6592,19 @@ impl UnifiedMetalEngine {
         slot: usize,
         tokens: &[u32],
     ) -> Result<usize, RuntimeError> {
-        let mut matched = self.kv_mgr.prepare_prefill(slot, tokens)?;
+        self.prefill_prepare_range_with_policy(slot, tokens, CachePriority::Normal, None)
+    }
+
+    pub fn prefill_prepare_range_with_policy(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        priority: CachePriority,
+        session_id: Option<&str>,
+    ) -> Result<usize, RuntimeError> {
+        let mut matched = self
+            .kv_mgr
+            .prepare_prefill_with_policy(slot, tokens, priority, session_id)?;
         self.kv_pool.invalidate_slot_overlay(slot)?;
         let pages = self.kv_mgr.slot_pages(slot)?;
         self.kv_pool.sync_slot_page_table(slot, pages)?;
@@ -6617,6 +6629,19 @@ impl UnifiedMetalEngine {
             }
         }
         Ok(matched)
+    }
+
+    pub fn commit_partial_prefill(
+        &mut self,
+        slot: usize,
+        computed_tokens: &[u32],
+        priority: CachePriority,
+    ) -> Result<usize, RuntimeError> {
+        if priority == CachePriority::Ephemeral || self.config.gdn_layer_count() > 0 {
+            return Ok(0);
+        }
+        self.kv_mgr
+            .commit_partial_prefix(slot, computed_tokens, priority)
     }
 
     pub fn prefill_slice_hidden(

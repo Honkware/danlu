@@ -7,6 +7,7 @@ pub const EDGE_CAP_TOKENS: usize = 256;
 pub const KV_PAGE_TOKENS: u32 = 64;
 const MAX_EDGE_PAGES: usize = EDGE_CAP_TOKENS / (KV_PAGE_TOKENS as usize);
 const INVALID_IDX: u32 = u32::MAX;
+const NUM_PRIORITY_TIERS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct NodeId {
@@ -354,10 +355,11 @@ impl PhysicalPagePool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum CachePriority {
+    Ephemeral = 0,
     #[default]
-    Normal = 0,
-    SessionAffinity = 1,
-    CacheControl = 2,
+    Normal = 1,
+    SessionAffinity = 2,
+    CacheControl = 3,
 }
 
 impl CachePriority {
@@ -491,8 +493,8 @@ pub struct RadixState {
     free_count: usize,
     buckets: Vec<u32>,
     bucket_mask: usize,
-    lru_heads: [u32; 3],
-    lru_tails: [u32; 3],
+    lru_heads: [u32; NUM_PRIORITY_TIERS],
+    lru_tails: [u32; NUM_PRIORITY_TIERS],
     is_hybrid: bool,
 }
 
@@ -525,8 +527,8 @@ impl RadixState {
             free_count: max_nodes - 1,
             buckets: vec![INVALID_IDX; bucket_cap],
             bucket_mask: bucket_cap - 1,
-            lru_heads: [INVALID_IDX; 3],
-            lru_tails: [INVALID_IDX; 3],
+            lru_heads: [INVALID_IDX; NUM_PRIORITY_TIERS],
+            lru_tails: [INVALID_IDX; NUM_PRIORITY_TIERS],
             is_hybrid,
         })
     }
@@ -574,9 +576,31 @@ impl RadixState {
         sum
     }
 
+    /// Longest token depth from root among live non-ephemeral nodes.
+    pub fn max_cached_prefix_tokens(&self) -> usize {
+        let mut max_depth = 0usize;
+        for idx in 1..self.slots.len() {
+            let n = &self.slots[idx];
+            if !n.alive || n.priority == CachePriority::Ephemeral || n.child_count > 0 {
+                continue;
+            }
+            let mut depth = 0usize;
+            let mut cur = idx as u32;
+            while cur != 0 && cur != INVALID_IDX {
+                let node = &self.slots[cur as usize];
+                depth += node.len as usize;
+                cur = node.parent;
+            }
+            if depth > max_depth {
+                max_depth = depth;
+            }
+        }
+        max_depth
+    }
+
     pub fn lru_evictable_order(&self) -> Vec<NodeId> {
         let mut out = Vec::new();
-        for tier in 0..3 {
+        for tier in 0..NUM_PRIORITY_TIERS {
             let mut cur = self.lru_heads[tier];
             while cur != INVALID_IDX {
                 let n = &self.slots[cur as usize];
@@ -1538,8 +1562,17 @@ impl RadixState {
         pool: &mut PhysicalPagePool,
         target_pages: usize,
     ) -> Result<usize, SchedError> {
+        self.evict_pages_up_to_priority(pool, target_pages, CachePriority::CacheControl)
+    }
+
+    pub fn evict_pages_up_to_priority(
+        &mut self,
+        pool: &mut PhysicalPagePool,
+        target_pages: usize,
+        max_priority: CachePriority,
+    ) -> Result<usize, SchedError> {
         let mut evicted = 0usize;
-        for tier in 0..3 {
+        for tier in 0..=max_priority.as_tier() {
             while evicted < target_pages && self.lru_heads[tier] != INVALID_IDX {
                 let victim = self.lru_heads[tier];
                 self.lru_unlink(victim);
@@ -1577,6 +1610,100 @@ impl RadixState {
             }
         }
         Ok(evicted)
+    }
+
+    /// Truncates an unpinned exclusive leaf back to `keep_tokens` (aligned down to `KV_PAGE_TOKENS`),
+    /// freeing uncomputed suffix pages while retaining computed prefix pages in LRU order.
+    pub fn truncate_leaf_to_tokens(
+        &mut self,
+        pool: &mut PhysicalPagePool,
+        id: NodeId,
+        keep_tokens: usize,
+    ) -> Result<usize, SchedError> {
+        let idx = self.resolve_idx(id)?;
+        if idx == 0 {
+            return Ok(0);
+        }
+        let page_toks = KV_PAGE_TOKENS as usize;
+        let target = (keep_tokens / page_toks) * page_toks;
+        let mut cur_end = 0usize;
+        let mut walk = idx as u32;
+        while walk != 0 && walk != INVALID_IDX {
+            let n = &self.slots[walk as usize];
+            cur_end += n.len as usize;
+            walk = n.parent;
+        }
+        if cur_end <= target {
+            if self.slots[idx].child_count == 0 && self.slots[idx].ref_count == 0 {
+                self.lru_push_tail(idx as u32);
+            }
+            return Ok(cur_end);
+        }
+
+        let mut cur = idx as u32;
+        while cur != 0 && cur_end > target {
+            let ci = cur as usize;
+            if self.slots[ci].ref_count > 0 || self.slots[ci].child_count > 0 {
+                return Ok(cur_end);
+            }
+            let node_len = self.slots[ci].len as usize;
+            let node_start = cur_end - node_len;
+            let parent = self.slots[ci].parent;
+
+            if node_start >= target {
+                self.lru_unlink(cur);
+                let num_pages = self.slots[ci].num_pages as usize;
+                let pages = self.slots[ci].pages;
+                let tail_page = match self.slots[ci].payload {
+                    RetainedPayload::HybridCheckpoint { tail_page, .. } => tail_page,
+                    RetainedPayload::KvPagesOnly => None,
+                };
+                for &pg in &pages[..num_pages] {
+                    pool.free_written_idle(pg)?;
+                }
+                if let Some(tp) = tail_page {
+                    pool.free_written_idle(tp)?;
+                }
+                self.bucket_remove(cur);
+                self.unlink_child(parent, cur);
+                self.free_slot(cur);
+                cur = parent;
+                cur_end = node_start;
+            } else {
+                let keep_in_node = target - node_start;
+                let mid = self.split_at_internal(cur, keep_in_node)?;
+                self.lru_unlink(cur);
+                let ci_split = cur as usize;
+                let num_pages = self.slots[ci_split].num_pages as usize;
+                let pages = self.slots[ci_split].pages;
+                let tail_page = match self.slots[ci_split].payload {
+                    RetainedPayload::HybridCheckpoint { tail_page, .. } => tail_page,
+                    RetainedPayload::KvPagesOnly => None,
+                };
+                for &pg in &pages[..num_pages] {
+                    pool.free_written_idle(pg)?;
+                }
+                if let Some(tp) = tail_page {
+                    pool.free_written_idle(tp)?;
+                }
+                self.bucket_remove(cur);
+                self.unlink_child(mid, cur);
+                self.free_slot(cur);
+                cur = mid;
+                cur_end = target;
+                break;
+            }
+        }
+
+        if cur != 0 && self.slots[cur as usize].ref_count == 0 {
+            let cc = self.slots[cur as usize].child_count;
+            if cc == 0 {
+                self.lru_push_tail(cur);
+            } else if cc == 1 {
+                self.try_merge_upward(cur);
+            }
+        }
+        Ok(cur_end)
     }
 }
 
@@ -1763,3 +1890,83 @@ impl PrefixFlight {
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page_tokens(seed: u32, pages: usize) -> Vec<u32> {
+        (0..(pages * KV_PAGE_TOKENS as usize))
+            .map(|i| seed.saturating_mul(1000) + i as u32)
+            .collect()
+    }
+
+    #[test]
+    fn ephemeral_priority_evicts_first_and_never_touches_higher_tiers() {
+        let mut pool = PhysicalPagePool::new(8);
+        let mut radix = RadixState::new(32, false).unwrap();
+
+        let t_norm = page_tokens(1, 2);
+        let t_eph = page_tokens(2, 2);
+        let n_norm = radix
+            .insert_text_with_priority(
+                &mut pool,
+                &t_norm,
+                RetainedPayload::KvPagesOnly,
+                false,
+                CachePriority::Normal,
+                None,
+            )
+            .unwrap()
+            .node;
+        let n_eph = radix
+            .insert_text_with_priority(
+                &mut pool,
+                &t_eph,
+                RetainedPayload::KvPagesOnly,
+                false,
+                CachePriority::Ephemeral,
+                None,
+            )
+            .unwrap()
+            .node;
+
+        assert_eq!(radix.max_cached_prefix_tokens(), 128);
+        assert_eq!(radix.lru_evictable_order(), vec![n_eph, n_norm]);
+
+        // Bounded Ephemeral eviction reclaims n_eph cleanly and stops before n_norm.
+        let evicted = radix
+            .evict_pages_up_to_priority(&mut pool, 8, CachePriority::Ephemeral)
+            .unwrap();
+        assert_eq!(evicted, 2);
+        assert!(!radix.is_node_alive(n_eph));
+        assert!(radix.is_node_alive(n_norm));
+        assert_eq!(radix.max_cached_prefix_tokens(), 128);
+    }
+
+    #[test]
+    fn truncate_leaf_to_tokens_frees_uncomputed_suffix() {
+        let mut pool = PhysicalPagePool::new(8);
+        let mut radix = RadixState::new(32, false).unwrap();
+        let prompt = page_tokens(7, 4); // 256 tokens across 4 pages
+
+        let ins = radix
+            .insert_text_with_priority(
+                &mut pool,
+                &prompt,
+                RetainedPayload::KvPagesOnly,
+                true,
+                CachePriority::Normal,
+                None,
+            )
+            .unwrap();
+        assert_eq!(pool.counts().free, 4);
+        radix.unpin(&mut pool, ins.node).unwrap();
+
+        let kept = radix.truncate_leaf_to_tokens(&mut pool, ins.node, 140).unwrap();
+        assert_eq!(kept, 128);
+        assert_eq!(pool.counts().free, 6);
+        assert_eq!(radix.match_text_tokens(&prompt).matched_tokens, 128);
+    }
+}
+

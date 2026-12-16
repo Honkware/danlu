@@ -304,6 +304,15 @@ impl ChatStreamPrinter {
                 self.answer_buf.push_str(chunk);
                 self.trailing_newline = chunk.ends_with('\n');
             }
+            ToolStreamEvent::ToolCallError(err) => {
+                if !self.trailing_newline {
+                    out.write_all(b"\n")?;
+                }
+                let name = err.name.as_deref().unwrap_or("unknown");
+                writeln!(out, "[tool_call_error({name}): {}]", err.reason)?;
+                out.flush()?;
+                self.trailing_newline = true;
+            }
             _ => {}
         }
         Ok(())

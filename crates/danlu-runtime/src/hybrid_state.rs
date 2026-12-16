@@ -1,3 +1,4 @@
+use crate::disk_checkpoint::SlotCheckpointPayload;
 use crate::engine::RuntimeError;
 use danlu_ir::model::{LayerKind, ModelConfig};
 use serde::{Deserialize, Serialize};
@@ -497,6 +498,154 @@ impl HybridStatePool {
         let hs_dst = dst_slot * self.hidden_size;
         self.hq_residual
             .copy_within(hs_src..hs_src + self.hidden_size, hs_dst);
+        Ok(())
+    }
+
+    pub fn export_slot_checkpoint(
+        &self,
+        slot: usize,
+        tokens: Vec<u32>,
+    ) -> Result<SlotCheckpointPayload, RuntimeError> {
+        if slot >= self.max_slots {
+            return Err(RuntimeError::StateError(format!("slot {slot} out of bounds")));
+        }
+        let seq_len = self.slot_seq_lens[slot];
+        let pages = &self.slot_pages[slot];
+        let num_pages = pages.len();
+        let mut k_bytes = Vec::with_capacity(num_pages * self.page_kv_elems * 4);
+        let mut v_bytes = Vec::with_capacity(num_pages * self.page_kv_elems * 4);
+        if self.page_kv_elems > 0 {
+            for &pg in pages {
+                let start = (pg as usize) * self.page_kv_elems;
+                let end = start + self.page_kv_elems;
+                for &val in &self.k_pages[start..end] {
+                    k_bytes.extend_from_slice(&val.to_le_bytes());
+                }
+                for &val in &self.v_pages[start..end] {
+                    v_bytes.extend_from_slice(&val.to_le_bytes());
+                }
+            }
+        }
+        let mut gdn_conv = Vec::with_capacity(self.slot_conv_stride * 4);
+        if self.slot_conv_stride > 0 {
+            let cs = slot * self.slot_conv_stride;
+            for &val in &self.gdn_conv[cs..cs + self.slot_conv_stride] {
+                gdn_conv.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        let mut gdn_s = Vec::with_capacity(self.slot_s_stride * 4);
+        if self.slot_s_stride > 0 {
+            let ss = slot * self.slot_s_stride;
+            for &val in &self.gdn_s[ss..ss + self.slot_s_stride] {
+                gdn_s.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        let mut hq_residual = Vec::with_capacity(self.hidden_size * 4);
+        let hs = slot * self.hidden_size;
+        for &val in &self.hq_residual[hs..hs + self.hidden_size] {
+            hq_residual.extend_from_slice(&val.to_le_bytes());
+        }
+        Ok(SlotCheckpointPayload {
+            backend_kind: 0,
+            tokens,
+            seq_len,
+            num_pages,
+            k_pages: k_bytes,
+            v_pages: v_bytes,
+            gdn_conv,
+            gdn_s,
+            hq_residual,
+        })
+    }
+
+    pub fn import_slot_checkpoint(
+        &mut self,
+        slot: usize,
+        payload: &SlotCheckpointPayload,
+    ) -> Result<(), RuntimeError> {
+        if slot >= self.max_slots {
+            return Err(RuntimeError::StateError(format!("slot {slot} out of bounds")));
+        }
+        if payload.backend_kind != 0 {
+            return Err(RuntimeError::StateError(format!(
+                "unsupported checkpoint backend_kind {} for CPU HybridStatePool",
+                payload.backend_kind
+            )));
+        }
+        if payload.num_pages > self.max_pages_per_slot
+            || payload.seq_len > self.max_pages_per_slot * self.page_size
+        {
+            return Err(RuntimeError::StateError(format!(
+                "checkpoint dimensions exceed slot capacity: pages={} seq_len={}",
+                payload.num_pages, payload.seq_len
+            )));
+        }
+        let expected_kv_bytes = payload.num_pages * self.page_kv_elems * 4;
+        if payload.k_pages.len() != expected_kv_bytes || payload.v_pages.len() != expected_kv_bytes
+        {
+            return Err(RuntimeError::StateError(format!(
+                "checkpoint KV byte size mismatch: expected {expected_kv_bytes}, got k={} v={}",
+                payload.k_pages.len(),
+                payload.v_pages.len()
+            )));
+        }
+        if payload.gdn_conv.len() != self.slot_conv_stride * 4
+            || payload.gdn_s.len() != self.slot_s_stride * 4
+            || payload.hq_residual.len() != self.hidden_size * 4
+        {
+            return Err(RuntimeError::StateError(
+                "checkpoint recurrent GDN or residual state size mismatch".into(),
+            ));
+        }
+
+        self.reset_slot(slot)?;
+        if self.free_pages.len() < payload.num_pages {
+            return Err(RuntimeError::StateError(
+                "HybridStatePool out of physical KV pages for checkpoint import".into(),
+            ));
+        }
+        let write_f32_le = |src: &[u8], dst: &mut [f32]| {
+            for (d, &chunk) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                *d = f32::from_le_bytes(chunk);
+            }
+        };
+
+        for p_idx in 0..payload.num_pages {
+            let pg = self.alloc_page()?;
+            self.slot_pages[slot].push(pg);
+            if self.page_kv_elems > 0 {
+                let page_bytes = self.page_kv_elems * 4;
+                let src_start = p_idx * page_bytes;
+                let src_end = src_start + page_bytes;
+                let dst_start = (pg as usize) * self.page_kv_elems;
+                let dst_end = dst_start + self.page_kv_elems;
+                write_f32_le(
+                    &payload.k_pages[src_start..src_end],
+                    &mut self.k_pages[dst_start..dst_end],
+                );
+                write_f32_le(
+                    &payload.v_pages[src_start..src_end],
+                    &mut self.v_pages[dst_start..dst_end],
+                );
+            }
+        }
+        self.slot_seq_lens[slot] = payload.seq_len;
+        if self.slot_conv_stride > 0 {
+            let cs = slot * self.slot_conv_stride;
+            write_f32_le(
+                &payload.gdn_conv,
+                &mut self.gdn_conv[cs..cs + self.slot_conv_stride],
+            );
+        }
+        if self.slot_s_stride > 0 {
+            let ss = slot * self.slot_s_stride;
+            write_f32_le(&payload.gdn_s, &mut self.gdn_s[ss..ss + self.slot_s_stride]);
+        }
+        let hs = slot * self.hidden_size;
+        write_f32_le(
+            &payload.hq_residual,
+            &mut self.hq_residual[hs..hs + self.hidden_size],
+        );
         Ok(())
     }
 
@@ -1208,3 +1357,58 @@ impl ReplaySsm {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_checkpoint_export_import_roundtrip_dense_and_hybrid() {
+        let dense_cfg = ModelConfig::tiny_dense();
+        let kv_dim = (dense_cfg.num_kv_heads * dense_cfg.head_dim) as usize;
+        let hidden = dense_cfg.hidden_size as usize;
+        let mut dense_pool = HybridStatePool::new(&dense_cfg, 2, 16, 16).unwrap();
+        let k = vec![1.25f32; kv_dim];
+        let v = vec![-0.75f32; kv_dim];
+        dense_pool.write_kv(0, 0, 5, &k, &v).unwrap();
+        dense_pool.set_seq_len(0, 16).unwrap();
+        let tokens: Vec<u32> = (10..26).collect();
+        let pl = dense_pool.export_slot_checkpoint(0, tokens.clone()).unwrap();
+        dense_pool.reset_slot(0).unwrap();
+        assert_eq!(dense_pool.seq_len(0).unwrap(), 0);
+        dense_pool.import_slot_checkpoint(0, &pl).unwrap();
+        assert_eq!(dense_pool.seq_len(0).unwrap(), 16);
+        let head_d = dense_cfg.head_dim as usize;
+        let (rk, rv) = dense_pool.read_kv_head(0, 0, 5, 1).unwrap();
+        assert_eq!(rk, vec![1.25f32; head_d].as_slice());
+        assert_eq!(rv, vec![-0.75f32; head_d].as_slice());
+
+        let hybrid_cfg = ModelConfig::tiny_hybrid_gdn();
+        let h_kv_dim = (hybrid_cfg.num_kv_heads * hybrid_cfg.head_dim) as usize;
+        let h_hidden = hybrid_cfg.hidden_size as usize;
+        let hk = vec![0.5f32; h_kv_dim];
+        let hv = vec![-0.25f32; h_kv_dim];
+        let mut h_pool = HybridStatePool::new(&hybrid_cfg, 2, 16, 16).unwrap();
+        {
+            let (conv, s) = h_pool.gdn_state_slices_mut(0, 0).unwrap();
+            for (i, slot) in conv.iter_mut().enumerate() {
+                *slot = (i as f32) * 0.25 + 1.0;
+            }
+            for (i, slot) in s.iter_mut().enumerate() {
+                *slot = (i as f32) * 0.5 - 2.0;
+            }
+        }
+        h_pool.write_kv(0, 0, 3, &hk, &hv).unwrap();
+        h_pool.hq_residual_mut(0).unwrap().fill(3.5);
+        h_pool.set_seq_len(0, 16).unwrap();
+        let h_pl = h_pool.export_slot_checkpoint(0, tokens).unwrap();
+        h_pool.reset_slot(0).unwrap();
+        h_pool.import_slot_checkpoint(0, &h_pl).unwrap();
+        let (conv_r, s_r) = h_pool.gdn_state_slices(0, 0).unwrap();
+        assert_eq!(conv_r[0], 1.0);
+        assert_eq!(s_r[0], -2.0);
+        assert_eq!(h_pool.hq_residual(0).unwrap(), vec![3.5f32; h_hidden].as_slice());
+        let _ = hidden;
+    }
+}
+

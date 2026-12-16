@@ -1,4 +1,5 @@
 use crate::backend::{BackendPreference, CpuReferenceBackend, DecodeBackend, StepArgs};
+use crate::disk_checkpoint::{CheckpointSalt, DiskCheckpointStore};
 use crate::loop_guard::{LoopEvent, LoopGuard};
 use crate::sampling::SamplingParams;
 use crate::trace::TraceRecorder;
@@ -9,10 +10,10 @@ use danlu_quant::checkpoint::{
     DEFAULT_GGUF_ALIGNMENT, GGUF_MAGIC, GgmlType, GgufArchive, SafetensorsArchive, TensorSource,
     write_gguf_file_with_arrays, write_safetensors_file,
 };
-use danlu_quant::{probe_cuda_device, probe_metal_device};
 use danlu_quant::tokenizer::Tokenizer;
+use danlu_quant::{probe_cuda_device, probe_metal_device};
 use danlu_sched::radix::{
-    KV_PAGE_TOKENS, PhysicalPagePool, PrefixToken, RadixState, RetainedPayload,
+    CachePriority, KV_PAGE_TOKENS, PhysicalPagePool, PrefixToken, RadixState, RetainedPayload,
 };
 use danlu_sched::voi::BayesianCeilingReport;
 use danlu_verify::automaton::JsonSchemaAutomaton;
@@ -22,8 +23,8 @@ use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -101,6 +102,9 @@ pub struct LoadedModel {
     spec_enabled: bool,
     companion_mtp_path: Option<PathBuf>,
     last_ceiling_report: Option<BayesianCeilingReport>,
+    disk_checkpoints: Option<Arc<Mutex<DiskCheckpointStore>>>,
+    checkpoint_model_id: String,
+    next_turn_ephemeral: bool,
 }
 
 fn env_metal_spec_enabled(opt_enabled: bool) -> bool {
@@ -213,6 +217,7 @@ impl LoadedModel {
             let radix_pool = PhysicalPagePool::new(total_pages);
             let radix = RadixState::new((total_pages * 2).max(16), false)?;
             return Ok(Self {
+                checkpoint_model_id: cfg.model_type.clone(),
                 config: cfg,
                 tokenizer: tok,
                 vram_plan,
@@ -225,6 +230,8 @@ impl LoadedModel {
                 spec_enabled,
                 companion_mtp_path: companion_mtp,
                 last_ceiling_report: None,
+                disk_checkpoints: None,
+                next_turn_ephemeral: false,
             });
         }
 
@@ -255,6 +262,7 @@ impl LoadedModel {
             let radix_pool = PhysicalPagePool::new(total_pages);
             let radix = RadixState::new((total_pages * 2).max(16), cfg.gdn_layer_count() > 0)?;
             return Ok(Self {
+                checkpoint_model_id: cfg.model_type.clone(),
                 config: cfg,
                 tokenizer: tok,
                 vram_plan,
@@ -267,6 +275,8 @@ impl LoadedModel {
                 spec_enabled: effective_spec,
                 companion_mtp_path: companion_mtp,
                 last_ceiling_report: None,
+                disk_checkpoints: None,
+                next_turn_ephemeral: false,
             });
         }
 
@@ -289,6 +299,7 @@ impl LoadedModel {
         let radix = RadixState::new((total_pages * 2).max(16), is_hybrid)?;
 
         Ok(Self {
+            checkpoint_model_id: cfg.model_type.clone(),
             config: cfg,
             tokenizer: tok,
             vram_plan,
@@ -301,6 +312,8 @@ impl LoadedModel {
             spec_enabled: unified_opts.spec_enabled,
             companion_mtp_path: unified_opts.companion_mtp_path,
             last_ceiling_report: None,
+            disk_checkpoints: None,
+            next_turn_ephemeral: false,
         })
     }
 
@@ -329,6 +342,7 @@ impl LoadedModel {
         let radix = RadixState::new((total_pages * 2).max(16), is_hybrid)?;
 
         Ok(Self {
+            checkpoint_model_id: config.model_type.clone(),
             config,
             tokenizer,
             vram_plan,
@@ -341,6 +355,8 @@ impl LoadedModel {
             spec_enabled,
             companion_mtp_path,
             last_ceiling_report: None,
+            disk_checkpoints: None,
+            next_turn_ephemeral: false,
         })
     }
 
@@ -368,6 +384,7 @@ impl LoadedModel {
         let radix = RadixState::new((total_pages * 2).max(16), is_hybrid)?;
 
         Ok(Self {
+            checkpoint_model_id: config.model_type.clone(),
             config,
             tokenizer,
             vram_plan,
@@ -380,6 +397,8 @@ impl LoadedModel {
             spec_enabled: effective_spec,
             companion_mtp_path,
             last_ceiling_report: None,
+            disk_checkpoints: None,
+            next_turn_ephemeral: false,
         })
     }
 
@@ -1143,12 +1162,129 @@ impl LoadedModel {
         }
     }
 
+    pub fn attach_disk_checkpoints(
+        &mut self,
+        model_id: impl Into<String>,
+        store: Arc<Mutex<DiskCheckpointStore>>,
+    ) {
+        self.checkpoint_model_id = model_id.into();
+        self.disk_checkpoints = Some(store);
+    }
+
+    pub fn has_disk_checkpoints(&self) -> bool {
+        self.disk_checkpoints.is_some()
+    }
+
+    pub fn set_next_turn_ephemeral(&mut self, ephemeral: bool) {
+        self.next_turn_ephemeral = ephemeral;
+    }
+
+    pub fn checkpoint_salt(&self) -> CheckpointSalt {
+        let kv_codec = match &self.backend {
+            ExecutionBackend::Cpu(_) => "cpu-f32".to_string(),
+            ExecutionBackend::Ptx(eng) => format!("ptx-{}", eng.quant_mode()),
+            ExecutionBackend::Metal(_) => "metal".to_string(),
+            ExecutionBackend::Qwen4(_) => "qwen4-ptx".to_string(),
+            ExecutionBackend::Qwen4Metal(_) => "qwen4-metal".to_string(),
+        };
+        CheckpointSalt {
+            model_id: self.checkpoint_model_id.clone(),
+            arch: format!("{:?}", self.config.arch),
+            kv_codec,
+            num_layers: self.config.num_layers,
+            hidden_size: self.config.hidden_size,
+            max_seq_len: self.config.max_seq_len,
+            quant_tag: format!("{:?}-{}", self.config.activation, self.config.layer_kinds.len()),
+        }
+    }
+
+    pub fn spill_slot_checkpoint(&mut self, slot: u32, tokens: &[u32]) -> Result<bool, RuntimeError> {
+        let Some(store_arc) = self.disk_checkpoints.clone() else {
+            return Ok(false);
+        };
+        if tokens.is_empty() {
+            return Ok(false);
+        }
+        let salt = self.checkpoint_salt();
+        let payload = match &mut self.backend {
+            ExecutionBackend::Cpu(cpu) => {
+                let seq_len = cpu.slot_seq_len(slot as usize)?;
+                if seq_len != tokens.len() {
+                    return Ok(false);
+                }
+                Some(cpu.state_pool().export_slot_checkpoint(slot as usize, tokens.to_vec())?)
+            }
+            ExecutionBackend::Ptx(eng) => eng.export_slot_kv_checkpoint(slot as usize, tokens.to_vec())?,
+            ExecutionBackend::Metal(_)
+            | ExecutionBackend::Qwen4(_)
+            | ExecutionBackend::Qwen4Metal(_) => None,
+        };
+        let Some(pl) = payload else {
+            return Ok(false);
+        };
+        let mut store = store_arc.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(store.put(&salt, &pl)?.is_some())
+    }
+
+    pub fn restore_slot_from_disk(&mut self, slot: u32, prompt: &[u32]) -> Result<usize, RuntimeError> {
+        let Some(store_arc) = self.disk_checkpoints.clone() else {
+            return Ok(0);
+        };
+        if prompt.len() <= 1 {
+            return Ok(0);
+        }
+        let salt = self.checkpoint_salt();
+        let found = {
+            let mut store = store_arc.lock().unwrap_or_else(|p| p.into_inner());
+            store.lookup_longest_prefix(&salt, prompt)?
+        };
+        let Some((matched_len, _meta, payload)) = found else {
+            return Ok(0);
+        };
+        match &mut self.backend {
+            ExecutionBackend::Cpu(cpu) => {
+                if payload.backend_kind != 0 {
+                    return Ok(0);
+                }
+                cpu.state_pool_mut()
+                    .import_slot_checkpoint(slot as usize, &payload)?;
+                Ok(matched_len)
+            }
+            ExecutionBackend::Ptx(eng) => {
+                if payload.backend_kind != 1 {
+                    return Ok(0);
+                }
+                eng.import_slot_kv_checkpoint(&payload)
+            }
+            ExecutionBackend::Metal(_)
+            | ExecutionBackend::Qwen4(_)
+            | ExecutionBackend::Qwen4Metal(_) => Ok(0),
+        }
+    }
+
     fn register_prefill_prefix(&mut self, slot: u32, tokens: &[u32]) {
+        let ephemeral = std::mem::take(&mut self.next_turn_ephemeral);
+        self.register_prefill_prefix_with_ephemeral(slot, tokens, ephemeral);
+    }
+
+    fn register_prefill_prefix_with_ephemeral(
+        &mut self,
+        slot: u32,
+        tokens: &[u32],
+        ephemeral: bool,
+    ) {
+        if ephemeral {
+            return;
+        }
         let page_toks = KV_PAGE_TOKENS as usize;
         if tokens.len() >= page_toks {
-            let need_pages = tokens.len() / page_toks;
+            let aligned_len = (tokens.len() / page_toks) * page_toks;
+            let aligned_slice = &tokens[..aligned_len];
+            let need_pages = aligned_len / page_toks;
             if self.radix_pool.counts().free < need_pages {
-                let _ = self.radix.evict_pages(&mut self.radix_pool, need_pages); // ignore: best-effort prefix cache eviction when full
+                let _ = self
+                    .radix
+                    .evict_pages_up_to_priority(&mut self.radix_pool, need_pages, CachePriority::CacheControl); // ignore: best-effort prefix cache eviction when full
             }
             if self.radix_pool.counts().free >= need_pages {
                 let payload = if self.config.gdn_layer_count() > 0 {
@@ -1161,33 +1297,65 @@ impl LoadedModel {
                 };
                 let _ = self.radix.insert_text_tokens(
                     &mut self.radix_pool,
-                    tokens,
+                    aligned_slice,
                     payload,
                     false,
                 ); // ignore: prefix registration is advisory
+            }
+            if self.disk_checkpoints.is_some() {
+                let _ = self.spill_slot_checkpoint(slot, tokens); // ignore: disk checkpoint spill is advisory.
             }
         }
     }
 
     pub fn prefill(&mut self, slot: u32, tokens: &[u32]) -> Result<StepResult, RuntimeError> {
+        let ephemeral = std::mem::take(&mut self.next_turn_ephemeral);
+        self.prefill_cancellable(slot, tokens, None, ephemeral)?
+            .ok_or_else(|| RuntimeError::StateError("uncancelled prefill returned None".into()))
+    }
+
+    pub fn prefill_cancellable(
+        &mut self,
+        slot: u32,
+        tokens: &[u32],
+        cancel: Option<&AtomicBool>,
+        ephemeral: bool,
+    ) -> Result<Option<StepResult>, RuntimeError> {
         if tokens.is_empty() {
             return Err(RuntimeError::InvalidArgument(
                 "prefill requires at least one token".into(),
             ));
         }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(None);
+        }
+
+        let cpu_resumed_from = if matches!(self.backend, ExecutionBackend::Cpu(_)) {
+            self.restore_slot_from_disk(slot, tokens)?
+        } else {
+            0
+        };
 
         let vocab = self.config.vocab_size as usize;
         let mut total_submit = 0u64;
         let mut total_compute = 0u64;
         let total_gpu_ns: Option<u64> = None;
-        let (next_token, logits) = match &mut self.backend {
+
+        let outcome: Result<(u32, Vec<f32>), Option<usize>> = match &mut self.backend {
             ExecutionBackend::Cpu(cpu) => {
-                cpu.reset_slot(slot as usize)?;
+                if cpu_resumed_from == 0 {
+                    cpu.reset_slot(slot as usize)?;
+                }
                 let bucket = ContextBucket::for_seq_len(self.config.max_seq_len);
                 let slot_arr = [slot as i32];
                 let mut out_tok = [0i32];
+                let mut cancelled_at = None;
 
-                for (pos, &tok) in tokens.iter().enumerate() {
+                for (pos, &tok) in tokens.iter().enumerate().skip(cpu_resumed_from) {
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        cancelled_at = Some(pos);
+                        break;
+                    }
                     let input_arr = [tok as i32];
                     let pos_arr = [pos as i32];
                     let args = StepArgs {
@@ -1202,8 +1370,12 @@ impl LoadedModel {
                     total_submit = total_submit.saturating_add(t.host_submit_ns);
                     total_compute = total_compute.saturating_add(t.compute_ns);
                 }
-                let logits = cpu.arena_logits_slice(&self.decode_plan)?[..vocab].to_vec();
-                (out_tok[0] as u32, logits)
+                if let Some(pos) = cancelled_at {
+                    Err(Some(pos))
+                } else {
+                    let logits = cpu.arena_logits_slice(&self.decode_plan)?[..vocab].to_vec();
+                    Ok((out_tok[0] as u32, logits))
+                }
             }
             ExecutionBackend::Qwen4(q) => {
                 if slot != 0 {
@@ -1214,19 +1386,19 @@ impl LoadedModel {
                 let t0 = Instant::now();
                 let (next_tok, logits) = q.prefill_with_logits(tokens)?;
                 total_compute = t0.elapsed().as_nanos() as u64;
-                (next_tok, logits)
+                Ok((next_tok, logits))
             }
             ExecutionBackend::Ptx(eng) => {
                 let t0 = Instant::now();
                 let (next_tok, logits) = eng.prefill_with_logits(slot as usize, tokens)?;
                 total_compute = t0.elapsed().as_nanos() as u64;
-                (next_tok, logits)
+                Ok((next_tok, logits))
             }
             ExecutionBackend::Metal(eng) => {
                 let t0 = Instant::now();
                 let (next_tok, logits) = eng.prefill_with_logits(slot as usize, tokens)?;
                 total_compute = t0.elapsed().as_nanos() as u64;
-                (next_tok, logits)
+                Ok((next_tok, logits))
             }
             ExecutionBackend::Qwen4Metal(eng) => {
                 if slot != 0 {
@@ -1237,13 +1409,24 @@ impl LoadedModel {
                 let t0 = Instant::now();
                 let (next_tok, logits) = eng.prefill_with_logits(tokens)?;
                 total_compute = t0.elapsed().as_nanos() as u64;
-                (next_tok, logits)
+                Ok((next_tok, logits))
             }
         };
 
-        self.register_prefill_prefix(slot, tokens);
+        let (next_token, logits) = match outcome {
+            Ok(pair) => pair,
+            Err(Some(pos)) => {
+                if pos >= KV_PAGE_TOKENS as usize && !ephemeral {
+                    self.commit_partial_prefill(slot, &tokens[..pos], false);
+                }
+                return Ok(None);
+            }
+            Err(None) => return Ok(None),
+        };
 
-        Ok(StepResult {
+        self.register_prefill_prefix_with_ephemeral(slot, tokens, ephemeral);
+
+        Ok(Some(StepResult {
             next_token,
             logits,
             timings: StepTimingsNs {
@@ -1251,7 +1434,7 @@ impl LoadedModel {
                 compute_ns: total_compute,
                 gpu_compute_ns: total_gpu_ns,
             },
-        })
+        }))
     }
 
     pub fn prefill_greedy(
@@ -1265,17 +1448,26 @@ impl LoadedModel {
             ));
         }
 
+        let ephemeral = std::mem::take(&mut self.next_turn_ephemeral);
+        let cpu_resumed_from = if matches!(self.backend, ExecutionBackend::Cpu(_)) {
+            self.restore_slot_from_disk(slot, tokens)?
+        } else {
+            0
+        };
+
         let mut total_submit = 0u64;
         let mut total_compute = 0u64;
         let total_gpu_ns: Option<u64> = None;
         let next_token = match &mut self.backend {
             ExecutionBackend::Cpu(cpu) => {
-                cpu.reset_slot(slot as usize)?;
+                if cpu_resumed_from == 0 {
+                    cpu.reset_slot(slot as usize)?;
+                }
                 let bucket = ContextBucket::for_seq_len(self.config.max_seq_len);
                 let slot_arr = [slot as i32];
                 let mut out_tok = [0i32];
 
-                for (pos, &tok) in tokens.iter().enumerate() {
+                for (pos, &tok) in tokens.iter().enumerate().skip(cpu_resumed_from) {
                     let input_arr = [tok as i32];
                     let pos_arr = [pos as i32];
                     let args = StepArgs {
@@ -1328,7 +1520,7 @@ impl LoadedModel {
             }
         };
 
-        self.register_prefill_prefix(slot, tokens);
+        self.register_prefill_prefix_with_ephemeral(slot, tokens, ephemeral);
 
         Ok((
             next_token,
@@ -1653,11 +1845,77 @@ impl LoadedModel {
         slot: u32,
         tokens: &[u32],
     ) -> Result<Option<usize>, RuntimeError> {
+        let eph = self.next_turn_ephemeral;
+        self.prefill_prepare_range_with_policy(slot, tokens, eph)
+    }
+
+    pub fn prefill_prepare_range_with_policy(
+        &mut self,
+        slot: u32,
+        tokens: &[u32],
+        ephemeral: bool,
+    ) -> Result<Option<usize>, RuntimeError> {
+        let priority = if ephemeral {
+            CachePriority::Ephemeral
+        } else {
+            CachePriority::Normal
+        };
+        if !ephemeral && matches!(self.backend, ExecutionBackend::Ptx(_)) {
+            let _ = self.restore_slot_from_disk(slot, tokens); // ignore: disk checkpoint restore is best-effort before GPU prefill.
+        }
         match &mut self.backend {
-            ExecutionBackend::Ptx(eng) => Ok(Some(eng.prefill_prepare_range(slot as usize, tokens)?)),
-            ExecutionBackend::Metal(eng) => Ok(Some(eng.prefill_prepare_range(slot as usize, tokens)?)),
+            ExecutionBackend::Ptx(eng) => Ok(Some(eng.prefill_prepare_range_with_policy(
+                slot as usize,
+                tokens,
+                priority,
+                None,
+            )?)),
+            ExecutionBackend::Metal(eng) => Ok(Some(eng.prefill_prepare_range_with_policy(
+                slot as usize,
+                tokens,
+                priority,
+                None,
+            )?)),
             _ => Ok(None),
         }
+    }
+
+    pub fn commit_partial_prefill(
+        &mut self,
+        slot: u32,
+        computed_tokens: &[u32],
+        ephemeral: bool,
+    ) -> usize {
+        if ephemeral {
+            return 0;
+        }
+        let page_toks = KV_PAGE_TOKENS as usize;
+        let aligned = (computed_tokens.len() / page_toks) * page_toks;
+        if aligned < page_toks {
+            return 0;
+        }
+        let retained = match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => eng
+                .commit_partial_prefill(slot as usize, computed_tokens, CachePriority::Normal)
+                .unwrap_or(0),
+            ExecutionBackend::Metal(eng) => eng
+                .commit_partial_prefill(slot as usize, computed_tokens, CachePriority::Normal)
+                .unwrap_or(0),
+            ExecutionBackend::Cpu(_) => aligned,
+            ExecutionBackend::Qwen4(_) | ExecutionBackend::Qwen4Metal(_) => 0,
+        };
+        if retained >= page_toks {
+            if matches!(self.backend, ExecutionBackend::Cpu(_)) {
+                self.register_prefill_prefix_with_ephemeral(slot, computed_tokens, false);
+            } else {
+                self.register_prefill_prefix_with_ephemeral(
+                    slot,
+                    &computed_tokens[..retained],
+                    false,
+                );
+            }
+        }
+        retained
     }
 
     pub fn prefill_slice_hidden(
@@ -3146,6 +3404,102 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir); // ignore: best-effort temp test directory cleanup
+    }
+
+    #[test]
+    fn disk_checkpoint_restore_gives_exact_logit_parity_dense_and_hybrid() {
+        let hw = SyntheticHardwareProbe::with_single_card(0, 8, (0, 0))
+            .probe()
+            .unwrap();
+        for arch in [
+            ArchitectureKind::DenseTransformer,
+            ArchitectureKind::HybridAttentionGdn,
+        ] {
+            let dir = unique_tmp_dir("disk_parity");
+            let store = Arc::new(Mutex::new(
+                DiskCheckpointStore::open(&dir, 64 * 1024 * 1024).unwrap(),
+            ));
+            let mut warm =
+                LoadedModel::synthetic_tiny_with_backend(arch, &hw, BackendPreference::Cpu)
+                    .unwrap();
+            let mut cold =
+                LoadedModel::synthetic_tiny_with_backend(arch, &hw, BackendPreference::Cpu)
+                    .unwrap();
+            warm.attach_disk_checkpoints("synth-test", Arc::clone(&store));
+
+            let vocab = warm.config().vocab_size.max(4);
+            let prompt84: Vec<u32> = (0..84).map(|i| (i * 7 + 3) % vocab).collect();
+
+            let _prefix = warm.prefill(0, &prompt84[..80]).unwrap();
+            assert_eq!(store.lock().unwrap().len(), 1);
+            warm.reset_sequence(0).unwrap();
+
+            let warm_res = warm.prefill(0, &prompt84).unwrap();
+            let cold_res = cold.prefill(0, &prompt84).unwrap();
+
+            assert_eq!(warm_res.next_token, cold_res.next_token);
+            let max_diff = warm_res
+                .logits
+                .iter()
+                .zip(cold_res.logits.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "disk restore logit mismatch for {arch:?}: max_diff={max_diff}"
+            );
+            let list = store.lock().unwrap().list();
+            assert!(
+                list.checkpoints
+                    .iter()
+                    .any(|c| c.token_count == 80 && c.hit_count == 1),
+                "expected 80-token checkpoint with hit_count == 1, got {:?}",
+                list.checkpoints
+            );
+            assert!(
+                list.checkpoints.iter().any(|c| c.token_count == 84),
+                "expected 84-token checkpoint to spill after prefill"
+            );
+
+            let _ = fs::remove_dir_all(&dir); // ignore: best-effort temp test cleanup
+        }
+    }
+
+    #[test]
+    fn prefill_cancel_and_partial_commit_retain_aligned_prefix() {
+        let hw = SyntheticHardwareProbe::with_single_card(0, 8, (0, 0))
+            .probe()
+            .unwrap();
+        let dir = unique_tmp_dir("cancel_partial");
+        let store = Arc::new(Mutex::new(
+            DiskCheckpointStore::open(&dir, 64 * 1024 * 1024).unwrap(),
+        ));
+        let mut model = LoadedModel::synthetic_tiny_with_backend(
+            ArchitectureKind::DenseTransformer,
+            &hw,
+            BackendPreference::Cpu,
+        )
+        .unwrap();
+        model.attach_disk_checkpoints("synth-cancel", Arc::clone(&store));
+
+        let vocab = model.config().vocab_size.max(4);
+        let tokens: Vec<u32> = (0..70).map(|i| (i * 5 + 1) % vocab).collect();
+
+        let pre_cancel = AtomicBool::new(true);
+        let aborted = model
+            .prefill_cancellable(0, &tokens, Some(&pre_cancel), false)
+            .unwrap();
+        assert!(aborted.is_none());
+        assert_eq!(store.lock().unwrap().len(), 0);
+
+        // Simulate 70 computed tokens committed mid-prefill: radix keeps 64, disk keeps 70.
+        let _pre = model.prefill(0, &tokens).unwrap();
+        let committed = model.commit_partial_prefill(0, &tokens, false);
+        assert_eq!(committed, 64);
+        assert_eq!(model.cache_probe(&tokens), 64);
+        assert_eq!(store.lock().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir); // ignore: best-effort temp test cleanup
     }
 }
 

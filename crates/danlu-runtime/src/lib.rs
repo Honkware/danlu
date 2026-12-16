@@ -2,6 +2,7 @@ pub mod arena;
 pub mod backend;
 pub mod cluster;
 pub mod decode_driver;
+pub mod disk_checkpoint;
 pub mod engine;
 pub mod hybrid_state;
 pub mod loop_guard;
@@ -21,6 +22,10 @@ pub mod vision;
 pub use backend::BackendPreference;
 pub use decode_driver::{
     DecodeDriverBackend, DecodeDriverConfig, GuardedStreamOutcome, run_guarded_stream,
+};
+pub use disk_checkpoint::{
+    CheckpointMeta, CheckpointSalt, DiskCheckpointStore, DiskCheckpointSummary,
+    SlotCheckpointPayload,
 };
 pub use engine::{LoadedModel, RuntimeError, StepResult, StepTimingsNs, StreamGuardReport};
 pub use loop_guard::{

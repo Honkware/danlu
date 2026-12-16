@@ -1,3 +1,4 @@
+use crate::disk_checkpoint::SlotCheckpointPayload;
 use crate::engine::RuntimeError;
 use crate::loop_guard::{GuardAction, LoopGuard};
 use crate::qwen4::{QuantLinear, Qwen4Profile, Qwen4RunStats};
@@ -7,7 +8,8 @@ use crate::sampling::{
 };
 use crate::suffix_spec::SuffixDrafter;
 use crate::unified::kv_cache::{
-    GpuPagedKvPool, HostKvPageTier, SlotPageTable, UNIFIED_KV_PAGE_TOKENS,
+    CachePriority, GpuPagedKvPool, HostKvPage, HostKvPageTier, SlotPageTable,
+    UNIFIED_KV_PAGE_TOKENS,
 };
 use crate::unified::mtp::MtpEagleHead;
 use crate::unified::weights::{
@@ -5708,8 +5710,20 @@ impl UnifiedEngine {
         slot: usize,
         tokens: &[u32],
     ) -> Result<usize, RuntimeError> {
+        self.prefill_prepare_range_with_policy(slot, tokens, CachePriority::Normal, None)
+    }
+
+    pub fn prefill_prepare_range_with_policy(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        priority: CachePriority,
+        session_id: Option<&str>,
+    ) -> Result<usize, RuntimeError> {
         self.ctx.make_current()?;
-        let mut matched = self.kv_mgr.prepare_prefill(slot, tokens)?;
+        let mut matched = self
+            .kv_mgr
+            .prepare_prefill_with_policy(slot, tokens, priority, session_id)?;
         self.kv_pool.invalidate_slot_overlay(slot, &self.stream)?;
         let pages = self.kv_mgr.slot_pages(slot)?.to_vec();
         self.kv_pool
@@ -5733,6 +5747,129 @@ impl UnifiedEngine {
             self.kv_mgr.advance_seq_len(slot, matched)?;
         }
         Ok(matched)
+    }
+
+    /// Commits computed prefix pages (aligned to 64 tokens) when prefill is cancelled early.
+    pub fn commit_partial_prefill(
+        &mut self,
+        slot: usize,
+        computed_tokens: &[u32],
+        priority: CachePriority,
+    ) -> Result<usize, RuntimeError> {
+        self.ctx.make_current()?;
+        if priority == CachePriority::Ephemeral {
+            return Ok(0);
+        }
+        let aligned = (computed_tokens.len() / UNIFIED_KV_PAGE_TOKENS) * UNIFIED_KV_PAGE_TOKENS;
+        let pages = self.kv_mgr.slot_pages(slot)?.to_vec();
+        let n_pages = aligned / UNIFIED_KV_PAGE_TOKENS;
+        for (pg_idx, &pg) in pages.iter().enumerate().take(n_pages) {
+            let tok_end = (pg_idx + 1) * UNIFIED_KV_PAGE_TOKENS;
+            if !self.host_kv_tier.contains_prefix(&computed_tokens[..tok_end]) {
+                let host_page = self.kv_pool.dump_page_to_host(
+                    pg,
+                    computed_tokens[..tok_end].to_vec(),
+                    &self.stream,
+                )?;
+                self.host_kv_tier.insert(host_page);
+            }
+        }
+        self.kv_mgr
+            .commit_partial_prefix(slot, computed_tokens, priority)
+    }
+
+    pub fn export_slot_kv_checkpoint(
+        &mut self,
+        slot: usize,
+        tokens: Vec<u32>,
+    ) -> Result<Option<SlotCheckpointPayload>, RuntimeError> {
+        self.ctx.make_current()?;
+        if self.config.gdn_layer_count() > 0 {
+            return Ok(None);
+        }
+        let aligned = (tokens.len() / UNIFIED_KV_PAGE_TOKENS) * UNIFIED_KV_PAGE_TOKENS;
+        let n_pages = aligned / UNIFIED_KV_PAGE_TOKENS;
+        if n_pages == 0 {
+            return Ok(None);
+        }
+        let slot_pages = self.kv_mgr.slot_pages(slot)?.to_vec();
+        if slot_pages.len() < n_pages {
+            return Ok(None);
+        }
+        let mut packed = Vec::new();
+        for (pg_idx, &pg) in slot_pages.iter().enumerate().take(n_pages) {
+            let tok_end = (pg_idx + 1) * UNIFIED_KV_PAGE_TOKENS;
+            let host_page = if let Some(cached) = self.host_kv_tier.get(&tokens[..tok_end]) {
+                cached.clone()
+            } else {
+                self.kv_pool.dump_page_to_host(
+                    pg,
+                    tokens[..tok_end].to_vec(),
+                    &self.stream,
+                )?
+            };
+            let encoded = host_page.encode_binary(pg_idx as u64, 0xD41C_0001)?;
+            packed.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+            packed.extend_from_slice(&encoded);
+        }
+        Ok(Some(SlotCheckpointPayload {
+            backend_kind: 1,
+            tokens: tokens[..aligned].to_vec(),
+            seq_len: aligned,
+            num_pages: n_pages,
+            k_pages: packed,
+            v_pages: Vec::new(),
+            gdn_conv: Vec::new(),
+            gdn_s: Vec::new(),
+            hq_residual: Vec::new(),
+        }))
+    }
+
+    pub fn import_slot_kv_checkpoint(
+        &mut self,
+        payload: &SlotCheckpointPayload,
+    ) -> Result<usize, RuntimeError> {
+        if payload.backend_kind != 1 {
+            return Ok(0);
+        }
+        let mut pos = 0usize;
+        let mut pg_idx = 0usize;
+        let mut decoded = Vec::with_capacity(payload.num_pages);
+        while pos + 8 <= payload.k_pages.len() {
+            let len = u64::from_le_bytes([
+                payload.k_pages[pos],
+                payload.k_pages[pos + 1],
+                payload.k_pages[pos + 2],
+                payload.k_pages[pos + 3],
+                payload.k_pages[pos + 4],
+                payload.k_pages[pos + 5],
+                payload.k_pages[pos + 6],
+                payload.k_pages[pos + 7],
+            ]) as usize;
+            pos += 8;
+            if pos + len > payload.k_pages.len() {
+                return Err(RuntimeError::StateError(
+                    "truncated packed HostKvPage in disk checkpoint".into(),
+                ));
+            }
+            let page = HostKvPage::decode_binary(
+                &payload.k_pages[pos..pos + len],
+                pg_idx as u64,
+                0xD41C_0001,
+            )?;
+            decoded.push(page);
+            pos += len;
+            pg_idx += 1;
+        }
+        if pos != payload.k_pages.len() || decoded.len() != payload.num_pages {
+            return Err(RuntimeError::StateError(
+                "mismatched HostKvPage count in disk checkpoint".into(),
+            ));
+        }
+        for page in decoded {
+            self.host_kv_tier.insert(page);
+        }
+        Ok(payload.seq_len)
     }
 
     /// Runs a slice of prefill tokens `[start_pos..start_pos + tokens.len()]` on `slot`,

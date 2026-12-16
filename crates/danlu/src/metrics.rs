@@ -21,6 +21,14 @@ pub struct ServerMetrics {
     pub loop_thinking_broken_total: AtomicU64,
     pub loop_thinking_budget_total: AtomicU64,
     pub loop_repetition_stop_total: AtomicU64,
+    pub turn_cache_hits_total: AtomicU64,
+    pub turn_cache_misses_total: AtomicU64,
+    pub ephemeral_requests_total: AtomicU64,
+    pub prefill_cancelled_total: AtomicU64,
+    pub prefill_partial_saved_tokens_total: AtomicU64,
+    pub tool_call_errors_total: AtomicU64,
+    pub disk_checkpoint_hits_total: AtomicU64,
+    pub disk_checkpoint_spills_total: AtomicU64,
 }
 
 impl ServerMetrics {
@@ -42,7 +50,7 @@ impl ServerMetrics {
         max_slots: usize,
         model_loaded: bool,
     ) -> String {
-        let mut out = String::with_capacity(1280);
+        let mut out = String::with_capacity(2048);
         let reqs = self.requests_total.load(Ordering::Relaxed);
         let errs = self.requests_errors.load(Ordering::Relaxed);
         let active = self.active_requests.load(Ordering::Relaxed);
@@ -55,6 +63,16 @@ impl ServerMetrics {
         let think_broken = self.loop_thinking_broken_total.load(Ordering::Relaxed);
         let think_budget = self.loop_thinking_budget_total.load(Ordering::Relaxed);
         let rep_stop = self.loop_repetition_stop_total.load(Ordering::Relaxed);
+        let turn_hits = self.turn_cache_hits_total.load(Ordering::Relaxed);
+        let turn_misses = self.turn_cache_misses_total.load(Ordering::Relaxed);
+        let ephemeral_reqs = self.ephemeral_requests_total.load(Ordering::Relaxed);
+        let prefill_cancelled = self.prefill_cancelled_total.load(Ordering::Relaxed);
+        let prefill_saved = self
+            .prefill_partial_saved_tokens_total
+            .load(Ordering::Relaxed);
+        let tool_errors = self.tool_call_errors_total.load(Ordering::Relaxed);
+        let disk_hits = self.disk_checkpoint_hits_total.load(Ordering::Relaxed);
+        let disk_spills = self.disk_checkpoint_spills_total.load(Ordering::Relaxed);
         let loaded = usize::from(model_loaded);
 
         // ignore: fmt::Write for String is infallible.
@@ -96,6 +114,30 @@ impl ServerMetrics {
              # HELP danlu_loop_repetition_stop_total Generations stopped by output repetition guard.\n\
              # TYPE danlu_loop_repetition_stop_total counter\n\
              danlu_loop_repetition_stop_total {rep_stop}\n\
+             # HELP danlu_turn_cache_hits_total Multi-turn exact token cache hits.\n\
+             # TYPE danlu_turn_cache_hits_total counter\n\
+             danlu_turn_cache_hits_total {turn_hits}\n\
+             # HELP danlu_turn_cache_misses_total Multi-turn exact token cache misses.\n\
+             # TYPE danlu_turn_cache_misses_total counter\n\
+             danlu_turn_cache_misses_total {turn_misses}\n\
+             # HELP danlu_ephemeral_requests_total Side requests isolated with Ephemeral priority.\n\
+             # TYPE danlu_ephemeral_requests_total counter\n\
+             danlu_ephemeral_requests_total {ephemeral_reqs}\n\
+             # HELP danlu_prefill_cancelled_total Requests cancelled during chunked prefill.\n\
+             # TYPE danlu_prefill_cancelled_total counter\n\
+             danlu_prefill_cancelled_total {prefill_cancelled}\n\
+             # HELP danlu_prefill_partial_saved_tokens_total Aligned prefix tokens committed before prefill cancellation.\n\
+             # TYPE danlu_prefill_partial_saved_tokens_total counter\n\
+             danlu_prefill_partial_saved_tokens_total {prefill_saved}\n\
+             # HELP danlu_tool_call_errors_total Tool calls rejected due to schema or syntax failure.\n\
+             # TYPE danlu_tool_call_errors_total counter\n\
+             danlu_tool_call_errors_total {tool_errors}\n\
+             # HELP danlu_disk_checkpoint_hits_total Context restores served from disk checkpoints.\n\
+             # TYPE danlu_disk_checkpoint_hits_total counter\n\
+             danlu_disk_checkpoint_hits_total {disk_hits}\n\
+             # HELP danlu_disk_checkpoint_spills_total Evicted contexts persisted to disk checkpoints.\n\
+             # TYPE danlu_disk_checkpoint_spills_total counter\n\
+             danlu_disk_checkpoint_spills_total {disk_spills}\n\
              # HELP danlu_active_slots Currently occupied KV cache sequence slots.\n\
              # TYPE danlu_active_slots gauge\n\
              danlu_active_slots {active_slots}\n\
@@ -211,6 +253,15 @@ mod tests {
         m.loop_thinking_broken_total.store(3, Ordering::Relaxed);
         m.loop_thinking_budget_total.store(4, Ordering::Relaxed);
         m.loop_repetition_stop_total.store(5, Ordering::Relaxed);
+        m.turn_cache_hits_total.store(6, Ordering::Relaxed);
+        m.turn_cache_misses_total.store(7, Ordering::Relaxed);
+        m.ephemeral_requests_total.store(8, Ordering::Relaxed);
+        m.prefill_cancelled_total.store(9, Ordering::Relaxed);
+        m.prefill_partial_saved_tokens_total
+            .store(1024, Ordering::Relaxed);
+        m.tool_call_errors_total.store(2, Ordering::Relaxed);
+        m.disk_checkpoint_hits_total.store(10, Ordering::Relaxed);
+        m.disk_checkpoint_spills_total.store(11, Ordering::Relaxed);
 
         let text = m.render_prometheus(2, 8, true);
         assert!(text.contains("danlu_requests_total 12\n"));
@@ -225,6 +276,14 @@ mod tests {
         assert!(text.contains("danlu_loop_thinking_broken_total 3\n"));
         assert!(text.contains("danlu_loop_thinking_budget_total 4\n"));
         assert!(text.contains("danlu_loop_repetition_stop_total 5\n"));
+        assert!(text.contains("danlu_turn_cache_hits_total 6\n"));
+        assert!(text.contains("danlu_turn_cache_misses_total 7\n"));
+        assert!(text.contains("danlu_ephemeral_requests_total 8\n"));
+        assert!(text.contains("danlu_prefill_cancelled_total 9\n"));
+        assert!(text.contains("danlu_prefill_partial_saved_tokens_total 1024\n"));
+        assert!(text.contains("danlu_tool_call_errors_total 2\n"));
+        assert!(text.contains("danlu_disk_checkpoint_hits_total 10\n"));
+        assert!(text.contains("danlu_disk_checkpoint_spills_total 11\n"));
         assert!(text.contains("danlu_active_slots 2\n"));
         assert!(text.contains("danlu_max_slots 8\n"));
         assert!(text.contains("danlu_model_loaded 1\n"));
