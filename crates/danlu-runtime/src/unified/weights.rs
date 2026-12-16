@@ -3188,6 +3188,11 @@ pub fn load_unified_weights_opts(
             let ne = moe.num_experts as usize;
             let e_inter = moe.moe_intermediate_size as usize;
             let exp_mode = select_mode("ffn_gate_exps.weight", mode);
+            let raw_q4k_exp_mode = if allow_native_gguf {
+                DenseQuantMode::Nvfp4
+            } else {
+                exp_mode
+            };
             let experts = if let Some(exl3_fast) = try_upload_experts_raw_exl3(
                 ctx, stream, source, l, ne, hidden, e_inter,
             )? {
@@ -3202,7 +3207,7 @@ pub fn load_unified_weights_opts(
                 ne,
                 hidden,
                 e_inter,
-                exp_mode,
+                raw_q4k_exp_mode,
             )? {
                 fast
             } else {

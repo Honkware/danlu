@@ -248,6 +248,8 @@ const EXPECTED_EXL3_KERNELS: &[&str] = &[
     "gemm_exl3_mt8_bf16",
     "exl3_4bit_splitk_part_f32",
     "exl3_3bit_splitk_part_f32",
+    "exl3_wht128_vec_f16",
+    "exl3_3bit_lcg_splitk_part_f32",
     "exl3_kbit_splitk_part_f32",
     "exl3_splitk_wht128_svh_bf16",
     "moe_up_act_exl3_t1",
