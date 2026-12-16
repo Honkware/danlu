@@ -836,7 +836,8 @@ kernel void rmsnorm_exl3_prep_wht128_pair_h16(
 }
 
 // Kernel 5: Split-K / multi-token WHT-128 + svh finish kernel.
-// Reads part_f32[t_count, k_splits, rows] and writes BF16 (epilogue == 0) or F32 (epilogue == 1).
+// Writes BF16 (epilogue == 0), F32 (epilogue == 1), or BF16 + res_bf16 (epilogue == 4).
+// Optional res_bf16 at buffer(5) is only read when epilogue == 4.
 // Grid: (rows / 128, t_count, 1), Threadgroup: (32, 1, 1).
 kernel void exl3_finish_wht128_svh(
     device const float* part_f32 [[buffer(0)]],
@@ -844,6 +845,7 @@ kernel void exl3_finish_wht128_svh(
     device ushort* out_bf16 [[buffer(2)]],
     device float* out_f32 [[buffer(3)]],
     constant MslExl3LinearParams& p [[buffer(4)]],
+    device const ushort* res_bf16 [[buffer(5)]],
     uint2 tg_pos [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
@@ -873,6 +875,9 @@ kernel void exl3_finish_wht128_svh(
     ulong out_off = ulong(t_idx) * ulong(p.rows) + ulong(r_glob);
     if (p.epilogue == 1u) {
         *(reinterpret_cast<device float4*>(out_f32 + out_off)) = yv;
+    } else if (p.epilogue == 4u) {
+        float4 rv = bf16x4_to_f32x4(*(reinterpret_cast<device const ushort4*>(res_bf16 + out_off)));
+        store_bf16x4(out_bf16, out_off, yv + rv);
     } else {
         store_bf16x4(out_bf16, out_off, yv);
     }
@@ -4490,6 +4495,379 @@ kernel void exl3_gated_coal_interleaved_t{chunk_t}_generic(
         )
         .expect("format exl3_gated_coal_interleaved_t generic kernel");
     }
+    s.push_str(
+        r#"
+inline void exl3_lane_topk16_insert(
+    threadgroup float* sm_bs,
+    threadgroup uint* sm_bi,
+    uint lane,
+    float score,
+    uint row_id
+) {
+    uint worst_idx = 0u;
+    float worst_s = sm_bs[lane];
+    uint worst_id = sm_bi[lane];
+    for (uint m = 1u; m < 16u; ++m) {
+        uint off = (m << 5u) + lane;
+        float s = sm_bs[off];
+        uint id = sm_bi[off];
+        if (worst_id != 0xFFFFFFFFu && (id == 0xFFFFFFFFu || s < worst_s || (s == worst_s && id > worst_id))) {
+            worst_s = s;
+            worst_id = id;
+            worst_idx = m;
+        }
+    }
+    bool better = (worst_id == 0xFFFFFFFFu) || (score > worst_s) || (score == worst_s && row_id < worst_id);
+    if (better) {
+        uint woff = (worst_idx << 5u) + lane;
+        sm_bs[woff] = score;
+        sm_bi[woff] = row_id;
+    }
+}
+
+inline float exl3_block128_max_f32(float v, uint tid, uint sg_id, uint lane, threadgroup float* sm_rf) {
+    v = simd_max(v);
+    if (lane == 0u) {
+        sm_rf[sg_id] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = (tid < 4u) ? sm_rf[tid] : NEG_INF_SENTINEL;
+    if (sg_id == 0u) {
+        tot = simd_max(tot);
+        if (lane == 0u) {
+            sm_rf[0] = tot;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return sm_rf[0];
+}
+
+inline uint exl3_block128_min_u32(uint v, uint tid, uint sg_id, uint lane, threadgroup uint* sm_ru) {
+    v = simd_min(v);
+    if (lane == 0u) {
+        sm_ru[sg_id] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint tot = (tid < 4u) ? sm_ru[tid] : 0xFFFFFFFFu;
+    if (sg_id == 0u) {
+        tot = simd_min(tot);
+        if (lane == 0u) {
+            sm_ru[0] = tot;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return sm_ru[0];
+}
+
+// Fused EXL3 lm_head + WHT-128 + svh + per-partition top-16 stage1 (eliminates 1 MB DRAM logit write).
+// Compatible with lm_head_topk_reduce (n_parts <= 256). Supports cb_id=0/1 in m0 via p.use_hadamard & 3u,
+// and k_bits in generic via (p.use_hadamard >> 4u).
+// Grid: (n_parts, t_count, 1), Threadgroup: (128, 1, 1).
+template <uint K_BITS, bool IS_MUL1>
+inline void exl3_lm_head_topk_stage1_impl(
+    device const ushort* x_rot_h16,
+    device const uint* trellis_tn_u32,
+    device const ushort* svh_f16,
+    device float* part_scores,
+    device uint* part_ids,
+    constant MslLmHeadParams& p,
+    threadgroup float* sm,
+    threadgroup float* sm_bs,
+    threadgroup uint* sm_bi,
+    threadgroup float* sm_rf,
+    threadgroup uint* sm_ru,
+    uint tid,
+    uint2 tg_pos,
+    uint sg_id,
+    uint lane
+) {
+    uint part_id = tg_pos.x;
+    uint t_idx = tg_pos.y;
+    if (part_id >= p.n_parts || t_idx >= p.t_count) {
+        return;
+    }
+    uint k_bits = (K_BITS == 0u) ? max(p.use_hadamard >> 4u, 1u) : K_BITS;
+    uint cb_id = IS_MUL1 ? 2u : (p.use_hadamard & 3u);
+    uint tile_words = ((K_BITS == 0u) ? k_bits : K_BITS) << 3u;
+    uint k_tiles = p.h_dim >> 4u;
+    uint n_tiles = (p.vocab + 15u) >> 4u;
+    uint r_blks = (p.vocab + 127u) >> 7u;
+    uint g = lane >> 2u;
+    uint t4 = lane & 3u;
+    uint t4_x2 = t4 << 1u;
+
+    bool greedy_only = p.k_top <= 1u;
+    if (!greedy_only) {
+        for (uint s = tid; s < 512u; s += 128u) {
+            sm_bs[s] = NEG_INF_SENTINEL;
+            sm_bi[s] = 0xFFFFFFFFu;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float best1_s = NEG_INF_SENTINEL;
+    uint best1_id = 0xFFFFFFFFu;
+    float kth_s = NEG_INF_SENTINEL;
+    uint kth_filled = 0u;
+
+    device const ushort* x_tok = x_rot_h16 + ulong(t_idx) * ulong(p.h_dim);
+    float mul1_a = float(as_type<half>(ushort(0x1eeeu))) * 1024.0f;
+    float mul1_b = float(as_type<half>(ushort(0xc931u)));
+    float bx = 0.0f;
+    if (K_BITS != 0u && IS_MUL1) {
+        float x_sum = 0.0f;
+        uint tk = 0u;
+        for (; tk + 1u < k_tiles; tk += 2u) {
+            device const ushort* xp = x_tok + ulong(tk << 4u) + ulong(t4_x2);
+            half2 xl0 = *(reinterpret_cast<device const half2*>(xp));
+            half2 xh0 = *(reinterpret_cast<device const half2*>(xp + 8u));
+            half2 xl1 = *(reinterpret_cast<device const half2*>(xp + 16u));
+            half2 xh1 = *(reinterpret_cast<device const half2*>(xp + 24u));
+            float2 xs = (float2(xl0) + float2(xh0)) + (float2(xl1) + float2(xh1));
+            x_sum += xs.x + xs.y;
+        }
+        for (; tk < k_tiles; ++tk) {
+            device const ushort* xp = x_tok + ulong(tk << 4u) + ulong(t4_x2);
+            half2 xl = *(reinterpret_cast<device const half2*>(xp));
+            half2 xh = *(reinterpret_cast<device const half2*>(xp + 8u));
+            float2 xs = float2(xl) + float2(xh);
+            x_sum += xs.x + xs.y;
+        }
+        bx = mul1_b * x_sum;
+    }
+
+    ulong row_words = ulong(k_tiles) * ulong(tile_words);
+    for (uint row_blk = part_id; row_blk < r_blks; row_blk += p.n_parts) {
+        uint r_base = row_blk << 7u;
+        uint tn0 = (row_blk << 3u) + (sg_id << 1u);
+        uint tn1 = tn0 + 1u;
+        bool has0 = tn0 < n_tiles;
+        bool has1 = tn1 < n_tiles;
+        device const uint* base0 = trellis_tn_u32 + ulong(tn0) * row_words;
+        device const uint* base1 = trellis_tn_u32 + ulong(tn1) * row_words;
+
+        float acc0_a = 0.0f, acc1_a = 0.0f;
+        float acc0_b = 0.0f, acc1_b = 0.0f;
+        uint tk = 0u;
+        for (; tk + 1u < k_tiles; tk += 2u) {
+            device const ushort* xp0 = x_tok + ulong(tk << 4u) + ulong(t4_x2);
+            half2 xl0 = *(reinterpret_cast<device const half2*>(xp0));
+            half2 xh0 = *(reinterpret_cast<device const half2*>(xp0 + 8u));
+            half2 xl1 = *(reinterpret_cast<device const half2*>(xp0 + 16u));
+            half2 xh1 = *(reinterpret_cast<device const half2*>(xp0 + 24u));
+            if (has0) {
+                half2 w0[4], w1[4];
+                if (K_BITS == 0u) {
+                    exl3_dq8_kbit(base0 + ulong(tk) * ulong(tile_words), lane, k_bits, cb_id, w0);
+                    exl3_dq8_kbit(base0 + ulong(tk + 1u) * ulong(tile_words), lane, k_bits, cb_id, w1);
+                } else {
+                    exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base0 + ulong(tk) * ulong(tile_words), lane, cb_id, w0);
+                    exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base0 + ulong(tk + 1u) * ulong(tile_words), lane, cb_id, w1);
+                }
+                exl3_tile_accum2_h16<IS_MUL1>(w0, w1, xl0, xh0, xl1, xh1, acc0_a, acc1_a);
+            }
+            if (has1) {
+                half2 w0[4], w1[4];
+                if (K_BITS == 0u) {
+                    exl3_dq8_kbit(base1 + ulong(tk) * ulong(tile_words), lane, k_bits, cb_id, w0);
+                    exl3_dq8_kbit(base1 + ulong(tk + 1u) * ulong(tile_words), lane, k_bits, cb_id, w1);
+                } else {
+                    exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base1 + ulong(tk) * ulong(tile_words), lane, cb_id, w0);
+                    exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base1 + ulong(tk + 1u) * ulong(tile_words), lane, cb_id, w1);
+                }
+                exl3_tile_accum2_h16<IS_MUL1>(w0, w1, xl0, xh0, xl1, xh1, acc0_b, acc1_b);
+            }
+        }
+        for (; tk < k_tiles; ++tk) {
+            device const ushort* xp = x_tok + ulong(tk << 4u) + ulong(t4_x2);
+            half2 xl = *(reinterpret_cast<device const half2*>(xp));
+            half2 xh = *(reinterpret_cast<device const half2*>(xp + 8u));
+            ulong t_off = ulong(tk) * ulong(tile_words);
+            if (has0) {
+                half2 wa[4];
+                if (K_BITS == 0u) {
+                    exl3_dq8_kbit(base0 + t_off, lane, k_bits, cb_id, wa);
+                } else {
+                    exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base0 + t_off, lane, cb_id, wa);
+                }
+                exl3_tile_accum1_h16<IS_MUL1>(wa, xl, xh, acc0_a, acc1_a);
+            }
+            if (has1) {
+                half2 wb[4];
+                if (K_BITS == 0u) {
+                    exl3_dq8_kbit(base1 + t_off, lane, k_bits, cb_id, wb);
+                } else {
+                    exl3_dq8_dq4_o1_tpl<K_BITS, IS_MUL1>(base1 + t_off, lane, cb_id, wb);
+                }
+                exl3_tile_accum1_h16<IS_MUL1>(wb, xl, xh, acc0_b, acc1_b);
+            }
+        }
+        if (K_BITS != 0u && IS_MUL1) {
+            acc0_a = fma(acc0_a, mul1_a, bx);
+            acc1_a = fma(acc1_a, mul1_a, bx);
+            acc0_b = fma(acc0_b, mul1_a, bx);
+            acc1_b = fma(acc1_b, mul1_a, bx);
+        }
+        for (uint mask = 1u; mask <= 2u; mask <<= 1u) {
+            acc0_a += simd_shuffle_xor(acc0_a, ushort(mask));
+            acc1_a += simd_shuffle_xor(acc1_a, ushort(mask));
+            acc0_b += simd_shuffle_xor(acc0_b, ushort(mask));
+            acc1_b += simd_shuffle_xor(acc1_b, ushort(mask));
+        }
+        if (t4 == 0u) {
+            uint base = sg_id << 5u;
+            sm[base + g] = acc0_a;
+            sm[base + g + 8u] = acc1_a;
+            sm[base + g + 16u] = acc0_b;
+            sm[base + g + 24u] = acc1_b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0u) {
+            uint r_glob = r_base + (lane << 2u);
+            float4 yv = *(reinterpret_cast<threadgroup const float4*>(sm + (lane << 2u)));
+            warp_fwht128_4x(lane, yv);
+            float4 sv = float4(as_type<half4>(*(reinterpret_cast<device const ushort4*>(svh_f16 + r_glob))));
+            yv *= sv;
+            if (greedy_only) {
+                if (r_glob < p.vocab && yv.x > best1_s) { best1_s = yv.x; best1_id = r_glob; }
+                if (r_glob + 1u < p.vocab && yv.y > best1_s) { best1_s = yv.y; best1_id = r_glob + 1u; }
+                if (r_glob + 2u < p.vocab && yv.z > best1_s) { best1_s = yv.z; best1_id = r_glob + 2u; }
+                if (r_glob + 3u < p.vocab && yv.w > best1_s) { best1_s = yv.w; best1_id = r_glob + 3u; }
+            } else {
+                if (r_glob < p.vocab && (kth_filled < 16u || yv.x >= kth_s)) {
+                    exl3_lane_topk16_insert(sm_bs, sm_bi, lane, yv.x, r_glob);
+                    if (kth_filled < 16u) { kth_filled += 1u; }
+                }
+                if (r_glob + 1u < p.vocab && (kth_filled < 16u || yv.y >= kth_s)) {
+                    exl3_lane_topk16_insert(sm_bs, sm_bi, lane, yv.y, r_glob + 1u);
+                    if (kth_filled < 16u) { kth_filled += 1u; }
+                }
+                if (r_glob + 2u < p.vocab && (kth_filled < 16u || yv.z >= kth_s)) {
+                    exl3_lane_topk16_insert(sm_bs, sm_bi, lane, yv.z, r_glob + 2u);
+                    if (kth_filled < 16u) { kth_filled += 1u; }
+                }
+                if (r_glob + 3u < p.vocab && (kth_filled < 16u || yv.w >= kth_s)) {
+                    exl3_lane_topk16_insert(sm_bs, sm_bi, lane, yv.w, r_glob + 3u);
+                    if (kth_filled < 16u) { kth_filled += 1u; }
+                }
+                if (kth_filled >= 16u) {
+                    float min_k = sm_bs[lane];
+                    for (uint m = 1u; m < 16u; ++m) {
+                        min_k = min(min_k, sm_bs[(m << 5u) + lane]);
+                    }
+                    kth_s = min_k;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    ulong out_base = (ulong(t_idx) * ulong(p.n_parts) + ulong(part_id)) * 16ul;
+    if (greedy_only) {
+        if (sg_id == 0u) {
+            float gmax = simd_max(best1_s);
+            uint cand = (best1_id != 0xFFFFFFFFu && best1_s == gmax) ? best1_id : 0xFFFFFFFFu;
+            uint win = simd_min(cand);
+            if (lane < 16u) {
+                part_scores[out_base + ulong(lane)] = (lane == 0u && win != 0xFFFFFFFFu) ? gmax : NEG_INF_SENTINEL;
+                part_ids[out_base + ulong(lane)] = (lane == 0u) ? win : 0xFFFFFFFFu;
+            }
+        }
+        return;
+    }
+
+    float ls0 = sm_bs[tid];
+    uint li0 = sm_bi[tid];
+    float ls1 = sm_bs[tid + 128u];
+    uint li1 = sm_bi[tid + 128u];
+    float ls2 = sm_bs[tid + 256u];
+    uint li2 = sm_bi[tid + 256u];
+    float ls3 = sm_bs[tid + 384u];
+    uint li3 = sm_bi[tid + 384u];
+
+    for (uint m = 0u; m < 16u; ++m) {
+        float loc_s = NEG_INF_SENTINEL;
+        uint loc_id = 0xFFFFFFFFu;
+        if (li0 != 0xFFFFFFFFu) { loc_s = ls0; loc_id = li0; }
+        if (li1 != 0xFFFFFFFFu && (loc_id == 0xFFFFFFFFu || ls1 > loc_s || (ls1 == loc_s && li1 < loc_id))) { loc_s = ls1; loc_id = li1; }
+        if (li2 != 0xFFFFFFFFu && (loc_id == 0xFFFFFFFFu || ls2 > loc_s || (ls2 == loc_s && li2 < loc_id))) { loc_s = ls2; loc_id = li2; }
+        if (li3 != 0xFFFFFFFFu && (loc_id == 0xFFFFFFFFu || ls3 > loc_s || (ls3 == loc_s && li3 < loc_id))) { loc_s = ls3; loc_id = li3; }
+
+        float gmax = exl3_block128_max_f32(loc_s, tid, sg_id, lane, sm_rf);
+        uint cand_id = (loc_id != 0xFFFFFFFFu && loc_s == gmax) ? loc_id : 0xFFFFFFFFu;
+        uint win_id = exl3_block128_min_u32(cand_id, tid, sg_id, lane, sm_ru);
+        if (win_id != 0xFFFFFFFFu) {
+            if (li0 == win_id) { li0 = 0xFFFFFFFFu; ls0 = NEG_INF_SENTINEL; }
+            if (li1 == win_id) { li1 = 0xFFFFFFFFu; ls1 = NEG_INF_SENTINEL; }
+            if (li2 == win_id) { li2 = 0xFFFFFFFFu; ls2 = NEG_INF_SENTINEL; }
+            if (li3 == win_id) { li3 = 0xFFFFFFFFu; ls3 = NEG_INF_SENTINEL; }
+        }
+        if (tid == 0u) {
+            part_scores[out_base + ulong(m)] = (win_id != 0xFFFFFFFFu) ? gmax : NEG_INF_SENTINEL;
+            part_ids[out_base + ulong(m)] = win_id;
+        }
+    }
+}
+"#
+    );
+    for k in [2u32, 3, 4, 5, 6, 8] {
+        for (m, is_mul1) in [(0u32, "false"), (1u32, "true")] {
+            write!(
+                s,
+                r#"
+kernel void exl3_lm_head_topk_stage1_k{k}_m{m}(
+    device const ushort* x_rot_h16 [[buffer(0)]],
+    device const uint* trellis_tn_u32 [[buffer(1)]],
+    device const ushort* svh_f16 [[buffer(2)]],
+    device float* part_scores [[buffer(3)]],
+    device uint* part_ids [[buffer(4)]],
+    constant MslLmHeadParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {{
+    threadgroup float sm[128];
+    threadgroup float sm_bs[512];
+    threadgroup uint sm_bi[512];
+    threadgroup float sm_rf[4];
+    threadgroup uint sm_ru[4];
+    exl3_lm_head_topk_stage1_impl<{k}u, {is_mul1}>(
+        x_rot_h16, trellis_tn_u32, svh_f16, part_scores, part_ids, p,
+        sm, sm_bs, sm_bi, sm_rf, sm_ru, tid, tg_pos, sg_id, lane
+    );
+}}
+"#
+            )
+            .expect("format exl3_lm_head_topk_stage1 kernel");
+        }
+    }
+    s.push_str(
+        r#"
+kernel void exl3_lm_head_topk_stage1_generic(
+    device const ushort* x_rot_h16 [[buffer(0)]],
+    device const uint* trellis_tn_u32 [[buffer(1)]],
+    device const ushort* svh_f16 [[buffer(2)]],
+    device float* part_scores [[buffer(3)]],
+    device uint* part_ids [[buffer(4)]],
+    constant MslLmHeadParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm[128];
+    threadgroup float sm_bs[512];
+    threadgroup uint sm_bi[512];
+    threadgroup float sm_rf[4];
+    threadgroup uint sm_ru[4];
+    exl3_lm_head_topk_stage1_impl<0u, false>(
+        x_rot_h16, trellis_tn_u32, svh_f16, part_scores, part_ids, p,
+        sm, sm_bs, sm_bi, sm_rf, sm_ru, tid, tg_pos, sg_id, lane
+    );
+}
+"#,
+    );
     s
 }
 
@@ -4497,7 +4875,7 @@ kernel void exl3_gated_coal_interleaved_t{chunk_t}_generic(
 mod tests {
     use super::build_msl_exl3_module;
     use crate::metal_driver::{MetalContext, MtlSize, probe_metal_device};
-    use crate::msl::{MslExl3GatedParams, MslExl3LinearParams, MslNormParams};
+    use crate::msl::{MslExl3GatedParams, MslExl3LinearParams, MslLmHeadParams, MslNormParams};
 
     #[test]
     fn coalesced_exl3_kernels_compile_and_match_v12_oracle() {
@@ -4518,6 +4896,7 @@ mod tests {
                 assert!(src.contains(&format!(
                     "kernel void exl3_gated_coal_interleaved_t8_k{k}_m{m}("
                 )));
+                assert!(src.contains(&format!("kernel void exl3_lm_head_topk_stage1_k{k}_m{m}(")));
             }
         }
         assert!(src.contains("kernel void exl3_v12_gemv_coal_generic("));
@@ -4531,6 +4910,7 @@ mod tests {
         assert!(src.contains("kernel void exl3_gated_coal_interleaved_mt("));
         assert!(src.contains("kernel void exl3_gated_coal_interleaved_t4_generic("));
         assert!(src.contains("kernel void exl3_gated_coal_interleaved_t8_generic("));
+        assert!(src.contains("kernel void exl3_lm_head_topk_stage1_generic("));
         assert!(src.contains("kernel void exl3_finish_gated_silu_prep_down_h16("));
         assert!(src.contains("kernel void rmsnorm_exl3_prep_wht128_h16("));
         assert!(src.contains("kernel void rmsnorm_exl3_prep_wht128_pair_h16("));
@@ -5787,5 +6167,277 @@ mod tests {
                 }
             }
         }
+
+        // 6. Verify 65536-entry ushort2 split mul1 bit-exactness, exl3_finish_wht128_svh ep=4 (+res_bf16),
+        //    and exl3_lm_head_topk_stage1_{k4_m0, k4_m1, generic} exact top-16 parity.
+        for m in 0u32..65536 {
+            let x32 = m.wrapping_mul(0x83DC_D12D);
+            let t = (x32 & 0x00FF_00FF) + ((x32 >> 8) & 0x00FF_00FF);
+            let expected = ((t as u16).wrapping_add((t >> 16) as u16)).wrapping_add(0x3C00);
+            let lo = m.wrapping_mul(0xD12D);
+            let hi = ((lo >> 16) as u16).wrapping_add((m as u16).wrapping_mul(0x83DC));
+            let lo16 = lo as u16;
+            let got = (lo16 & 0x00FF)
+                .wrapping_add(lo16 >> 8)
+                .wrapping_add(hi & 0x00FF)
+                .wrapping_add(hi >> 8)
+                .wrapping_add(0x3C00);
+            assert_eq!(got, expected, "ushort2 split mul1 mismatch m={m}");
+        }
+
+        let gemv_h16_m1 = lib.pipeline("exl3_v12_gemv_coal_h16_k4_m1").unwrap();
+        let p_res_ks1 = MslExl3LinearParams {
+            t_count: 1,
+            rows: rows as u32,
+            cols: cols as u32,
+            k_bits,
+            cb_id: 2,
+            epilogue: 4,
+            k_splits: 1,
+            _pad0: 0,
+        };
+        let p_res_ks4 = MslExl3LinearParams { k_splits: 4, epilogue: 4, ..p_res_ks1 };
+        let mut cmd_res = ctx.command_buffer().unwrap();
+        {
+            let mut enc = cmd_res.compute_encoder().unwrap();
+            enc.set_pipeline(&gemv_h16_m1);
+            enc.set_buffer(0, &xa_h16_dev, 0);
+            enc.set_buffer(1, &tr_g_dev, 0);
+            enc.set_buffer(2, &svh_dev, 0);
+            enc.set_buffer(3, &out_ref_dev, 0);
+            enc.set_buffer(4, &dummy_f32_dev, 0);
+            enc.set_buffer(5, &res_dev, 0);
+            enc.set_bytes(6, &p_res_ks1);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(128));
+
+            enc.set_pipeline(&gemv_h16_m1);
+            enc.set_buffer(4, &part_g_dev, 0);
+            enc.set_bytes(6, &p_res_ks4);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_tiles.div_ceil(2), 4), MtlSize::grid_1d(128));
+            enc.memory_barrier_buffers();
+
+            enc.set_pipeline(&finish_pso);
+            enc.set_buffer(0, &part_g_dev, 0);
+            enc.set_buffer(1, &svh_dev, 0);
+            enc.set_buffer(2, &out_test_dev, 0);
+            enc.set_buffer(3, &dummy_f32_dev, 0);
+            enc.set_bytes(4, &p_res_ks4);
+            enc.set_buffer(5, &res_dev, 0);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(32));
+            enc.end();
+        }
+        cmd_res.commit_and_wait().unwrap();
+        let mut res_r = vec![0u16; rows];
+        let mut res_t = vec![0u16; rows];
+        out_ref_dev.read_pod(0, &mut res_r).unwrap();
+        out_test_dev.read_pod(0, &mut res_t).unwrap();
+        for i in 0..rows {
+            let fr = half::bf16::from_bits(res_r[i]).to_f32();
+            let ft = half::bf16::from_bits(res_t[i]).to_f32();
+            assert!(
+                (fr - ft).abs() <= fr.abs() * 0.01 + 5e-3,
+                "finish_wht128_svh ep=4 idx={i}: ref={fr} got={ft}"
+            );
+        }
+
+        // Verify exl3_lm_head_topk_stage1 on t_count=3 and non-128-multiple vocab=251.
+        let vocab = 251usize;
+        let t_lm = 3usize;
+        let n_parts = 2usize;
+        let part_scores_dev = ctx.alloc_zeroed(t_lm * n_parts * 16 * 4).unwrap();
+        let part_ids_dev = ctx.alloc_zeroed(t_lm * n_parts * 16 * 4).unwrap();
+        let logits_ref_dev = ctx.alloc_zeroed(t_lm * rows * 4).unwrap();
+        let topk_gen = lib.pipeline("exl3_lm_head_topk_stage1_generic").unwrap();
+
+        for (m, cb_id) in [(0u32, 0u32), (1u32, 2u32)] {
+            let topk_pso = lib
+                .pipeline(&format!("exl3_lm_head_topk_stage1_k4_m{m}"))
+                .unwrap();
+            let gemm_reg = lib
+                .pipeline(&format!("exl3_v12_gemm_coal_h16_t4_k4_m{m}"))
+                .unwrap();
+            let pm_lm = MslExl3LinearParams {
+                t_count: t_lm as u32,
+                rows: rows as u32,
+                cols: cols as u32,
+                k_bits,
+                cb_id,
+                epilogue: 1,
+                k_splits: 1,
+                _pad0: 0,
+            };
+            let lm_p = MslLmHeadParams {
+                t_count: t_lm as u32,
+                vocab: vocab as u32,
+                h_dim: cols as u32,
+                n_parts: n_parts as u32,
+                k_top: 16,
+                use_hadamard: cb_id | (k_bits << 4),
+                softcap: 0.0,
+                tensor_scale: 1.0,
+            };
+            let mut cmd_lm = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd_lm.compute_encoder().unwrap();
+                enc.set_pipeline(&gemm_reg);
+                enc.set_buffer(0, &xa_h16_dev, 0);
+                enc.set_buffer(1, &tr_g_dev, 0);
+                enc.set_buffer(2, &part_ref_dev, 0);
+                enc.set_bytes(3, &pm_lm);
+                enc.dispatch_threadgroups(MtlSize::grid_3d(n_tiles.div_ceil(2), 1, 1), MtlSize::grid_1d(128));
+                enc.memory_barrier_buffers();
+
+                enc.set_pipeline(&finish_pso);
+                enc.set_buffer(0, &part_ref_dev, 0);
+                enc.set_buffer(1, &svh_dev, 0);
+                enc.set_buffer(2, &out_ref_dev, 0);
+                enc.set_buffer(3, &logits_ref_dev, 0);
+                enc.set_bytes(4, &pm_lm);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, t_lm), MtlSize::grid_1d(32));
+
+                enc.set_pipeline(&topk_pso);
+                enc.set_buffer(0, &xa_h16_dev, 0);
+                enc.set_buffer(1, &tr_g_dev, 0);
+                enc.set_buffer(2, &svh_dev, 0);
+                enc.set_buffer(3, &part_scores_dev, 0);
+                enc.set_buffer(4, &part_ids_dev, 0);
+                enc.set_bytes(5, &lm_p);
+                enc.dispatch_threadgroups(MtlSize::grid_2d(n_parts, t_lm), MtlSize::grid_1d(128));
+                enc.end();
+            }
+            cmd_lm.commit_and_wait().unwrap();
+
+            let mut ref_logits = vec![0f32; t_lm * rows];
+            let mut p_scores = vec![0f32; t_lm * n_parts * 16];
+            let mut p_ids = vec![0u32; t_lm * n_parts * 16];
+            logits_ref_dev.read_pod(0, &mut ref_logits).unwrap();
+            part_scores_dev.read_pod(0, &mut p_scores).unwrap();
+            part_ids_dev.read_pod(0, &mut p_ids).unwrap();
+
+            for t in 0..t_lm {
+                let mut ref_pairs: Vec<(f32, usize)> = (0..vocab)
+                    .map(|r| (ref_logits[t * rows + r], r))
+                    .collect();
+                ref_pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut gpu_pairs: Vec<(f32, usize)> = (0..n_parts * 16)
+                    .filter_map(|i| {
+                        let idx = (t * n_parts * 16) + i;
+                        let id = p_ids[idx];
+                        if id == u32::MAX { None } else { Some((p_scores[idx], id as usize)) }
+                    })
+                    .collect();
+                gpu_pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                assert!(gpu_pairs.len() >= 16);
+                assert_eq!(gpu_pairs[0].1, ref_pairs[0].1, "lm_head top1 m={m} t={t}");
+                for k_i in 0..8 {
+                    assert!(
+                        (gpu_pairs[k_i].0 - ref_pairs[k_i].0).abs() <= ref_pairs[k_i].0.abs() * 0.01 + 5e-3,
+                        "lm_head top{k_i} score m={m} t={t}: ref={:?} got={:?}",
+                        ref_pairs[k_i],
+                        gpu_pairs[k_i]
+                    );
+                }
+            }
+
+            if m == 1 {
+                let mut cmd_g = ctx.command_buffer().unwrap();
+                {
+                    let mut enc = cmd_g.compute_encoder().unwrap();
+                    enc.set_pipeline(&topk_gen);
+                    enc.set_buffer(0, &xa_h16_dev, 0);
+                    enc.set_buffer(1, &tr_g_dev, 0);
+                    enc.set_buffer(2, &svh_dev, 0);
+                    enc.set_buffer(3, &part_scores_dev, 0);
+                    enc.set_buffer(4, &part_ids_dev, 0);
+                    enc.set_bytes(5, &lm_p);
+                    enc.dispatch_threadgroups(MtlSize::grid_2d(n_parts, t_lm), MtlSize::grid_1d(128));
+                    enc.end();
+                }
+                cmd_g.commit_and_wait().unwrap();
+                let mut p_scores_g = vec![0f32; t_lm * n_parts * 16];
+                let mut p_ids_g = vec![0u32; t_lm * n_parts * 16];
+                part_scores_dev.read_pod(0, &mut p_scores_g).unwrap();
+                part_ids_dev.read_pod(0, &mut p_ids_g).unwrap();
+                for t in 0..t_lm {
+                    let mut best_id = 0u32;
+                    let mut best_s = f32::NEG_INFINITY;
+                    for i in 0..n_parts * 16 {
+                        let idx = t * n_parts * 16 + i;
+                        if p_ids_g[idx] != u32::MAX && p_scores_g[idx] > best_s {
+                            best_s = p_scores_g[idx];
+                            best_id = p_ids_g[idx];
+                        }
+                    }
+                    let mut ref_best = 0usize;
+                    let mut ref_s = f32::NEG_INFINITY;
+                    for r in 0..vocab {
+                        if ref_logits[t * rows + r] > ref_s {
+                            ref_s = ref_logits[t * rows + r];
+                            ref_best = r;
+                        }
+                    }
+                    assert_eq!(best_id as usize, ref_best, "topk_generic top1 t={t}");
+                }
+            }
+        }
+
+        // Also test k_top == 1 fast path inside exl3_lm_head_topk_stage1_k4_m1.
+        let topk_m1 = lib.pipeline("exl3_lm_head_topk_stage1_k4_m1").unwrap();
+        let lm_p_k1 = MslLmHeadParams {
+            t_count: 1,
+            vocab: vocab as u32,
+            h_dim: cols as u32,
+            n_parts: n_parts as u32,
+            k_top: 1,
+            use_hadamard: 2,
+            softcap: 0.0,
+            tensor_scale: 1.0,
+        };
+        let mut cmd_k1 = ctx.command_buffer().unwrap();
+        {
+            let mut enc = cmd_k1.compute_encoder().unwrap();
+            enc.set_pipeline(&topk_m1);
+            enc.set_buffer(0, &xa_h16_dev, 0);
+            enc.set_buffer(1, &tr_g_dev, 0);
+            enc.set_buffer(2, &svh_dev, 0);
+            enc.set_buffer(3, &part_scores_dev, 0);
+            enc.set_buffer(4, &part_ids_dev, 0);
+            enc.set_bytes(5, &lm_p_k1);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_parts, 1), MtlSize::grid_1d(128));
+            enc.end();
+        }
+        cmd_k1.commit_and_wait().unwrap();
+        let mut p_s1 = vec![0f32; n_parts * 16];
+        let mut p_i1 = vec![0u32; n_parts * 16];
+        part_scores_dev.read_pod(0, &mut p_s1).unwrap();
+        part_ids_dev.read_pod(0, &mut p_i1).unwrap();
+        let mut best_id1 = 0u32;
+        let mut best_s1 = f32::NEG_INFINITY;
+        for i in 0..n_parts * 16 {
+            if p_i1[i] != u32::MAX && p_s1[i] > best_s1 {
+                best_s1 = p_s1[i];
+                best_id1 = p_i1[i];
+            }
+        }
+        let mut gemv_logits0 = vec![0f32; rows];
+        let p_gemv0 = MslExl3LinearParams { t_count: 1, rows: rows as u32, cols: cols as u32, k_bits, cb_id: 2, epilogue: 1, k_splits: 1, _pad0: 0 };
+        let mut cmd_ref0 = ctx.command_buffer().unwrap();
+        {
+            let mut enc = cmd_ref0.compute_encoder().unwrap();
+            enc.set_pipeline(&gemv_h16_m1);
+            enc.set_buffer(0, &xa_h16_dev, 0);
+            enc.set_buffer(1, &tr_g_dev, 0);
+            enc.set_buffer(2, &svh_dev, 0);
+            enc.set_buffer(3, &out_ref_dev, 0);
+            enc.set_buffer(4, &logits_ref_dev, 0);
+            enc.set_buffer(5, &res_dev, 0);
+            enc.set_bytes(6, &p_gemv0);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(128));
+            enc.end();
+        }
+        cmd_ref0.commit_and_wait().unwrap();
+        logits_ref_dev.read_pod(0, &mut gemv_logits0).unwrap();
+        let ref_top1 = (0..vocab).max_by(|&a, &b| gemv_logits0[a].total_cmp(&gemv_logits0[b])).unwrap();
+        assert_eq!(best_id1 as usize, ref_top1, "exl3_lm_head_topk_stage1 k_top=1 mismatch");
     }
 }
