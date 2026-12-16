@@ -256,6 +256,7 @@ impl Tokenizer {
             }
         }
 
+        let token_types = archive.kv_u32_array("tokenizer.ggml.token_type");
         let mut special_ids = HashSet::new();
         let mut added_tokens = Vec::new();
         if let Some(b) = raw_bos_id {
@@ -271,13 +272,44 @@ impl Tokenizer {
             }
         }
         for (idx, tok) in tokens.iter().enumerate() {
-            let is_ctrl = (tok.starts_with("<|") && tok.ends_with("|>") && tok.len() >= 4)
-                || tok == "<s>"
-                || tok == "</s>"
-                || tok == "<bos>"
-                || tok == "<eos>"
-                || tok == "<unk>";
-            if is_ctrl && special_ids.insert(idx as u32) {
+            let ttype = token_types.and_then(|types| types.get(idx).copied());
+            let is_user_defined = ttype == Some(4)
+                || (ttype.is_none()
+                    && matches!(
+                        tok.as_str(),
+                        "<think>"
+                            | "</think>"
+                            | "<|channel>"
+                            | "<channel|>"
+                            | "<|tool_call>"
+                            | "<tool_call|>"
+                            | "<|tool_response>"
+                            | "<tool_response|>"
+                    ));
+            let is_ctrl = ttype == Some(3)
+                || (ttype.is_none()
+                    && !is_user_defined
+                    && ((tok.starts_with("<|")
+                        && (tok.ends_with("|>") || tok.ends_with('>'))
+                        && tok.len() >= 4)
+                        || (tok.starts_with('<') && tok.ends_with("|>") && tok.len() >= 4)
+                        || matches!(
+                            tok.as_str(),
+                            "<s>"
+                                | "</s>"
+                                | "<bos>"
+                                | "<eos>"
+                                | "<unk>"
+                                | "<sop>"
+                                | "<eop>"
+                                | "[gMASK]"
+                                | "[sMASK]"
+                                | "[MASK]"
+                        )));
+            if is_ctrl {
+                special_ids.insert(idx as u32);
+                added_tokens.push((tok.clone(), idx as u32));
+            } else if is_user_defined {
                 added_tokens.push((tok.clone(), idx as u32));
             }
         }

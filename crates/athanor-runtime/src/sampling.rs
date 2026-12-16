@@ -122,8 +122,8 @@ impl Qwen4SamplingParams {
         Self {
             dry_count_multiplier: 0.8,
             dry_count_base: 1.75,
-            dry_count_allowed: 3,
-            dry_count_min_match: 2,
+            dry_count_allowed: 5,
+            dry_count_min_match: 4,
             dry_penalty_last_n: 256,
             ..Self::default()
         }
@@ -307,55 +307,58 @@ pub fn compute_dry_penalties(recent_tokens: &[u32], params: &SamplingParams) -> 
     if count_active {
         let k = params.dry_count_min_match;
         let min_c = params.dry_count_allowed.max(1);
+        let breakers = &params.dry_sequence_breakers;
         if n >= k + min_c {
             let tail = &win[n - k..];
-            let mut stack_hits = [0u32; 64];
-            let mut hit_len = 0usize;
-            let mut spill: Vec<u32> = Vec::new();
-            let limit = n - k;
-            for start in 0..limit {
-                if &win[start..start + k] == tail {
-                    let next_tok = win[start + k];
-                    if spill.is_empty() {
-                        if hit_len < stack_hits.len() {
-                            stack_hits[hit_len] = next_tok;
-                            hit_len += 1;
+            if !tail.iter().any(|t| breakers.contains(t)) {
+                let mut stack_hits = [0u32; 64];
+                let mut hit_len = 0usize;
+                let mut spill: Vec<u32> = Vec::new();
+                let limit = n - k;
+                for start in 0..limit {
+                    if &win[start..start + k] == tail {
+                        let next_tok = win[start + k];
+                        if spill.is_empty() {
+                            if hit_len < stack_hits.len() {
+                                stack_hits[hit_len] = next_tok;
+                                hit_len += 1;
+                            } else {
+                                spill.extend_from_slice(&stack_hits);
+                                spill.push(next_tok);
+                            }
                         } else {
-                            spill.extend_from_slice(&stack_hits);
                             spill.push(next_tok);
                         }
-                    } else {
-                        spill.push(next_tok);
                     }
                 }
-            }
-            let hits: &mut [u32] = if !spill.is_empty() {
-                &mut spill
-            } else if hit_len >= min_c {
-                &mut stack_hits[..hit_len]
-            } else {
-                &mut []
-            };
-            if !hits.is_empty() {
-                hits.sort_unstable();
-                let mut idx = 0usize;
-                while idx < hits.len() {
-                    let tok = hits[idx];
-                    let start = idx;
-                    idx += 1;
-                    while idx < hits.len() && hits[idx] == tok {
+                let hits: &mut [u32] = if !spill.is_empty() {
+                    &mut spill
+                } else if hit_len >= min_c {
+                    &mut stack_hits[..hit_len]
+                } else {
+                    &mut []
+                };
+                if !hits.is_empty() {
+                    hits.sort_unstable();
+                    let mut idx = 0usize;
+                    while idx < hits.len() {
+                        let tok = hits[idx];
+                        let start = idx;
                         idx += 1;
-                    }
-                    let c = idx - start;
-                    if c >= min_c {
-                        let exp = (c as i32) - (params.dry_count_allowed as i32);
-                        let mut pen = (params.dry_count_multiplier as f64)
-                            * (params.dry_count_base as f64).powi(exp);
-                        if !pen.is_finite() {
-                            pen = 1e30;
+                        while idx < hits.len() && hits[idx] == tok {
+                            idx += 1;
                         }
-                        if pen > 0.0 {
-                            out.push((tok, pen));
+                        let c = idx - start;
+                        if c >= min_c {
+                            let exp = (c as i32) - (params.dry_count_allowed as i32);
+                            let mut pen = (params.dry_count_multiplier as f64)
+                                * (params.dry_count_base as f64).powi(exp);
+                            if !pen.is_finite() {
+                                pen = 1e30;
+                            }
+                            if pen > 0.0 {
+                                out.push((tok, pen));
+                            }
                         }
                     }
                 }
@@ -1675,24 +1678,27 @@ mod tests {
         {
             let k = params.dry_count_min_match;
             let min_c = params.dry_count_allowed.max(1);
-            if win.len() > k {
+            let breakers = &params.dry_sequence_breakers;
+            if win.len() >= k + min_c {
                 let tail = &win[win.len() - k..];
-                let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
-                for start in 0..win.len() - k {
-                    if &win[start..start + k] == tail {
-                        *counts.entry(win[start + k]).or_insert(0) += 1;
-                    }
-                }
-                for (tok, c) in counts {
-                    if c >= min_c {
-                        let exp = (c as i32) - (params.dry_count_allowed as i32);
-                        let mut pen = (params.dry_count_multiplier as f64)
-                            * (params.dry_count_base as f64).powi(exp);
-                        if !pen.is_finite() {
-                            pen = 1e30;
+                if !tail.iter().any(|t| breakers.contains(t)) {
+                    let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+                    for start in 0..win.len() - k {
+                        if &win[start..start + k] == tail {
+                            *counts.entry(win[start + k]).or_insert(0) += 1;
                         }
-                        if pen > 0.0 {
-                            *totals.entry(tok).or_insert(0.0) += pen;
+                    }
+                    for (tok, c) in counts {
+                        if c >= min_c {
+                            let exp = (c as i32) - (params.dry_count_allowed as i32);
+                            let mut pen = (params.dry_count_multiplier as f64)
+                                * (params.dry_count_base as f64).powi(exp);
+                            if !pen.is_finite() {
+                                pen = 1e30;
+                            }
+                            if pen > 0.0 {
+                                *totals.entry(tok).or_insert(0.0) += pen;
+                            }
                         }
                     }
                 }
@@ -2789,7 +2795,7 @@ mod tests {
     #[test]
     fn test_dry_c_breaks_newline_breaker_blind_spot() {
         const NL: u32 = 99;
-        // Repeated short lines: classic DRY stops at '\n' (m=1 < allowed=2), returning empty penalties.
+        // Repeated short lines ending at newline breaker must not incur DRY penalties across NL.
         let hist = [10u32, NL, 10, NL, 10, NL, 10, NL, 10];
 
         let classic_only = SamplingParams {
@@ -2804,19 +2810,36 @@ mod tests {
             "classic DRY should be blind across newline sequence breakers"
         );
 
-        let mut dry_c = SamplingParams::interactive_default();
-        dry_c.dry_sequence_breakers = vec![NL];
-        let pens = compute_dry_penalties(&hist, &dry_c);
+        let dry_c = SamplingParams {
+            dry_count_multiplier: 0.8,
+            dry_count_allowed: 3,
+            dry_count_min_match: 2,
+            dry_sequence_breakers: vec![NL],
+            ..Default::default()
+        };
+        assert!(
+            compute_dry_penalties(&hist, &dry_c).is_empty(),
+            "count_active DRY must respect sequence breakers in the tail"
+        );
+        assert!(!dry_c.needs_full_logits(&hist, None));
+
+        let no_breaker = SamplingParams {
+            dry_count_multiplier: 0.8,
+            dry_count_allowed: 3,
+            dry_count_min_match: 2,
+            ..Default::default()
+        };
+        let pens = compute_dry_penalties(&hist, &no_breaker);
         assert_eq!(pens.len(), 1);
         assert_eq!(pens[0].0, NL);
         assert!((pens[0].1 - (0.8_f32 as f64)).abs() < 1e-12);
-        assert!(dry_c.needs_full_logits(&hist, None));
+        assert!(no_breaker.needs_full_logits(&hist, None));
     }
 
     #[test]
     fn test_dry_c_count_only_preserves_double_math_repetition() {
-        // Two occurrences of the 2-token pattern [10, 11] -> 12 (typical math LHS/RHS repetition).
-        let double_hist = [10u32, 11, 12, 50, 51, 10, 11, 12, 52, 10, 11];
+        // Two occurrences of [10, 11, 12, 13] -> 14 plus up to 4 prior matches stay unpenalized.
+        let double_hist = [10u32, 11, 12, 13, 14, 50, 10, 11, 12, 13, 14, 52, 10, 11, 12, 13];
 
         let classic = SamplingParams {
             dry_multiplier: 0.8,
@@ -2831,16 +2854,67 @@ mod tests {
         let interactive = SamplingParams::interactive_default();
         assert!(
             compute_dry_penalties(&double_hist, &interactive).is_empty(),
-            "interactive DRY-C preserves 2x math/code repetition (c=2 < allowed=3)"
+            "interactive DRY-C preserves legitimate math/code repetition (c < allowed=5)"
         );
         assert!(!interactive.needs_full_logits(&double_hist, None));
 
-        // 3rd prior occurrence (c=3 >= allowed=3) triggers DRY-C.
-        let triple_hist = [10u32, 11, 12, 50, 10, 11, 12, 51, 10, 11, 12, 52, 10, 11];
-        let pens = compute_dry_penalties(&triple_hist, &interactive);
+        // 5th prior occurrence of a 4-token pattern (c=5 >= allowed=5) triggers DRY-C.
+        let five_hist = [
+            10u32, 11, 12, 13, 14, 50, 10, 11, 12, 13, 14, 51, 10, 11, 12, 13, 14, 52, 10, 11,
+            12, 13, 14, 53, 10, 11, 12, 13, 14, 54, 10, 11, 12, 13,
+        ];
+        let pens = compute_dry_penalties(&five_hist, &interactive);
         assert_eq!(pens.len(), 1);
-        assert_eq!(pens[0].0, 12);
+        assert_eq!(pens[0].0, 14);
         assert!((pens[0].1 - (0.8_f32 as f64)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn dry_count_preserves_decimal_floats_and_code_indentation_and_respects_breakers() {
+        const COMMA: u32 = 1;
+        const ZERO: u32 = 2;
+        const DOT: u32 = 3;
+        const MINUS: u32 = 4;
+        const NL: u32 = 5;
+        const INDENT: u32 = 6;
+
+        let interactive = SamplingParams::interactive_default();
+        assert!(interactive.dry_count_min_match >= 4);
+        assert!(interactive.dry_count_allowed >= 5);
+
+        // Repeated decimal coordinates (-0.4, 0.1, 0.2, 0.3, 0.14, -0.25, 0.8, 0.9) share short
+        // prefixes [",", "0", "."] and ["-", "0", "."] across >6 items; interactive_default must
+        // assign zero penalty so decimals are never dropped.
+        let float_hist = [
+            MINUS, ZERO, DOT, 14, COMMA, ZERO, DOT, 11, COMMA, ZERO, DOT, 12, COMMA, ZERO, DOT,
+            13, COMMA, ZERO, DOT, 11, 14, COMMA, MINUS, ZERO, DOT, 12, 15, COMMA, ZERO, DOT, 18,
+            COMMA, ZERO, DOT, 19, COMMA, ZERO,
+        ];
+        assert!(
+            compute_dry_penalties(&float_hist, &interactive).is_empty(),
+            "repeated unit-circle decimals must not trigger exponential DRY penalties"
+        );
+
+        // Repeated 4-space code indentation across distinct Python statements stays unpenalized.
+        let indent_hist = [
+            NL, INDENT, 20, 21, 22, NL, INDENT, 23, 24, 25, NL, INDENT, 26, 27, 28, NL, INDENT, 29,
+            30, 31, NL, INDENT, 32, 33, 34, NL,
+        ];
+        assert!(
+            compute_dry_penalties(&indent_hist, &interactive).is_empty(),
+            "repeated code indentation across distinct statements must not penalize indent tokens"
+        );
+
+        // Enforcing sequence breakers blocks even an aggressive low min_match when a breaker is in tail.
+        let breaker_params = SamplingParams {
+            dry_count_multiplier: 0.8,
+            dry_count_allowed: 2,
+            dry_count_min_match: 2,
+            dry_sequence_breakers: vec![NL, COMMA],
+            ..Default::default()
+        };
+        let repeated_after_nl = [NL, INDENT, 40, NL, INDENT, 40, NL, INDENT, 40, NL, INDENT];
+        assert!(compute_dry_penalties(&repeated_after_nl, &breaker_params).is_empty());
     }
 
     #[test]

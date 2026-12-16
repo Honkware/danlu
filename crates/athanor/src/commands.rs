@@ -2,7 +2,10 @@ use crate::chat_cli::{
     CacheTableRow, ChatSession, ChatStreamPrinter, SlashEffect, TurnSummary, format_cache_table,
     parse_slash_command,
 };
-use crate::chat_template::{ChatRenderOptions, render_chat_prompt, stop_strings};
+use crate::chat_template::{
+    ChatRenderOptions, encode_prompt_without_double_bos, prepare_run_prompt, render_chat_prompt,
+    stop_strings,
+};
 use crate::config::{AthanorConfig, render_toml_with_auto_budget};
 use crate::draft_compat::{DrafterKind, validate_draft_compatibility};
 use crate::eval_cli::run_ceiling_benchmark;
@@ -80,6 +83,7 @@ pub struct CliModelOptions {
     pub strict_vram: bool,
     pub no_loop_guard: bool,
     pub no_spec: bool,
+    pub raw: bool,
     pub bench_ceiling: bool,
     pub thinking_budget: Option<usize>,
     pub suffix_corpus: Option<PathBuf>,
@@ -737,6 +741,12 @@ fn generate_cli_turn(
             history.push(cur_tok);
         }
         let piece = if let Some(bytes) = model.tokenizer().token_bytes(cur_tok) {
+            if let Ok(tok_str) = std::str::from_utf8(bytes)
+                && stop_seqs.iter().any(|stop| *stop == tok_str)
+            {
+                stopped_by_seq = true;
+                break;
+            }
             if bytes.is_ascii() && model.tokenizer().decode(&[cur_tok]).is_empty() {
                 String::new()
             } else {
@@ -884,15 +894,33 @@ pub fn run_once(
         None
     };
 
+    let prompt_str = prepare_run_prompt(
+        &active.chat_template,
+        prompt,
+        cli_opts.raw,
+        cli_opts.thinking_budget,
+    );
+    let stop_seqs: Vec<String> = if cli_opts.raw {
+        Vec::new()
+    } else {
+        stop_strings(active.chat_template.family)
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    };
     let mut prompt_tokens = {
         let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
-        model.tokenizer().encode(prompt, true)
+        if cli_opts.raw {
+            model.tokenizer().encode(&prompt_str, true)
+        } else {
+            encode_prompt_without_double_bos(model.tokenizer(), &prompt_str)
+        }
     };
     if prompt_tokens.is_empty() {
         prompt_tokens.push(active.config.bos_token_id.unwrap_or(0));
     }
 
-    let starts_in_thinking = prompt_opens_thinking(prompt, &active.thinking_tags);
+    let starts_in_thinking = prompt_opens_thinking(&prompt_str, &active.thinking_tags);
     let mut guard = (!cli_opts.no_loop_guard).then(|| {
         LoopGuard::new(
             LoopGuardConfig {
@@ -904,7 +932,12 @@ pub fn run_once(
             starts_in_thinking,
         )
     });
-    let sampling = qwen4.to_interactive_sampling_params(temperature);
+    let mut sampling = qwen4.to_interactive_sampling_params(temperature);
+    if sampling.has_dry() && sampling.dry_sequence_breakers.is_empty() {
+        let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
+        sampling.dry_sequence_breakers =
+            crate::qwen4_cli::default_dry_sequence_breakers(model.tokenizer());
+    }
     let t_total = Instant::now();
     let summary = generate_cli_turn(
         &active,
@@ -913,7 +946,7 @@ pub fn run_once(
         &sampling,
         automaton.as_mut(),
         guard.as_mut(),
-        &[],
+        &stop_seqs,
         |_| Ok(true),
     )?;
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
@@ -1054,7 +1087,12 @@ pub fn chat_cmd(
         .iter()
         .map(|s| (*s).to_string())
         .collect();
-    let sampling = qwen4.to_interactive_sampling_params(temperature);
+    let mut sampling = qwen4.to_interactive_sampling_params(temperature);
+    if sampling.has_dry() && sampling.dry_sequence_breakers.is_empty() {
+        let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
+        sampling.dry_sequence_breakers =
+            crate::qwen4_cli::default_dry_sequence_breakers(model.tokenizer());
+    }
     let stdin = io::stdin();
     let mut reader = io::BufReader::new(stdin.lock());
     let mut line = String::new();
@@ -1101,7 +1139,7 @@ pub fn chat_cmd(
         let starts_in_thinking = prompt_opens_thinking(&prompt_str, &active.thinking_tags);
         let mut prompt_tokens = {
             let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
-            model.tokenizer().encode(&prompt_str, true)
+            encode_prompt_without_double_bos(model.tokenizer(), &prompt_str)
         };
         if prompt_tokens.is_empty() {
             prompt_tokens.push(active.config.bos_token_id.unwrap_or(0));
@@ -2590,5 +2628,25 @@ mod tests {
         assert_eq!(resolve_chat_thinking_budget(None, true, 2048), Some(1536));
         assert_eq!(resolve_chat_thinking_budget(None, true, 512), Some(256));
         assert_eq!(resolve_chat_thinking_budget(None, true, 128), Some(64));
+    }
+
+    #[test]
+    fn run_prompt_uses_auto_chat_template_by_default_and_raw_when_requested() {
+        use crate::chat_template::{ChatTemplateFamily, ResolvedChatTemplate, prepare_run_prompt};
+
+        let tmpl = ResolvedChatTemplate {
+            family: ChatTemplateFamily::ChatMl,
+            jinja_source: None,
+            bos_token: String::new(),
+            eos_token: "<|im_end|>".to_string(),
+        };
+        assert_eq!(
+            prepare_run_prompt(&tmpl, "Explain radix cache", false, None),
+            "<|im_start|>user\nExplain radix cache<|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert_eq!(
+            prepare_run_prompt(&tmpl, "Explain radix cache", true, None),
+            "Explain radix cache"
+        );
     }
 }

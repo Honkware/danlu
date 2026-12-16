@@ -668,6 +668,7 @@ pub struct GgufArchive {
     shards: Vec<ByteBacking>,
     kv: HashMap<String, GgufMetaValue>,
     string_arrays: HashMap<String, Vec<String>>,
+    u32_arrays: HashMap<String, Vec<u32>>,
     tensors: HashMap<String, TensorMeta>,
     alignment: usize,
     config: Option<ModelConfig>,
@@ -721,6 +722,7 @@ impl GgufArchive {
                 shards: vec![backing],
                 kv: parsed.kv,
                 string_arrays: parsed.string_arrays,
+                u32_arrays: parsed.u32_arrays,
                 tensors: parsed.tensors,
                 alignment: parsed.alignment,
                 config,
@@ -742,6 +744,7 @@ impl GgufArchive {
         let mut shards = Vec::with_capacity(paths.len());
         let mut kv = HashMap::new();
         let mut string_arrays = HashMap::new();
+        let mut u32_arrays = HashMap::new();
         let mut tensors = HashMap::new();
         let mut alignment = DEFAULT_GGUF_ALIGNMENT;
 
@@ -750,6 +753,7 @@ impl GgufArchive {
             if file_idx == 0 {
                 kv = parsed.kv;
                 string_arrays = parsed.string_arrays;
+                u32_arrays = parsed.u32_arrays;
                 alignment = parsed.alignment;
             } else {
                 for (k, v) in parsed.kv {
@@ -757,6 +761,9 @@ impl GgufArchive {
                 }
                 for (k, v) in parsed.string_arrays {
                     string_arrays.entry(k).or_insert(v);
+                }
+                for (k, v) in parsed.u32_arrays {
+                    u32_arrays.entry(k).or_insert(v);
                 }
             }
             for (name, meta) in parsed.tensors {
@@ -774,6 +781,7 @@ impl GgufArchive {
             shards,
             kv,
             string_arrays,
+            u32_arrays,
             tensors,
             alignment,
             config,
@@ -798,6 +806,7 @@ impl GgufArchive {
             shards: vec![ByteBacking::Owned(bytes)],
             kv: parsed.kv,
             string_arrays: parsed.string_arrays,
+            u32_arrays: parsed.u32_arrays,
             tensors: parsed.tensors,
             alignment: parsed.alignment,
             config,
@@ -810,6 +819,16 @@ impl GgufArchive {
 
     pub fn kv_string_array(&self, key: &str) -> Option<&[String]> {
         self.string_arrays.get(key).map(Vec::as_slice)
+    }
+
+    pub fn kv_u32_array(&self, key: &str) -> Option<&[u32]> {
+        if let Some(arr) = self.u32_arrays.get(key) {
+            return Some(arr.as_slice());
+        }
+        match self.kv.get(key) {
+            Some(GgufMetaValue::U32Array(arr)) => Some(arr.as_slice()),
+            _ => None,
+        }
     }
 
     pub fn alignment(&self) -> usize {
@@ -1243,6 +1262,7 @@ fn parse_safetensors_shard(
 struct ParsedGgufShard {
     kv: HashMap<String, GgufMetaValue>,
     string_arrays: HashMap<String, Vec<String>>,
+    u32_arrays: HashMap<String, Vec<u32>>,
     tensors: HashMap<String, TensorMeta>,
     alignment: usize,
 }
@@ -1325,6 +1345,7 @@ fn read_gguf_kv_value(
     ty: u32,
     depth: usize,
     captured_strings: &mut Option<Vec<String>>,
+    captured_u32: Option<&mut Option<Vec<u32>>>,
 ) -> Result<GgufMetaValue, QuantError> {
     match ty {
         0 => Ok(GgufMetaValue::U32(cur.read_u8()? as u32)),
@@ -1383,28 +1404,36 @@ fn read_gguf_kv_value(
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
                     let mut nested = None;
-                    let v = read_gguf_kv_value(cur, elem_ty, depth + 1, &mut nested)?;
+                    let v = read_gguf_kv_value(cur, elem_ty, depth + 1, &mut nested, None)?;
                     items.push(v.as_bool().unwrap_or(false));
                 }
                 return Ok(GgufMetaValue::BoolArray(items));
-            } else if matches!(elem_ty, 0 | 2 | 4 | 5 | 10) && depth == 0 && count <= 1024 {
+            } else if matches!(elem_ty, 0 | 2 | 4 | 5 | 10)
+                && depth == 0
+                && (count <= 1024 || captured_u32.is_some())
+            {
                 let mut items = Vec::with_capacity(count);
                 let mut all_u32 = true;
                 for _ in 0..count {
                     let mut nested = None;
-                    let v = read_gguf_kv_value(cur, elem_ty, depth + 1, &mut nested)?;
+                    let v = read_gguf_kv_value(cur, elem_ty, depth + 1, &mut nested, None)?;
                     match v.as_u32() {
                         Some(u) if all_u32 => items.push(u),
                         _ => all_u32 = false,
                     }
                 }
                 if all_u32 {
-                    return Ok(GgufMetaValue::U32Array(items));
+                    if count <= 1024 {
+                        return Ok(GgufMetaValue::U32Array(items));
+                    }
+                    if let Some(slot) = captured_u32 {
+                        *slot = Some(items);
+                    }
                 }
             } else {
                 for _ in 0..count {
                     let mut nested = None;
-                    let _val = read_gguf_kv_value(cur, elem_ty, depth + 1, &mut nested)?;
+                    let _val = read_gguf_kv_value(cur, elem_ty, depth + 1, &mut nested, None)?;
                 }
             }
             Ok(GgufMetaValue::ArrayLen(
@@ -1461,13 +1490,25 @@ fn parse_gguf_shard_with_len(
         .map_err(|_| QuantError::SecurityCapExceeded("gguf kv_count overflow".into()))?;
     let mut kv = HashMap::with_capacity(kv_count.min(4096));
     let mut string_arrays = HashMap::new();
+    let mut u32_arrays = HashMap::new();
     for _ in 0..kv_count {
         let key = cur.read_string()?;
         let val_ty = cur.read_u32()?;
         let mut cap_strings = None;
-        let val = read_gguf_kv_value(&mut cur, val_ty, 0, &mut cap_strings)?;
+        let mut cap_u32 = None;
+        let want_u32 = key == "tokenizer.ggml.token_type";
+        let val = read_gguf_kv_value(
+            &mut cur,
+            val_ty,
+            0,
+            &mut cap_strings,
+            if want_u32 { Some(&mut cap_u32) } else { None },
+        )?;
         if let Some(arr) = cap_strings {
             string_arrays.insert(key.clone(), arr);
+        }
+        if let Some(arr) = cap_u32 {
+            u32_arrays.insert(key.clone(), arr);
         }
         kv.insert(key, val);
     }
@@ -1556,6 +1597,7 @@ fn parse_gguf_shard_with_len(
     Ok(ParsedGgufShard {
         kv,
         string_arrays,
+        u32_arrays,
         tensors,
         alignment,
     })

@@ -1530,6 +1530,562 @@ kernel void mla_split_q_bf16(
         q_rope[th * ulong(p.d_rope) + ulong(d - p.d_nope)] = val;
     }
 }
+
+// Two-pass Split-K FlashMLA stage 1 (`d_kv_lora <= 512`, `d_rope <= 256`).
+// `p._pad0` carries `n_splits` (>= 1). Each simdgroup processes one token per step
+// with zero threadgroup barriers inside the KV loop.
+// Grid: (num_heads, n_splits, 1), Threadgroup: (256, 1, 1).
+kernel void mla_latent_decode_splitk_stage1(
+    device const ushort* q_absorbed [[buffer(0)]],
+    device const ushort* q_rope [[buffer(1)]],
+    device const ushort* latent_kv [[buffer(2)]],
+    device float* part_o [[buffer(3)]],
+    device float* part_m [[buffer(4)]],
+    device float* part_l [[buffer(5)]],
+    constant MslMlaParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_m[8];
+    threadgroup float sm_l[8];
+    threadgroup float sm_o[256];
+
+    uint n_splits = max(p._pad0, 1u);
+    uint h = tg_id.x;
+    uint sp = tg_id.y;
+    if (h >= p.num_heads || sp >= n_splits || p.d_kv_lora > 512u || p.d_rope > 256u) {
+        return;
+    }
+
+    uint per_split = (p.seq_len + n_splits - 1u) / n_splits;
+    uint s_lo = min(sp * per_split, p.seq_len);
+    uint s_hi = min((sp + 1u) * per_split, p.seq_len);
+
+    ulong q_abs_base = ulong(h) * ulong(p.d_kv_lora);
+    ulong q_pe_base = ulong(h) * ulong(p.d_rope);
+    uint stride = p.d_kv_lora + p.d_rope;
+    uint n_pe_chunks = min((p.d_rope + 31u) >> 5, 8u);
+
+    float q_pe_reg[8];
+    for (uint r = 0u; r < n_pe_chunks; ++r) {
+        uint d = r * 32u + lane;
+        q_pe_reg[r] = (d < p.d_rope) ? bf16_to_f32(q_rope[q_pe_base + ulong(d)]) : 0.0f;
+    }
+
+    float m_loc = NEG_INF_SENTINEL;
+    float l_loc = 0.0f;
+    float scale_s = 0.0f;
+    float inv_l = 0.0f;
+
+    bool use_vec4 = ((p.d_kv_lora & 3u) == 0u) && ((p.d_rope & 3u) == 0u);
+    if (use_vec4) {
+        uint n_v4 = p.d_kv_lora >> 2;
+        uint n_v4_chunks = min((n_v4 + 31u) >> 5, 4u);
+        float4 q_abs_reg4[4];
+        float4 o_loc4[4];
+        for (uint c = 0u; c < 4u; ++c) {
+            o_loc4[c] = float4(0.0f);
+            uint j = c * 32u + lane;
+            if (c < n_v4_chunks && j < n_v4) {
+                device const ushort4* q4 = (device const ushort4*)(q_absorbed + q_abs_base);
+                ushort4 qv = q4[j];
+                q_abs_reg4[c] = float4(bf16_to_f32(qv.x), bf16_to_f32(qv.y), bf16_to_f32(qv.z), bf16_to_f32(qv.w));
+            } else {
+                q_abs_reg4[c] = float4(0.0f);
+            }
+        }
+
+        for (uint t = s_lo + simd_id; t < s_hi; t += 8u) {
+            ulong kv_base = ulong(t) * ulong(stride);
+            device const ushort4* kv4 = (device const ushort4*)(latent_kv + kv_base);
+            float4 c_reg4[4];
+            float acc_dot = 0.0f;
+            for (uint c = 0u; c < n_v4_chunks; ++c) {
+                uint j = c * 32u + lane;
+                if (j < n_v4) {
+                    ushort4 cv = kv4[j];
+                    float4 cf = float4(bf16_to_f32(cv.x), bf16_to_f32(cv.y), bf16_to_f32(cv.z), bf16_to_f32(cv.w));
+                    c_reg4[c] = cf;
+                    acc_dot += dot(q_abs_reg4[c], cf);
+                } else {
+                    c_reg4[c] = float4(0.0f);
+                }
+            }
+            for (uint r = 0u; r < n_pe_chunks; ++r) {
+                uint d = r * 32u + lane;
+                if (d < p.d_rope) {
+                    acc_dot = fma(q_pe_reg[r], bf16_to_f32(latent_kv[kv_base + ulong(p.d_kv_lora) + ulong(d)]), acc_dot);
+                }
+            }
+            float score = simd_sum(acc_dot) * p.scale;
+            if (isfinite(score)) {
+                float new_m = max(m_loc, score);
+                float alpha = (l_loc > 0.0f) ? exp(m_loc - new_m) : 0.0f;
+                float w = exp(score - new_m);
+                m_loc = new_m;
+                l_loc = l_loc * alpha + w;
+                for (uint c = 0u; c < n_v4_chunks; ++c) {
+                    o_loc4[c] = o_loc4[c] * alpha + w * c_reg4[c];
+                }
+            }
+        }
+
+        if (lane == 0u) {
+            sm_m[simd_id] = m_loc;
+            sm_l[simd_id] = l_loc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float m_glob = NEG_INF_SENTINEL;
+        for (uint st = 0u; st < 8u; ++st) {
+            if (sm_l[st] > 0.0f) {
+                m_glob = max(m_glob, sm_m[st]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        scale_s = (l_loc > 0.0f) ? exp(m_loc - m_glob) : 0.0f;
+        if (lane == 0u) {
+            sm_l[simd_id] = l_loc * scale_s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float l_glob = 0.0f;
+        for (uint st = 0u; st < 8u; ++st) {
+            l_glob += sm_l[st];
+        }
+        ulong ml_idx = ulong(h) * ulong(n_splits) + ulong(sp);
+        if (tid == 0u) {
+            part_m[ml_idx] = (l_glob > 0.0f) ? m_glob : NEG_INF_SENTINEL;
+            part_l[ml_idx] = l_glob;
+        }
+        inv_l = (l_glob > 0.0f && isfinite(l_glob)) ? (1.0f / l_glob) : 0.0f;
+        ulong o_base = ml_idx * ulong(p.d_kv_lora);
+        for (uint c = 0u; c < n_v4_chunks; ++c) {
+            for (uint comp = 0u; comp < 4u; ++comp) {
+                float ov = (comp == 0u) ? o_loc4[c].x : ((comp == 1u) ? o_loc4[c].y : ((comp == 2u) ? o_loc4[c].z : o_loc4[c].w));
+                sm_o[simd_id * 32u + lane] = ov * scale_s;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (simd_id == 0u) {
+                    uint l = (c * 32u + lane) * 4u + comp;
+                    if (l < p.d_kv_lora) {
+                        float tot_o = 0.0f;
+                        for (uint st = 0u; st < 8u; ++st) {
+                            tot_o += sm_o[st * 32u + lane];
+                        }
+                        part_o[o_base + ulong(l)] = tot_o * inv_l;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    } else {
+        uint n_chunks = min((p.d_kv_lora + 31u) >> 5, 16u);
+        float q_abs_reg[16];
+        float o_loc[16];
+        for (uint c = 0u; c < 16u; ++c) {
+            o_loc[c] = 0.0f;
+            uint l = c * 32u + lane;
+            q_abs_reg[c] = (c < n_chunks && l < p.d_kv_lora) ? bf16_to_f32(q_absorbed[q_abs_base + ulong(l)]) : 0.0f;
+        }
+
+        for (uint t = s_lo + simd_id; t < s_hi; t += 8u) {
+            ulong kv_base = ulong(t) * ulong(stride);
+            float c_reg[16];
+            float acc_dot = 0.0f;
+            for (uint c = 0u; c < n_chunks; ++c) {
+                uint l = c * 32u + lane;
+                if (l < p.d_kv_lora) {
+                    float cv = bf16_to_f32(latent_kv[kv_base + ulong(l)]);
+                    c_reg[c] = cv;
+                    acc_dot = fma(q_abs_reg[c], cv, acc_dot);
+                } else {
+                    c_reg[c] = 0.0f;
+                }
+            }
+            for (uint r = 0u; r < n_pe_chunks; ++r) {
+                uint d = r * 32u + lane;
+                if (d < p.d_rope) {
+                    acc_dot = fma(q_pe_reg[r], bf16_to_f32(latent_kv[kv_base + ulong(p.d_kv_lora) + ulong(d)]), acc_dot);
+                }
+            }
+            float score = simd_sum(acc_dot) * p.scale;
+            if (isfinite(score)) {
+                float new_m = max(m_loc, score);
+                float alpha = (l_loc > 0.0f) ? exp(m_loc - new_m) : 0.0f;
+                float w = exp(score - new_m);
+                m_loc = new_m;
+                l_loc = l_loc * alpha + w;
+                for (uint c = 0u; c < n_chunks; ++c) {
+                    o_loc[c] = o_loc[c] * alpha + w * c_reg[c];
+                }
+            }
+        }
+
+        if (lane == 0u) {
+            sm_m[simd_id] = m_loc;
+            sm_l[simd_id] = l_loc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float m_glob = NEG_INF_SENTINEL;
+        for (uint st = 0u; st < 8u; ++st) {
+            if (sm_l[st] > 0.0f) {
+                m_glob = max(m_glob, sm_m[st]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        scale_s = (l_loc > 0.0f) ? exp(m_loc - m_glob) : 0.0f;
+        if (lane == 0u) {
+            sm_l[simd_id] = l_loc * scale_s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float l_glob = 0.0f;
+        for (uint st = 0u; st < 8u; ++st) {
+            l_glob += sm_l[st];
+        }
+        ulong ml_idx = ulong(h) * ulong(n_splits) + ulong(sp);
+        if (tid == 0u) {
+            part_m[ml_idx] = (l_glob > 0.0f) ? m_glob : NEG_INF_SENTINEL;
+            part_l[ml_idx] = l_glob;
+        }
+        inv_l = (l_glob > 0.0f && isfinite(l_glob)) ? (1.0f / l_glob) : 0.0f;
+        ulong o_base = ml_idx * ulong(p.d_kv_lora);
+        for (uint c = 0u; c < n_chunks; ++c) {
+            sm_o[simd_id * 32u + lane] = o_loc[c] * scale_s;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_id == 0u) {
+                uint l = c * 32u + lane;
+                if (l < p.d_kv_lora) {
+                    float tot_o = 0.0f;
+                    for (uint st = 0u; st < 8u; ++st) {
+                        tot_o += sm_o[st * 32u + lane];
+                    }
+                    part_o[o_base + ulong(l)] = tot_o * inv_l;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// Two-pass Split-K FlashMLA stage 2 reduction across `n_splits` (`p._pad0`), outputting F32 `out_latent`.
+// Grid: (num_heads, 1, 1), Threadgroup: (256, 1, 1).
+kernel void mla_latent_decode_splitk_reduce(
+    device const float* part_o [[buffer(0)]],
+    device const float* part_m [[buffer(1)]],
+    device const float* part_l [[buffer(2)]],
+    device float* out_latent [[buffer(3)]],
+    constant MslMlaParams& p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint h [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_m[8];
+    threadgroup float sm_l[8];
+
+    uint n_splits = max(p._pad0, 1u);
+    if (h >= p.num_heads) {
+        return;
+    }
+
+    ulong ml_base = ulong(h) * ulong(n_splits);
+    float loc_m = NEG_INF_SENTINEL;
+    for (uint sp = tid; sp < n_splits; sp += 256u) {
+        float lv = part_l[ml_base + ulong(sp)];
+        if (lv > 0.0f) {
+            loc_m = max(loc_m, part_m[ml_base + ulong(sp)]);
+        }
+    }
+    float wmax = simd_max(loc_m);
+    if (lane == 0u) {
+        sm_m[simd_id] = wmax;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m_glob = (tid < 8u) ? sm_m[tid] : NEG_INF_SENTINEL;
+    if (simd_id == 0u) {
+        m_glob = simd_max(m_glob);
+        if (tid == 0u) {
+            sm_m[0] = m_glob;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m_glob = sm_m[0];
+
+    float loc_l = 0.0f;
+    for (uint sp = tid; sp < n_splits; sp += 256u) {
+        float lv = part_l[ml_base + ulong(sp)];
+        if (lv > 0.0f) {
+            loc_l += lv * exp(part_m[ml_base + ulong(sp)] - m_glob);
+        }
+    }
+    float wsum_l = simd_sum(loc_l);
+    if (lane == 0u) {
+        sm_l[simd_id] = wsum_l;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float l_glob = (tid < 8u) ? sm_l[tid] : 0.0f;
+    if (simd_id == 0u) {
+        l_glob = simd_sum(l_glob);
+        if (tid == 0u) {
+            sm_l[0] = l_glob;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    l_glob = sm_l[0];
+    float inv_l = (l_glob > 0.0f && isfinite(l_glob)) ? (1.0f / l_glob) : 0.0f;
+
+    ulong out_base = ulong(h) * ulong(p.d_kv_lora);
+    for (uint l = tid; l < p.d_kv_lora; l += 256u) {
+        float acc = 0.0f;
+        for (uint sp = 0u; sp < n_splits; ++sp) {
+            float lv = part_l[ml_base + ulong(sp)];
+            if (lv > 0.0f) {
+                float w = lv * exp(part_m[ml_base + ulong(sp)] - m_glob);
+                ulong o_base = (ml_base + ulong(sp)) * ulong(p.d_kv_lora);
+                acc += w * part_o[o_base + ulong(l)];
+            }
+        }
+        out_latent[out_base + ulong(l)] = acc * inv_l;
+    }
+}
+
+// Two-pass Split-K SWA circular ring GQA decode stage 1 (`t_count = 1`, `head_dim <= 512`).
+// Pair with `sdpa_vector_2pass_reduce`. Uses `ushort4` coalesced loads when `head_dim % 4 == 0`.
+// Grid: (num_heads, n_splits, 1), Threadgroup: (256, 1, 1).
+kernel void paged_gqa_swa_ring_decode_splitk_stage1(
+    device const ushort* q_buf [[buffer(0)]],
+    device const ushort* k_ring [[buffer(1)]],
+    device const ushort* v_ring [[buffer(2)]],
+    device float* part_o [[buffer(3)]],
+    device float* part_m [[buffer(4)]],
+    device float* part_l [[buffer(5)]],
+    constant MslSdpa2PassParams& p [[buffer(6)]],
+    constant uint& ring_cap_in [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sm_m[8];
+    threadgroup float sm_l[8];
+    threadgroup float sm_o[256];
+
+    uint qh = tg_id.x;
+    uint sp = tg_id.y;
+    if (qh >= p.num_heads || sp >= p.n_splits || p.head_dim > 512u) {
+        return;
+    }
+
+    uint gqa_group = p.num_heads / max(p.num_kv_heads, 1u);
+    uint kvh = qh / max(gqa_group, 1u);
+    uint ring_cap = max((ring_cap_in > 0u) ? ring_cap_in : p.sliding_window, 1u);
+    uint win = max(p.sliding_window, 1u);
+    uint q_pos = p.pos_start;
+    uint min_pos = (q_pos + 1u > win) ? (q_pos + 1u - win) : 0u;
+    uint k_end = q_pos + 1u;
+    uint k_len = (k_end > min_pos) ? (k_end - min_pos) : 0u;
+    uint per_split = (k_len + p.n_splits - 1u) / max(p.n_splits, 1u);
+    uint s_lo = min_pos + min(sp * per_split, k_len);
+    uint s_hi = min_pos + min((sp + 1u) * per_split, k_len);
+
+    ulong q_base = ulong(qh) * ulong(p.head_dim);
+    float m_loc = NEG_INF_SENTINEL;
+    float l_loc = 0.0f;
+
+    if ((p.head_dim & 3u) == 0u) {
+        uint n_v4 = p.head_dim >> 2;
+        uint n_v4_chunks = min((n_v4 + 31u) >> 5, 4u);
+        float4 q_reg4[4];
+        float4 o_loc4[4];
+        for (uint c = 0u; c < 4u; ++c) {
+            o_loc4[c] = float4(0.0f);
+            uint j = c * 32u + lane;
+            if (c < n_v4_chunks && j < n_v4) {
+                device const ushort4* q4 = (device const ushort4*)(q_buf + q_base);
+                ushort4 qv = q4[j];
+                q_reg4[c] = float4(bf16_to_f32(qv.x), bf16_to_f32(qv.y), bf16_to_f32(qv.z), bf16_to_f32(qv.w));
+            } else {
+                q_reg4[c] = float4(0.0f);
+            }
+        }
+
+        for (uint kp = s_lo + simd_id; kp < s_hi; kp += 8u) {
+            uint rp = kp % ring_cap;
+            ulong kv_base = (ulong(rp) * ulong(p.num_kv_heads) + ulong(kvh)) * ulong(p.head_dim);
+            device const ushort4* k4 = (device const ushort4*)(k_ring + kv_base);
+            device const ushort4* v4 = (device const ushort4*)(v_ring + kv_base);
+            float acc_dot = 0.0f;
+            for (uint c = 0u; c < n_v4_chunks; ++c) {
+                uint j = c * 32u + lane;
+                if (j < n_v4) {
+                    ushort4 kv = k4[j];
+                    float4 kf = float4(bf16_to_f32(kv.x), bf16_to_f32(kv.y), bf16_to_f32(kv.z), bf16_to_f32(kv.w));
+                    acc_dot += dot(q_reg4[c], kf);
+                }
+            }
+            float score = simd_sum(acc_dot) * p.scale;
+            if (p.softcap > 0.0f) {
+                score = tanh_clamped_f32(score / p.softcap) * p.softcap;
+            }
+            if (isfinite(score)) {
+                float new_m = max(m_loc, score);
+                float alpha = (l_loc > 0.0f) ? exp(m_loc - new_m) : 0.0f;
+                float w = exp(score - new_m);
+                m_loc = new_m;
+                l_loc = l_loc * alpha + w;
+                for (uint c = 0u; c < n_v4_chunks; ++c) {
+                    uint j = c * 32u + lane;
+                    float4 vf = float4(0.0f);
+                    if (j < n_v4) {
+                        ushort4 vv = v4[j];
+                        vf = float4(bf16_to_f32(vv.x), bf16_to_f32(vv.y), bf16_to_f32(vv.z), bf16_to_f32(vv.w));
+                    }
+                    o_loc4[c] = o_loc4[c] * alpha + w * vf;
+                }
+            }
+        }
+
+        if (lane == 0u) {
+            sm_m[simd_id] = m_loc;
+            sm_l[simd_id] = l_loc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float m_glob = NEG_INF_SENTINEL;
+        for (uint st = 0u; st < 8u; ++st) {
+            if (sm_l[st] > 0.0f) {
+                m_glob = max(m_glob, sm_m[st]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float scale_s = (l_loc > 0.0f) ? exp(m_loc - m_glob) : 0.0f;
+        if (lane == 0u) {
+            sm_l[simd_id] = l_loc * scale_s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float l_glob = 0.0f;
+        for (uint st = 0u; st < 8u; ++st) {
+            l_glob += sm_l[st];
+        }
+        ulong ml_idx = ulong(qh) * ulong(p.n_splits) + ulong(sp);
+        if (tid == 0u) {
+            part_m[ml_idx] = (l_glob > 0.0f) ? m_glob : NEG_INF_SENTINEL;
+            part_l[ml_idx] = l_glob;
+        }
+        float inv_l = (l_glob > 0.0f && isfinite(l_glob)) ? (1.0f / l_glob) : 0.0f;
+        ulong o_base = ml_idx * ulong(p.head_dim);
+        for (uint c = 0u; c < n_v4_chunks; ++c) {
+            for (uint comp = 0u; comp < 4u; ++comp) {
+                float ov = (comp == 0u) ? o_loc4[c].x : ((comp == 1u) ? o_loc4[c].y : ((comp == 2u) ? o_loc4[c].z : o_loc4[c].w));
+                sm_o[simd_id * 32u + lane] = ov * scale_s;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (simd_id == 0u) {
+                    uint d = (c * 32u + lane) * 4u + comp;
+                    if (d < p.head_dim) {
+                        float tot_o = 0.0f;
+                        for (uint st = 0u; st < 8u; ++st) {
+                            tot_o += sm_o[st * 32u + lane];
+                        }
+                        part_o[o_base + ulong(d)] = tot_o * inv_l;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    } else {
+        uint n_chunks = min((p.head_dim + 31u) >> 5, 16u);
+        float q_reg[16];
+        float o_loc[16];
+        for (uint c = 0u; c < 16u; ++c) {
+            o_loc[c] = 0.0f;
+            uint d = c * 32u + lane;
+            q_reg[c] = (c < n_chunks && d < p.head_dim) ? bf16_to_f32(q_buf[q_base + ulong(d)]) : 0.0f;
+        }
+
+        for (uint kp = s_lo + simd_id; kp < s_hi; kp += 8u) {
+            uint rp = kp % ring_cap;
+            ulong kv_base = (ulong(rp) * ulong(p.num_kv_heads) + ulong(kvh)) * ulong(p.head_dim);
+            float acc_dot = 0.0f;
+            for (uint c = 0u; c < n_chunks; ++c) {
+                uint d = c * 32u + lane;
+                if (d < p.head_dim) {
+                    acc_dot = fma(q_reg[c], bf16_to_f32(k_ring[kv_base + ulong(d)]), acc_dot);
+                }
+            }
+            float score = simd_sum(acc_dot) * p.scale;
+            if (p.softcap > 0.0f) {
+                score = tanh_clamped_f32(score / p.softcap) * p.softcap;
+            }
+            if (isfinite(score)) {
+                float new_m = max(m_loc, score);
+                float alpha = (l_loc > 0.0f) ? exp(m_loc - new_m) : 0.0f;
+                float w = exp(score - new_m);
+                m_loc = new_m;
+                l_loc = l_loc * alpha + w;
+                for (uint c = 0u; c < n_chunks; ++c) {
+                    uint d = c * 32u + lane;
+                    float vv = (d < p.head_dim) ? bf16_to_f32(v_ring[kv_base + ulong(d)]) : 0.0f;
+                    o_loc[c] = o_loc[c] * alpha + w * vv;
+                }
+            }
+        }
+
+        if (lane == 0u) {
+            sm_m[simd_id] = m_loc;
+            sm_l[simd_id] = l_loc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float m_glob = NEG_INF_SENTINEL;
+        for (uint st = 0u; st < 8u; ++st) {
+            if (sm_l[st] > 0.0f) {
+                m_glob = max(m_glob, sm_m[st]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float scale_s = (l_loc > 0.0f) ? exp(m_loc - m_glob) : 0.0f;
+        if (lane == 0u) {
+            sm_l[simd_id] = l_loc * scale_s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float l_glob = 0.0f;
+        for (uint st = 0u; st < 8u; ++st) {
+            l_glob += sm_l[st];
+        }
+        ulong ml_idx = ulong(qh) * ulong(p.n_splits) + ulong(sp);
+        if (tid == 0u) {
+            part_m[ml_idx] = (l_glob > 0.0f) ? m_glob : NEG_INF_SENTINEL;
+            part_l[ml_idx] = l_glob;
+        }
+        float inv_l = (l_glob > 0.0f && isfinite(l_glob)) ? (1.0f / l_glob) : 0.0f;
+        ulong o_base = ml_idx * ulong(p.head_dim);
+        for (uint c = 0u; c < n_chunks; ++c) {
+            sm_o[simd_id * 32u + lane] = o_loc[c] * scale_s;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (simd_id == 0u) {
+                uint d = c * 32u + lane;
+                if (d < p.head_dim) {
+                    float tot_o = 0.0f;
+                    for (uint st = 0u; st < 8u; ++st) {
+                        tot_o += sm_o[st * 32u + lane];
+                    }
+                    part_o[o_base + ulong(d)] = tot_o * inv_l;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
 "#,
     );
     s

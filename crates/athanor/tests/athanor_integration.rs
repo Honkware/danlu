@@ -2141,7 +2141,7 @@ async fn openai_stream_options_usage_and_anthropic_multiturn_tool_history() {
             "input": "ping now",
             "tools": [resp_tool],
             "tool_choice": { "type": "function", "name": "ping" },
-            "max_output_tokens": 128,
+            "max_output_tokens": 256,
             "temperature": 0.0
         }))
         .send()
@@ -2157,7 +2157,7 @@ async fn openai_stream_options_usage_and_anthropic_multiturn_tool_history() {
         .unwrap()
         .iter()
         .find(|item| item["type"] == "function_call")
-        .expect("expected function_call output item");
+        .unwrap_or_else(|| panic!("expected function_call output item, got r1={r1}"));
     assert_eq!(fc["name"], "ping");
     let call_id = fc["call_id"].as_str().expect("call_id");
     let fc_args: Value = serde_json::from_str(fc["arguments"].as_str().unwrap()).unwrap();

@@ -50,6 +50,8 @@ enum Command {
         #[arg(long)]
         schema: Option<String>,
         #[arg(long)]
+        raw: bool,
+        #[arg(long)]
         draft: Option<String>,
         #[arg(long)]
         offline: bool,
@@ -335,6 +337,7 @@ async fn main() -> Result<()> {
             max_tokens,
             temperature,
             schema,
+            raw,
             draft,
             offline,
             refresh,
@@ -373,6 +376,7 @@ async fn main() -> Result<()> {
                     strict_vram,
                     no_loop_guard,
                     no_spec,
+                    raw,
                     bench_ceiling: false,
                     thinking_budget,
                     suffix_corpus,
@@ -425,6 +429,7 @@ async fn main() -> Result<()> {
                     strict_vram,
                     no_loop_guard,
                     no_spec,
+                    raw: false,
                     bench_ceiling: false,
                     thinking_budget,
                     suffix_corpus,

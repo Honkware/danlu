@@ -2,7 +2,8 @@ use crate::engine::RuntimeError;
 use crate::metal::MetalKernels;
 use crate::metal::forward::{
     METAL_TOPK_PARTS_CAP, MetalPagedKvPool, MetalScratch, encode_gated_pair_prehad, encode_linear,
-    encode_lm_head_topk_into_offset, push_metal_ffn_bufs, push_metal_linear_bufs, tg_1d,
+    encode_lm_head_logits, encode_lm_head_topk_into_offset, push_metal_ffn_bufs,
+    push_metal_linear_bufs, tg_1d,
 };
 use crate::metal::weights::{
     MetalFfnWeights, MetalGatedPair, MetalLinear, MetalUnifiedWeights,
@@ -963,7 +964,11 @@ impl EagleMtpState {
         let softcap = cfg.final_logit_softcapping.unwrap_or(0.0);
         let topk = MTP_TOPK_SAMPLE.min(vocab).max(1);
 
-        if self.d2t.is_none() {
+        let fused_topk = matches!(
+            weights.lm_head,
+            MetalLinear::Bf16 { .. } | MetalLinear::Fp8 { .. } | MetalLinear::Nvfp4 { .. }
+        );
+        if self.d2t.is_none() && fused_topk {
             self.tok_buf.write_pod(0, &[prev_tok])?;
             let mut cmd = ctx.command_buffer_unretained()?;
             {
@@ -1021,6 +1026,74 @@ impl EagleMtpState {
                 let base = (i + 1) * stride_u32;
                 let conf = score_to_conf(&raw_scores[base..base + topk]);
                 draft.push((raw_ids[base], conf));
+            }
+            return Ok(draft);
+        }
+
+        if !fused_topk {
+            let mut draft = Vec::with_capacity(steps);
+            let mut cur_tok = prev_tok;
+            let mut logits = vec![0.0f32; vocab];
+            for i in 0..steps {
+                self.tok_buf.write_pod(0, &[cur_tok])?;
+                let (prev_h_buf, prev_h_off) = if i == 0 {
+                    (&scratch.x_res, prev_hidden_row * hidden * 2)
+                } else {
+                    (&self.h_state, 0)
+                };
+                let mut cmd = ctx.command_buffer_unretained()?;
+                {
+                    let mut enc = cmd.compute_encoder()?;
+                    self.encode_draft_step(
+                        &mut enc,
+                        kernels,
+                        weights,
+                        scratch,
+                        cfg,
+                        &self.tok_buf,
+                        0,
+                        prev_h_buf,
+                        prev_h_off,
+                        i,
+                    );
+                    encode_lm_head_logits(
+                        &mut enc,
+                        kernels,
+                        &scratch.dummy,
+                        &scratch.exl3_x_rot,
+                        &weights.lm_head,
+                        &scratch.x_norm,
+                        0,
+                        &scratch.lm_logits_dev,
+                        1,
+                        vocab,
+                        hidden,
+                        softcap,
+                    );
+                    enc.end();
+                }
+                cmd.commit_and_wait()?;
+                scratch.lm_logits_dev.read_pod(0, &mut logits)?;
+                let mut top: Vec<(f32, u32)> = Vec::with_capacity(topk + 1);
+                for (idx, &val) in logits.iter().enumerate() {
+                    let v = if val.is_finite() { val } else { f32::NEG_INFINITY };
+                    if top.len() < topk || v > top.last().map_or(f32::NEG_INFINITY, |x| x.0) {
+                        let pos = top
+                            .binary_search_by(|a| {
+                                v.total_cmp(&a.0).then_with(|| a.1.cmp(&(idx as u32)))
+                            })
+                            .unwrap_or_else(|e| e);
+                        top.insert(pos, (v, idx as u32));
+                        if top.len() > topk {
+                            top.pop();
+                        }
+                    }
+                }
+                let top_scores: Vec<f32> = top.iter().map(|&(s, _)| s).collect();
+                let top_id = top.first().map_or(cur_tok, |&(_, id)| id);
+                let mapped = self.map_draft_token(top_id);
+                draft.push((mapped, score_to_conf(&top_scores)));
+                cur_tok = mapped;
             }
             return Ok(draft);
         }

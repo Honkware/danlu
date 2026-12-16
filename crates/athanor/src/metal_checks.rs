@@ -269,8 +269,14 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "exl3_prep_wht128_bf16",
                 "exl3_prep_wht128_pair_bf16",
                 "exl3_prep_wht128_triple_bf16",
+                "exl3_prep_wht128_h16",
+                "exl3_prep_wht128_pair_h16",
+                "exl3_prep_wht128_triple_h16",
+                "rmsnorm_exl3_prep_wht128_h16",
+                "rmsnorm_exl3_prep_wht128_pair_h16",
                 "exl3_finish_wht128_svh",
                 "exl3_finish_gated_wht128_svh",
+                "exl3_finish_gated_silu_prep_down_h16",
                 "exl3_v12_gemv_k2_m0",
                 "exl3_v12_gemv_k2_m1",
                 "exl3_v12_gemv_k3_m0",
@@ -305,6 +311,19 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "exl3_v12_gemv_coal_k8_m0",
                 "exl3_v12_gemv_coal_k8_m1",
                 "exl3_v12_gemv_coal_generic",
+                "exl3_v12_gemv_coal_h16_k2_m0",
+                "exl3_v12_gemv_coal_h16_k2_m1",
+                "exl3_v12_gemv_coal_h16_k3_m0",
+                "exl3_v12_gemv_coal_h16_k3_m1",
+                "exl3_v12_gemv_coal_h16_k4_m0",
+                "exl3_v12_gemv_coal_h16_k4_m1",
+                "exl3_v12_gemv_coal_h16_k5_m0",
+                "exl3_v12_gemv_coal_h16_k5_m1",
+                "exl3_v12_gemv_coal_h16_k6_m0",
+                "exl3_v12_gemv_coal_h16_k6_m1",
+                "exl3_v12_gemv_coal_h16_k8_m0",
+                "exl3_v12_gemv_coal_h16_k8_m1",
+                "exl3_v12_gemv_coal_h16_generic",
                 "exl3_gated_coal",
                 "exl3_gated_coal_t1_k2_m0",
                 "exl3_gated_coal_t1_k2_m1",
@@ -319,7 +338,73 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "exl3_gated_coal_t1_k8_m0",
                 "exl3_gated_coal_t1_k8_m1",
                 "exl3_gated_coal_t1_generic",
+                "exl3_gated_coal_t1_interleaved_k2_m0",
+                "exl3_gated_coal_t1_interleaved_k2_m1",
+                "exl3_gated_coal_t1_interleaved_k3_m0",
+                "exl3_gated_coal_t1_interleaved_k3_m1",
+                "exl3_gated_coal_t1_interleaved_k4_m0",
+                "exl3_gated_coal_t1_interleaved_k4_m1",
+                "exl3_gated_coal_t1_interleaved_k5_m0",
+                "exl3_gated_coal_t1_interleaved_k5_m1",
+                "exl3_gated_coal_t1_interleaved_k6_m0",
+                "exl3_gated_coal_t1_interleaved_k6_m1",
+                "exl3_gated_coal_t1_interleaved_k8_m0",
+                "exl3_gated_coal_t1_interleaved_k8_m1",
                 "exl3_mma_few_coal",
+                "exl3_mma_few_coal_h16",
+                "exl3_gated_coal_interleaved_mt",
+                "exl3_v12_gemm_coal_h16_t4_k2_m0",
+                "exl3_v12_gemm_coal_h16_t4_k2_m1",
+                "exl3_v12_gemm_coal_h16_t4_k3_m0",
+                "exl3_v12_gemm_coal_h16_t4_k3_m1",
+                "exl3_v12_gemm_coal_h16_t4_k4_m0",
+                "exl3_v12_gemm_coal_h16_t4_k4_m1",
+                "exl3_v12_gemm_coal_h16_t4_k5_m0",
+                "exl3_v12_gemm_coal_h16_t4_k5_m1",
+                "exl3_v12_gemm_coal_h16_t4_k6_m0",
+                "exl3_v12_gemm_coal_h16_t4_k6_m1",
+                "exl3_v12_gemm_coal_h16_t4_k8_m0",
+                "exl3_v12_gemm_coal_h16_t4_k8_m1",
+                "exl3_v12_gemm_coal_h16_t4_generic",
+                "exl3_v12_gemm_coal_h16_t8_k2_m0",
+                "exl3_v12_gemm_coal_h16_t8_k2_m1",
+                "exl3_v12_gemm_coal_h16_t8_k3_m0",
+                "exl3_v12_gemm_coal_h16_t8_k3_m1",
+                "exl3_v12_gemm_coal_h16_t8_k4_m0",
+                "exl3_v12_gemm_coal_h16_t8_k4_m1",
+                "exl3_v12_gemm_coal_h16_t8_k5_m0",
+                "exl3_v12_gemm_coal_h16_t8_k5_m1",
+                "exl3_v12_gemm_coal_h16_t8_k6_m0",
+                "exl3_v12_gemm_coal_h16_t8_k6_m1",
+                "exl3_v12_gemm_coal_h16_t8_k8_m0",
+                "exl3_v12_gemm_coal_h16_t8_k8_m1",
+                "exl3_v12_gemm_coal_h16_t8_generic",
+                "exl3_gated_coal_interleaved_t4_k2_m0",
+                "exl3_gated_coal_interleaved_t4_k2_m1",
+                "exl3_gated_coal_interleaved_t4_k3_m0",
+                "exl3_gated_coal_interleaved_t4_k3_m1",
+                "exl3_gated_coal_interleaved_t4_k4_m0",
+                "exl3_gated_coal_interleaved_t4_k4_m1",
+                "exl3_gated_coal_interleaved_t4_k5_m0",
+                "exl3_gated_coal_interleaved_t4_k5_m1",
+                "exl3_gated_coal_interleaved_t4_k6_m0",
+                "exl3_gated_coal_interleaved_t4_k6_m1",
+                "exl3_gated_coal_interleaved_t4_k8_m0",
+                "exl3_gated_coal_interleaved_t4_k8_m1",
+                "exl3_gated_coal_interleaved_t4_generic",
+                "exl3_gated_coal_interleaved_t8_k2_m0",
+                "exl3_gated_coal_interleaved_t8_k2_m1",
+                "exl3_gated_coal_interleaved_t8_k3_m0",
+                "exl3_gated_coal_interleaved_t8_k3_m1",
+                "exl3_gated_coal_interleaved_t8_k4_m0",
+                "exl3_gated_coal_interleaved_t8_k4_m1",
+                "exl3_gated_coal_interleaved_t8_k5_m0",
+                "exl3_gated_coal_interleaved_t8_k5_m1",
+                "exl3_gated_coal_interleaved_t8_k6_m0",
+                "exl3_gated_coal_interleaved_t8_k6_m1",
+                "exl3_gated_coal_interleaved_t8_k8_m0",
+                "exl3_gated_coal_interleaved_t8_k8_m1",
+                "exl3_gated_coal_interleaved_t8_generic",
             ]
             .as_slice(),
         ),
@@ -386,6 +471,8 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             [
                 "mla_absorb_q_bf16",
                 "mla_latent_decode_bf16",
+                "mla_latent_decode_splitk_stage1",
+                "mla_latent_decode_splitk_reduce",
                 "mla_project_v_bf16",
                 "quest_update_page_bounds_bf16",
                 "quest_append_unrotated_bounds_bf16",
@@ -395,6 +482,7 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "swa_qk_norm_rope_ring_write_bf16",
                 "swa_qk_norm_rope_tree_write_bf16",
                 "paged_gqa_swa_ring_decode",
+                "paged_gqa_swa_ring_decode_splitk_stage1",
                 "paged_gqa_swa_ring_prefill",
                 "paged_gqa_swa_ring_tree_verify",
                 "mla_kv_rope_append_bf16",
@@ -5897,6 +5985,55 @@ fn cell_mla_quest_parity() -> Result<(), String> {
         out_v_dev.read_pod(0, &mut out_v_u16).map_err(|e| e.to_string())?;
         let out_v_f32: Vec<f32> = out_v_u16.iter().copied().map(bf16_bits_to_f32).collect();
         compare_vectors("flash_mla_decode_bf16", &out_v_f32, &mla_ref, 0.999, Some(0.05))?;
+
+        // Split-K FlashMLA parity vs CPU reference across 4 splits.
+        let n_splits = 4usize;
+        let part_o = ctx.alloc_zeroed(num_heads * n_splits * d_kv_lora * 4).map_err(|e| e.to_string())?;
+        let part_m = ctx.alloc_zeroed(num_heads * n_splits * 4).map_err(|e| e.to_string())?;
+        let part_l = ctx.alloc_zeroed(num_heads * n_splits * 4).map_err(|e| e.to_string())?;
+        let out_lat_sk = ctx.alloc_zeroed(num_heads * d_kv_lora * 4).map_err(|e| e.to_string())?;
+        let out_v_sk = ctx.alloc_zeroed(num_heads * d_v * 2).map_err(|e| e.to_string())?;
+        let mla_sk_p = MslMlaParams {
+            _pad0: n_splits as u32,
+            ..mla_p
+        };
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.mla_latent_decode_splitk_stage1);
+            enc.set_buffer(0, &q_abs_dev, 0);
+            enc.set_buffer(1, &q_rope_dev, 0);
+            enc.set_buffer(2, &latent_dev, 0);
+            enc.set_buffer(3, &part_o, 0);
+            enc.set_buffer(4, &part_m, 0);
+            enc.set_buffer(5, &part_l, 0);
+            enc.set_bytes(6, &mla_sk_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(num_heads, n_splits), MtlSize::grid_1d(256));
+
+            enc.set_pipeline(&kernels.mla_latent_decode_splitk_reduce);
+            enc.set_buffer(0, &part_o, 0);
+            enc.set_buffer(1, &part_m, 0);
+            enc.set_buffer(2, &part_l, 0);
+            enc.set_buffer(3, &out_lat_sk, 0);
+            enc.set_bytes(4, &mla_sk_p);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(num_heads), MtlSize::grid_1d(256));
+
+            enc.set_pipeline(&kernels.mla_project_v_bf16);
+            enc.set_buffer(0, &out_lat_sk, 0);
+            enc.set_buffer(1, &w_uv_dev, 0);
+            enc.set_buffer(2, &out_v_sk, 0);
+            enc.set_bytes(3, &mla_p);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_2d(d_v.div_ceil(4), num_heads),
+                MtlSize::grid_1d(128),
+            );
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+        let mut out_v_sk_u16 = vec![0u16; num_heads * d_v];
+        out_v_sk.read_pod(0, &mut out_v_sk_u16).map_err(|e| e.to_string())?;
+        let out_v_sk_f32: Vec<f32> = out_v_sk_u16.iter().copied().map(bf16_bits_to_f32).collect();
+        compare_vectors("flash_mla_decode_splitk_bf16", &out_v_sk_f32, &mla_ref, 0.999, Some(0.05))?;
     }
 
     // Subcheck B & C: Quest page bounds + upper-bound scoring + needle recall + sparse paged GQA decode.
@@ -6335,6 +6472,62 @@ fn cell_mla_quest_parity() -> Result<(), String> {
             }
         }
         compare_vectors("paged_gqa_swa_ring_prefill", &swa_got, &swa_ref, 0.999, Some(0.02))?;
+
+        // Verify Split-K SWA ring decode matches last prefill position.
+        let n_splits = 4usize;
+        let part_o = ctx.alloc_zeroed(n_h * n_splits * hd * 4).map_err(|e| e.to_string())?;
+        let part_m = ctx.alloc_zeroed(n_h * n_splits * 4).map_err(|e| e.to_string())?;
+        let part_l = ctx.alloc_zeroed(n_h * n_splits * 4).map_err(|e| e.to_string())?;
+        let out_sk = ctx.alloc_zeroed(n_h * hd * 2).map_err(|e| e.to_string())?;
+        let q_last_b = q_pre_b[(pre_t - 1) * n_h * hd..pre_t * n_h * hd].to_vec();
+        let q_last_dev = ctx.upload_pod(&q_last_b).map_err(|e| e.to_string())?;
+        let ring_cap_u32 = ring_cap as u32;
+        let swa_sk_p = MslSdpa2PassParams {
+            t_count: 1,
+            num_heads: n_h as u32,
+            num_kv_heads: n_kv as u32,
+            head_dim: hd as u32,
+            pos_start: (pre_t - 1) as u32,
+            sliding_window: win as u32,
+            n_splits: n_splits as u32,
+            _pad0: 0,
+            scale,
+            softcap: 0.0,
+        };
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.paged_gqa_swa_ring_decode_splitk_stage1);
+            enc.set_buffer(0, &q_last_dev, 0);
+            enc.set_buffer(1, &k_ring, 0);
+            enc.set_buffer(2, &v_ring, 0);
+            enc.set_buffer(3, &part_o, 0);
+            enc.set_buffer(4, &part_m, 0);
+            enc.set_buffer(5, &part_l, 0);
+            enc.set_bytes(6, &swa_sk_p);
+            enc.set_bytes(7, &ring_cap_u32);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_h, n_splits), MtlSize::grid_1d(256));
+
+            enc.set_pipeline(&kernels.sdpa_vector_2pass_reduce);
+            enc.set_buffer(0, &part_o, 0);
+            enc.set_buffer(1, &part_m, 0);
+            enc.set_buffer(2, &part_l, 0);
+            enc.set_buffer(3, &out_sk, 0);
+            enc.set_bytes(4, &swa_sk_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_h, 1), MtlSize::grid_1d(256));
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+        let mut sk_u16 = vec![0u16; n_h * hd];
+        out_sk.read_pod(0, &mut sk_u16).map_err(|e| e.to_string())?;
+        let sk_got: Vec<f32> = sk_u16.into_iter().map(bf16_bits_to_f32).collect();
+        compare_vectors(
+            "paged_gqa_swa_ring_decode_splitk",
+            &sk_got,
+            &swa_ref[(pre_t - 1) * n_h * hd..],
+            0.999,
+            Some(0.02),
+        )?;
     }
 
     // Subcheck E: Multi-token FlashMLA causal prefill (split_q + kv_rope_append + absorb_q_batch + latent_prefill + project_v_batch).

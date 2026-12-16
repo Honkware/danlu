@@ -168,6 +168,7 @@ pub enum MetalGatedPair {
         gate_cb_id: u32,
         up_k_bits: u32,
         up_cb_id: u32,
+        interleaved_trellis: bool,
     },
     Q4K {
         w: MetalBuffer,
@@ -998,6 +999,38 @@ pub(crate) fn transpose_exl3_trellis_tk_to_tn(
     Ok(out)
 }
 
+pub(crate) fn interleave_exl3_gate_up_trellis_tn(
+    gate_tk: &[u8],
+    up_tk: &[u8],
+    inter: usize,
+    cols: usize,
+    k_bits: u32,
+) -> Result<Vec<u8>, RuntimeError> {
+    let n_tiles = inter / 16;
+    let k_tiles = cols / 16;
+    let tile_bytes = (k_bits as usize) * 8 * 4;
+    let expect = n_tiles * k_tiles * tile_bytes;
+    if gate_tk.len() != expect || up_tk.len() != expect {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "EXL3 gate/up trellis byte len ({}, {}) != expected {} for {inter}x{cols} {k_bits}-bit",
+            gate_tk.len(),
+            up_tk.len(),
+            expect
+        )));
+    }
+    let mut out = vec![0u8; 2 * expect];
+    for tn in 0..n_tiles {
+        for tk in 0..k_tiles {
+            let src = (tk * n_tiles + tn) * tile_bytes;
+            let dst = ((tn * k_tiles + tk) * 2) * tile_bytes;
+            out[dst..dst + tile_bytes].copy_from_slice(&gate_tk[src..src + tile_bytes]);
+            out[dst + tile_bytes..dst + 2 * tile_bytes]
+                .copy_from_slice(&up_tk[src..src + tile_bytes]);
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn try_split_raw_exl3_interleaved_head_halves(
     mat: &DecodedMatrix,
     num_heads: usize,
@@ -1356,6 +1389,27 @@ pub(crate) fn upload_metal_gated_pair_with_gguf(
     {
         validate_exl3_dims(inter, cols, *g_kb, *g_cb)?;
         validate_exl3_dims(inter, cols, *u_kb, *u_cb)?;
+        let can_interleave = *g_kb == *u_kb
+            && *g_cb == *u_cb
+            && matches!(*g_kb, 2 | 3 | 4 | 5 | 6 | 8);
+        if can_interleave {
+            let gu_tn = interleave_exl3_gate_up_trellis_tn(g_tr, u_tr, inter, cols, *g_kb)?;
+            return Ok(MetalGatedPair::Exl3 {
+                gate_trellis: ctx.upload_bytes(&gu_tn)?,
+                gate_suh: ctx.upload_bytes(g_su)?,
+                gate_svh: ctx.upload_bytes(g_sv)?,
+                up_trellis: ctx.alloc_zeroed(16)?,
+                up_suh: ctx.upload_bytes(u_su)?,
+                up_svh: ctx.upload_bytes(u_sv)?,
+                inter: inter as u32,
+                cols: cols as u32,
+                gate_k_bits: *g_kb,
+                gate_cb_id: *g_cb,
+                up_k_bits: *u_kb,
+                up_cb_id: *u_cb,
+                interleaved_trellis: true,
+            });
+        }
         let g_tn = transpose_exl3_trellis_tk_to_tn(g_tr, inter, cols, *g_kb)?;
         let u_tn = transpose_exl3_trellis_tk_to_tn(u_tr, inter, cols, *u_kb)?;
         return Ok(MetalGatedPair::Exl3 {
@@ -1371,6 +1425,7 @@ pub(crate) fn upload_metal_gated_pair_with_gguf(
             gate_cb_id: *g_cb,
             up_k_bits: *u_kb,
             up_cb_id: *u_cb,
+            interleaved_trellis: false,
         });
     }
     let (gate, up) = if allow_native_gguf && inter < 32768 && cols >= 256 && cols.is_multiple_of(256)
