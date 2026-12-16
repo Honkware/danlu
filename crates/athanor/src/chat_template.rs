@@ -14,6 +14,7 @@ pub enum ChatTemplateFamily {
     Llama3,
     Mistral,
     Gemma,
+    Glm,
     Generic,
 }
 
@@ -79,8 +80,12 @@ fn inspect_template_text(raw: &str) -> Option<ChatTemplateFamily> {
         Some(ChatTemplateFamily::ChatMl)
     } else if raw.contains("<|start_header_id|>") {
         Some(ChatTemplateFamily::Llama3)
-    } else if raw.contains("<start_of_turn>") {
+    } else if raw.contains("<start_of_turn>") || raw.contains("<|turn>") {
         Some(ChatTemplateFamily::Gemma)
+    } else if raw.contains("[gMASK]<sop>")
+        || (raw.contains("<|user|>") && raw.contains("<|assistant|>"))
+    {
+        Some(ChatTemplateFamily::Glm)
     } else if raw.contains("[INST]") {
         Some(ChatTemplateFamily::Mistral)
     } else {
@@ -143,12 +148,11 @@ pub fn detect_template_family(
 
     match cfg.model_type.to_ascii_lowercase().as_str() {
         "qwen2" | "qwen2_moe" | "qwen3" | "qwen3_moe" | "qwen3_next" | "qwen35"
-        | "qwen35moe" | "qwen3_5" | "qwen4_moe" | "qwen4_moe_text" | "deepseek_v2"
-        | "deepseek_v3" | "yi" | "internlm2" => {
-            ChatTemplateFamily::ChatMl
-        }
+        | "qwen35moe" | "qwen3_5" | "qwen4_moe" | "qwen4_moe_text" | "qwen4exp"
+        | "deepseek_v2" | "deepseek_v3" | "yi" | "internlm2" => ChatTemplateFamily::ChatMl,
         "llama" | "llama3" => ChatTemplateFamily::Llama3,
         "mistral" | "mixtral" => ChatTemplateFamily::Mistral,
+        "glm" | "glm4" | "glm4_moe" | "chatglm" => ChatTemplateFamily::Glm,
         other if other.starts_with("gemma") => ChatTemplateFamily::Gemma,
         _ => ChatTemplateFamily::Generic,
     }
@@ -253,6 +257,98 @@ fn strftime_now(fmt: String) -> String {
         .replace("%T", &format!("{hour:02}:{minute:02}:{second:02}"))
 }
 
+fn filter_dictsort(
+    val: minijinja::Value,
+) -> Result<Vec<(minijinja::Value, minijinja::Value)>, minijinja::Error> {
+    let mut pairs = Vec::new();
+    if let Ok(iter) = val.try_iter() {
+        for k in iter {
+            if let Ok(v) = val.get_item(&k) {
+                pairs.push((k, v));
+            }
+        }
+    }
+    pairs.sort_by_key(|a| a.0.to_string());
+    Ok(pairs)
+}
+
+fn jinja_value_to_json(val: &minijinja::Value) -> Value {
+    use minijinja::value::ValueKind;
+    match val.kind() {
+        ValueKind::Undefined | ValueKind::None => Value::Null,
+        ValueKind::Bool => Value::Bool(val.is_true()),
+        ValueKind::Number => {
+            if let Some(i) = val.as_i64() {
+                Value::from(i)
+            } else if let Ok(u) = u64::try_from(val.clone()) {
+                Value::from(u)
+            } else if let Ok(f) = f64::try_from(val.clone()) {
+                serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
+            } else {
+                Value::Null
+            }
+        }
+        ValueKind::String => Value::String(val.as_str().unwrap_or_default().to_string()),
+        ValueKind::Bytes => Value::String(
+            String::from_utf8_lossy(val.as_bytes().unwrap_or_default()).into_owned(),
+        ),
+        ValueKind::Seq | ValueKind::Iterable => {
+            let mut items = Vec::new();
+            if let Ok(iter) = val.try_iter() {
+                for item in iter {
+                    items.push(jinja_value_to_json(&item));
+                }
+            }
+            Value::Array(items)
+        }
+        ValueKind::Map => {
+            let mut map = serde_json::Map::new();
+            if let Ok(iter) = val.try_iter() {
+                for k in iter {
+                    if let Ok(v) = val.get_item(&k) {
+                        map.insert(k.to_string(), jinja_value_to_json(&v));
+                    }
+                }
+            }
+            Value::Object(map)
+        }
+        _ => Value::String(val.to_string()),
+    }
+}
+
+fn filter_tojson_compat(
+    val: minijinja::Value,
+    kwargs: minijinja::value::Kwargs,
+) -> Result<String, minijinja::Error> {
+    let indent_val: Option<minijinja::Value> = kwargs.get("indent").ok();
+    let _ensure_ascii: Option<bool> = kwargs.get("ensure_ascii").ok(); // ignore: Rust serde_json outputs valid UTF-8 cleanly.
+    kwargs.assert_all_used()?;
+    let json_val = jinja_value_to_json(&val);
+    let indent = indent_val.and_then(|v| {
+        if let Some(n) = v.as_usize() {
+            Some(n)
+        } else if v.is_true() {
+            Some(2)
+        } else {
+            None
+        }
+    });
+    if let Some(ind) = indent {
+        let pad = vec![b' '; ind];
+        let mut buf = Vec::new();
+        let fmt = serde_json::ser::PrettyFormatter::with_indent(&pad);
+        let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
+        serde::Serialize::serialize(&json_val, &mut ser).map_err(|e| {
+            minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
+        })?;
+        Ok(String::from_utf8(buf).unwrap_or_default())
+    } else {
+        serde_json::to_string(&json_val).map_err(|e| {
+            minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
+        })
+    }
+}
+
 fn chat_jinja_env() -> &'static Environment<'static> {
     static ENV: OnceLock<Environment<'static>> = OnceLock::new();
     ENV.get_or_init(|| {
@@ -269,6 +365,8 @@ fn chat_jinja_env() -> &'static Environment<'static> {
         env.set_unknown_method_callback(unknown_method_callback);
         env.add_function("raise_exception", raise_exception);
         env.add_function("strftime_now", strftime_now);
+        env.add_filter("dictsort", filter_dictsort);
+        env.add_filter("tojson", filter_tojson_compat);
         env
     })
 }
@@ -662,12 +760,47 @@ pub fn render_chat_prompt(
 
 pub fn stop_strings(family: ChatTemplateFamily) -> &'static [&'static str] {
     match family {
-        ChatTemplateFamily::ChatMl => &["<|im_end|>"],
+        ChatTemplateFamily::ChatMl => &["<|im_end|>", "<|endoftext|>"],
         ChatTemplateFamily::Llama3 => &["<|eot_id|>"],
         ChatTemplateFamily::Mistral => &["</s>"],
-        ChatTemplateFamily::Gemma => &["<end_of_turn>"],
+        ChatTemplateFamily::Gemma => &["<end_of_turn>", "<turn|>"],
+        ChatTemplateFamily::Glm => &["<|user|>", "<|endoftext|>", "<|observation|>"],
         ChatTemplateFamily::Generic => &[],
     }
+}
+
+pub fn encode_prompt_without_double_bos(
+    tok: &athanor_quant::Tokenizer,
+    prompt_str: &str,
+) -> Vec<u32> {
+    let without_bos = tok.encode(prompt_str, false);
+    if let Some(bos) = tok.bos_id()
+        && without_bos.first().copied() != Some(bos)
+    {
+        return tok.encode(prompt_str, true);
+    }
+    without_bos
+}
+
+pub fn prepare_run_prompt(
+    tmpl: &ResolvedChatTemplate,
+    user_prompt: &str,
+    raw: bool,
+    thinking_budget: Option<usize>,
+) -> String {
+    if raw {
+        return user_prompt.to_string();
+    }
+    render_chat_prompt(
+        tmpl,
+        &[ChatMessage::text("user", user_prompt)],
+        &ChatRenderOptions {
+            tools: None,
+            enable_thinking: thinking_budget.map(|b| b > 0),
+            reasoning_effort: None,
+            add_generation_prompt: true,
+        },
+    )
 }
 
 fn render_fallback_message_body(msg: &ChatMessage) -> String {
@@ -842,6 +975,24 @@ pub fn format_chat_prompt(
             }
             prompt.push_str("<start_of_turn>model\n");
         }
+        ChatTemplateFamily::Glm => {
+            prompt.push_str("[gMASK]<sop>");
+            for msg in &prepared {
+                let role = if msg.role.eq_ignore_ascii_case("developer") {
+                    "system"
+                } else {
+                    msg.role.as_str()
+                };
+                prompt.push_str("<|");
+                prompt.push_str(role);
+                prompt.push_str("|>\n");
+                prompt.push_str(&msg.content);
+                if !msg.content.ends_with('\n') {
+                    prompt.push('\n');
+                }
+            }
+            prompt.push_str("<|assistant|>\n");
+        }
         ChatTemplateFamily::Generic => {
             for msg in &prepared {
                 prompt.push_str("<|");
@@ -924,7 +1075,10 @@ mod tests {
             "<|im_start|>system\nBe concise.\n\nAvailable tools:\n[{\"name\":\"check\"}]<|im_end|>\n"
         ));
         assert!(chatml.ends_with("<|im_start|>assistant\n"));
-        assert_eq!(stop_strings(ChatTemplateFamily::ChatMl), &["<|im_end|>"]);
+        assert_eq!(
+            stop_strings(ChatTemplateFamily::ChatMl),
+            &["<|im_end|>", "<|endoftext|>"]
+        );
 
         let llama3 = format_chat_prompt(ChatTemplateFamily::Llama3, &msgs, None);
         assert!(!llama3.contains("<|begin_of_text|>"));
@@ -947,7 +1101,20 @@ mod tests {
             gemma,
             "<start_of_turn>user\nBe concise.\n\nAvailable tools:\n[{\"name\":\"check\"}]\n\nHello<end_of_turn>\n<start_of_turn>model\nHi!<end_of_turn>\n<start_of_turn>user\nCall check<end_of_turn>\n<start_of_turn>model\n"
         );
-        assert_eq!(stop_strings(ChatTemplateFamily::Gemma), &["<end_of_turn>"]);
+        assert_eq!(
+            stop_strings(ChatTemplateFamily::Gemma),
+            &["<end_of_turn>", "<turn|>"]
+        );
+
+        let glm = format_chat_prompt(ChatTemplateFamily::Glm, &msgs, None);
+        assert_eq!(
+            glm,
+            "[gMASK]<sop><|system|>\nBe concise.\n<|user|>\nHello\n<|assistant|>\nHi!\n<|user|>\nCall check\n<|assistant|>\n"
+        );
+        assert_eq!(
+            stop_strings(ChatTemplateFamily::Glm),
+            &["<|user|>", "<|endoftext|>", "<|observation|>"]
+        );
 
         let generic = format_chat_prompt(ChatTemplateFamily::Generic, &msgs, None);
         assert_eq!(
@@ -1380,5 +1547,244 @@ mod tests {
         assert!(rendered.starts_with("<|system|>Lead rule.<|end|>"));
         assert!(rendered.contains("[System context]\nUpdated workspace rule.\n[/System context]\n\nContinue"));
         assert!(!rendered.contains("<|developer|>"));
+    }
+
+    #[test]
+    fn frontier_models_template_detection_stop_tokens_and_zero_double_bos() {
+        use athanor_quant::Tokenizer;
+
+        // 1. RadixArk/Qwen4-35B-A3B-NVFP4 & unsloth/Qwen4-35B-A3B-GGUF
+        let qwen4_cfg = sample_cfg("qwen4_moe");
+        let qwen4_nvfp4_tc = json!({ "chat_template": "", "eos_token": "<|im_end|>" }).to_string();
+        let qwen4_tmpl = resolve_chat_template(&qwen4_cfg, Some(&qwen4_nvfp4_tc), None, None);
+        assert_eq!(qwen4_tmpl.family, ChatTemplateFamily::ChatMl);
+        let qwen4_rendered = prepare_run_prompt(&qwen4_tmpl, "Write a script", false, None);
+        assert_eq!(
+            qwen4_rendered,
+            "<|im_start|>user\nWrite a script<|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert_eq!(
+            prepare_run_prompt(&qwen4_tmpl, "Write a script", true, None),
+            "Write a script"
+        );
+        assert_eq!(
+            stop_strings(qwen4_tmpl.family),
+            &["<|im_end|>", "<|endoftext|>"]
+        );
+
+        let qwen4_exp_cfg = sample_cfg("qwen4exp");
+        assert_eq!(
+            detect_template_family(&qwen4_exp_cfg, None),
+            ChatTemplateFamily::ChatMl
+        );
+
+        // 2. turboderp/Qwen3.8-27B-exl3 (qwen3_5 ChatML with thinking toggle)
+        let qwen38_jinja = concat!(
+            "{%- for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor %}",
+            "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}",
+            "{%- if enable_thinking is defined and enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}",
+            "{%- else %}{{- '<think>\n' }}{%- endif %}{%- endif %}"
+        );
+        let qwen38_tmpl =
+            resolve_chat_template(&sample_cfg("qwen3_5"), None, None, Some(qwen38_jinja));
+        assert_eq!(qwen38_tmpl.family, ChatTemplateFamily::ChatMl);
+        assert!(
+            prepare_run_prompt(&qwen38_tmpl, "hi", false, Some(256))
+                .ends_with("<|im_start|>assistant\n<think>\n")
+        );
+        assert!(
+            prepare_run_prompt(&qwen38_tmpl, "hi", false, Some(0))
+                .ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        );
+
+        // 3. unsloth/gemma-4-26B-A4B-it-GGUF (<|turn>, <turn|>, <|channel>thought, bos_id without double BOS)
+        let gemma4_jinja = concat!(
+            "{{- bos_token -}}",
+            "{%- if tools %}{%- for k, v in tools[0].function.parameters | dictsort %}{{ k }}{%- endfor %}{%- endif -%}",
+            "{%- for m in messages -%}{{- '<|turn>' + m.role + '\n' + m.content + '<turn|>\n' -}}{%- endfor -%}",
+            "{%- if add_generation_prompt -%}{{- '<|turn>model\n' -}}",
+            "{%- if not enable_thinking -%}{{- '<|channel>thought\n<channel|>' -}}{%- endif -%}{%- endif -%}"
+        );
+        let gemma4_hf_tc = json!({ "bos_token": "<bos>", "eos_token": "<turn|>" }).to_string();
+        let gemma4_tmpl = resolve_chat_template(
+            &sample_cfg("gemma4"),
+            Some(&gemma4_hf_tc),
+            Some(gemma4_jinja),
+            None,
+        );
+        assert_eq!(gemma4_tmpl.family, ChatTemplateFamily::Gemma);
+        assert_eq!(
+            stop_strings(gemma4_tmpl.family),
+            &["<end_of_turn>", "<turn|>"]
+        );
+        let gemma4_think = prepare_run_prompt(&gemma4_tmpl, "hi", false, Some(128));
+        assert!(gemma4_think.starts_with("<bos><|turn>user\nhi<turn|>\n"));
+        assert!(gemma4_think.ends_with("<|turn>model\n"));
+        let gemma4_nothink = prepare_run_prompt(&gemma4_tmpl, "hi", false, Some(0));
+        assert!(gemma4_nothink.ends_with("<|turn>model\n<|channel>thought\n<channel|>"));
+
+        let gemma4_tok_json = json!({
+            "version": "1.0",
+            "model": {
+                "type": "BPE",
+                "vocab": { "<unk>": 0, "<bos>": 2, "h": 3, "i": 4, "<|turn>": 5, "<turn|>": 6, "user": 7, "\n": 8, "model": 9 },
+                "merges": []
+            },
+            "added_tokens": [
+                { "id": 2, "content": "<bos>", "special": true },
+                { "id": 5, "content": "<|turn>", "special": true },
+                { "id": 6, "content": "<turn|>", "special": true }
+            ]
+        })
+        .to_string();
+        let gemma4_tok = Tokenizer::from_hf_json(&gemma4_tok_json).unwrap();
+        let gemma4_ids = encode_prompt_without_double_bos(&gemma4_tok, &gemma4_think);
+        assert_eq!(gemma4_ids[0], 2);
+        assert_ne!(gemma4_ids.get(1).copied(), Some(2));
+        // GGUF template with empty bos_token string prepends exactly one BOS id.
+        let gemma4_gguf_tmpl =
+            resolve_chat_template(&sample_cfg("gemma4"), None, Some(gemma4_jinja), None);
+        let gemma4_gguf_prompt = prepare_run_prompt(&gemma4_gguf_tmpl, "hi", false, Some(128));
+        let gemma4_gguf_ids = encode_prompt_without_double_bos(&gemma4_tok, &gemma4_gguf_prompt);
+        assert_eq!(gemma4_gguf_ids[0], 2);
+        assert_ne!(gemma4_gguf_ids.get(1).copied(), Some(2));
+
+        // 4. unsloth/GLM-4.7-Flash-GGUF ([gMASK]<sop><|user|>...<|assistant|>, deepseek_v2 arch)
+        let glm_jinja = concat!(
+            "[gMASK]<sop>{%- if tools -%}{% for t in tools %}{{ t | tojson(ensure_ascii=False) }}{% endfor %}{%- endif -%}",
+            "{%- for m in messages -%}",
+            "{%- if m.role == 'user' -%}<|user|>{{ m.content }}{%- endif -%}",
+            "{%- endfor -%}",
+            "{%- if add_generation_prompt -%}<|assistant|>{{- '</think>' if (enable_thinking is defined and not enable_thinking) else '<think>' -}}{%- endif -%}"
+        );
+        let glm_tmpl =
+            resolve_chat_template(&sample_cfg("deepseek_v2"), None, Some(glm_jinja), None);
+        assert_eq!(glm_tmpl.family, ChatTemplateFamily::Glm);
+        assert_eq!(
+            stop_strings(glm_tmpl.family),
+            &["<|user|>", "<|endoftext|>", "<|observation|>"]
+        );
+        let glm_rendered = prepare_run_prompt(&glm_tmpl, "hi", false, None);
+        assert_eq!(glm_rendered, "[gMASK]<sop><|user|>hi<|assistant|><think>");
+        let glm_nothink = prepare_run_prompt(&glm_tmpl, "hi", false, Some(0));
+        assert_eq!(glm_nothink, "[gMASK]<sop><|user|>hi<|assistant|></think>");
+        let glm_with_tools = render_chat_prompt(
+            &glm_tmpl,
+            &[ChatMessage::text("user", "hi")],
+            &ChatRenderOptions {
+                tools: Some(&[json!({"name": "ping"})]),
+                ..ChatRenderOptions::default()
+            },
+        );
+        assert!(glm_with_tools.contains("\"name\":\"ping\""));
+
+        let glm_gguf_path = std::env::temp_dir().join(format!(
+            "athanor_glm_ct_tok_{}.gguf",
+            std::process::id()
+        ));
+        let glm_vocab = [
+            "<|endoftext|>",
+            "[gMASK]",
+            "<sop>",
+            "<|user|>",
+            "<|assistant|>",
+            "<think>",
+            "h",
+            "i",
+        ];
+        // token_type: 3=CONTROL (hidden on decode), 4=USER_DEFINED (visible on decode), 1=NORMAL
+        let glm_token_types = vec![3u32, 3, 3, 3, 3, 4, 1, 1];
+        athanor_quant::checkpoint::write_gguf_file_with_arrays(
+            &glm_gguf_path,
+            &[
+                (
+                    "general.architecture",
+                    athanor_ir::model::GgufMetaValue::String("llama".into()),
+                ),
+                (
+                    "tokenizer.ggml.bos_token_id",
+                    athanor_ir::model::GgufMetaValue::U32(1),
+                ),
+                (
+                    "tokenizer.ggml.eos_token_id",
+                    athanor_ir::model::GgufMetaValue::U32(0),
+                ),
+                (
+                    "tokenizer.ggml.token_type",
+                    athanor_ir::model::GgufMetaValue::U32Array(glm_token_types),
+                ),
+            ],
+            &[("tokenizer.ggml.tokens", &glm_vocab)],
+            &[(
+                "dummy",
+                athanor_quant::GgmlType::F32,
+                &[4],
+                &[0u8; 16],
+            )],
+        )
+        .unwrap();
+        let glm_ar = athanor_quant::checkpoint::GgufArchive::open(&glm_gguf_path).unwrap();
+        let glm_tok = Tokenizer::from_gguf(&glm_ar).unwrap();
+        let _ = std::fs::remove_file(&glm_gguf_path); // ignore: cleanup temp GGUF tokenizer file.
+        let glm_ids = encode_prompt_without_double_bos(&glm_tok, &glm_rendered);
+        assert_eq!(glm_ids, vec![1, 2, 3, 6, 7, 4, 5]);
+        assert_eq!(glm_tok.decode(&glm_ids), "hi<think>");
+
+        // Gemma-4 GGUF token_type check: <|turn> & <turn|> are control(3), <|channel> & <channel|> are user_defined(4).
+        let gemma4_gguf_path = std::env::temp_dir().join(format!(
+            "athanor_gemma4_ct_tok_{}.gguf",
+            std::process::id()
+        ));
+        let gemma4_vocab = [
+            "<eos>",
+            "<bos>",
+            "<|turn>",
+            "<turn|>",
+            "<|channel>",
+            "<channel|>",
+            "\n",
+            "h",
+            "i",
+        ];
+        let gemma4_token_types = vec![3u32, 3, 3, 3, 4, 4, 1, 1, 1];
+        athanor_quant::checkpoint::write_gguf_file_with_arrays(
+            &gemma4_gguf_path,
+            &[
+                (
+                    "general.architecture",
+                    athanor_ir::model::GgufMetaValue::String("gemma4".into()),
+                ),
+                (
+                    "tokenizer.ggml.bos_token_id",
+                    athanor_ir::model::GgufMetaValue::U32(1),
+                ),
+                (
+                    "tokenizer.ggml.eos_token_id",
+                    athanor_ir::model::GgufMetaValue::U32(3),
+                ),
+                (
+                    "tokenizer.ggml.token_type",
+                    athanor_ir::model::GgufMetaValue::U32Array(gemma4_token_types),
+                ),
+            ],
+            &[("tokenizer.ggml.tokens", &gemma4_vocab)],
+            &[(
+                "dummy",
+                athanor_quant::GgmlType::F32,
+                &[4],
+                &[0u8; 16],
+            )],
+        )
+        .unwrap();
+        let gemma4_ar = athanor_quant::checkpoint::GgufArchive::open(&gemma4_gguf_path).unwrap();
+        let gemma4_gguf_tok = Tokenizer::from_gguf(&gemma4_ar).unwrap();
+        let _ = std::fs::remove_file(&gemma4_gguf_path); // ignore: cleanup temp GGUF tokenizer file.
+        let gemma4_ids = encode_prompt_without_double_bos(
+            &gemma4_gguf_tok,
+            "<bos><|turn>h\nhi<turn|>\n<|turn>i\n<|channel>hi\n<channel|>",
+        );
+        assert_eq!(gemma4_ids, vec![1, 2, 7, 6, 7, 8, 3, 6, 2, 8, 6, 4, 7, 8, 6, 5]);
+        assert_eq!(gemma4_gguf_tok.decode(&[4, 7, 8, 5]), "<|channel>hi<channel|>");
+        assert_eq!(gemma4_gguf_tok.decode(&[1, 2, 7, 6, 7, 8, 3]), "h\nhi");
     }
 }

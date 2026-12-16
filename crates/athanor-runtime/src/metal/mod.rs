@@ -181,16 +181,35 @@ pub struct MetalKernels {
     pub exl3_prep_wht128_bf16: MetalPipeline,
     pub exl3_prep_wht128_pair_bf16: MetalPipeline,
     pub exl3_prep_wht128_triple_bf16: MetalPipeline,
+    pub exl3_prep_wht128_h16: MetalPipeline,
+    pub exl3_prep_wht128_pair_h16: MetalPipeline,
+    pub exl3_prep_wht128_triple_h16: MetalPipeline,
+    pub rmsnorm_exl3_prep_wht128_h16: MetalPipeline,
+    pub rmsnorm_exl3_prep_wht128_pair_h16: MetalPipeline,
     pub exl3_finish_wht128_svh: MetalPipeline,
     pub exl3_finish_gated_wht128_svh: MetalPipeline,
+    pub exl3_finish_gated_silu_prep_down_h16: MetalPipeline,
     pub exl3_v12_gemv: [[MetalPipeline; 2]; 6],
     pub exl3_v12_gemv_generic: MetalPipeline,
     pub exl3_v12_gemv_coal: [[MetalPipeline; 2]; 6],
     pub exl3_v12_gemv_coal_generic: MetalPipeline,
+    pub exl3_v12_gemv_coal_h16: [[MetalPipeline; 2]; 6],
+    pub exl3_v12_gemv_coal_h16_generic: MetalPipeline,
     pub exl3_gated_coal: MetalPipeline,
     pub exl3_gated_coal_t1: [[MetalPipeline; 2]; 6],
     pub exl3_gated_coal_t1_generic: MetalPipeline,
+    pub exl3_gated_coal_t1_interleaved: [[MetalPipeline; 2]; 6],
     pub exl3_mma_few_coal: MetalPipeline,
+    pub exl3_mma_few_coal_h16: MetalPipeline,
+    pub exl3_gated_coal_interleaved_mt: MetalPipeline,
+    pub exl3_v12_gemm_coal_h16_t4: [[MetalPipeline; 2]; 6],
+    pub exl3_v12_gemm_coal_h16_t4_generic: MetalPipeline,
+    pub exl3_v12_gemm_coal_h16_t8: [[MetalPipeline; 2]; 6],
+    pub exl3_v12_gemm_coal_h16_t8_generic: MetalPipeline,
+    pub exl3_gated_coal_interleaved_t4: [[MetalPipeline; 2]; 6],
+    pub exl3_gated_coal_interleaved_t4_generic: MetalPipeline,
+    pub exl3_gated_coal_interleaved_t8: [[MetalPipeline; 2]; 6],
+    pub exl3_gated_coal_interleaved_t8_generic: MetalPipeline,
     pub exl3_gemm_mt8: MetalPipeline,
     pub exl3_mma_gemm_8x8: MetalPipeline,
     pub exl3_mma_gemm_mt32: MetalPipeline,
@@ -201,6 +220,8 @@ pub struct MetalKernels {
     pub moe_down_combine_exl3_wide: MetalPipeline,
     pub mla_absorb_q_bf16: MetalPipeline,
     pub mla_latent_decode_bf16: MetalPipeline,
+    pub mla_latent_decode_splitk_stage1: MetalPipeline,
+    pub mla_latent_decode_splitk_reduce: MetalPipeline,
     pub mla_project_v_bf16: MetalPipeline,
     pub quest_update_page_bounds_bf16: MetalPipeline,
     pub quest_append_unrotated_bounds_bf16: MetalPipeline,
@@ -209,6 +230,7 @@ pub struct MetalKernels {
     pub paged_gqa_quest_decode_bf16: MetalPipeline,
     pub swa_qk_norm_rope_ring_write_bf16: MetalPipeline,
     pub paged_gqa_swa_ring_decode: MetalPipeline,
+    pub paged_gqa_swa_ring_decode_splitk_stage1: MetalPipeline,
     pub paged_gqa_swa_ring_prefill: MetalPipeline,
     pub mla_kv_rope_append_bf16: MetalPipeline,
     pub mla_kv_rope_tree_append_bf16: MetalPipeline,
@@ -248,6 +270,94 @@ impl MetalKernels {
             6 => &self.exl3_v12_gemv_coal[4][is_mul1],
             8 => &self.exl3_v12_gemv_coal[5][is_mul1],
             _ => &self.exl3_v12_gemv_coal_generic,
+        }
+    }
+
+    pub fn exl3_v12_coal_h16_pipeline(&self, k_bits: u32, cb_id: u32) -> &MetalPipeline {
+        let is_mul1 = usize::from(cb_id == 2);
+        match k_bits {
+            2 => &self.exl3_v12_gemv_coal_h16[0][is_mul1],
+            3 => &self.exl3_v12_gemv_coal_h16[1][is_mul1],
+            4 => &self.exl3_v12_gemv_coal_h16[2][is_mul1],
+            5 => &self.exl3_v12_gemv_coal_h16[3][is_mul1],
+            6 => &self.exl3_v12_gemv_coal_h16[4][is_mul1],
+            8 => &self.exl3_v12_gemv_coal_h16[5][is_mul1],
+            _ => &self.exl3_v12_gemv_coal_h16_generic,
+        }
+    }
+
+    pub fn exl3_gated_t1_interleaved_pipeline(
+        &self,
+        k_bits: u32,
+        cb_id: u32,
+    ) -> Option<&MetalPipeline> {
+        let is_mul1 = usize::from(cb_id == 2);
+        match k_bits {
+            2 => Some(&self.exl3_gated_coal_t1_interleaved[0][is_mul1]),
+            3 => Some(&self.exl3_gated_coal_t1_interleaved[1][is_mul1]),
+            4 => Some(&self.exl3_gated_coal_t1_interleaved[2][is_mul1]),
+            5 => Some(&self.exl3_gated_coal_t1_interleaved[3][is_mul1]),
+            6 => Some(&self.exl3_gated_coal_t1_interleaved[4][is_mul1]),
+            8 => Some(&self.exl3_gated_coal_t1_interleaved[5][is_mul1]),
+            _ => None,
+        }
+    }
+
+    pub fn exl3_v12_gemm_h16_pipeline(
+        &self,
+        t_count: usize,
+        k_bits: u32,
+        cb_id: u32,
+    ) -> &MetalPipeline {
+        let is_mul1 = usize::from(cb_id == 2);
+        let (table, generic) = if t_count <= 4 {
+            (
+                &self.exl3_v12_gemm_coal_h16_t4,
+                &self.exl3_v12_gemm_coal_h16_t4_generic,
+            )
+        } else {
+            (
+                &self.exl3_v12_gemm_coal_h16_t8,
+                &self.exl3_v12_gemm_coal_h16_t8_generic,
+            )
+        };
+        match k_bits {
+            2 => &table[0][is_mul1],
+            3 => &table[1][is_mul1],
+            4 => &table[2][is_mul1],
+            5 => &table[3][is_mul1],
+            6 => &table[4][is_mul1],
+            8 => &table[5][is_mul1],
+            _ => generic,
+        }
+    }
+
+    pub fn exl3_gated_interleaved_mt_reg_pipeline(
+        &self,
+        t_count: usize,
+        k_bits: u32,
+        cb_id: u32,
+    ) -> &MetalPipeline {
+        let is_mul1 = usize::from(cb_id == 2);
+        let (table, generic) = if t_count <= 4 {
+            (
+                &self.exl3_gated_coal_interleaved_t4,
+                &self.exl3_gated_coal_interleaved_t4_generic,
+            )
+        } else {
+            (
+                &self.exl3_gated_coal_interleaved_t8,
+                &self.exl3_gated_coal_interleaved_t8_generic,
+            )
+        };
+        match k_bits {
+            2 => &table[0][is_mul1],
+            3 => &table[1][is_mul1],
+            4 => &table[2][is_mul1],
+            5 => &table[3][is_mul1],
+            6 => &table[4][is_mul1],
+            8 => &table[5][is_mul1],
+            _ => generic,
         }
     }
 
@@ -382,6 +492,90 @@ impl MetalKernels {
                 m_exl3.pipeline("exl3_gated_coal_t1_k8_m1")?,
             ],
         ];
+        let exl3_v12_gemv_coal_h16 = [
+            [
+                m_exl3.pipeline("exl3_v12_gemv_coal_h16_k2_m0")?,
+                m_exl3.pipeline("exl3_v12_gemv_coal_h16_k2_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_v12_gemv_coal_h16_k3_m0")?,
+                m_exl3.pipeline("exl3_v12_gemv_coal_h16_k3_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_v12_gemv_coal_h16_k4_m0")?,
+                m_exl3.pipeline("exl3_v12_gemv_coal_h16_k4_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_v12_gemv_coal_h16_k5_m0")?,
+                m_exl3.pipeline("exl3_v12_gemv_coal_h16_k5_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_v12_gemv_coal_h16_k6_m0")?,
+                m_exl3.pipeline("exl3_v12_gemv_coal_h16_k6_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_v12_gemv_coal_h16_k8_m0")?,
+                m_exl3.pipeline("exl3_v12_gemv_coal_h16_k8_m1")?,
+            ],
+        ];
+        let exl3_gated_coal_t1_interleaved = [
+            [
+                m_exl3.pipeline("exl3_gated_coal_t1_interleaved_k2_m0")?,
+                m_exl3.pipeline("exl3_gated_coal_t1_interleaved_k2_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_gated_coal_t1_interleaved_k3_m0")?,
+                m_exl3.pipeline("exl3_gated_coal_t1_interleaved_k3_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_gated_coal_t1_interleaved_k4_m0")?,
+                m_exl3.pipeline("exl3_gated_coal_t1_interleaved_k4_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_gated_coal_t1_interleaved_k5_m0")?,
+                m_exl3.pipeline("exl3_gated_coal_t1_interleaved_k5_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_gated_coal_t1_interleaved_k6_m0")?,
+                m_exl3.pipeline("exl3_gated_coal_t1_interleaved_k6_m1")?,
+            ],
+            [
+                m_exl3.pipeline("exl3_gated_coal_t1_interleaved_k8_m0")?,
+                m_exl3.pipeline("exl3_gated_coal_t1_interleaved_k8_m1")?,
+            ],
+        ];
+        let load_exl3_grid = |prefix: &str| -> Result<[[MetalPipeline; 2]; 6], QuantError> {
+            Ok([
+                [
+                    m_exl3.pipeline(&format!("{prefix}_k2_m0"))?,
+                    m_exl3.pipeline(&format!("{prefix}_k2_m1"))?,
+                ],
+                [
+                    m_exl3.pipeline(&format!("{prefix}_k3_m0"))?,
+                    m_exl3.pipeline(&format!("{prefix}_k3_m1"))?,
+                ],
+                [
+                    m_exl3.pipeline(&format!("{prefix}_k4_m0"))?,
+                    m_exl3.pipeline(&format!("{prefix}_k4_m1"))?,
+                ],
+                [
+                    m_exl3.pipeline(&format!("{prefix}_k5_m0"))?,
+                    m_exl3.pipeline(&format!("{prefix}_k5_m1"))?,
+                ],
+                [
+                    m_exl3.pipeline(&format!("{prefix}_k6_m0"))?,
+                    m_exl3.pipeline(&format!("{prefix}_k6_m1"))?,
+                ],
+                [
+                    m_exl3.pipeline(&format!("{prefix}_k8_m0"))?,
+                    m_exl3.pipeline(&format!("{prefix}_k8_m1"))?,
+                ],
+            ])
+        };
+        let exl3_v12_gemm_coal_h16_t4 = load_exl3_grid("exl3_v12_gemm_coal_h16_t4")?;
+        let exl3_v12_gemm_coal_h16_t8 = load_exl3_grid("exl3_v12_gemm_coal_h16_t8")?;
+        let exl3_gated_coal_interleaved_t4 = load_exl3_grid("exl3_gated_coal_interleaved_t4")?;
+        let exl3_gated_coal_interleaved_t8 = load_exl3_grid("exl3_gated_coal_interleaved_t8")?;
 
         let gemm_nax_bf16 = if let Some(m_nax) = ctx.compile_library_nax(&build_msl_nax_module())? {
             let p = m_nax.pipeline("gemm_nax_bf16")?;
@@ -527,16 +721,41 @@ impl MetalKernels {
             exl3_prep_wht128_bf16: m_exl3.pipeline("exl3_prep_wht128_bf16")?,
             exl3_prep_wht128_pair_bf16: m_exl3.pipeline("exl3_prep_wht128_pair_bf16")?,
             exl3_prep_wht128_triple_bf16: m_exl3.pipeline("exl3_prep_wht128_triple_bf16")?,
+            exl3_prep_wht128_h16: m_exl3.pipeline("exl3_prep_wht128_h16")?,
+            exl3_prep_wht128_pair_h16: m_exl3.pipeline("exl3_prep_wht128_pair_h16")?,
+            exl3_prep_wht128_triple_h16: m_exl3.pipeline("exl3_prep_wht128_triple_h16")?,
+            rmsnorm_exl3_prep_wht128_h16: m_exl3.pipeline("rmsnorm_exl3_prep_wht128_h16")?,
+            rmsnorm_exl3_prep_wht128_pair_h16: m_exl3
+                .pipeline("rmsnorm_exl3_prep_wht128_pair_h16")?,
             exl3_finish_wht128_svh: m_exl3.pipeline("exl3_finish_wht128_svh")?,
             exl3_finish_gated_wht128_svh: m_exl3.pipeline("exl3_finish_gated_wht128_svh")?,
+            exl3_finish_gated_silu_prep_down_h16: m_exl3
+                .pipeline("exl3_finish_gated_silu_prep_down_h16")?,
             exl3_v12_gemv,
             exl3_v12_gemv_generic: m_exl3.pipeline("exl3_v12_gemv_generic")?,
             exl3_v12_gemv_coal,
             exl3_v12_gemv_coal_generic: m_exl3.pipeline("exl3_v12_gemv_coal_generic")?,
+            exl3_v12_gemv_coal_h16,
+            exl3_v12_gemv_coal_h16_generic: m_exl3.pipeline("exl3_v12_gemv_coal_h16_generic")?,
             exl3_gated_coal: m_exl3.pipeline("exl3_gated_coal")?,
             exl3_gated_coal_t1,
             exl3_gated_coal_t1_generic: m_exl3.pipeline("exl3_gated_coal_t1_generic")?,
+            exl3_gated_coal_t1_interleaved,
             exl3_mma_few_coal: m_exl3.pipeline("exl3_mma_few_coal")?,
+            exl3_mma_few_coal_h16: m_exl3.pipeline("exl3_mma_few_coal_h16")?,
+            exl3_gated_coal_interleaved_mt: m_exl3.pipeline("exl3_gated_coal_interleaved_mt")?,
+            exl3_v12_gemm_coal_h16_t4,
+            exl3_v12_gemm_coal_h16_t4_generic: m_exl3
+                .pipeline("exl3_v12_gemm_coal_h16_t4_generic")?,
+            exl3_v12_gemm_coal_h16_t8,
+            exl3_v12_gemm_coal_h16_t8_generic: m_exl3
+                .pipeline("exl3_v12_gemm_coal_h16_t8_generic")?,
+            exl3_gated_coal_interleaved_t4,
+            exl3_gated_coal_interleaved_t4_generic: m_exl3
+                .pipeline("exl3_gated_coal_interleaved_t4_generic")?,
+            exl3_gated_coal_interleaved_t8,
+            exl3_gated_coal_interleaved_t8_generic: m_exl3
+                .pipeline("exl3_gated_coal_interleaved_t8_generic")?,
             exl3_gemm_mt8: m_exl3.pipeline("exl3_gemm_mt8")?,
             exl3_mma_gemm_8x8: m_exl3.pipeline("exl3_mma_gemm_8x8")?,
             exl3_mma_gemm_mt32: m_exl3.pipeline("exl3_mma_gemm_mt32")?,
@@ -547,6 +766,10 @@ impl MetalKernels {
             moe_down_combine_exl3_wide: m_exl3.pipeline("moe_down_combine_exl3_wide")?,
             mla_absorb_q_bf16: m_mla_quest.pipeline("mla_absorb_q_bf16")?,
             mla_latent_decode_bf16: m_mla_quest.pipeline("mla_latent_decode_bf16")?,
+            mla_latent_decode_splitk_stage1: m_mla_quest
+                .pipeline("mla_latent_decode_splitk_stage1")?,
+            mla_latent_decode_splitk_reduce: m_mla_quest
+                .pipeline("mla_latent_decode_splitk_reduce")?,
             mla_project_v_bf16: m_mla_quest.pipeline("mla_project_v_bf16")?,
             quest_update_page_bounds_bf16: m_mla_quest.pipeline("quest_update_page_bounds_bf16")?,
             quest_append_unrotated_bounds_bf16: m_mla_quest
@@ -557,6 +780,8 @@ impl MetalKernels {
             swa_qk_norm_rope_ring_write_bf16: m_mla_quest
                 .pipeline("swa_qk_norm_rope_ring_write_bf16")?,
             paged_gqa_swa_ring_decode: m_mla_quest.pipeline("paged_gqa_swa_ring_decode")?,
+            paged_gqa_swa_ring_decode_splitk_stage1: m_mla_quest
+                .pipeline("paged_gqa_swa_ring_decode_splitk_stage1")?,
             paged_gqa_swa_ring_prefill: m_mla_quest.pipeline("paged_gqa_swa_ring_prefill")?,
             mla_kv_rope_append_bf16: m_mla_quest.pipeline("mla_kv_rope_append_bf16")?,
             mla_kv_rope_tree_append_bf16: m_mla_quest.pipeline("mla_kv_rope_tree_append_bf16")?,

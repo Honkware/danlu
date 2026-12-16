@@ -263,11 +263,20 @@ impl ActiveModel {
         } else {
             detect_template_family(&config, tok_cfg.as_deref())
         };
+        let (custom_open, custom_close) = if chat_template
+            .jinja_source
+            .as_deref()
+            .is_some_and(|s| s.contains("<|channel>thought"))
+        {
+            (Some("<|channel>thought\n"), Some("<channel|>"))
+        } else {
+            (None, None)
+        };
         let thinking_tags = detect_thinking_tags(
             loaded.tokenizer(),
             chat_template.jinja_source.as_deref(),
-            None,
-            None,
+            custom_open,
+            custom_close,
         );
         let max_slots = loaded.max_slots().clamp(1, 32);
         let supports_batch_decode = loaded.supports_batch_decode();

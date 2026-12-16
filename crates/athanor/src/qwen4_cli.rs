@@ -310,10 +310,29 @@ impl Qwen4CliArgs {
     }
 
     pub fn to_interactive_sampling_params(&self, temperature: f32) -> Qwen4SamplingParams {
-        let mut p = Qwen4SamplingParams::interactive_default();
+        let mut p = if temperature <= 0.0 {
+            Qwen4SamplingParams::default()
+        } else {
+            Qwen4SamplingParams::interactive_default()
+        };
         self.apply_sampling_overrides(&mut p, temperature);
         p
     }
+}
+
+pub fn default_dry_sequence_breakers(tok: &athanor_quant::Tokenizer) -> Vec<u32> {
+    let mut breakers = Vec::new();
+    for id in 0..tok.vocab_size() {
+        let tid = id as u32;
+        if let Some(bytes) = tok.token_bytes(tid)
+            && matches!(bytes, b"\n" | b"\r\n" | b"\n\n" | b":" | b"\"" | b"*" | b"-")
+        {
+            breakers.push(tid);
+        }
+    }
+    breakers.sort_unstable();
+    breakers.dedup();
+    breakers
 }
 
 pub fn is_qwen4_model_dir(path: &Path) -> bool {
@@ -429,7 +448,10 @@ pub fn run_qwen4_with_dflash(
     };
 
     let prompt_ids = encode_qwen4_prompt(&engine, prompt);
-    let sampling = qwen4.to_interactive_sampling_params(temperature);
+    let mut sampling = qwen4.to_interactive_sampling_params(temperature);
+    if sampling.has_dry() && sampling.dry_sequence_breakers.is_empty() {
+        sampling.dry_sequence_breakers = default_dry_sequence_breakers(engine.tokenizer());
+    }
     let mut utf8 = Utf8ChunkDecoder::default();
     let mut schema_buf = automaton.as_ref().map(|_| String::new());
     let mut out = std::io::stdout().lock();
@@ -1044,4 +1066,51 @@ pub fn parity_qwen4_metal(model_path: &Path, qwen4: &Qwen4CliArgs) -> Result<()>
         bail!("Qwen4 Metal greedy parity failed across one or more execution modes");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(clap::Parser)]
+    struct DummyCli {
+        #[command(flatten)]
+        qwen4: Qwen4CliArgs,
+    }
+
+    #[test]
+    fn greedy_interactive_sampling_params_disables_default_dry() {
+        let cli = DummyCli::parse_from(["athanor"]);
+        let greedy = cli.qwen4.to_interactive_sampling_params(0.0);
+        assert_eq!(greedy.dry_multiplier, 0.0);
+        assert_eq!(greedy.dry_count_multiplier, 0.0);
+
+        let warm = cli.qwen4.to_interactive_sampling_params(0.7);
+        assert_eq!(warm.dry_count_multiplier, 0.8);
+        assert_eq!(warm.dry_count_min_match, 4);
+        assert_eq!(warm.dry_count_allowed, 5);
+
+        let override_cli = DummyCli::parse_from([
+            "athanor",
+            "--dry-multiplier",
+            "0.5",
+            "--dry-count-multiplier",
+            "0.4",
+        ]);
+        let greedy_override = override_cli.qwen4.to_interactive_sampling_params(0.0);
+        assert_eq!(greedy_override.dry_multiplier, 0.5);
+        assert_eq!(greedy_override.dry_count_multiplier, 0.4);
+    }
+
+    #[test]
+    fn default_dry_sequence_breakers_collects_byte_fallback_delimiters() {
+        let tok = athanor_quant::Tokenizer::byte_fallback_default(256);
+        let breakers = default_dry_sequence_breakers(&tok);
+        for &ch in b"\n:\"*-" {
+            let ids = tok.encode(std::str::from_utf8(&[ch]).unwrap(), false);
+            assert_eq!(ids.len(), 1);
+            assert!(breakers.contains(&ids[0]));
+        }
+    }
 }
