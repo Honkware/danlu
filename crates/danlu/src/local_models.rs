@@ -381,7 +381,7 @@ fn derive_gguf_display_name(path: &Path) -> String {
 }
 
 pub(crate) fn classify_model_path(path: &Path) -> Option<ClassifiedModel> {
-    let meta = fs::symlink_metadata(path).ok()?;
+    let meta = fs::metadata(path).ok()?;
     if meta.is_file() {
         return classify_gguf_file(path, meta.len(), false);
     }
@@ -428,22 +428,61 @@ fn classify_gguf_file(path: &Path, len: u64, allow_extensionless: bool) -> Optio
     })
 }
 
+fn is_unsupported_safetensors_quant(
+    cfg_json: &serde_json::Value,
+    qmethod: &str,
+    hint_upper: &str,
+) -> bool {
+    if matches!(
+        qmethod,
+        "mlx" | "exl2" | "awq" | "gptq" | "bitsandbytes" | "bnb" | "hqq" | "eetq" | "aqlm" | "marlin"
+    ) {
+        return true;
+    }
+    let has_mlx_affine_obj = |obj: &serde_json::Value| {
+        obj.get("group_size").is_some()
+            && obj.get("bits").is_some()
+            && obj.get("quant_method").is_none()
+            && obj.get("quant_type").is_none()
+    };
+    if cfg_json.get("quantization").is_some_and(has_mlx_affine_obj)
+        || cfg_json
+            .get("quantization_config")
+            .is_some_and(has_mlx_affine_obj)
+    {
+        return true;
+    }
+    if contains_token(hint_upper, "MLX") || contains_token(hint_upper, "EXL2") {
+        return true;
+    }
+    if qmethod.is_empty()
+        && (contains_token(hint_upper, "AWQ") || contains_token(hint_upper, "GPTQ"))
+    {
+        return true;
+    }
+    false
+}
+
 fn classify_checkpoint_dir(dir: &Path) -> Option<ClassifiedModel> {
+    classify_checkpoint_dir_with_hint(dir, None)
+}
+
+fn classify_checkpoint_dir_with_hint(dir: &Path, hint_name: Option<&str>) -> Option<ClassifiedModel> {
     let cfg_path = dir.join("config.json");
     let cfg_meta = fs::metadata(&cfg_path).ok()?;
     if !cfg_meta.is_file() || cfg_meta.len() > MAX_CONFIG_JSON_BYTES {
         return None;
     }
     let entries = fs::read_dir(dir).ok()?;
-    let mut has_index = false;
     let mut safetensors_bytes = 0u64;
     let mut safetensors_count = 0usize;
 
     for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
+        let item_path = entry.path();
+        let Ok(meta) = fs::metadata(&item_path) else {
             continue;
         };
-        if !ft.is_file() {
+        if !meta.is_file() {
             continue;
         }
         let fname = entry.file_name();
@@ -451,26 +490,24 @@ fn classify_checkpoint_dir(dir: &Path) -> Option<ClassifiedModel> {
         if is_ignored_partial_file(&lower) {
             continue;
         }
-        if lower == "model.safetensors.index.json" {
-            has_index = true;
-        } else if lower.ends_with(".safetensors")
-            && let Ok(m) = entry.metadata()
-        {
+        if lower.ends_with(".safetensors") && meta.len() > 0 {
             safetensors_count += 1;
-            safetensors_bytes = safetensors_bytes.saturating_add(m.len());
+            safetensors_bytes = safetensors_bytes.saturating_add(meta.len());
         }
     }
-    if safetensors_count == 0 && !has_index {
+    if safetensors_count == 0 {
         return None;
     }
 
     let raw_cfg = fs::read_to_string(&cfg_path).ok()?;
     let cfg_json: serde_json::Value = serde_json::from_str(&raw_cfg).ok()?;
-    let dir_lower = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let dir_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let combined_hint = match hint_name {
+        Some(h) if !h.is_empty() => format!("{dir_name} {h}"),
+        _ => dir_name.to_string(),
+    };
+    let hint_lower = combined_hint.to_ascii_lowercase();
+    let hint_upper = combined_hint.to_ascii_uppercase();
     let model_type = cfg_json
         .get("model_type")
         .and_then(|v| v.as_str())
@@ -488,20 +525,24 @@ fn classify_checkpoint_dir(dir: &Path) -> Option<ClassifiedModel> {
         .unwrap_or_default()
         .to_ascii_lowercase();
 
+    if is_unsupported_safetensors_quant(&cfg_json, &qmethod, &hint_upper) {
+        return None;
+    }
+
     let is_dflash = cfg_json.get("dflash_config").is_some()
         || model_type.contains("dflash")
-        || dir_lower.contains("dflash");
+        || hint_lower.contains("dflash");
     let format = if is_dflash {
         "DFlash2".to_string()
-    } else if qmethod == "exl3" || qcfg_text.contains("exl3") || dir_lower.contains("exl3") {
+    } else if qmethod == "exl3" || qcfg_text.contains("exl3") || hint_lower.contains("exl3") {
         "EXL3".to_string()
     } else if qmethod.contains("nvfp4")
         || qcfg_text.contains("nvfp4")
         || qcfg_text.contains("modelopt")
-        || dir_lower.contains("nvfp4")
+        || hint_lower.contains("nvfp4")
     {
         "NVFP4".to_string()
-    } else if qmethod == "fp8" || qcfg_text.contains("\"fp8\"") || dir_lower.contains("fp8") {
+    } else if qmethod == "fp8" || qcfg_text.contains("\"fp8\"") || hint_lower.contains("fp8") {
         "FP8".to_string()
     } else {
         "Safetensors".to_string()
@@ -618,8 +659,9 @@ pub fn scan_directory(root: &Path, max_depth: usize, source: LocalModelSource) -
                 continue;
             };
             let item_path = item.path();
-            if ft.is_file() {
-                if let Some(meta) = item.metadata().ok()
+            if ft.is_file() || ft.is_symlink() {
+                if let Ok(meta) = fs::metadata(&item_path)
+                    && meta.is_file()
                     && let Some(c) = classify_gguf_file(&item_path, meta.len(), false)
                 {
                     results.push(LocalModelEntry {
@@ -781,9 +823,10 @@ pub fn discover_hf_cache_models(cache_dir: &Path) -> Vec<LocalModelEntry> {
     let Ok(cached) = list_cached_models(cache_dir) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut best_by_name: BTreeMap<String, (u8, LocalModelEntry)> = BTreeMap::new();
     for entry in cached {
-        let mut classified = classify_checkpoint_dir(&entry.snapshot_path);
+        let mut classified =
+            classify_checkpoint_dir_with_hint(&entry.snapshot_path, Some(&entry.repo_id));
         let mut chosen_path = entry.snapshot_path.clone();
 
         if classified.is_none()
@@ -792,8 +835,8 @@ pub fn discover_hf_cache_models(cache_dir: &Path) -> Vec<LocalModelEntry> {
             let mut ggufs: Vec<(PathBuf, ClassifiedModel)> = Vec::new();
             for item in rd.flatten() {
                 let p = item.path();
-                if p.is_file()
-                    && let Ok(m) = item.metadata()
+                if let Ok(m) = fs::metadata(&p)
+                    && m.is_file()
                     && let Some(c) = classify_gguf_file(&p, m.len(), false)
                 {
                     ggufs.push((p, c));
@@ -806,28 +849,38 @@ pub fn discover_hf_cache_models(cache_dir: &Path) -> Vec<LocalModelEntry> {
             }
         }
 
-        let (format, size_bytes, is_draft) = match classified {
-            Some(c) => (c.format, c.size_bytes.max(entry.total_bytes), c.is_draft),
-            None => {
-                let is_draft = entry.repo_id.to_ascii_lowercase().contains("dflash");
-                ("HF Cache".to_string(), entry.total_bytes, is_draft)
-            }
+        let Some(c) = classified else {
+            continue;
+        };
+        let rev_rank: u8 = if entry.revision == "main" {
+            2
+        } else if entry.revision.len() < 40 {
+            1
+        } else {
+            0
         };
         let name = if entry.revision == "main" || entry.revision.len() >= 40 {
             entry.repo_id.clone()
         } else {
             format!("{}:{}", entry.repo_id, entry.revision)
         };
-        out.push(LocalModelEntry {
-            name,
+        let candidate = LocalModelEntry {
+            name: name.clone(),
             path: clean_display_path(&chosen_path),
-            format,
-            size_bytes,
+            format: c.format,
+            size_bytes: c.size_bytes.max(entry.total_bytes),
             source: LocalModelSource::HfCache,
-            is_draft,
-        });
+            is_draft: c.is_draft,
+        };
+        match best_by_name.get(&name) {
+            Some((cur_rank, cur_entry))
+                if (*cur_rank, cur_entry.size_bytes) >= (rev_rank, candidate.size_bytes) => {}
+            _ => {
+                best_by_name.insert(name, (rev_rank, candidate));
+            }
+        }
     }
-    out
+    best_by_name.into_values().map(|(_, e)| e).collect()
 }
 
 fn push_unique_dir(dirs: &mut Vec<PathBuf>, candidate: PathBuf) {
@@ -1774,5 +1827,98 @@ mod tests {
         let loaded = load_registry(&reg_path).unwrap();
         assert_eq!(loaded.remembered.len(), 1);
         assert_eq!(loaded.remembered[0].name, "RealLocal-Q4_K_M");
+    }
+
+    #[test]
+    fn hf_cache_skips_metadata_only_dedups_snapshots_and_follows_symlinks() {
+        let tmp = TempDirGuard::new("hf_filter");
+        let cache = tmp.0.join("hub");
+
+        // 1. Metadata-only cache (config + index.json, zero .safetensors files) -> skipped.
+        let meta_snap = cache.join("models--Qwen--Qwen3.8-27B/snapshots/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        fs::create_dir_all(&meta_snap).unwrap();
+        fs::write(meta_snap.join("config.json"), r#"{"model_type":"qwen3"}"#).unwrap();
+        fs::write(meta_snap.join("model.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();
+
+        // 2. Non-LLM CTranslate2 cache (model.bin only) -> skipped.
+        let whisper_snap = cache.join("models--Systran--faster-whisper-base/snapshots/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        fs::create_dir_all(&whisper_snap).unwrap();
+        fs::write(whisper_snap.join("config.json"), r#"{"model_type":"whisper"}"#).unwrap();
+        fs::write(whisper_snap.join("model.bin"), vec![1u8; 256]).unwrap();
+
+        // 3. Valid EXL3 repo with two commit snapshots (one pointed to by refs/main) -> deduped to 1 entry with EXL3 format.
+        let exl3_repo = cache.join("models--org--Demo-exl3-4.0bpw");
+        let old_sha = "1111111111111111111111111111111111111111";
+        let main_sha = "2222222222222222222222222222222222222222";
+        let old_snap = exl3_repo.join("snapshots").join(old_sha);
+        let main_snap = exl3_repo.join("snapshots").join(main_sha);
+        fs::create_dir_all(&old_snap).unwrap();
+        fs::create_dir_all(&main_snap).unwrap();
+        fs::create_dir_all(exl3_repo.join("refs")).unwrap();
+        fs::write(exl3_repo.join("refs/main"), main_sha).unwrap();
+
+        fs::write(old_snap.join("config.json"), r#"{"model_type":"qwen3"}"#).unwrap();
+        fs::write(old_snap.join("model.safetensors"), vec![2u8; 1024]).unwrap();
+
+        fs::write(main_snap.join("config.json"), r#"{"model_type":"qwen3"}"#).unwrap();
+        let blobs = exl3_repo.join("blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        let blob_file = blobs.join("deadbeef");
+        fs::write(&blob_file, vec![3u8; 4096]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&blob_file, main_snap.join("model.safetensors")).unwrap();
+        #[cfg(not(unix))]
+        fs::write(main_snap.join("model.safetensors"), vec![3u8; 4096]).unwrap();
+
+        let found = discover_hf_cache_models(&cache);
+        assert_eq!(found.len(), 1, "expected only the valid EXL3 repo, got {found:?}");
+        assert_eq!(found[0].name, "org/Demo-exl3-4.0bpw");
+        assert_eq!(found[0].format, "EXL3");
+        assert!(found[0].size_bytes >= 4096, "expected real blob size, got {}", found[0].size_bytes);
+        assert!(found[0].path.ends_with(main_sha), "expected refs/main snapshot to win");
+    }
+
+    #[test]
+    fn scanner_skips_unsupported_mlx_exl2_awq_checkpoints() {
+        let tmp = TempDirGuard::new("unsupported_quant");
+        let root = &tmp.0;
+
+        let mlx_cfg = root.join("Qwen3.8-27B-Uncensored-MLX-6bit");
+        fs::create_dir_all(&mlx_cfg).unwrap();
+        fs::write(
+            mlx_cfg.join("config.json"),
+            r#"{"model_type":"qwen3","quantization":{"group_size":64,"bits":6}}"#,
+        )
+        .unwrap();
+        fs::write(mlx_cfg.join("model.safetensors"), vec![1u8; 128]).unwrap();
+
+        let mlx_named = root.join("SomeModel-4bit-MLX");
+        fs::create_dir_all(&mlx_named).unwrap();
+        fs::write(mlx_named.join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+        fs::write(mlx_named.join("model.safetensors"), vec![1u8; 128]).unwrap();
+
+        let exl2 = root.join("Llama-3-70B-bpw4-exl2");
+        fs::create_dir_all(&exl2).unwrap();
+        fs::write(exl2.join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
+        fs::write(exl2.join("model.safetensors"), vec![1u8; 128]).unwrap();
+
+        let awq = root.join("Llama-2-7B-AWQ");
+        fs::create_dir_all(&awq).unwrap();
+        fs::write(
+            awq.join("config.json"),
+            r#"{"model_type":"llama","quantization_config":{"quant_method":"awq"}}"#,
+        )
+        .unwrap();
+        fs::write(awq.join("model.safetensors"), vec![1u8; 128]).unwrap();
+
+        let valid = root.join("Qwen3-0.6B");
+        fs::create_dir_all(&valid).unwrap();
+        fs::write(valid.join("config.json"), r#"{"model_type":"qwen3"}"#).unwrap();
+        fs::write(valid.join("model.safetensors"), vec![1u8; 256]).unwrap();
+
+        let found = scan_directory(root, DEFAULT_SCAN_MAX_DEPTH, LocalModelSource::LmStudio);
+        let names: Vec<&str> = found.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Qwen3-0.6B"]);
+        assert_eq!(found[0].format, "Safetensors");
     }
 }
