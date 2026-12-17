@@ -1,9 +1,12 @@
 use crate::checkpoint::QuantError;
 use bytemuck::Pod;
 use core::ffi::{CStr, c_char, c_void};
+use memmap2::Mmap;
+use std::collections::HashSet;
 use std::ffi::CString;
+use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -14,6 +17,8 @@ const MTL_DISPATCH_TYPE_CONCURRENT: usize = 1;
 const MTL_BARRIER_SCOPE_BUFFERS: usize = 1;
 const MTL_LANGUAGE_VERSION_4_0: usize = 4usize << 16;
 const MTL_GPU_FAMILY_METAL4: isize = 5002;
+const MTL_PIPELINE_OPTION_NONE: usize = 0;
+const MTL_PIPELINE_OPTION_FAIL_ON_BINARY_ARCHIVE_MISS: usize = 1usize << 2;
 
 type Id = *mut c_void;
 type Sel = *mut c_void;
@@ -67,9 +72,13 @@ struct RawMetalApi {
     mtl_create_system_default_device: Option<FnMtlCreateSystemDefaultDevice>,
     mtl_copy_all_devices: Option<FnMtlCopyAllDevices>,
     cls_ns_string: Id,
+    cls_ns_url: Id,
+    cls_ns_array: Id,
     cls_residency_set_desc: Id,
     cls_mtl_compile_options: Id,
     cls_mtl_function_constant_values: Id,
+    cls_mtl_binary_archive_desc: Id,
+    cls_mtl_compute_pipeline_desc: Id,
     sel_retain: Sel,
     sel_release: Sel,
     sel_alloc: Sel,
@@ -77,6 +86,8 @@ struct RawMetalApi {
     sel_responds_to_selector: Sel,
     sel_string_with_utf8: Sel,
     sel_utf8_string: Sel,
+    sel_file_url_with_path: Sel,
+    sel_array_with_object: Sel,
     sel_count: Sel,
     sel_object_at_index: Sel,
     sel_name: Sel,
@@ -88,6 +99,7 @@ struct RawMetalApi {
     sel_supports_family: Sel,
     sel_new_command_queue: Sel,
     sel_new_buffer_with_length_options: Sel,
+    sel_new_buffer_with_bytes_no_copy_length_options_deallocator: Sel,
     sel_contents: Sel,
     sel_new_library_with_source_options_error: Sel,
     sel_set_language_version: Sel,
@@ -95,6 +107,13 @@ struct RawMetalApi {
     sel_new_function_with_name: Sel,
     sel_new_function_with_name_constant_values_error: Sel,
     sel_new_compute_pipeline_with_function_error: Sel,
+    sel_new_compute_pipeline_with_descriptor_options_reflection_error: Sel,
+    sel_set_compute_function: Sel,
+    sel_set_binary_archives: Sel,
+    sel_set_url: Sel,
+    sel_new_binary_archive_with_descriptor_error: Sel,
+    sel_add_compute_pipeline_functions_with_descriptor_error: Sel,
+    sel_serialize_to_url_error: Sel,
     sel_max_total_threads_per_threadgroup: Sel,
     sel_thread_execution_width: Sel,
     sel_command_buffer: Sel,
@@ -203,10 +222,15 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
         if cls_ns_string.is_null() {
             return Err("Foundation NSString class unavailable".into());
         }
+        let cls_ns_url = objc_get_class(c"NSURL".as_ptr());
+        let cls_ns_array = objc_get_class(c"NSArray".as_ptr());
         let cls_residency_set_desc = objc_get_class(c"MTLResidencySetDescriptor".as_ptr());
         let cls_mtl_compile_options = objc_get_class(c"MTLCompileOptions".as_ptr());
         let cls_mtl_function_constant_values =
             objc_get_class(c"MTLFunctionConstantValues".as_ptr());
+        let cls_mtl_binary_archive_desc = objc_get_class(c"MTLBinaryArchiveDescriptor".as_ptr());
+        let cls_mtl_compute_pipeline_desc =
+            objc_get_class(c"MTLComputePipelineDescriptor".as_ptr());
 
         let sel = |name: &[u8]| sel_reg(name.as_ptr().cast());
 
@@ -220,9 +244,13 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
             mtl_create_system_default_device,
             mtl_copy_all_devices,
             cls_ns_string,
+            cls_ns_url,
+            cls_ns_array,
             cls_residency_set_desc,
             cls_mtl_compile_options,
             cls_mtl_function_constant_values,
+            cls_mtl_binary_archive_desc,
+            cls_mtl_compute_pipeline_desc,
             sel_retain: sel(b"retain\0"),
             sel_release: sel(b"release\0"),
             sel_alloc: sel(b"alloc\0"),
@@ -230,6 +258,8 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
             sel_responds_to_selector: sel(b"respondsToSelector:\0"),
             sel_string_with_utf8: sel(b"stringWithUTF8String:\0"),
             sel_utf8_string: sel(b"UTF8String\0"),
+            sel_file_url_with_path: sel(b"fileURLWithPath:\0"),
+            sel_array_with_object: sel(b"arrayWithObject:\0"),
             sel_count: sel(b"count\0"),
             sel_object_at_index: sel(b"objectAtIndex:\0"),
             sel_name: sel(b"name\0"),
@@ -241,6 +271,9 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
             sel_supports_family: sel(b"supportsFamily:\0"),
             sel_new_command_queue: sel(b"newCommandQueue\0"),
             sel_new_buffer_with_length_options: sel(b"newBufferWithLength:options:\0"),
+            sel_new_buffer_with_bytes_no_copy_length_options_deallocator: sel(
+                b"newBufferWithBytesNoCopy:length:options:deallocator:\0",
+            ),
             sel_contents: sel(b"contents\0"),
             sel_new_library_with_source_options_error: sel(
                 b"newLibraryWithSource:options:error:\0",
@@ -254,6 +287,19 @@ fn init_raw_api() -> Result<RawMetalApi, String> {
             sel_new_compute_pipeline_with_function_error: sel(
                 b"newComputePipelineStateWithFunction:error:\0",
             ),
+            sel_new_compute_pipeline_with_descriptor_options_reflection_error: sel(
+                b"newComputePipelineStateWithDescriptor:options:reflection:error:\0",
+            ),
+            sel_set_compute_function: sel(b"setComputeFunction:\0"),
+            sel_set_binary_archives: sel(b"setBinaryArchives:\0"),
+            sel_set_url: sel(b"setUrl:\0"),
+            sel_new_binary_archive_with_descriptor_error: sel(
+                b"newBinaryArchiveWithDescriptor:error:\0",
+            ),
+            sel_add_compute_pipeline_functions_with_descriptor_error: sel(
+                b"addComputePipelineFunctionsWithDescriptor:error:\0",
+            ),
+            sel_serialize_to_url_error: sel(b"serializeToURL:error:\0"),
             sel_max_total_threads_per_threadgroup: sel(b"maxTotalThreadsPerThreadgroup\0"),
             sel_thread_execution_width: sel(b"threadExecutionWidth\0"),
             sel_command_buffer: sel(b"commandBuffer\0"),
@@ -769,12 +815,103 @@ impl MetalContext {
             ));
         }
         Ok(MetalBuffer {
-            api: self.api,
-            handle,
+            backing: Arc::new(MetalBufferBacking {
+                api: self.api,
+                handle,
+                alloc_bytes,
+                contents,
+                read_only: false,
+                _host_pin: None,
+            }),
+            byte_offset: 0,
             bytes,
-            alloc_bytes,
-            contents,
         })
+    }
+
+    /// Wraps a whole read-only memory-mapped checkpoint shard as a zero-copy `MTLBuffer`.
+    /// Keeps the `Arc<Mmap>` alive until the `MTLBuffer` is released and issues an async
+    /// `MADV_WILLNEED` hint so OS page-cache hits are immediate and cold reads stream smoothly.
+    pub fn wrap_mmap_no_copy(&self, mmap: Arc<Mmap>) -> Result<MetalBuffer, QuantError> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = mmap;
+            Err(QuantError::CodecError(
+                "NoCopy mmap MetalBuffer is only supported on macOS".into(),
+            ))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let bytes = mmap.len();
+            if bytes == 0 {
+                return Err(QuantError::CodecError(
+                    "cannot wrap empty mmap as NoCopy MetalBuffer".into(),
+                ));
+            }
+            // SAFETY: `sysconf(_SC_PAGESIZE)` returns the OS VM page size (16 KiB on Apple Silicon).
+            let page_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            let page_size = usize::try_from(page_raw).unwrap_or(16_384).max(4096);
+            let ptr_const = mmap.as_ptr();
+            if !(ptr_const as usize).is_multiple_of(page_size) {
+                return Err(QuantError::CodecError(format!(
+                    "mmap pointer {:p} is not aligned to VM page size {page_size}",
+                    ptr_const
+                )));
+            }
+            let padded_len = bytes.checked_next_multiple_of(page_size).ok_or_else(|| {
+                QuantError::OutOfBounds("NoCopy mmap length overflow".into())
+            })?;
+            if self.info.max_buffer_length > 0 && padded_len as u64 > self.info.max_buffer_length {
+                return Err(QuantError::CodecError(format!(
+                    "NoCopy mmap shard ({padded_len} bytes) exceeds device maxBufferLength ({})",
+                    self.info.max_buffer_length
+                )));
+            }
+            // SAFETY: Advisory hint on valid mapped region; kernel ignores if unsupported.
+            unsafe {
+                libc::madvise(ptr_const.cast_mut().cast(), bytes, libc::MADV_WILLNEED);
+            }
+            let _pool = AutoreleasePool::new(self.api);
+            let f: unsafe extern "C" fn(Id, Sel, *mut c_void, usize, usize, Id) -> Id =
+                // SAFETY: `objc_msgSend` cast to `newBufferWithBytesNoCopy:length:options:deallocator:`.
+                unsafe { std::mem::transmute(self.api.objc_msg_send) };
+            // SAFETY: `ptr_const` is page-aligned, `mmap` maps whole OS pages up to `padded_len`,
+            // and `MetalBufferBacking::drop` releases `handle` before dropping `_host_pin: Arc<Mmap>`.
+            let handle = unsafe {
+                f(
+                    self.device,
+                    self.api
+                        .sel_new_buffer_with_bytes_no_copy_length_options_deallocator,
+                    ptr_const.cast_mut().cast(),
+                    padded_len,
+                    MTL_RESOURCE_STORAGE_MODE_SHARED,
+                    ptr::null_mut(),
+                )
+            };
+            if handle.is_null() {
+                return Err(QuantError::CodecError(format!(
+                    "Metal newBufferWithBytesNoCopy failed for {padded_len} bytes"
+                )));
+            }
+            Ok(MetalBuffer {
+                backing: Arc::new(MetalBufferBacking {
+                    api: self.api,
+                    handle,
+                    alloc_bytes: padded_len,
+                    contents: ptr_const.cast_mut(),
+                    read_only: true,
+                    _host_pin: Some(mmap),
+                }),
+                byte_offset: 0,
+                bytes,
+            })
+        }
+    }
+
+    pub fn open_binary_archive(
+        self: &Arc<Self>,
+        cache_path: impl AsRef<Path>,
+    ) -> Option<Arc<MetalBinaryArchive>> {
+        MetalBinaryArchive::open_or_create(self, cache_path.as_ref())
     }
 
     pub fn alloc_zeroed(&self, bytes: usize) -> Result<MetalBuffer, QuantError> {
@@ -1033,45 +1170,51 @@ impl MetalResidencyGuard {
         let add_alloc_fn: unsafe extern "C" fn(Id, Sel, Id) =
             // SAFETY: `objc_msgSend` cast to `-[MTLResidencySet addAllocation:]` ABI.
             unsafe { std::mem::transmute(a.objc_msg_send) };
+        let mut seen_handles: HashSet<usize> = HashSet::with_capacity(buffers.len());
         for buf in buffers {
-            // SAFETY: `set.handle` is a valid `MTLResidencySet` and `buf.handle` is a valid `MTLBuffer`.
-            unsafe { add_alloc_fn(set.handle, a.sel_add_allocation, buf.handle) };
+            let h = buf.backing.handle;
+            if seen_handles.insert(h as usize) {
+                // SAFETY: `set.handle` is a valid `MTLResidencySet` and `h` is a valid `MTLBuffer`.
+                unsafe { add_alloc_fn(set.handle, a.sel_add_allocation, h) };
+            }
         }
         // SAFETY: Commit added allocations before requesting residency.
         unsafe { msg_void(a, set.handle, a.sel_commit) };
 
-        // Submit a 1-byte non-mutating blit fill on `buffers[0]` to avoid Apple Forum #839089 residency leaks.
-        let cmd = ctx.command_buffer()?;
-        {
-            let _blit_pool = AutoreleasePool::new(a);
-            // SAFETY: `cmd.handle` is a valid uncommitted `MTLCommandBuffer*`.
-            let enc = unsafe { msg_id(a, cmd.handle, a.sel_blit_command_encoder) };
-            if enc.is_null() {
-                return Err(QuantError::CodecError(
-                    "MTLCommandBuffer::blitCommandEncoder returned nil".into(),
-                ));
+        // Submit a 1-byte non-mutating blit fill on a writable buffer to avoid Apple Forum #839089 residency leaks.
+        if let Some(writable_buf) = buffers.iter().copied().find(|b| !b.is_read_only()) {
+            let cmd = ctx.command_buffer()?;
+            {
+                let _blit_pool = AutoreleasePool::new(a);
+                // SAFETY: `cmd.handle` is a valid uncommitted `MTLCommandBuffer*`.
+                let enc = unsafe { msg_id(a, cmd.handle, a.sel_blit_command_encoder) };
+                if enc.is_null() {
+                    return Err(QuantError::CodecError(
+                        "MTLCommandBuffer::blitCommandEncoder returned nil".into(),
+                    ));
+                }
+                // SAFETY: `writable_buf` is writable `StorageModeShared` with `alloc_bytes >= 16`.
+                let orig_b0 = unsafe { ptr::read(writable_buf.backing.contents) };
+                let fill_fn: unsafe extern "C" fn(Id, Sel, Id, NsRange, u8) =
+                    // SAFETY: `objc_msgSend` cast to `-[MTLBlitCommandEncoder fillBuffer:range:value:]` ABI.
+                    unsafe { std::mem::transmute(a.objc_msg_send) };
+                // SAFETY: `[0, 1)` is within `writable_buf.backing.alloc_bytes >= 16` and preserves byte 0.
+                unsafe {
+                    fill_fn(
+                        enc,
+                        a.sel_fill_buffer_range_value,
+                        writable_buf.backing.handle,
+                        NsRange {
+                            location: 0,
+                            length: 1,
+                        },
+                        orig_b0,
+                    );
+                    msg_void(a, enc, a.sel_end_encoding);
+                }
             }
-            // SAFETY: `buffers[0]` is `StorageModeShared` with `alloc_bytes >= 16`.
-            let orig_b0 = unsafe { ptr::read(buffers[0].contents) };
-            let fill_fn: unsafe extern "C" fn(Id, Sel, Id, NsRange, u8) =
-                // SAFETY: `objc_msgSend` cast to `-[MTLBlitCommandEncoder fillBuffer:range:value:]` ABI.
-                unsafe { std::mem::transmute(a.objc_msg_send) };
-            // SAFETY: `[0, 1)` is within `buffers[0].alloc_bytes >= 16` and preserves byte 0.
-            unsafe {
-                fill_fn(
-                    enc,
-                    a.sel_fill_buffer_range_value,
-                    buffers[0].handle,
-                    NsRange {
-                        location: 0,
-                        length: 1,
-                    },
-                    orig_b0,
-                );
-                msg_void(a, enc, a.sel_end_encoding);
-            }
+            cmd.commit_and_wait()?;
         }
-        cmd.commit_and_wait()?;
 
         // SAFETY: `set.handle` is a committed `MTLResidencySet`.
         unsafe { msg_void(a, set.handle, a.sel_request_residency) };
@@ -1151,41 +1294,90 @@ impl Drop for MetalResidencyGuard {
     }
 }
 
-pub struct MetalBuffer {
+struct MetalBufferBacking {
     api: &'static RawMetalApi,
     handle: Id,
-    pub bytes: usize,
     alloc_bytes: usize,
     contents: *mut u8,
+    read_only: bool,
+    // Dropped strictly after `handle` is released in `Drop::drop`.
+    _host_pin: Option<Arc<Mmap>>,
 }
 
 // SAFETY: Apple `MTLBuffer` with StorageModeShared has stable GPU/CPU mapping when callers
 // serialize CPU writes/reads against active GPU command buffers.
-unsafe impl Send for MetalBuffer {}
+unsafe impl Send for MetalBufferBacking {}
 // SAFETY: Shared references only read metadata or coordinate synchronized slice access.
-unsafe impl Sync for MetalBuffer {}
+unsafe impl Sync for MetalBufferBacking {}
 
-impl Drop for MetalBuffer {
+impl Drop for MetalBufferBacking {
     fn drop(&mut self) {
         let _pool = AutoreleasePool::new(self.api);
         if !self.handle.is_null() {
-            // SAFETY: `self.handle` is +1 owned from `newBufferWithLength:options:`.
+            // SAFETY: `self.handle` is +1 owned; release before `_host_pin` drops.
             unsafe { msg_void(self.api, self.handle, self.api.sel_release) };
+            self.handle = ptr::null_mut();
         }
     }
 }
 
+pub struct MetalBuffer {
+    backing: Arc<MetalBufferBacking>,
+    pub byte_offset: usize,
+    pub bytes: usize,
+}
+
 impl MetalBuffer {
     pub fn raw_handle(&self) -> *mut c_void {
-        self.handle
+        self.backing.handle
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.backing.read_only
+    }
+
+    /// Returns a zero-copy sub-buffer view sharing the underlying `MTLBuffer` allocation.
+    pub fn slice(&self, offset: usize, len: usize) -> Result<Self, QuantError> {
+        let end = offset.checked_add(len).ok_or_else(|| {
+            QuantError::OutOfBounds(format!(
+                "MetalBuffer slice overflow: offset={offset}, len={len}"
+            ))
+        })?;
+        if end > self.bytes {
+            return Err(QuantError::OutOfBounds(format!(
+                "MetalBuffer slice out of bounds: end={end} > bytes={}",
+                self.bytes
+            )));
+        }
+        let abs_offset = self.byte_offset.checked_add(offset).ok_or_else(|| {
+            QuantError::OutOfBounds("MetalBuffer slice absolute offset overflow".into())
+        })?;
+        Ok(Self {
+            backing: Arc::clone(&self.backing),
+            byte_offset: abs_offset,
+            bytes: len,
+        })
     }
 
     pub fn zero_fill(&self) {
-        // SAFETY: `self.contents` spans `self.alloc_bytes >= 16` writable bytes.
-        unsafe { ptr::write_bytes(self.contents, 0, self.alloc_bytes) };
+        if self.backing.read_only {
+            return;
+        }
+        if self.byte_offset == 0 && self.bytes <= self.backing.alloc_bytes {
+            // SAFETY: `self.backing.contents` spans `self.backing.alloc_bytes >= 16` writable bytes.
+            unsafe { ptr::write_bytes(self.backing.contents, 0, self.backing.alloc_bytes) };
+        } else if self.bytes > 0 {
+            // SAFETY: `self.byte_offset + self.bytes <= self.backing.alloc_bytes` and writable.
+            unsafe { ptr::write_bytes(self.backing.contents.add(self.byte_offset), 0, self.bytes) };
+        }
     }
 
     pub fn fill_bytes(&self, offset: usize, len: usize, val: u8) -> Result<(), QuantError> {
+        if self.backing.read_only {
+            return Err(QuantError::CodecError(
+                "cannot fill read-only NoCopy MetalBuffer".into(),
+            ));
+        }
         let end = offset.checked_add(len).ok_or_else(|| {
             QuantError::OutOfBounds(format!(
                 "MetalBuffer fill overflow: offset={offset}, len={len}"
@@ -1198,13 +1390,24 @@ impl MetalBuffer {
             )));
         }
         if len > 0 {
-            // SAFETY: `end <= self.bytes <= self.alloc_bytes`.
-            unsafe { ptr::write_bytes(self.contents.add(offset), val, len) };
+            // SAFETY: `self.byte_offset + end <= self.backing.alloc_bytes` and writable.
+            unsafe {
+                ptr::write_bytes(
+                    self.backing.contents.add(self.byte_offset + offset),
+                    val,
+                    len,
+                )
+            };
         }
         Ok(())
     }
 
     pub fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<(), QuantError> {
+        if self.backing.read_only {
+            return Err(QuantError::CodecError(
+                "cannot write to read-only NoCopy MetalBuffer".into(),
+            ));
+        }
         let end = offset.checked_add(src.len()).ok_or_else(|| {
             QuantError::OutOfBounds(format!(
                 "MetalBuffer write overflow: offset={offset}, len={}",
@@ -1218,8 +1421,14 @@ impl MetalBuffer {
             )));
         }
         if !src.is_empty() {
-            // SAFETY: `end <= self.bytes <= self.alloc_bytes` and `src` does not alias shared buffer.
-            unsafe { ptr::copy_nonoverlapping(src.as_ptr(), self.contents.add(offset), src.len()) };
+            // SAFETY: `self.byte_offset + end <= self.backing.alloc_bytes` and `src` does not alias.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    self.backing.contents.add(self.byte_offset + offset),
+                    src.len(),
+                )
+            };
         }
         Ok(())
     }
@@ -1238,9 +1447,13 @@ impl MetalBuffer {
             )));
         }
         if !dst.is_empty() {
-            // SAFETY: `end <= self.bytes <= self.alloc_bytes` and `dst` does not alias shared buffer.
+            // SAFETY: `self.byte_offset + end <= self.backing.alloc_bytes` and `dst` does not alias.
             unsafe {
-                ptr::copy_nonoverlapping(self.contents.add(offset), dst.as_mut_ptr(), dst.len())
+                ptr::copy_nonoverlapping(
+                    self.backing.contents.add(self.byte_offset + offset),
+                    dst.as_mut_ptr(),
+                    dst.len(),
+                )
             };
         }
         Ok(())
@@ -1255,17 +1468,230 @@ impl MetalBuffer {
     }
 
     pub fn copy_from(&self, src: &MetalBuffer) -> Result<(), QuantError> {
+        if self.backing.read_only {
+            return Err(QuantError::CodecError(
+                "cannot copy_from into read-only NoCopy MetalBuffer".into(),
+            ));
+        }
         if self.bytes != src.bytes {
             return Err(QuantError::OutOfBounds(format!(
                 "MetalBuffer copy_from size mismatch: dst={} != src={}",
                 self.bytes, src.bytes
             )));
         }
-        if self.bytes > 0 && self.contents != src.contents {
-            // SAFETY: Both buffers are `StorageModeShared` with synchronized CPU access and
-            // `self.contents != src.contents` ensures distinct non-overlapping allocations of
-            // `self.bytes` bytes.
-            unsafe { ptr::copy_nonoverlapping(src.contents, self.contents, self.bytes) };
+        if self.bytes > 0 {
+            // SAFETY: Both slices are within their respective `alloc_bytes`.
+            let dst_ptr = unsafe { self.backing.contents.add(self.byte_offset) };
+            // SAFETY: `src.byte_offset + src.bytes <= src.backing.alloc_bytes`.
+            let src_ptr = unsafe { src.backing.contents.add(src.byte_offset) };
+            if dst_ptr != src_ptr {
+                // SAFETY: `ptr::copy` handles overlapping slices cleanly if they share a backing.
+                unsafe { ptr::copy(src_ptr, dst_ptr, self.bytes) };
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Persistent on-disk `MTLBinaryArchive` caching compiled AGX pipeline binaries.
+pub struct MetalBinaryArchive {
+    ctx: Arc<MetalContext>,
+    handle: Id,
+    cache_path: PathBuf,
+    loaded_from_disk: bool,
+    write_lock: Mutex<()>,
+    dirty: AtomicBool,
+    hits: AtomicUsize,
+    misses: AtomicUsize,
+}
+
+// SAFETY: `MTLBinaryArchive` lookup is thread-safe and mutations/serialization are guarded by `write_lock`.
+unsafe impl Send for MetalBinaryArchive {}
+// SAFETY: `MTLBinaryArchive` lookup is thread-safe and mutations/serialization are guarded by `write_lock`.
+unsafe impl Sync for MetalBinaryArchive {}
+
+impl Drop for MetalBinaryArchive {
+    fn drop(&mut self) {
+        if let Err(err) = self.flush() {
+            eprintln!(
+                "danlu: warning: failed to flush Metal binary archive {}: {err}",
+                self.cache_path.display()
+            );
+        }
+        let _pool = AutoreleasePool::new(self.ctx.api);
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` is +1 owned from `newBinaryArchiveWithDescriptor:error:`.
+            unsafe { msg_void(self.ctx.api, self.handle, self.ctx.api.sel_release) };
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+impl MetalBinaryArchive {
+    pub fn open_or_create(ctx: &Arc<MetalContext>, cache_path: &Path) -> Option<Arc<Self>> {
+        let a = ctx.api;
+        if a.cls_mtl_binary_archive_desc.is_null()
+            || a.cls_mtl_compute_pipeline_desc.is_null()
+            || a.cls_ns_url.is_null()
+            || a.cls_ns_array.is_null()
+        {
+            return None;
+        }
+        // SAFETY: Check runtime selector support on `MTLDevice`.
+        let supported = unsafe {
+            responds_to_selector(
+                a,
+                ctx.device,
+                a.sel_new_binary_archive_with_descriptor_error,
+            ) && responds_to_selector(
+                a,
+                ctx.device,
+                a.sel_new_compute_pipeline_with_descriptor_options_reflection_error,
+            )
+        };
+        if !supported {
+            return None;
+        }
+
+        let _pool = AutoreleasePool::new(a);
+        let try_open = |existing: Option<&Path>| -> Option<Id> {
+            // SAFETY: `MTLBinaryArchiveDescriptor alloc` + `init` returns +1 owned descriptor.
+            let alloc = unsafe { msg_id(a, a.cls_mtl_binary_archive_desc, a.sel_alloc) };
+            if alloc.is_null() {
+                return None;
+            }
+            // SAFETY: `alloc` is freshly allocated.
+            let desc = unsafe { msg_id(a, alloc, a.sel_init) };
+            if desc.is_null() {
+                return None;
+            }
+            if let Some(p) = existing
+                && let Some(p_str) = p.to_str()
+                && let Ok(ns_path) = unsafe { nsstring_from_str(a, p_str) }
+            {
+                let url_fn: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+                    // SAFETY: `objc_msgSend` cast to `+[NSURL fileURLWithPath:]`.
+                    unsafe { std::mem::transmute(a.objc_msg_send) };
+                // SAFETY: `cls_ns_url` and `ns_path` are valid within `_pool`.
+                let ns_url = unsafe { url_fn(a.cls_ns_url, a.sel_file_url_with_path, ns_path) };
+                if !ns_url.is_null() {
+                    let set_url_fn: unsafe extern "C" fn(Id, Sel, Id) =
+                        // SAFETY: `objc_msgSend` cast to `-[MTLBinaryArchiveDescriptor setUrl:]`.
+                        unsafe { std::mem::transmute(a.objc_msg_send) };
+                    // SAFETY: `desc` and `ns_url` are valid.
+                    unsafe { set_url_fn(desc, a.sel_set_url, ns_url) };
+                }
+            }
+            let mut err: Id = ptr::null_mut();
+            let new_arch: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id =
+                // SAFETY: `objc_msgSend` cast to `newBinaryArchiveWithDescriptor:error:`.
+                unsafe { std::mem::transmute(a.objc_msg_send) };
+            // SAFETY: `ctx.device` and `desc` are valid; `&mut err` is stack local.
+            let arch = unsafe {
+                new_arch(
+                    ctx.device,
+                    a.sel_new_binary_archive_with_descriptor_error,
+                    desc,
+                    &mut err,
+                )
+            };
+            // SAFETY: Balance +1 ownership of `desc`.
+            unsafe { msg_void(a, desc, a.sel_release) };
+            if arch.is_null() { None } else { Some(arch) }
+        };
+
+        let (handle, loaded_from_disk) = if cache_path.is_file() {
+            if let Some(h) = try_open(Some(cache_path)) {
+                (h, true)
+            } else {
+                // Corrupted or OS-incompatible archive: recreate cleanly.
+                if let Err(err) = std::fs::remove_file(cache_path) {
+                    eprintln!(
+                        "danlu: warning: failed to remove stale Metal binary archive {}: {err}",
+                        cache_path.display()
+                    );
+                }
+                (try_open(None)?, false)
+            }
+        } else {
+            (try_open(None)?, false)
+        };
+
+        Some(Arc::new(Self {
+            ctx: Arc::clone(ctx),
+            handle,
+            cache_path: cache_path.to_path_buf(),
+            loaded_from_disk,
+            write_lock: Mutex::new(()),
+            dirty: AtomicBool::new(false),
+            hits: AtomicUsize::new(0),
+            misses: AtomicUsize::new(0),
+        }))
+    }
+
+    pub fn cache_hits(&self) -> usize {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    pub fn cache_misses(&self) -> usize {
+        self.misses.load(Ordering::Relaxed)
+    }
+
+    /// Atomically persists any newly cached pipelines to disk.
+    pub fn flush(&self) -> Result<(), QuantError> {
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.write_lock.lock().map_err(|_| {
+            QuantError::CodecError("MetalBinaryArchive lock poisoned".into())
+        })?;
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Some(parent) = self.cache_path.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            return Ok(());
+        }
+        let pid = std::process::id();
+        let tmp_path = self.cache_path.with_extension(format!("tmp.{pid}"));
+        let Some(tmp_str) = tmp_path.to_str() else {
+            return Ok(());
+        };
+        let a = self.ctx.api;
+        let _pool = AutoreleasePool::new(a);
+        // SAFETY: `_pool` is active.
+        let Ok(ns_path) = (unsafe { nsstring_from_str(a, tmp_str) }) else {
+            return Ok(());
+        };
+        let url_fn: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            // SAFETY: `objc_msgSend` cast to `+[NSURL fileURLWithPath:]`.
+            unsafe { std::mem::transmute(a.objc_msg_send) };
+        // SAFETY: `cls_ns_url` and `ns_path` are valid within `_pool`.
+        let ns_url = unsafe { url_fn(a.cls_ns_url, a.sel_file_url_with_path, ns_path) };
+        if ns_url.is_null() {
+            return Ok(());
+        }
+        let mut err: Id = ptr::null_mut();
+        let ser_fn: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> u8 =
+            // SAFETY: `objc_msgSend` cast to `-[MTLBinaryArchive serializeToURL:error:]`.
+            unsafe { std::mem::transmute(a.objc_msg_send) };
+        // SAFETY: `self.handle` and `ns_url` are valid; `&mut err` is stack local.
+        let ok = unsafe { ser_fn(self.handle, a.sel_serialize_to_url_error, ns_url, &mut err) };
+        if ok != 0 {
+            if std::fs::rename(&tmp_path, &self.cache_path).is_ok() {
+                self.dirty.store(false, Ordering::Release);
+            } else if let Err(err) = std::fs::remove_file(&tmp_path) {
+                eprintln!(
+                    "danlu: warning: failed to remove temporary Metal archive {}: {err}",
+                    tmp_path.display()
+                );
+            }
+        } else if let Err(err) = std::fs::remove_file(&tmp_path) {
+            eprintln!(
+                "danlu: warning: failed to remove temporary Metal archive {}: {err}",
+                tmp_path.display()
+            );
         }
         Ok(())
     }
@@ -1293,13 +1719,30 @@ impl Drop for MetalLibrary {
 
 impl MetalLibrary {
     pub fn pipeline(&self, kernel_name: &str) -> Result<MetalPipeline, QuantError> {
-        self.pipeline_with_constants(kernel_name, &[])
+        self.pipeline_with_constants_cached(kernel_name, &[], None)
+    }
+
+    pub fn pipeline_cached(
+        &self,
+        kernel_name: &str,
+        archive: Option<&MetalBinaryArchive>,
+    ) -> Result<MetalPipeline, QuantError> {
+        self.pipeline_with_constants_cached(kernel_name, &[], archive)
     }
 
     pub fn pipeline_with_constants(
         &self,
         kernel_name: &str,
         bool_constants: &[(usize, bool)],
+    ) -> Result<MetalPipeline, QuantError> {
+        self.pipeline_with_constants_cached(kernel_name, bool_constants, None)
+    }
+
+    pub fn pipeline_with_constants_cached(
+        &self,
+        kernel_name: &str,
+        bool_constants: &[(usize, bool)],
+        archive: Option<&MetalBinaryArchive>,
     ) -> Result<MetalPipeline, QuantError> {
         let a = self.ctx.api;
         let _pool = AutoreleasePool::new(a);
@@ -1386,18 +1829,113 @@ impl MetalLibrary {
         }
 
         let mut err: Id = ptr::null_mut();
-        let f: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id =
-            // SAFETY: `objc_msgSend` cast to `newComputePipelineStateWithFunction:error:` ABI.
-            unsafe { std::mem::transmute(a.objc_msg_send) };
-        // SAFETY: `self.ctx.device` and `func` are valid; `&mut err` is stack local.
-        let pso = unsafe {
-            f(
-                self.ctx.device,
-                a.sel_new_compute_pipeline_with_function_error,
-                func,
-                &mut err,
-            )
-        };
+        let mut pso: Id = ptr::null_mut();
+        if let Some(arch) = archive
+            && !a.cls_mtl_compute_pipeline_desc.is_null()
+            && !a.cls_ns_array.is_null()
+        {
+            // SAFETY: `MTLComputePipelineDescriptor alloc` + `init` returns +1 owned descriptor.
+            let d_alloc = unsafe { msg_id(a, a.cls_mtl_compute_pipeline_desc, a.sel_alloc) };
+            let desc = if d_alloc.is_null() {
+                ptr::null_mut()
+            } else {
+                // SAFETY: `d_alloc` is freshly allocated.
+                unsafe { msg_id(a, d_alloc, a.sel_init) }
+            };
+            if !desc.is_null() {
+                let set_fn: unsafe extern "C" fn(Id, Sel, Id) =
+                    // SAFETY: `objc_msgSend` cast to `-[MTLComputePipelineDescriptor setComputeFunction:]`.
+                    unsafe { std::mem::transmute(a.objc_msg_send) };
+                // SAFETY: `desc` and `func` are valid.
+                unsafe { set_fn(desc, a.sel_set_compute_function, func) };
+
+                let arr_fn: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+                    // SAFETY: `objc_msgSend` cast to `+[NSArray arrayWithObject:]`.
+                    unsafe { std::mem::transmute(a.objc_msg_send) };
+                // SAFETY: `cls_ns_array` and `arch.handle` are valid within `_pool`.
+                let arch_arr = unsafe { arr_fn(a.cls_ns_array, a.sel_array_with_object, arch.handle) };
+                if !arch_arr.is_null() {
+                    let set_arch: unsafe extern "C" fn(Id, Sel, Id) =
+                        // SAFETY: `objc_msgSend` cast to `-[MTLComputePipelineDescriptor setBinaryArchives:]`.
+                        unsafe { std::mem::transmute(a.objc_msg_send) };
+                    // SAFETY: `desc` and `arch_arr` are valid.
+                    unsafe { set_arch(desc, a.sel_set_binary_archives, arch_arr) };
+                }
+
+                let new_pso_desc: unsafe extern "C" fn(Id, Sel, Id, usize, *mut Id, *mut Id) -> Id =
+                    // SAFETY: `objc_msgSend` cast to `newComputePipelineStateWithDescriptor:options:reflection:error:`.
+                    unsafe { std::mem::transmute(a.objc_msg_send) };
+
+                let mut hit = false;
+                if arch.loaded_from_disk {
+                    let mut miss_err: Id = ptr::null_mut();
+                    // SAFETY: Probes archive without compiling; returns nil on miss.
+                    let cached = unsafe {
+                        new_pso_desc(
+                            self.ctx.device,
+                            a.sel_new_compute_pipeline_with_descriptor_options_reflection_error,
+                            desc,
+                            MTL_PIPELINE_OPTION_FAIL_ON_BINARY_ARCHIVE_MISS,
+                            ptr::null_mut(),
+                            &mut miss_err,
+                        )
+                    };
+                    if !cached.is_null() {
+                        pso = cached;
+                        hit = true;
+                        arch.hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if !hit {
+                    arch.misses.fetch_add(1, Ordering::Relaxed);
+                    // SAFETY: Compiles pipeline cleanly on archive miss.
+                    pso = unsafe {
+                        new_pso_desc(
+                            self.ctx.device,
+                            a.sel_new_compute_pipeline_with_descriptor_options_reflection_error,
+                            desc,
+                            MTL_PIPELINE_OPTION_NONE,
+                            ptr::null_mut(),
+                            &mut err,
+                        )
+                    };
+                    if !pso.is_null() && let Ok(_guard) = arch.write_lock.lock() {
+                        let mut add_err: Id = ptr::null_mut();
+                        let add_fn: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> u8 =
+                            // SAFETY: `objc_msgSend` cast to `addComputePipelineFunctionsWithDescriptor:error:`.
+                            unsafe { std::mem::transmute(a.objc_msg_send) };
+                        // SAFETY: `arch.handle` and `desc` are valid while holding `write_lock`.
+                        let added = unsafe {
+                            add_fn(
+                                arch.handle,
+                                a.sel_add_compute_pipeline_functions_with_descriptor_error,
+                                desc,
+                                &mut add_err,
+                            )
+                        };
+                        if added != 0 {
+                            arch.dirty.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                // SAFETY: Balance +1 ownership of `desc`.
+                unsafe { msg_void(a, desc, a.sel_release) };
+            }
+        }
+        if pso.is_null() {
+            let f: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id =
+                // SAFETY: `objc_msgSend` cast to `newComputePipelineStateWithFunction:error:` ABI.
+                unsafe { std::mem::transmute(a.objc_msg_send) };
+            // SAFETY: `self.ctx.device` and `func` are valid; `&mut err` is stack local.
+            pso = unsafe {
+                f(
+                    self.ctx.device,
+                    a.sel_new_compute_pipeline_with_function_error,
+                    func,
+                    &mut err,
+                )
+            };
+        }
         // SAFETY: Release temporary +1 `MTLFunction` reference regardless of PSO outcome.
         unsafe { msg_void(a, func, a.sel_release) };
 
@@ -1652,13 +2190,14 @@ impl MetalComputeEncoder<'_> {
         let f: unsafe extern "C" fn(Id, Sel, Id, usize, usize) =
             // SAFETY: `objc_msgSend` cast to `setBuffer:offset:atIndex:` ABI.
             unsafe { std::mem::transmute(self.api.objc_msg_send) };
-        // SAFETY: `buf.handle` is a retained `MTLBuffer*` bound at `index` with byte offset `offset`.
+        let total_offset = buf.byte_offset.saturating_add(offset);
+        // SAFETY: `buf.backing.handle` is a retained `MTLBuffer*` bound at `index` with byte offset `total_offset`.
         unsafe {
             f(
                 self.handle,
                 self.api.sel_set_buffer_offset_at_index,
-                buf.handle,
-                offset,
+                buf.backing.handle,
+                total_offset,
                 index,
             )
         };
@@ -1748,5 +2287,104 @@ impl MetalComputeEncoder<'_> {
             unsafe { msg_void(self.api, self.handle, self.api.sel_end_encoding) };
             self.ended = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metal_no_copy_mmap_slice_and_binary_archive_roundtrip() {
+        let Ok(ctx) = MetalContext::open(0) else {
+            return;
+        };
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("danlu_metal_driver_test_{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Whole-shard NoCopy mmap + non-zero offset slice + residency deduplication + read-only guard.
+        let shard_path = dir.join("shard.bin");
+        let mut raw = vec![0u8; 4096];
+        let payload: [u32; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
+        let slice_offset = 64usize;
+        raw[slice_offset..slice_offset + 32].copy_from_slice(bytemuck::cast_slice(&payload));
+        std::fs::write(&shard_path, &raw).unwrap();
+        let file = std::fs::File::open(&shard_path).unwrap();
+        // SAFETY: Test file is immutable for the lifetime of the mapping.
+        let mmap = Arc::new(unsafe { Mmap::map(&file).unwrap() });
+        let shard_buf = ctx.wrap_mmap_no_copy(mmap).unwrap();
+        assert!(shard_buf.is_read_only());
+        assert!(shard_buf.write_bytes(0, &[1, 2, 3, 4]).is_err());
+
+        let view = shard_buf.slice(slice_offset, 32).unwrap();
+        assert_eq!(view.byte_offset, slice_offset);
+        assert_eq!(view.bytes, 32);
+        let mut readback = [0u32; 8];
+        view.read_pod(0, &mut readback).unwrap();
+        assert_eq!(readback, payload);
+
+        let out_buf = ctx.alloc_zeroed(32).unwrap();
+        let _residency =
+            MetalResidencyGuard::acquire(&ctx, &[&shard_buf, &view, &out_buf]).unwrap();
+
+        // 2. MTLBinaryArchive cold miss -> flush -> reopen -> warm hit + corrupted recovery.
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void copy_u32_add_one(
+    device const uint* src [[buffer(0)]],
+    device uint* dst [[buffer(1)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid < 8u) {
+        dst[tid] = src[tid] + 1u;
+    }
+}
+"#;
+        let lib = ctx.compile_library(msl).unwrap();
+        let archive_path = dir.join("test_cache.metallib_bin");
+        {
+            let arch = ctx.open_binary_archive(&archive_path).unwrap();
+            let pso = lib.pipeline_cached("copy_u32_add_one", Some(&arch)).unwrap();
+            assert_eq!(arch.cache_misses(), 1);
+            arch.flush().unwrap();
+
+            let mut cmd = ctx.command_buffer().unwrap();
+            {
+                let mut enc = cmd.compute_encoder().unwrap();
+                enc.set_pipeline(&pso);
+                enc.set_buffer(0, &view, 0);
+                enc.set_buffer(1, &out_buf, 0);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(1), MtlSize::grid_1d(8));
+                enc.end();
+            }
+            cmd.commit_and_wait().unwrap();
+            let mut got = [0u32; 8];
+            out_buf.read_pod(0, &mut got).unwrap();
+            assert_eq!(got, [11, 21, 31, 41, 51, 61, 71, 81]);
+        }
+        assert!(archive_path.is_file());
+        {
+            let arch_warm = ctx.open_binary_archive(&archive_path).unwrap();
+            let _pso = lib
+                .pipeline_cached("copy_u32_add_one", Some(&arch_warm))
+                .unwrap();
+            assert_eq!(arch_warm.cache_hits(), 1);
+            assert_eq!(arch_warm.cache_misses(), 0);
+        }
+        // Corrupted archive file should recover cleanly instead of failing.
+        std::fs::write(&archive_path, b"not-a-valid-metal-binary-archive").unwrap();
+        {
+            let arch_rec = ctx.open_binary_archive(&archive_path).unwrap();
+            let _pso = lib
+                .pipeline_cached("copy_u32_add_one", Some(&arch_rec))
+                .unwrap();
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

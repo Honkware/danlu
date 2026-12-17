@@ -286,7 +286,7 @@ fn signed_e4m3_to_f32(b: u8) -> f32 {
     if (b & 0x80) != 0 { -mag } else { mag }
 }
 
-fn infer_rows_cols(meta: &TensorMeta) -> Result<(usize, usize), RuntimeError> {
+pub(crate) fn infer_rows_cols(meta: &TensorMeta) -> Result<(usize, usize), RuntimeError> {
     let is_gguf = meta.ggml_type.is_some();
     if meta.shape.is_empty() {
         return Err(QuantError::InvalidShape(format!("{} empty shape", meta.name)).into());
@@ -382,6 +382,15 @@ pub(crate) enum DecodedMatrix {
         suh: Vec<u8>,
         svh: Vec<u8>,
     },
+    RawMlxAffine {
+        rows: usize,
+        cols: usize,
+        bits: u8,
+        group_size: u16,
+        w_bytes: Vec<u8>,
+        scales_bf16: Vec<u16>,
+        biases_bf16: Vec<u16>,
+    },
 }
 
 fn raw_iq4nl_to_f32(rows: usize, cols: usize, bytes: &[u8]) -> Vec<f32> {
@@ -414,15 +423,45 @@ fn raw_blocks_to_bf16<B: QuantFormat + bytemuck::Pod>(
     cols: usize,
     bytes: &[u8],
 ) -> Vec<u16> {
-    let mut out = vec![0u16; rows * cols];
-    let mut f32_blk = [0.0f32; 256];
+    let total_elems = rows * cols;
+    let mut out = vec![0u16; total_elems];
     let blk_elems = B::BLOCK_ELEMS;
-    for (bi, chunk) in bytes.chunks_exact(B::BLOCK_BYTES).enumerate() {
-        let blk: B = bytemuck::pod_read_unaligned(chunk);
-        if blk.dequantize_block(&mut f32_blk[..blk_elems]).is_ok() {
-            let dst = &mut out[bi * blk_elems..(bi + 1) * blk_elems];
-            for (d, &v) in dst.iter_mut().zip(&f32_blk[..blk_elems]) {
-                *d = bf16::from_f32(v).to_bits();
+    let blk_bytes = B::BLOCK_BYTES;
+    let total_blocks = bytes.len() / blk_bytes;
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(total_blocks.max(1));
+    if total_elems >= 65_536 && workers > 1 {
+        let blks_per_worker = total_blocks.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (w, out_chunk) in out.chunks_mut(blks_per_worker * blk_elems).enumerate() {
+                let b_start = w * blks_per_worker;
+                let b_count = (out_chunk.len() / blk_elems).min(total_blocks.saturating_sub(b_start));
+                let src_slice = &bytes[b_start * blk_bytes..(b_start + b_count) * blk_bytes];
+                scope.spawn(move || {
+                    let mut f32_blk = [0.0f32; 256];
+                    for (bi, chunk) in src_slice.chunks_exact(blk_bytes).enumerate() {
+                        let blk: B = bytemuck::pod_read_unaligned(chunk);
+                        if blk.dequantize_block(&mut f32_blk[..blk_elems]).is_ok() {
+                            let dst = &mut out_chunk[bi * blk_elems..(bi + 1) * blk_elems];
+                            for (d, &v) in dst.iter_mut().zip(&f32_blk[..blk_elems]) {
+                                *d = bf16::from_f32(v).to_bits();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        let mut f32_blk = [0.0f32; 256];
+        for (bi, chunk) in bytes.chunks_exact(blk_bytes).enumerate() {
+            let blk: B = bytemuck::pod_read_unaligned(chunk);
+            if blk.dequantize_block(&mut f32_blk[..blk_elems]).is_ok() {
+                let dst = &mut out[bi * blk_elems..(bi + 1) * blk_elems];
+                for (d, &v) in dst.iter_mut().zip(&f32_blk[..blk_elems]) {
+                    *d = bf16::from_f32(v).to_bits();
+                }
             }
         }
     }
@@ -434,15 +473,44 @@ fn raw_blocks_to_f32<B: QuantFormat + bytemuck::Pod>(
     cols: usize,
     bytes: &[u8],
 ) -> Vec<f32> {
-    let mut out = vec![0.0f32; rows * cols];
+    let total_elems = rows * cols;
+    let mut out = vec![0.0f32; total_elems];
     let blk_elems = B::BLOCK_ELEMS;
-    for (bi, chunk) in bytes.chunks_exact(B::BLOCK_BYTES).enumerate() {
-        let blk: B = bytemuck::pod_read_unaligned(chunk);
-        if blk
-            .dequantize_block(&mut out[bi * blk_elems..(bi + 1) * blk_elems])
-            .is_err()
-        {
-            break;
+    let blk_bytes = B::BLOCK_BYTES;
+    let total_blocks = bytes.len() / blk_bytes;
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(total_blocks.max(1));
+    if total_elems >= 65_536 && workers > 1 {
+        let blks_per_worker = total_blocks.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (w, out_chunk) in out.chunks_mut(blks_per_worker * blk_elems).enumerate() {
+                let b_start = w * blks_per_worker;
+                let b_count = (out_chunk.len() / blk_elems).min(total_blocks.saturating_sub(b_start));
+                let src_slice = &bytes[b_start * blk_bytes..(b_start + b_count) * blk_bytes];
+                scope.spawn(move || {
+                    for (bi, chunk) in src_slice.chunks_exact(blk_bytes).enumerate() {
+                        let blk: B = bytemuck::pod_read_unaligned(chunk);
+                        if blk
+                            .dequantize_block(&mut out_chunk[bi * blk_elems..(bi + 1) * blk_elems])
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for (bi, chunk) in bytes.chunks_exact(blk_bytes).enumerate() {
+            let blk: B = bytemuck::pod_read_unaligned(chunk);
+            if blk
+                .dequantize_block(&mut out[bi * blk_elems..(bi + 1) * blk_elems])
+                .is_err()
+            {
+                break;
+            }
         }
     }
     out
@@ -486,7 +554,8 @@ impl DecodedMatrix {
             | Self::RawQ5K { rows, .. }
             | Self::RawQ6K { rows, .. }
             | Self::RawQ8_0 { rows, .. }
-            | Self::RawExl3 { rows, .. } => *rows,
+            | Self::RawExl3 { rows, .. }
+            | Self::RawMlxAffine { rows, .. } => *rows,
         }
     }
 
@@ -500,7 +569,8 @@ impl DecodedMatrix {
             | Self::RawQ5K { cols, .. }
             | Self::RawQ6K { cols, .. }
             | Self::RawQ8_0 { cols, .. }
-            | Self::RawExl3 { cols, .. } => *cols,
+            | Self::RawExl3 { cols, .. }
+            | Self::RawMlxAffine { cols, .. } => *cols,
         }
     }
 
@@ -533,6 +603,23 @@ impl DecodedMatrix {
                 raw_blocks_to_bf16::<BlockQ8_0>(*rows, *cols, bytes)
             }
             Self::RawExl3 { rows, cols, .. } => vec![0u16; rows * cols],
+            Self::RawMlxAffine {
+                rows,
+                cols,
+                bits,
+                group_size,
+                w_bytes,
+                scales_bf16,
+                biases_bf16,
+            } => unpack_mlx_affine_to_bf16(
+                *rows,
+                *cols,
+                *bits as usize,
+                *group_size as usize,
+                w_bytes,
+                scales_bf16,
+                biases_bf16,
+            ),
         }
     }
 
@@ -573,6 +660,11 @@ impl DecodedMatrix {
             Self::RawQ6K { rows, cols, bytes } => raw_blocks_to_f32::<BlockQ6K>(*rows, *cols, bytes),
             Self::RawQ8_0 { rows, cols, bytes } => raw_blocks_to_f32::<BlockQ8_0>(*rows, *cols, bytes),
             Self::RawExl3 { rows, cols, .. } => vec![0.0f32; rows * cols],
+            Self::RawMlxAffine { .. } => self
+                .to_bf16()
+                .into_iter()
+                .map(|b| half::bf16::from_bits(b).to_f32())
+                .collect(),
         }
     }
 
@@ -650,6 +742,31 @@ impl DecodedMatrix {
             Self::RawExl3 { .. } => Err(RuntimeError::InvalidArgument(
                 "slice_rows unsupported on RawExl3 trellis tiles".into(),
             )),
+            Self::RawMlxAffine {
+                bits,
+                group_size,
+                w_bytes,
+                scales_bf16,
+                biases_bf16,
+                ..
+            } => {
+                let row_bytes = (cols * (*bits as usize)) / 8;
+                let num_groups = cols / (*group_size as usize);
+                Ok(Self::RawMlxAffine {
+                    rows: count,
+                    cols,
+                    bits: *bits,
+                    group_size: *group_size,
+                    w_bytes: w_bytes[start_row * row_bytes..(start_row + count) * row_bytes]
+                        .to_vec(),
+                    scales_bf16: scales_bf16
+                        [start_row * num_groups..(start_row + count) * num_groups]
+                        .to_vec(),
+                    biases_bf16: biases_bf16
+                        [start_row * num_groups..(start_row + count) * num_groups]
+                        .to_vec(),
+                })
+            }
         }
     }
 
@@ -746,8 +863,346 @@ impl DecodedMatrix {
             Self::RawExl3 { .. } => Err(RuntimeError::InvalidArgument(
                 "split_interleaved_head_halves unsupported on RawExl3 trellis tiles".into(),
             )),
+            Self::RawMlxAffine {
+                bits,
+                group_size,
+                w_bytes,
+                scales_bf16,
+                biases_bf16,
+                ..
+            } => {
+                let row_bytes = (cols * (*bits as usize)) / 8;
+                let num_groups = cols / (*group_size as usize);
+                let mut lw = Vec::with_capacity(half_rows * row_bytes);
+                let mut rw = Vec::with_capacity(half_rows * row_bytes);
+                let mut ls = Vec::with_capacity(half_rows * num_groups);
+                let mut rs = Vec::with_capacity(half_rows * num_groups);
+                let mut lb = Vec::with_capacity(half_rows * num_groups);
+                let mut rb = Vec::with_capacity(half_rows * num_groups);
+                for h in 0..num_heads {
+                    let q_row = h * 2 * head_dim;
+                    let g_row = q_row + head_dim;
+                    lw.extend_from_slice(&w_bytes[q_row * row_bytes..(q_row + head_dim) * row_bytes]);
+                    rw.extend_from_slice(&w_bytes[g_row * row_bytes..(g_row + head_dim) * row_bytes]);
+                    ls.extend_from_slice(
+                        &scales_bf16[q_row * num_groups..(q_row + head_dim) * num_groups],
+                    );
+                    rs.extend_from_slice(
+                        &scales_bf16[g_row * num_groups..(g_row + head_dim) * num_groups],
+                    );
+                    lb.extend_from_slice(
+                        &biases_bf16[q_row * num_groups..(q_row + head_dim) * num_groups],
+                    );
+                    rb.extend_from_slice(
+                        &biases_bf16[g_row * num_groups..(g_row + head_dim) * num_groups],
+                    );
+                }
+                Ok((
+                    Self::RawMlxAffine {
+                        rows: half_rows,
+                        cols,
+                        bits: *bits,
+                        group_size: *group_size,
+                        w_bytes: lw,
+                        scales_bf16: ls,
+                        biases_bf16: lb,
+                    },
+                    Self::RawMlxAffine {
+                        rows: half_rows,
+                        cols,
+                        bits: *bits,
+                        group_size: *group_size,
+                        w_bytes: rw,
+                        scales_bf16: rs,
+                        biases_bf16: rb,
+                    },
+                ))
+            }
         }
     }
+}
+
+pub(crate) fn resolve_mlx_bits_and_group(
+    packed_cols: usize,
+    num_groups: usize,
+    cfg: Option<&ModelConfig>,
+) -> Option<(usize, usize, usize)> {
+    let total_bits = packed_cols.checked_mul(32)?;
+    if let Some(c) = cfg
+        && let Some(gs) = c.mlx_quant_group_size
+    {
+        let g = gs as usize;
+        if let Some(cols) = num_groups.checked_mul(g) {
+            if let Some(bits) = c.mlx_quant_bits
+                && cols.checked_mul(bits as usize) == Some(total_bits)
+            {
+                return Some((bits as usize, g, cols));
+            }
+            for b in [8usize, 6, 4, 3, 2] {
+                if cols.checked_mul(b) == Some(total_bits) {
+                    return Some((b, g, cols));
+                }
+            }
+        }
+    }
+    for g in [64usize, 128, 32] {
+        let Some(cols) = num_groups.checked_mul(g) else {
+            continue;
+        };
+        for b in [4usize, 8, 6, 3, 2] {
+            if cols.checked_mul(b) == Some(total_bits) {
+                return Some((b, g, cols));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+struct MlxAffineLayout {
+    row_bytes_len: usize,
+    num_groups: usize,
+    group_size: usize,
+    cols: usize,
+    bits: usize,
+}
+
+fn unpack_mlx_rows_bf16(
+    raw_bytes: &[u8],
+    scales_bf16: &[u16],
+    biases_bf16: &[u16],
+    bf16_out: &mut [u16],
+    row_start: usize,
+    layout: MlxAffineLayout,
+) {
+    let MlxAffineLayout {
+        row_bytes_len,
+        num_groups,
+        group_size,
+        cols,
+        bits,
+    } = layout;
+    let row_count = bf16_out.len() / cols;
+    let mask: u32 = (1u32 << bits) - 1;
+    for local_r in 0..row_count {
+        let r = row_start + local_r;
+        let row_bytes = &raw_bytes[r * row_bytes_len..(r + 1) * row_bytes_len];
+        let s_row = &scales_bf16[r * num_groups..(r + 1) * num_groups];
+        let b_row = &biases_bf16[r * num_groups..(r + 1) * num_groups];
+        let out_row = &mut bf16_out[local_r * cols..(local_r + 1) * cols];
+        match bits {
+            4 => {
+                for g in 0..num_groups {
+                    let scale = bf16::from_bits(s_row[g]).to_f32();
+                    let bias = bf16::from_bits(b_row[g]).to_f32();
+                    let c0 = g * group_size;
+                    let byte_base = c0 >> 1;
+                    let pairs = group_size >> 1;
+                    for p in 0..pairs {
+                        let byte = row_bytes[byte_base + p];
+                        let q0 = (byte & 0x0f) as f32;
+                        let q1 = (byte >> 4) as f32;
+                        out_row[c0 + p * 2] = bf16::from_f32(q0 * scale + bias).to_bits();
+                        out_row[c0 + p * 2 + 1] = bf16::from_f32(q1 * scale + bias).to_bits();
+                    }
+                }
+            }
+            8 => {
+                for g in 0..num_groups {
+                    let scale = bf16::from_bits(s_row[g]).to_f32();
+                    let bias = bf16::from_bits(b_row[g]).to_f32();
+                    let c0 = g * group_size;
+                    for k in 0..group_size {
+                        let q = row_bytes[c0 + k] as f32;
+                        out_row[c0 + k] = bf16::from_f32(q * scale + bias).to_bits();
+                    }
+                }
+            }
+            _ => {
+                for g in 0..num_groups {
+                    let scale = bf16::from_bits(s_row[g]).to_f32();
+                    let bias = bf16::from_bits(b_row[g]).to_f32();
+                    let c0 = g * group_size;
+                    for k in 0..group_size {
+                        let bit_pos = (c0 + k) * bits;
+                        let byte_idx = bit_pos >> 3;
+                        let bit_off = bit_pos & 7;
+                        let b0 = row_bytes[byte_idx] as u32;
+                        let b1 = if byte_idx + 1 < row_bytes.len() {
+                            row_bytes[byte_idx + 1] as u32
+                        } else {
+                            0
+                        };
+                        let q = ((b0 | (b1 << 8)) >> bit_off) & mask;
+                        out_row[c0 + k] = bf16::from_f32((q as f32) * scale + bias).to_bits();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn unpack_mlx_affine_to_bf16(
+    rows: usize,
+    cols: usize,
+    bits: usize,
+    group_size: usize,
+    raw_bytes: &[u8],
+    scales_bf16: &[u16],
+    biases_bf16: &[u16],
+) -> Vec<u16> {
+    let layout = MlxAffineLayout {
+        row_bytes_len: (cols * bits) / 8,
+        num_groups: cols / group_size,
+        group_size,
+        cols,
+        bits,
+    };
+    let total_elems = rows * cols;
+    let mut bf16_out = vec![0u16; total_elems];
+    let n_threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(rows.max(1));
+    if total_elems >= 65_536 && n_threads > 1 {
+        let rows_per_chunk = rows.div_ceil(n_threads);
+        std::thread::scope(|scope| {
+            for (idx, out_chunk) in bf16_out.chunks_mut(rows_per_chunk * cols).enumerate() {
+                let row_start = idx * rows_per_chunk;
+                scope.spawn(move || {
+                    unpack_mlx_rows_bf16(
+                        raw_bytes,
+                        scales_bf16,
+                        biases_bf16,
+                        out_chunk,
+                        row_start,
+                        layout,
+                    );
+                });
+            }
+        });
+    } else {
+        unpack_mlx_rows_bf16(
+            raw_bytes,
+            scales_bf16,
+            biases_bf16,
+            &mut bf16_out,
+            0,
+            layout,
+        );
+    }
+    bf16_out
+}
+
+pub(crate) fn tensor_bytes_to_bf16_vec(meta: &TensorMeta, raw: &[u8]) -> Result<Vec<u16>, RuntimeError> {
+    if meta.dtype == Some(DType::Bf16) && raw.len().is_multiple_of(2) {
+        let mut out = Vec::with_capacity(raw.len() / 2);
+        for &chunk in raw.as_chunks::<2>().0 {
+            out.push(u16::from_le_bytes(chunk));
+        }
+        return Ok(out);
+    }
+    let vals = WeightMatrix::from_tensor(meta, raw)?.to_f32_vec()?;
+    Ok(vals
+        .into_iter()
+        .map(|v| bf16::from_f32(v).to_bits())
+        .collect())
+}
+
+pub(crate) fn infer_mlx_rows_last_col(meta: &TensorMeta) -> Result<(usize, usize), RuntimeError> {
+    if meta.shape.is_empty() {
+        return Err(QuantError::InvalidShape(format!("{} empty shape", meta.name)).into());
+    }
+    if meta.shape.len() == 1 {
+        return Ok((1, meta.shape[0] as usize));
+    }
+    let last = *meta.shape.last().unwrap_or(&0) as usize;
+    let mut rows = 1usize;
+    for &d in &meta.shape[..meta.shape.len() - 1] {
+        rows = rows.saturating_mul(d as usize);
+    }
+    Ok((rows, last))
+}
+
+pub(crate) fn try_decode_mlx_affine_matrix(
+    source: &dyn TensorSource,
+    name: &str,
+    meta: &TensorMeta,
+    raw_bytes: &[u8],
+) -> Result<Option<(TensorMeta, DecodedMatrix)>, RuntimeError> {
+    if meta.dtype != Some(DType::U32) {
+        return Ok(None);
+    }
+    let Some(stem) = name.strip_suffix(".weight") else {
+        return Ok(None);
+    };
+    let scales_name = format!("{stem}.scales");
+    let biases_name = format!("{stem}.biases");
+    let (Some(smeta), Some(bmeta)) = (
+        source.tensor_meta(&scales_name),
+        source.tensor_meta(&biases_name),
+    ) else {
+        return Ok(None);
+    };
+
+    let (rows, packed_cols) = infer_mlx_rows_last_col(meta)?;
+    let (s_rows, num_groups) = infer_mlx_rows_last_col(smeta)?;
+    let (b_rows, b_groups) = infer_mlx_rows_last_col(bmeta)?;
+    if rows == 0 || packed_cols == 0 || num_groups == 0 {
+        return Ok(None);
+    }
+    if s_rows != rows || b_rows != rows || b_groups != num_groups {
+        return Err(QuantError::InvalidShape(format!(
+            "{name}: MLX scales/biases shape mismatch ({s_rows}x{num_groups}, {b_rows}x{b_groups} vs rows={rows})"
+        ))
+        .into());
+    }
+    let row_bytes_len = packed_cols * 4;
+    if raw_bytes.len() != rows * row_bytes_len {
+        return Err(QuantError::InvalidShape(format!(
+            "{name}: MLX packed U32 byte len {} != {}x{row_bytes_len}",
+            raw_bytes.len(),
+            rows
+        ))
+        .into());
+    }
+
+    let (bits, group_size, cols) =
+        resolve_mlx_bits_and_group(packed_cols, num_groups, source.model_config()).ok_or_else(
+            || {
+                QuantError::InvalidShape(format!(
+                    "{name}: cannot infer MLX affine bits/group_size from packed_cols={packed_cols}, num_groups={num_groups}"
+                ))
+            },
+        )?;
+
+    let sbytes = source.read_tensor_cow(&scales_name)?;
+    let bbytes = source.read_tensor_cow(&biases_name)?;
+    let scales_bf16 = tensor_bytes_to_bf16_vec(smeta, &sbytes)?;
+    let biases_bf16 = tensor_bytes_to_bf16_vec(bmeta, &bbytes)?;
+    if scales_bf16.len() != rows * num_groups || biases_bf16.len() != rows * num_groups {
+        return Err(QuantError::InvalidShape(format!(
+            "{name}: MLX scales/biases length mismatch"
+        ))
+        .into());
+    }
+
+    let mut unpacked_meta = meta.clone();
+    if let Some(last) = unpacked_meta.shape.last_mut() {
+        *last = cols as u64;
+    }
+    Ok(Some((
+        unpacked_meta,
+        DecodedMatrix::RawMlxAffine {
+            rows,
+            cols,
+            bits: bits as u8,
+            group_size: group_size as u16,
+            w_bytes: raw_bytes.to_vec(),
+            scales_bf16,
+            biases_bf16,
+        },
+    )))
 }
 
 pub(crate) fn decode_tensor_matrix(
@@ -758,6 +1213,9 @@ pub(crate) fn decode_tensor_matrix(
         .tensor_meta(name)
         .ok_or_else(|| RuntimeError::MissingTensor(name.to_string()))?;
     let bytes = source.read_tensor_cow(name)?;
+    if let Some(mlx) = try_decode_mlx_affine_matrix(source, name, meta, &bytes)? {
+        return Ok(mlx);
+    }
     let (rows, cols) = infer_rows_cols(meta)?;
 
     if meta.ggml_type == Some(GgmlType::Q4_K)
@@ -2047,12 +2505,36 @@ pub(crate) fn load_expert_triples(
         return Ok(out);
     }
 
-    let (_, g_all) =
-        load_matrix_candidates(source, &[format!("blk.{layer}.ffn_gate_exps.weight")])?;
-    let (_, u_all) =
-        load_matrix_candidates(source, &[format!("blk.{layer}.ffn_up_exps.weight")])?;
-    let (_, d_all) =
-        load_matrix_candidates(source, &[format!("blk.{layer}.ffn_down_exps.weight")])?;
+    let g_cands = layer_candidates(
+        layer,
+        &["ffn_gate_exps.weight"],
+        &[
+            "mlp.switch_mlp.gate_proj.weight",
+            "block_sparse_moe.switch_mlp.gate_proj.weight",
+            "block_sparse_moe.switch_mlp.w1.weight",
+        ],
+    );
+    let u_cands = layer_candidates(
+        layer,
+        &["ffn_up_exps.weight"],
+        &[
+            "mlp.switch_mlp.up_proj.weight",
+            "block_sparse_moe.switch_mlp.up_proj.weight",
+            "block_sparse_moe.switch_mlp.w3.weight",
+        ],
+    );
+    let d_cands = layer_candidates(
+        layer,
+        &["ffn_down_exps.weight"],
+        &[
+            "mlp.switch_mlp.down_proj.weight",
+            "block_sparse_moe.switch_mlp.down_proj.weight",
+            "block_sparse_moe.switch_mlp.w2.weight",
+        ],
+    );
+    let (_, g_all) = load_matrix_candidates(source, &g_cands)?;
+    let (_, u_all) = load_matrix_candidates(source, &u_cands)?;
+    let (_, d_all) = load_matrix_candidates(source, &d_cands)?;
     let mut out = Vec::with_capacity(ne);
     for e in 0..ne {
         let g = g_all.slice_rows(e * inter, inter)?.into_bf16();
@@ -3580,5 +4062,192 @@ mod tests {
         assert_eq!(resolve_kv_donor_layer(&cfg, 3), None);
         assert_eq!(resolve_kv_donor_layer(&cfg, 4), Some(3));
         assert_eq!(resolve_kv_donor_layer(&cfg, 5), Some(2));
+    }
+
+    #[test]
+    fn mlx_affine_2_3_4_6_8bit_and_switch_mlp_moe_oracle_parity() {
+        use super::{QuantError, TensorMeta, TensorSource, decode_tensor_matrix};
+        use std::collections::HashMap;
+        struct MemSource {
+            cfg: ModelConfig,
+            metas: HashMap<String, TensorMeta>,
+            blobs: HashMap<String, Vec<u8>>,
+        }
+        impl TensorSource for MemSource {
+            fn model_config(&self) -> Option<&ModelConfig> {
+                Some(&self.cfg)
+            }
+            fn tensor_names(&self) -> Vec<&str> {
+                self.metas.keys().map(String::as_str).collect()
+            }
+            fn tensor_meta(&self, name: &str) -> Option<&TensorMeta> {
+                self.metas.get(name)
+            }
+            fn tensor_bytes(&self, name: &str) -> Result<&[u8], QuantError> {
+                self.blobs
+                    .get(name)
+                    .map(Vec::as_slice)
+                    .ok_or_else(|| QuantError::MissingTensor(name.to_string()))
+            }
+        }
+
+        fn pack_mlx_row(vals: &[u32], bits: usize) -> Vec<u8> {
+            let total_bits = vals.len() * bits;
+            assert_eq!(total_bits % 32, 0);
+            let mut bytes = vec![0u8; total_bits / 8];
+            for (col, &q) in vals.iter().enumerate() {
+                let bit_pos = col * bits;
+                let byte_idx = bit_pos >> 3;
+                let bit_off = bit_pos & 7;
+                let shifted = (q as u16) << bit_off;
+                bytes[byte_idx] |= (shifted & 0xFF) as u8;
+                if byte_idx + 1 < bytes.len() {
+                    bytes[byte_idx + 1] |= (shifted >> 8) as u8;
+                }
+            }
+            bytes
+        }
+
+        for &(bits, gs) in &[(2usize, 64usize), (3, 64), (4, 64), (6, 64), (8, 64), (4, 128)] {
+            let rows = 4usize;
+            let cols = gs * 2;
+            let num_groups = cols / gs;
+            let packed_cols = (cols * bits) / 32;
+            let mask = (1u32 << bits) - 1;
+
+            let mut w_bytes = Vec::new();
+            let mut s_bytes = Vec::new();
+            let mut b_bytes = Vec::new();
+            let mut expected = Vec::with_capacity(rows * cols);
+
+            for r in 0..rows {
+                let mut q_row = Vec::with_capacity(cols);
+                for g in 0..num_groups {
+                    let scale = bf16::from_f32(0.125 * (1 + r + g) as f32);
+                    let bias = bf16::from_f32(-0.5 * (r as f32) + 0.25 * (g as f32));
+                    s_bytes.extend_from_slice(&scale.to_le_bytes());
+                    b_bytes.extend_from_slice(&bias.to_le_bytes());
+                    for k in 0..gs {
+                        let q = ((r * 17 + g * 31 + k * 7) as u32) & mask;
+                        q_row.push(q);
+                        let v = bf16::from_f32((q as f32) * scale.to_f32() + bias.to_f32()).to_f32();
+                        expected.push(v);
+                    }
+                }
+                w_bytes.extend_from_slice(&pack_mlx_row(&q_row, bits));
+            }
+
+            let cfg = ModelConfig {
+                mlx_quant_bits: Some(bits as u32),
+                mlx_quant_group_size: Some(gs as u32),
+                ..Default::default()
+            };
+            let mut metas = HashMap::new();
+            let mut blobs = HashMap::new();
+            let mut insert = |n: &str, dtype: DType, shape: Vec<u64>, data: Vec<u8>| {
+                metas.insert(
+                    n.to_string(),
+                    TensorMeta {
+                        name: n.to_string(),
+                        shape,
+                        format: danlu_ir::quant::WeightFormat::Bf16,
+                        dtype: Some(dtype),
+                        ggml_type: None,
+                        range: danlu_quant::FileByteRange {
+                            file_index: 0,
+                            offset: 0,
+                            len: data.len() as u64,
+                        },
+                    },
+                );
+                blobs.insert(n.to_string(), data);
+            };
+            insert(
+                "model.layers.0.mlp.switch_mlp.gate_proj.weight",
+                DType::U32,
+                vec![2, 2, packed_cols as u64],
+                w_bytes,
+            );
+            insert(
+                "model.layers.0.mlp.switch_mlp.gate_proj.scales",
+                DType::Bf16,
+                vec![2, 2, num_groups as u64],
+                s_bytes,
+            );
+            insert(
+                "model.layers.0.mlp.switch_mlp.gate_proj.biases",
+                DType::Bf16,
+                vec![2, 2, num_groups as u64],
+                b_bytes,
+            );
+
+            let src = MemSource { cfg, metas, blobs };
+            let (umeta, decoded) =
+                decode_tensor_matrix(&src, "model.layers.0.mlp.switch_mlp.gate_proj.weight")
+                    .expect("mlx decode must succeed");
+            assert_eq!(umeta.shape, vec![2, 2, cols as u64]);
+            assert_eq!(decoded.rows(), rows);
+            assert_eq!(decoded.cols(), cols);
+            assert_eq!(decoded.to_f32(), expected);
+        }
+
+        // Mixed-bit lm_head (config bits=4, group_size=32, tensor bits=8, group_size=32)
+        // plus parallel path (>= 65_536 elements).
+        let rows = 512usize;
+        let cols = 128usize;
+        let gs = 32usize;
+        let num_groups = cols / gs;
+        let packed_cols = (cols * 8) / 32;
+        let mut expected = Vec::with_capacity(rows * cols);
+        let mut w_bytes = Vec::with_capacity(rows * packed_cols * 4);
+        let mut s_bytes = Vec::with_capacity(rows * num_groups * 2);
+        let mut b_bytes = Vec::with_capacity(rows * num_groups * 2);
+        for r in 0..rows {
+            let mut q_row = Vec::with_capacity(cols);
+            for g in 0..num_groups {
+                let scale = bf16::from_f32(0.015 * ((r % 7 + g + 1) as f32));
+                let bias = bf16::from_f32(-0.25 + 0.05 * (g as f32));
+                s_bytes.extend_from_slice(&scale.to_le_bytes());
+                b_bytes.extend_from_slice(&bias.to_le_bytes());
+                for k in 0..gs {
+                    let q = ((r * 13 + g * 29 + k * 5) & 0xff) as u32;
+                    q_row.push(q);
+                    expected.push(bf16::from_f32((q as f32) * scale.to_f32() + bias.to_f32()).to_f32());
+                }
+            }
+            w_bytes.extend_from_slice(&pack_mlx_row(&q_row, 8));
+        }
+        let cfg = ModelConfig {
+            mlx_quant_bits: Some(4),
+            mlx_quant_group_size: Some(32),
+            ..Default::default()
+        };
+        let mut metas = HashMap::new();
+        let mut blobs = HashMap::new();
+        let mut add = |n: &str, dtype: DType, shape: Vec<u64>, data: Vec<u8>| {
+            metas.insert(
+                n.to_string(),
+                TensorMeta {
+                    name: n.to_string(),
+                    shape,
+                    format: danlu_ir::quant::WeightFormat::Bf16,
+                    dtype: Some(dtype),
+                    ggml_type: None,
+                    range: danlu_quant::FileByteRange {
+                        file_index: 0,
+                        offset: 0,
+                        len: data.len() as u64,
+                    },
+                },
+            );
+            blobs.insert(n.to_string(), data);
+        };
+        add("lm_head.weight", DType::U32, vec![rows as u64, packed_cols as u64], w_bytes);
+        add("lm_head.scales", DType::Bf16, vec![rows as u64, num_groups as u64], s_bytes);
+        add("lm_head.biases", DType::Bf16, vec![rows as u64, num_groups as u64], b_bytes);
+        let src = MemSource { cfg, metas, blobs };
+        let (umeta, decoded) = decode_tensor_matrix(&src, "lm_head.weight").unwrap();
+        assert_eq!(umeta.shape, vec![rows as u64, cols as u64]);
+        assert_eq!(decoded.to_f32(), expected);
     }
 }

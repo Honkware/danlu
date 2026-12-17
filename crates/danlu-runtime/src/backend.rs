@@ -725,15 +725,37 @@ pub(crate) fn layer_candidates(
     out
 }
 
+fn decode_weight_matrix_for_cpu(
+    source: &dyn TensorSource,
+    name: &str,
+    meta: &TensorMeta,
+) -> Result<(TensorMeta, WeightMatrix), RuntimeError> {
+    let bytes = source.read_tensor_cow(name)?;
+    if let Some((umeta, decoded)) =
+        crate::unified::weights::try_decode_mlx_affine_matrix(source, name, meta, &bytes)?
+    {
+        let rows = decoded.rows();
+        let cols = decoded.cols();
+        return Ok((
+            umeta,
+            WeightMatrix::Bf16 {
+                rows,
+                cols,
+                data: decoded.into_bf16(),
+            },
+        ));
+    }
+    let mat = WeightMatrix::from_tensor(meta, &bytes)?;
+    Ok((meta.clone(), mat))
+}
+
 fn load_tensor_candidates(
     source: &dyn TensorSource,
     names: &[String],
 ) -> Result<(TensorMeta, WeightMatrix), RuntimeError> {
     for name in names {
         if let Some(meta) = source.tensor_meta(name) {
-            let bytes = source.read_tensor_cow(name)?;
-            let mat = WeightMatrix::from_tensor(meta, &bytes)?;
-            return Ok((meta.clone(), mat));
+            return decode_weight_matrix_for_cpu(source, name, meta);
         }
     }
     Err(RuntimeError::MissingTensor(names.join(" | ")))
@@ -745,9 +767,7 @@ fn try_load_tensor_candidates(
 ) -> Result<Option<(TensorMeta, WeightMatrix)>, RuntimeError> {
     for name in names {
         if let Some(meta) = source.tensor_meta(name) {
-            let bytes = source.read_tensor_cow(name)?;
-            let mat = WeightMatrix::from_tensor(meta, &bytes)?;
-            return Ok(Some((meta.clone(), mat)));
+            return Ok(Some(decode_weight_matrix_for_cpu(source, name, meta)?));
         }
     }
     Ok(None)
@@ -1161,12 +1181,42 @@ fn load_model_weights(
                     });
                 }
             } else {
-                let (_, g_all) =
-                    load_tensor_candidates(source, &[format!("blk.{l}.ffn_gate_exps.weight")])?;
-                let (_, u_all) =
-                    load_tensor_candidates(source, &[format!("blk.{l}.ffn_up_exps.weight")])?;
-                let (_, d_all) =
-                    load_tensor_candidates(source, &[format!("blk.{l}.ffn_down_exps.weight")])?;
+                let (_, g_all) = load_tensor_candidates(
+                    source,
+                    &layer_candidates(
+                        l,
+                        &["ffn_gate_exps.weight"],
+                        &[
+                            "mlp.switch_mlp.gate_proj.weight",
+                            "block_sparse_moe.switch_mlp.gate_proj.weight",
+                            "block_sparse_moe.switch_mlp.w1.weight",
+                        ],
+                    ),
+                )?;
+                let (_, u_all) = load_tensor_candidates(
+                    source,
+                    &layer_candidates(
+                        l,
+                        &["ffn_up_exps.weight"],
+                        &[
+                            "mlp.switch_mlp.up_proj.weight",
+                            "block_sparse_moe.switch_mlp.up_proj.weight",
+                            "block_sparse_moe.switch_mlp.w3.weight",
+                        ],
+                    ),
+                )?;
+                let (_, d_all) = load_tensor_candidates(
+                    source,
+                    &layer_candidates(
+                        l,
+                        &["ffn_down_exps.weight"],
+                        &[
+                            "mlp.switch_mlp.down_proj.weight",
+                            "block_sparse_moe.switch_mlp.down_proj.weight",
+                            "block_sparse_moe.switch_mlp.w2.weight",
+                        ],
+                    ),
+                )?;
                 let inter = moe.moe_intermediate_size as usize;
                 let h = cfg.hidden_size as usize;
                 max_cols = max_cols.max(h).max(inter);

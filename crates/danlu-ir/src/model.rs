@@ -273,6 +273,10 @@ pub struct ModelConfig {
     pub swa_partial_rotary_factor: Option<f32>,
     #[serde(default)]
     pub dflash: Option<DFlashConfig>,
+    #[serde(default)]
+    pub mlx_quant_bits: Option<u32>,
+    #[serde(default)]
+    pub mlx_quant_group_size: Option<u32>,
 }
 
 impl Default for ModelConfig {
@@ -328,6 +332,8 @@ impl Default for ModelConfig {
             parallel_dense_and_moe: false,
             swa_partial_rotary_factor: None,
             dflash: None,
+            mlx_quant_bits: None,
+            mlx_quant_group_size: None,
         }
     }
 }
@@ -872,11 +878,59 @@ impl ModelConfig {
             _ if is_any_gemma => ActivationKind::GeLuTanh,
             _ => ActivationKind::SiLu,
         };
+        let parse_mlx_affine = |q: &Value, require_explicit_mode: bool| -> Option<(u32, u32)> {
+            if let Some(method) = q
+                .get("quant_method")
+                .or_else(|| q.get("quant_type"))
+                .and_then(Value::as_str)
+                && !method.eq_ignore_ascii_case("mlx")
+            {
+                return None;
+            }
+            let mode = q.get("mode").and_then(Value::as_str);
+            let mode_ok = match mode {
+                Some(m) => m.eq_ignore_ascii_case("affine"),
+                None => !require_explicit_mode,
+            };
+            if !mode_ok {
+                return None;
+            }
+            let bits = q.get("bits").and_then(Value::as_u64).map(|v| v as u32)?;
+            let gs = q
+                .get("group_size")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)?;
+            if matches!(bits, 2 | 3 | 4 | 6 | 8) && matches!(gs, 32 | 64 | 128) {
+                Some((bits, gs))
+            } else {
+                None
+            }
+        };
+        let (mlx_quant_bits, mlx_quant_group_size) = root
+            .get("quantization")
+            .and_then(|q| parse_mlx_affine(q, false))
+            .or_else(|| {
+                text.get("quantization")
+                    .and_then(|q| parse_mlx_affine(q, false))
+            })
+            .or_else(|| {
+                root.get("quantization_config")
+                    .and_then(|q| parse_mlx_affine(q, true))
+            })
+            .or_else(|| {
+                text.get("quantization_config")
+                    .and_then(|q| parse_mlx_affine(q, true))
+            })
+            .map(|(b, g)| (Some(b), Some(g)))
+            .unwrap_or((None, None));
         let is_qwen3_next_or_35 = matches!(
             arch_norm,
             "qwen3_next" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text"
         );
-        let rms_norm_add_one = is_gemma123 || is_qwen3_next_or_35;
+        // mlx-lm sanitize() pre-adds +1.0 to qwen3_5 / qwen3_next RMSNorm weights
+        // so they use standard nn.RMSNorm rather than zero-centered (1 + w).
+        let rms_norm_add_one =
+            is_gemma123 || (is_qwen3_next_or_35 && mlx_quant_bits.is_none());
         let has_post_attn_norm = matches!(
             arch_norm,
             "gemma2"
@@ -1168,6 +1222,8 @@ impl ModelConfig {
             parallel_dense_and_moe,
             swa_partial_rotary_factor: None,
             dflash,
+            mlx_quant_bits,
+            mlx_quant_group_size,
         })
     }
 
@@ -1996,6 +2052,8 @@ impl ModelConfig {
             parallel_dense_and_moe,
             swa_partial_rotary_factor,
             dflash,
+            mlx_quant_bits: None,
+            mlx_quant_group_size: None,
         })
     }
 
@@ -2508,4 +2566,40 @@ fn build_layer_kinds(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod mlx_config_tests {
+    use super::ModelConfig;
+
+    #[test]
+    fn parses_mlx_affine_and_ignores_awq_gptq_quant_config() {
+        let mlx_json = r#"{
+            "model_type": "qwen2",
+            "vocab_size": 1024,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "quantization": {"bits": 6, "group_size": 64, "mode": "affine"}
+        }"#;
+        let cfg = ModelConfig::from_hf_config_json(mlx_json).unwrap();
+        assert_eq!(cfg.mlx_quant_bits, Some(6));
+        assert_eq!(cfg.mlx_quant_group_size, Some(64));
+
+        let awq_json = r#"{
+            "model_type": "qwen2",
+            "vocab_size": 1024,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "quantization_config": {"bits": 4, "group_size": 128, "quant_method": "awq"}
+        }"#;
+        let awq = ModelConfig::from_hf_config_json(awq_json).unwrap();
+        assert_eq!(awq.mlx_quant_bits, None);
+        assert_eq!(awq.mlx_quant_group_size, None);
+    }
 }

@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "danlu"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "danlu-ir"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "regex",
  "serde",
@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "danlu-quant"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytemuck",
  "danlu-ir",
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "danlu-runtime"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytemuck",
  "danlu-ir",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "danlu-sched"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "danlu-ir",
  "serde",
@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "danlu-verify"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "danlu-ir",
  "regex",

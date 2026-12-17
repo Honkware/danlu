@@ -23,11 +23,11 @@ harness = false
 default = []
 
 [dependencies]
-danlu-ir = { version = "0.2.1", path = "../danlu-ir" }
-danlu-quant = { version = "0.2.1", path = "../danlu-quant" }
-danlu-runtime = { version = "0.2.1", path = "../danlu-runtime" }
-danlu-sched = { version = "0.2.1", path = "../danlu-sched" }
-danlu-verify = { version = "0.2.1", path = "../danlu-verify" }
+danlu-ir = { version = "0.2.2", path = "../danlu-ir" }
+danlu-quant = { version = "0.2.2", path = "../danlu-quant" }
+danlu-runtime = { version = "0.2.2", path = "../danlu-runtime" }
+danlu-sched = { version = "0.2.2", path = "../danlu-sched" }
+danlu-verify = { version = "0.2.2", path = "../danlu-verify" }
 anyhow.workspace = true
 axum.workspace = true
 bytemuck.workspace = true

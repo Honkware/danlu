@@ -263,23 +263,32 @@ fn resolve_hf_target_for_cli(
     offline: bool,
     refresh: bool,
 ) -> Result<PathBuf> {
-    match crate::local_models::resolve_local_spec(spec)? {
-        crate::local_models::LocalResolution::Local { path, .. } => Ok(path),
-        crate::local_models::LocalResolution::Passthrough(passthru) => {
-            if let Some(hf) = parse_hf_spec(&passthru) {
-                let opts = ResolveHfOptions {
-                    offline,
-                    refresh,
-                    ..ResolveHfOptions::default()
-                };
-                let path = block_on_async(resolve_and_pull_hf(&hf, &opts))
-                    .map_err(|e| anyhow::anyhow!("{e}"))?
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                Ok(path)
-            } else {
-                Ok(PathBuf::from(passthru))
-            }
+    if !refresh
+        && let crate::local_models::LocalResolution::Local { path, .. } =
+            crate::local_models::resolve_local_spec(spec)?
+    {
+        return Ok(path);
+    }
+    let passthru = if refresh {
+        spec.trim().to_string()
+    } else {
+        match crate::local_models::resolve_local_spec(spec)? {
+            crate::local_models::LocalResolution::Local { path, .. } => return Ok(path),
+            crate::local_models::LocalResolution::Passthrough(p) => p,
         }
+    };
+    if let Some(hf) = parse_hf_spec(&passthru) {
+        let opts = ResolveHfOptions {
+            offline,
+            refresh,
+            ..ResolveHfOptions::default()
+        };
+        let path = block_on_async(resolve_and_pull_hf(&hf, &opts))
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(path)
+    } else {
+        Ok(PathBuf::from(passthru))
     }
 }
 

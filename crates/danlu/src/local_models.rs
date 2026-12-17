@@ -428,31 +428,14 @@ fn classify_gguf_file(path: &Path, len: u64, allow_extensionless: bool) -> Optio
     })
 }
 
-fn is_unsupported_safetensors_quant(
-    cfg_json: &serde_json::Value,
-    qmethod: &str,
-    hint_upper: &str,
-) -> bool {
+fn is_unsupported_safetensors_quant(qmethod: &str, hint_upper: &str) -> bool {
     if matches!(
         qmethod,
-        "mlx" | "exl2" | "awq" | "gptq" | "bitsandbytes" | "bnb" | "hqq" | "eetq" | "aqlm" | "marlin"
+        "exl2" | "awq" | "gptq" | "bitsandbytes" | "bnb" | "hqq" | "eetq" | "aqlm" | "marlin"
     ) {
         return true;
     }
-    let has_mlx_affine_obj = |obj: &serde_json::Value| {
-        obj.get("group_size").is_some()
-            && obj.get("bits").is_some()
-            && obj.get("quant_method").is_none()
-            && obj.get("quant_type").is_none()
-    };
-    if cfg_json.get("quantization").is_some_and(has_mlx_affine_obj)
-        || cfg_json
-            .get("quantization_config")
-            .is_some_and(has_mlx_affine_obj)
-    {
-        return true;
-    }
-    if contains_token(hint_upper, "MLX") || contains_token(hint_upper, "EXL2") {
+    if contains_token(hint_upper, "EXL2") {
         return true;
     }
     if qmethod.is_empty()
@@ -525,9 +508,37 @@ fn classify_checkpoint_dir_with_hint(dir: &Path, hint_name: Option<&str>) -> Opt
         .unwrap_or_default()
         .to_ascii_lowercase();
 
-    if is_unsupported_safetensors_quant(&cfg_json, &qmethod, &hint_upper) {
+    if is_unsupported_safetensors_quant(&qmethod, &hint_upper) {
         return None;
     }
+
+    let parse_mlx_bits = |q: &serde_json::Value, require_explicit_mode: bool| -> Option<u64> {
+        if let Some(method) = q
+            .get("quant_method")
+            .or_else(|| q.get("quant_type"))
+            .and_then(|v| v.as_str())
+            && !method.eq_ignore_ascii_case("mlx")
+        {
+            return None;
+        }
+        let mode_ok = match q.get("mode").and_then(|v| v.as_str()) {
+            Some(m) => m.eq_ignore_ascii_case("affine"),
+            None => !require_explicit_mode,
+        };
+        if !mode_ok || q.get("group_size").is_none() {
+            return None;
+        }
+        let bits = q.get("bits").and_then(|v| v.as_u64())?;
+        matches!(bits, 2 | 3 | 4 | 6 | 8).then_some(bits)
+    };
+    let mlx_bits = cfg_json
+        .get("quantization")
+        .and_then(|q| parse_mlx_bits(q, false))
+        .or_else(|| {
+            cfg_json
+                .get("quantization_config")
+                .and_then(|q| parse_mlx_bits(q, true))
+        });
 
     let is_dflash = cfg_json.get("dflash_config").is_some()
         || model_type.contains("dflash")
@@ -536,6 +547,8 @@ fn classify_checkpoint_dir_with_hint(dir: &Path, hint_name: Option<&str>) -> Opt
         "DFlash2".to_string()
     } else if qmethod == "exl3" || qcfg_text.contains("exl3") || hint_lower.contains("exl3") {
         "EXL3".to_string()
+    } else if let Some(bits) = mlx_bits {
+        format!("MLX {bits}-bit")
     } else if qmethod.contains("nvfp4")
         || qcfg_text.contains("nvfp4")
         || qcfg_text.contains("modelopt")
@@ -997,7 +1010,7 @@ pub fn discover_local_models_with(
             push_dedup(LocalModelEntry {
                 name: rem.name.clone(),
                 path: clean_display_path(&rem.path),
-                format: rem.format.clone().unwrap_or(c.format),
+                format: c.format,
                 size_bytes: c.size_bytes,
                 source: LocalModelSource::Remembered,
                 is_draft: c.is_draft,
@@ -1879,7 +1892,7 @@ mod tests {
     }
 
     #[test]
-    fn scanner_skips_unsupported_mlx_exl2_awq_checkpoints() {
+    fn scanner_accepts_mlx_and_skips_unsupported_exl2_awq_checkpoints() {
         let tmp = TempDirGuard::new("unsupported_quant");
         let root = &tmp.0;
 
@@ -1887,15 +1900,10 @@ mod tests {
         fs::create_dir_all(&mlx_cfg).unwrap();
         fs::write(
             mlx_cfg.join("config.json"),
-            r#"{"model_type":"qwen3","quantization":{"group_size":64,"bits":6}}"#,
+            r#"{"model_type":"qwen3","quantization":{"group_size":64,"bits":6,"mode":"affine"}}"#,
         )
         .unwrap();
         fs::write(mlx_cfg.join("model.safetensors"), vec![1u8; 128]).unwrap();
-
-        let mlx_named = root.join("SomeModel-4bit-MLX");
-        fs::create_dir_all(&mlx_named).unwrap();
-        fs::write(mlx_named.join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
-        fs::write(mlx_named.join("model.safetensors"), vec![1u8; 128]).unwrap();
 
         let exl2 = root.join("Llama-3-70B-bpw4-exl2");
         fs::create_dir_all(&exl2).unwrap();
@@ -1916,9 +1924,18 @@ mod tests {
         fs::write(valid.join("config.json"), r#"{"model_type":"qwen3"}"#).unwrap();
         fs::write(valid.join("model.safetensors"), vec![1u8; 256]).unwrap();
 
-        let found = scan_directory(root, DEFAULT_SCAN_MAX_DEPTH, LocalModelSource::LmStudio);
-        let names: Vec<&str> = found.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["Qwen3-0.6B"]);
-        assert_eq!(found[0].format, "Safetensors");
+        let mut found = scan_directory(root, DEFAULT_SCAN_MAX_DEPTH, LocalModelSource::LmStudio);
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        let pairs: Vec<(&str, &str)> = found
+            .iter()
+            .map(|e| (e.name.as_str(), e.format.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("Qwen3-0.6B", "Safetensors"),
+                ("Qwen3.8-27B-Uncensored-MLX-6bit", "MLX 6-bit"),
+            ]
+        );
     }
 }

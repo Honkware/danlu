@@ -124,6 +124,10 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
                 "moe_down_combine_q8_0_grouped",
                 "moe_down_combine_iq4xs_grouped",
                 "moe_down_combine_iq4nl_grouped",
+                "gemv_mlx_affine_vec",
+                "linear_mlx_affine_bf16",
+                "gemm_mma_mlx_affine",
+                "gemm_mma_few_mlx_affine",
             ],
         ),
         (

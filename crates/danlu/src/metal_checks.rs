@@ -257,6 +257,10 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "moe_down_combine_q8_0_grouped",
                 "moe_down_combine_iq4xs_grouped",
                 "moe_down_combine_iq4nl_grouped",
+                "gemv_mlx_affine_vec",
+                "linear_mlx_affine_bf16",
+                "gemm_mma_mlx_affine",
+                "gemm_mma_few_mlx_affine",
             ]
             .as_slice(),
         ),
@@ -556,7 +560,7 @@ fn cell_msl_static_oracle() -> Result<(), String> {
 
 fn cell_shader_compile_all() -> Result<(), String> {
     let ctx = MetalContext::open(0).map_err(|e| e.to_string())?;
-    MetalKernels::compile_and_load(&ctx).map_err(|e| e.to_string())?;
+    MetalKernels::compile_all_eager(&ctx).map_err(|e| e.to_string())?;
     Qwen4MetalKernels::compile_and_load(&ctx).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -3647,26 +3651,26 @@ fn cell_exl3_parity() -> Result<(), String> {
                     {
                         let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
                         if k_splits == 1 {
-                            enc.set_pipeline(&kernels.dequant_exl3_tiles_bf16);
+                            enc.set_pipeline(&kernels.exl3().dequant_exl3_tiles_bf16);
                             enc.set_buffer(0, &tr_dev, 0);
                             enc.set_buffer(1, &dst_w_dev, 0);
                             enc.set_bytes(2, &p_bf16);
                             enc.dispatch_threadgroups(MtlSize::grid_1d(tot_tiles.div_ceil(4)), MtlSize::grid_1d(128));
 
-                            enc.set_pipeline(&kernels.exl3_wht128_rows_suh_bf16);
+                            enc.set_pipeline(&kernels.exl3().exl3_wht128_rows_suh_bf16);
                             enc.set_buffer(0, &dst_w_dev, 0);
                             enc.set_buffer(1, &suh_dev, 0);
                             enc.set_bytes(2, &p_bf16);
                             enc.dispatch_threadgroups(MtlSize::grid_1d(suh_items.div_ceil(4)), MtlSize::grid_1d(128));
 
-                            enc.set_pipeline(&kernels.exl3_wht128_cols_svh_bf16);
+                            enc.set_pipeline(&kernels.exl3().exl3_wht128_cols_svh_bf16);
                             enc.set_buffer(0, &dst_w_dev, 0);
                             enc.set_buffer(1, &svh_dev, 0);
                             enc.set_bytes(2, &p_bf16);
                             enc.dispatch_threadgroups(MtlSize::grid_1d(svh_items.div_ceil(4)), MtlSize::grid_1d(128));
                         }
 
-                        enc.set_pipeline(&kernels.exl3_prep_wht128_bf16);
+                        enc.set_pipeline(&kernels.exl3().exl3_prep_wht128_bf16);
                         enc.set_buffer(0, &x_dev, 0);
                         enc.set_buffer(1, &suh_dev, 0);
                         enc.set_buffer(2, &x_rot_dev, 0);
@@ -3686,7 +3690,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                             MtlSize::grid_1d(128),
                         );
 
-                        enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
+                        enc.set_pipeline(&kernels.exl3().exl3_finish_wht128_svh);
                         enc.set_buffer(0, &part_dev, 0);
                         enc.set_buffer(1, &svh_dev, 0);
                         enc.set_buffer(2, &y_bf16_dev, 0);
@@ -3694,7 +3698,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                         enc.set_bytes(4, &p_bf16);
                         enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, 1), MtlSize::grid_1d(32));
 
-                        enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
+                        enc.set_pipeline(&kernels.exl3().exl3_finish_wht128_svh);
                         enc.set_buffer(0, &part_dev, 0);
                         enc.set_buffer(1, &svh_dev, 0);
                         enc.set_buffer(2, &dummy, 0);
@@ -3788,7 +3792,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                 let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
                 {
                     let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
-                    enc.set_pipeline(&kernels.exl3_prep_wht128_bf16);
+                    enc.set_pipeline(&kernels.exl3().exl3_prep_wht128_bf16);
                     enc.set_buffer(0, &x_dev, 0);
                     enc.set_buffer(1, &suh_dev, 0);
                     enc.set_buffer(2, &x_rot_dev, 0);
@@ -3798,7 +3802,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                         MtlSize::grid_1d(128),
                     );
 
-                    enc.set_pipeline(&kernels.exl3_gemm_mt8);
+                    enc.set_pipeline(&kernels.exl3().exl3_gemm_mt8);
                     enc.set_buffer(0, &x_rot_dev, 0);
                     enc.set_buffer(1, &tr_dev, 0);
                     enc.set_buffer(2, &y_raw_dev, 0);
@@ -3809,7 +3813,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                     );
 
                     if t_count >= 16 {
-                        enc.set_pipeline(&kernels.exl3_mma_gemm_mt32);
+                        enc.set_pipeline(&kernels.exl3().exl3_mma_gemm_mt32);
                         enc.set_buffer(0, &x_rot_dev, 0);
                         enc.set_buffer(1, &tr_dev, 0);
                         enc.set_buffer(2, &y_raw_mma_dev, 0);
@@ -3819,7 +3823,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                             MtlSize::grid_1d(128),
                         );
                     } else {
-                        enc.set_pipeline(&kernels.exl3_mma_gemm_8x8);
+                        enc.set_pipeline(&kernels.exl3().exl3_mma_gemm_8x8);
                         enc.set_buffer(0, &x_rot_dev, 0);
                         enc.set_buffer(1, &tr_dev, 0);
                         enc.set_buffer(2, &y_raw_mma_dev, 0);
@@ -3830,7 +3834,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                         );
                     }
 
-                    enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
+                    enc.set_pipeline(&kernels.exl3().exl3_finish_wht128_svh);
                     enc.set_buffer(0, &y_raw_dev, 0);
                     enc.set_buffer(1, &svh_dev, 0);
                     enc.set_buffer(2, &out_bf16_dev, 0);
@@ -3838,7 +3842,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                     enc.set_bytes(4, &p_bf16);
                     enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, t_count), MtlSize::grid_1d(32));
 
-                    enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
+                    enc.set_pipeline(&kernels.exl3().exl3_finish_wht128_svh);
                     enc.set_buffer(0, &y_raw_dev, 0);
                     enc.set_buffer(1, &svh_dev, 0);
                     enc.set_buffer(2, &dummy, 0);
@@ -3846,7 +3850,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                     enc.set_bytes(4, &p_f32);
                     enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, t_count), MtlSize::grid_1d(32));
 
-                    enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
+                    enc.set_pipeline(&kernels.exl3().exl3_finish_wht128_svh);
                     enc.set_buffer(0, &y_raw_mma_dev, 0);
                     enc.set_buffer(1, &svh_dev, 0);
                     enc.set_buffer(2, &out_mma_bf16_dev, 0);
@@ -3854,7 +3858,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                     enc.set_bytes(4, &p_bf16);
                     enc.dispatch_threadgroups(MtlSize::grid_2d(rows / 128, t_count), MtlSize::grid_1d(32));
 
-                    enc.set_pipeline(&kernels.exl3_finish_wht128_svh);
+                    enc.set_pipeline(&kernels.exl3().exl3_finish_wht128_svh);
                     enc.set_buffer(0, &y_raw_mma_dev, 0);
                     enc.set_buffer(1, &svh_dev, 0);
                     enc.set_buffer(2, &dummy, 0);
@@ -3973,7 +3977,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                 let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
                 {
                     let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
-                    enc.set_pipeline(&kernels.exl3_prep_wht128_pair_bf16);
+                    enc.set_pipeline(&kernels.exl3().exl3_prep_wht128_pair_bf16);
                     enc.set_buffer(0, &x_dev, 0);
                     enc.set_buffer(1, &g_suh_dev, 0);
                     enc.set_buffer(2, &u_suh_dev, 0);
@@ -3995,7 +3999,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                             MtlSize::grid_1d(128),
                         );
                     } else {
-                        enc.set_pipeline(&kernels.exl3_mma_gemm_8x8);
+                        enc.set_pipeline(&kernels.exl3().exl3_mma_gemm_8x8);
                         enc.set_buffer(0, &x_rot_dev, 0);
                         enc.set_buffer(1, &g_tr_dev, 0);
                         enc.set_buffer(2, &part_g_dev, 0);
@@ -4017,7 +4021,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                             MtlSize::grid_1d(128),
                         );
                     } else {
-                        enc.set_pipeline(&kernels.exl3_mma_gemm_8x8);
+                        enc.set_pipeline(&kernels.exl3().exl3_mma_gemm_8x8);
                         enc.set_buffer(0, &x_rot_b_dev, 0);
                         enc.set_buffer(1, &u_tr_dev, 0);
                         enc.set_buffer(2, &part_u_dev, 0);
@@ -4030,7 +4034,7 @@ fn cell_exl3_parity() -> Result<(), String> {
 
                     // Also exercise exl3_prep_wht128_triple_bf16 parity on third suh against single prep.
                     if epilogue == 2 {
-                        enc.set_pipeline(&kernels.exl3_prep_wht128_triple_bf16);
+                        enc.set_pipeline(&kernels.exl3().exl3_prep_wht128_triple_bf16);
                         enc.set_buffer(0, &x_dev, 0);
                         enc.set_buffer(1, &g_suh_dev, 0);
                         enc.set_buffer(2, &u_suh_dev, 0);
@@ -4044,7 +4048,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                             MtlSize::grid_1d(128),
                         );
 
-                        enc.set_pipeline(&kernels.exl3_prep_wht128_bf16);
+                        enc.set_pipeline(&kernels.exl3().exl3_prep_wht128_bf16);
                         enc.set_buffer(0, &x_dev, 0);
                         enc.set_buffer(1, &u_suh_dev, 0);
                         enc.set_buffer(2, &x_rot_ref_dev, 0);
@@ -4055,7 +4059,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                         );
                     }
 
-                    enc.set_pipeline(&kernels.exl3_finish_gated_wht128_svh);
+                    enc.set_pipeline(&kernels.exl3().exl3_finish_gated_wht128_svh);
                     enc.set_buffer(0, &part_g_dev, 0);
                     enc.set_buffer(1, &part_u_dev, 0);
                     enc.set_buffer(2, &g_svh_dev, 0);
@@ -4211,7 +4215,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                 let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
                 {
                     let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
-                    enc.set_pipeline(&kernels.exl3_moe_prep_wht128);
+                    enc.set_pipeline(&kernels.exl3().exl3_moe_prep_wht128);
                     enc.set_buffer(0, &x_dev, 0);
                     enc.set_buffer(1, &tids_dev, 0);
                     enc.set_buffer(2, &g_su_dev, 0);
@@ -4223,7 +4227,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                         MtlSize::grid_1d(128),
                     );
 
-                    enc.set_pipeline(&kernels.moe_up_exl3_a2);
+                    enc.set_pipeline(&kernels.exl3().moe_up_exl3_a2);
                     enc.set_buffer(0, &moe_x_rot_dev, 0);
                     enc.set_buffer(1, &tids_dev, 0);
                     enc.set_buffer(2, &g_tr_dev, 0);
@@ -4235,7 +4239,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                         MtlSize::grid_1d(128),
                     );
 
-                    enc.set_pipeline(&kernels.moe_down_combine_exl3_b2);
+                    enc.set_pipeline(&kernels.exl3().moe_down_combine_exl3_b2);
                     enc.set_buffer(0, &moe_raw_dev, 0);
                     enc.set_buffer(1, &tids_dev, 0);
                     enc.set_buffer(2, &tw_dev, 0);
@@ -4248,7 +4252,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                     enc.set_bytes(9, &dn_p);
                     enc.dispatch_threadgroups(MtlSize::grid_2d(hidden / 128, tk_total), MtlSize::grid_1d(128));
 
-                    enc.set_pipeline(&kernels.exl3_moe_glu_prep_down);
+                    enc.set_pipeline(&kernels.exl3().exl3_moe_glu_prep_down);
                     enc.set_buffer(0, &moe_raw_dev, 0);
                     enc.set_buffer(1, &tids_dev, 0);
                     enc.set_buffer(2, &g_sv_dev, 0);
@@ -4261,7 +4265,7 @@ fn cell_exl3_parity() -> Result<(), String> {
                         MtlSize::grid_1d(128),
                     );
 
-                    enc.set_pipeline(&kernels.moe_down_combine_exl3_wide);
+                    enc.set_pipeline(&kernels.exl3().moe_down_combine_exl3_wide);
                     enc.set_buffer(0, &moe_x_rot_dev, 0);
                     enc.set_buffer(1, &tids_dev, 0);
                     enc.set_buffer(2, &tw_dev, 0);
@@ -5392,9 +5396,9 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                 .map_err(|e| e.to_string())?,
             w_g_dev: ctx.upload_bytes(&q4k_gated_bytes).map_err(|e| e.to_string())?,
             w_gated_f32: &w_q4k_gated_f32,
-            gemv_pso: &kernels.gemv_q4k_t1_bf16,
-            linear_pso: &kernels.linear_q4k_bf16,
-            mma_pso: &kernels.gemm_mma_q4k,
+            gemv_pso: &kernels.gguf().gemv_q4k_t1_bf16,
+            linear_pso: &kernels.gguf().linear_q4k_bf16,
+            mma_pso: &kernels.gguf().gemm_mma_q4k,
             t4_ep0: None,
             t4_ep2: None,
         },
@@ -5405,9 +5409,9 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                 .map_err(|e| e.to_string())?,
             w_g_dev: ctx.upload_bytes(&iq4_gated_bytes).map_err(|e| e.to_string())?,
             w_gated_f32: &w_iq4_gated_f32,
-            gemv_pso: &kernels.gemv_iq4xs_t1_bf16,
-            linear_pso: &kernels.linear_iq4xs_bf16,
-            mma_pso: &kernels.gemm_mma_iq4xs,
+            gemv_pso: &kernels.gguf().gemv_iq4xs_t1_bf16,
+            linear_pso: &kernels.gguf().linear_iq4xs_bf16,
+            mma_pso: &kernels.gguf().gemm_mma_iq4xs,
             t4_ep0: None,
             t4_ep2: None,
         },
@@ -5418,9 +5422,9 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                 .map_err(|e| e.to_string())?,
             w_g_dev: ctx.upload_bytes(&q5k_gated_bytes).map_err(|e| e.to_string())?,
             w_gated_f32: &w_q5k_gated_f32,
-            gemv_pso: &kernels.gemv_q5k_t1_bf16,
-            linear_pso: &kernels.linear_q5k_bf16,
-            mma_pso: &kernels.gemm_mma_q5k,
+            gemv_pso: &kernels.gguf().gemv_q5k_t1_bf16,
+            linear_pso: &kernels.gguf().linear_q5k_bf16,
+            mma_pso: &kernels.gguf().gemm_mma_q5k,
             t4_ep0: None,
             t4_ep2: None,
         },
@@ -5431,9 +5435,9 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                 .map_err(|e| e.to_string())?,
             w_g_dev: ctx.upload_bytes(&q6k_gated_bytes).map_err(|e| e.to_string())?,
             w_gated_f32: &w_q6k_gated_f32,
-            gemv_pso: &kernels.gemv_q6k_t1_bf16,
-            linear_pso: &kernels.linear_q6k_bf16,
-            mma_pso: &kernels.gemm_mma_q6k,
+            gemv_pso: &kernels.gguf().gemv_q6k_t1_bf16,
+            linear_pso: &kernels.gguf().linear_q6k_bf16,
+            mma_pso: &kernels.gguf().gemm_mma_q6k,
             t4_ep0: None,
             t4_ep2: None,
         },
@@ -5444,9 +5448,9 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                 .map_err(|e| e.to_string())?,
             w_g_dev: ctx.upload_bytes(&q8_0_gated_bytes).map_err(|e| e.to_string())?,
             w_gated_f32: &w_q8_0_gated_f32,
-            gemv_pso: &kernels.gemv_q8_0_t1_bf16,
-            linear_pso: &kernels.linear_q8_0_bf16,
-            mma_pso: &kernels.gemm_mma_q8_0,
+            gemv_pso: &kernels.gguf().gemv_q8_0_t1_bf16,
+            linear_pso: &kernels.gguf().linear_q8_0_bf16,
+            mma_pso: &kernels.gguf().gemm_mma_q8_0,
             t4_ep0: None,
             t4_ep2: None,
         },
@@ -5499,6 +5503,7 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                     enc.set_buffer(2, &out_bf16_dev, 0);
                     enc.set_buffer(3, &out_f32_dev, 0);
                     enc.set_bytes(4, &params);
+                    enc.set_buffer(5, w_buf, 0);
                     enc.dispatch_threadgroups(grid, MtlSize::grid_1d(128));
                     enc.end();
                 }
@@ -5568,6 +5573,7 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                 enc.set_buffer(2, &out_bf, 0);
                 enc.set_buffer(3, &dummy_f32, 0);
                 enc.set_bytes(4, &params);
+                enc.set_buffer(5, w_buf, 0);
                 enc.dispatch_threadgroups(MtlSize::grid_1d(rows.div_ceil(4)), MtlSize::grid_1d(128));
                 enc.end();
             }
@@ -5630,11 +5636,11 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                 _pad0: 0,
             };
             let (pso, grid) = if t_cnt == 1 {
-                (&kernels.gemv_q6k_t1_bf16, MtlSize::grid_1d(odd_rows.div_ceil(4)))
+                (&kernels.gguf().gemv_q6k_t1_bf16, MtlSize::grid_1d(odd_rows.div_ceil(4)))
             } else if t_cnt >= 16 {
-                (&kernels.gemm_mma_q6k, MtlSize::grid_2d(odd_rows.div_ceil(32), t_cnt.div_ceil(32)))
+                (&kernels.gguf().gemm_mma_q6k, MtlSize::grid_2d(odd_rows.div_ceil(32), t_cnt.div_ceil(32)))
             } else {
-                (&kernels.linear_q6k_bf16, MtlSize::grid_2d(odd_rows.div_ceil(4), t_cnt.div_ceil(8)))
+                (&kernels.gguf().linear_q6k_bf16, MtlSize::grid_2d(odd_rows.div_ceil(4), t_cnt.div_ceil(8)))
             };
             let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
             {
@@ -5645,6 +5651,7 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                 enc.set_buffer(2, &out_bf, 0);
                 enc.set_buffer(3, &out_f, 0);
                 enc.set_bytes(4, &p);
+                enc.set_buffer(5, &q6_dev, 0);
                 enc.dispatch_threadgroups(grid, MtlSize::grid_1d(128));
                 enc.end();
             }
@@ -5689,9 +5696,9 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                 _pad0: 0,
             };
             let (pso, grid) = if t_cnt == 1 {
-                (&kernels.gemv_q8_0_t1_bf16, MtlSize::grid_1d(odd_rows.div_ceil(4)))
+                (&kernels.gguf().gemv_q8_0_t1_bf16, MtlSize::grid_1d(odd_rows.div_ceil(4)))
             } else {
-                (&kernels.linear_q8_0_bf16, MtlSize::grid_2d(odd_rows.div_ceil(4), t_cnt.div_ceil(8)))
+                (&kernels.gguf().linear_q8_0_bf16, MtlSize::grid_2d(odd_rows.div_ceil(4), t_cnt.div_ceil(8)))
             };
             let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
             {
@@ -5702,6 +5709,7 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                 enc.set_buffer(2, &out_bf, 0);
                 enc.set_buffer(3, &out_f, 0);
                 enc.set_bytes(4, &p);
+                enc.set_buffer(5, &q8_dev, 0);
                 enc.dispatch_threadgroups(grid, MtlSize::grid_1d(128));
                 enc.end();
             }
@@ -5757,11 +5765,11 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                     _pad0: 0,
                 };
                 let (pso, grid) = if t_cnt == 1 {
-                    (&kernels.gemv_iq4nl_t1_bf16, MtlSize::grid_1d(iq_rows.div_ceil(4)))
+                    (&kernels.gguf().gemv_iq4nl_t1_bf16, MtlSize::grid_1d(iq_rows.div_ceil(4)))
                 } else if t_cnt >= 16 {
-                    (&kernels.gemm_mma_iq4nl, MtlSize::grid_2d(iq_rows.div_ceil(32), t_cnt.div_ceil(32)))
+                    (&kernels.gguf().gemm_mma_iq4nl, MtlSize::grid_2d(iq_rows.div_ceil(32), t_cnt.div_ceil(32)))
                 } else {
-                    (&kernels.linear_iq4nl_bf16, MtlSize::grid_2d(iq_rows.div_ceil(4), t_cnt.div_ceil(8)))
+                    (&kernels.gguf().linear_iq4nl_bf16, MtlSize::grid_2d(iq_rows.div_ceil(4), t_cnt.div_ceil(8)))
                 };
                 let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
                 {
@@ -5772,6 +5780,7 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                     enc.set_buffer(2, &out_bf, 0);
                     enc.set_buffer(3, &out_f, 0);
                     enc.set_bytes(4, &p);
+                    enc.set_buffer(5, &iq_dev, 0);
                     enc.dispatch_threadgroups(grid, MtlSize::grid_1d(128));
                     enc.end();
                 }
@@ -5787,12 +5796,13 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                     let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
                     {
                         let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
-                        enc.set_pipeline(&kernels.gemv_iq4nl_t1_bf16);
+                        enc.set_pipeline(&kernels.gguf().gemv_iq4nl_t1_bf16);
                         enc.set_buffer(0, &x4_dev, 0);
                         enc.set_buffer(1, &iq_dev, 0);
                         enc.set_buffer(2, &out1, 0);
                         enc.set_buffer(3, &out_f, 0);
                         enc.set_bytes(4, &p);
+                        enc.set_buffer(5, &iq_dev, 0);
                         enc.dispatch_threadgroups(MtlSize::grid_1d(iq_rows.div_ceil(4)), MtlSize::grid_1d(128));
                         enc.end();
                     }
@@ -5822,10 +5832,10 @@ fn cell_gguf_native_parity() -> Result<(), String> {
             let part_f32 = ctx.alloc_zeroed(2 * few_t * rows * 4).map_err(|e| e.to_string())?;
             let dummy_f = ctx.alloc_zeroed(16).map_err(|e| e.to_string())?;
             for (label, pso, w_dev, w_ref) in [
-                ("q4k_few", &kernels.gemm_mma_few_q4k, &cases[0].w_dev, cases[0].w_gated_f32),
-                ("q5k_few", &kernels.gemm_mma_few_q5k, &cases[2].w_dev, cases[2].w_gated_f32),
-                ("q6k_few", &kernels.gemm_mma_few_q6k, &cases[3].w_dev, cases[3].w_gated_f32),
-                ("q8_0_few", &kernels.gemm_mma_few_q8_0, &cases[4].w_dev, cases[4].w_gated_f32),
+                ("q4k_few", &kernels.gguf().gemm_mma_few_q4k, &cases[0].w_dev, cases[0].w_gated_f32),
+                ("q5k_few", &kernels.gguf().gemm_mma_few_q5k, &cases[2].w_dev, cases[2].w_gated_f32),
+                ("q6k_few", &kernels.gguf().gemm_mma_few_q6k, &cases[3].w_dev, cases[3].w_gated_f32),
+                ("q8_0_few", &kernels.gguf().gemm_mma_few_q8_0, &cases[4].w_dev, cases[4].w_gated_f32),
             ] {
                 let p = MslLinearParams {
                     t_count: few_t as u32,
@@ -5850,6 +5860,7 @@ fn cell_gguf_native_parity() -> Result<(), String> {
                     enc.set_buffer(2, &out_bf, 0);
                     enc.set_buffer(3, &part_f32, 0);
                     enc.set_bytes(4, &p);
+                    enc.set_buffer(5, w_dev, 0);
                     enc.dispatch_threadgroups(MtlSize::new(rows.div_ceil(32), 1, 2), MtlSize::grid_1d(128));
 
                     enc.set_pipeline(&kernels.splitk_reduce_bf16);
@@ -5950,7 +5961,7 @@ fn cell_mla_quest_parity() -> Result<(), String> {
         let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
         {
             let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
-            enc.set_pipeline(&kernels.mla_absorb_q_bf16);
+            enc.set_pipeline(&kernels.mla_quest().mla_absorb_q_bf16);
             enc.set_buffer(0, &q_nope_dev, 0);
             enc.set_buffer(1, &w_uk_dev, 0);
             enc.set_buffer(2, &q_abs_dev, 0);
@@ -5960,7 +5971,7 @@ fn cell_mla_quest_parity() -> Result<(), String> {
                 MtlSize::grid_1d(128),
             );
 
-            enc.set_pipeline(&kernels.mla_latent_decode_bf16);
+            enc.set_pipeline(&kernels.mla_quest().mla_latent_decode_bf16);
             enc.set_buffer(0, &q_abs_dev, 0);
             enc.set_buffer(1, &q_rope_dev, 0);
             enc.set_buffer(2, &latent_dev, 0);
@@ -5968,7 +5979,7 @@ fn cell_mla_quest_parity() -> Result<(), String> {
             enc.set_bytes(4, &mla_p);
             enc.dispatch_threadgroups(MtlSize::grid_1d(num_heads), MtlSize::grid_1d(128));
 
-            enc.set_pipeline(&kernels.mla_project_v_bf16);
+            enc.set_pipeline(&kernels.mla_quest().mla_project_v_bf16);
             enc.set_buffer(0, &out_lat_dev, 0);
             enc.set_buffer(1, &w_uv_dev, 0);
             enc.set_buffer(2, &out_v_dev, 0);
@@ -6000,7 +6011,7 @@ fn cell_mla_quest_parity() -> Result<(), String> {
         let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
         {
             let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
-            enc.set_pipeline(&kernels.mla_latent_decode_splitk_stage1);
+            enc.set_pipeline(&kernels.mla_quest().mla_latent_decode_splitk_stage1);
             enc.set_buffer(0, &q_abs_dev, 0);
             enc.set_buffer(1, &q_rope_dev, 0);
             enc.set_buffer(2, &latent_dev, 0);
@@ -6010,7 +6021,7 @@ fn cell_mla_quest_parity() -> Result<(), String> {
             enc.set_bytes(6, &mla_sk_p);
             enc.dispatch_threadgroups(MtlSize::grid_2d(num_heads, n_splits), MtlSize::grid_1d(256));
 
-            enc.set_pipeline(&kernels.mla_latent_decode_splitk_reduce);
+            enc.set_pipeline(&kernels.mla_quest().mla_latent_decode_splitk_reduce);
             enc.set_buffer(0, &part_o, 0);
             enc.set_buffer(1, &part_m, 0);
             enc.set_buffer(2, &part_l, 0);
@@ -6018,7 +6029,7 @@ fn cell_mla_quest_parity() -> Result<(), String> {
             enc.set_bytes(4, &mla_sk_p);
             enc.dispatch_threadgroups(MtlSize::grid_1d(num_heads), MtlSize::grid_1d(256));
 
-            enc.set_pipeline(&kernels.mla_project_v_bf16);
+            enc.set_pipeline(&kernels.mla_quest().mla_project_v_bf16);
             enc.set_buffer(0, &out_lat_sk, 0);
             enc.set_buffer(1, &w_uv_dev, 0);
             enc.set_buffer(2, &out_v_sk, 0);
@@ -6141,7 +6152,7 @@ fn cell_mla_quest_parity() -> Result<(), String> {
         let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
         {
             let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
-            enc.set_pipeline(&kernels.quest_update_page_bounds_bf16);
+            enc.set_pipeline(&kernels.mla_quest().quest_update_page_bounds_bf16);
             enc.set_buffer(0, &k_pool_dev, 0);
             enc.set_buffer(1, &pt_dev, 0);
             enc.set_buffer(2, &k_min_dev, 0);
@@ -6152,7 +6163,7 @@ fn cell_mla_quest_parity() -> Result<(), String> {
                 MtlSize::grid_1d(64),
             );
 
-            enc.set_pipeline(&kernels.quest_score_pages_bf16);
+            enc.set_pipeline(&kernels.mla_quest().quest_score_pages_bf16);
             enc.set_buffer(0, &q_dev, 0);
             enc.set_buffer(1, &k_min_dev, 0);
             enc.set_buffer(2, &k_max_dev, 0);
@@ -6208,7 +6219,7 @@ fn cell_mla_quest_parity() -> Result<(), String> {
         let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
         {
             let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
-            enc.set_pipeline(&kernels.paged_gqa_quest_decode_bf16);
+            enc.set_pipeline(&kernels.mla_quest().paged_gqa_quest_decode_bf16);
             enc.set_buffer(0, &q_dev, 0);
             enc.set_buffer(1, &k_pool_dev, 0);
             enc.set_buffer(2, &v_pool_dev, 0);
@@ -6317,14 +6328,14 @@ fn cell_mla_quest_parity() -> Result<(), String> {
         let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
         {
             let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
-            enc.set_pipeline(&kernels.quest_append_unrotated_bounds_bf16);
+            enc.set_pipeline(&kernels.mla_quest().quest_append_unrotated_bounds_bf16);
             enc.set_buffer(0, &k_unrot_dev, 0);
             enc.set_buffer(1, &k_min_dev, 0);
             enc.set_buffer(2, &k_max_dev, 0);
             enc.set_bytes(3, &app_p);
             enc.dispatch_threadgroups(MtlSize::grid_2d(hd.div_ceil(64), n_kv), MtlSize::grid_1d(64));
 
-            enc.set_pipeline(&kernels.quest_score_pages_bf16);
+            enc.set_pipeline(&kernels.mla_quest().quest_score_pages_bf16);
             enc.set_buffer(0, &q_dev, 0);
             enc.set_buffer(1, &k_min_dev, 0);
             enc.set_buffer(2, &k_max_dev, 0);
@@ -6332,7 +6343,7 @@ fn cell_mla_quest_parity() -> Result<(), String> {
             enc.set_bytes(4, &sc_p);
             enc.dispatch_threadgroups(MtlSize::grid_2d(n_pages.div_ceil(4), n_h), MtlSize::grid_1d(128));
 
-            enc.set_pipeline(&kernels.quest_select_gqa_shared_pages);
+            enc.set_pipeline(&kernels.mla_quest().quest_select_gqa_shared_pages);
             enc.set_buffer(0, &scores_dev, 0);
             enc.set_buffer(1, &sel_dev, 0);
             enc.set_bytes(2, &sel_p);
@@ -6415,7 +6426,7 @@ fn cell_mla_quest_parity() -> Result<(), String> {
         let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
         {
             let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
-            enc.set_pipeline(&kernels.swa_qk_norm_rope_ring_write_bf16);
+            enc.set_pipeline(&kernels.mla_quest().swa_qk_norm_rope_ring_write_bf16);
             enc.set_buffer(0, &q_dev, 0);
             enc.set_buffer(1, &k_dev, 0);
             enc.set_buffer(2, &v_dev, 0);
@@ -6428,7 +6439,7 @@ fn cell_mla_quest_parity() -> Result<(), String> {
             enc.set_bytes(11, &qk_p);
             enc.dispatch_threadgroups(MtlSize::grid_2d(n_h + 2 * n_kv, pre_t), MtlSize::grid_1d(256));
 
-            enc.set_pipeline(&kernels.paged_gqa_swa_ring_prefill);
+            enc.set_pipeline(&kernels.mla_quest().paged_gqa_swa_ring_prefill);
             enc.set_buffer(0, &q_dev, 0);
             enc.set_buffer(1, &k_ring, 0);
             enc.set_buffer(2, &v_ring, 0);
@@ -6497,7 +6508,7 @@ fn cell_mla_quest_parity() -> Result<(), String> {
         let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
         {
             let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
-            enc.set_pipeline(&kernels.paged_gqa_swa_ring_decode_splitk_stage1);
+            enc.set_pipeline(&kernels.mla_quest().paged_gqa_swa_ring_decode_splitk_stage1);
             enc.set_buffer(0, &q_last_dev, 0);
             enc.set_buffer(1, &k_ring, 0);
             enc.set_buffer(2, &v_ring, 0);
@@ -6587,14 +6598,14 @@ fn cell_mla_quest_parity() -> Result<(), String> {
         let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
         {
             let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
-            enc.set_pipeline(&kernels.mla_split_q_bf16);
+            enc.set_pipeline(&kernels.mla_quest().mla_split_q_bf16);
             enc.set_buffer(0, &q_full_dev, 0);
             enc.set_buffer(1, &q_nope_dev, 0);
             enc.set_buffer(2, &q_rope_dev, 0);
             enc.set_bytes(3, &pre_p);
             enc.dispatch_threadgroups(MtlSize::new((d_nope + d_rope).div_ceil(256), num_heads, t_cnt), MtlSize::grid_1d(256));
 
-            enc.set_pipeline(&kernels.mla_kv_rope_append_bf16);
+            enc.set_pipeline(&kernels.mla_quest().mla_kv_rope_append_bf16);
             enc.set_buffer(0, &kv_a_dev, 0);
             enc.set_buffer(1, &kv_norm_dev, 0);
             enc.set_buffer(2, &inv_dev, 0);
@@ -6603,14 +6614,14 @@ fn cell_mla_quest_parity() -> Result<(), String> {
             enc.set_bytes(5, &app_p);
             enc.dispatch_threadgroups(MtlSize::grid_1d(t_cnt), MtlSize::grid_1d(256));
 
-            enc.set_pipeline(&kernels.mla_absorb_q_batch_bf16);
+            enc.set_pipeline(&kernels.mla_quest().mla_absorb_q_batch_bf16);
             enc.set_buffer(0, &q_nope_dev, 0);
             enc.set_buffer(1, &w_uk_dev, 0);
             enc.set_buffer(2, &q_abs_dev, 0);
             enc.set_bytes(3, &pre_p);
             enc.dispatch_threadgroups(MtlSize::new(d_kv_lora.div_ceil(128), num_heads, t_cnt), MtlSize::grid_1d(128));
 
-            enc.set_pipeline(&kernels.mla_latent_prefill_bf16);
+            enc.set_pipeline(&kernels.mla_quest().mla_latent_prefill_bf16);
             enc.set_buffer(0, &q_abs_dev, 0);
             enc.set_buffer(1, &q_rope_dev, 0);
             enc.set_buffer(2, &latent_dev, 0);
@@ -6618,7 +6629,7 @@ fn cell_mla_quest_parity() -> Result<(), String> {
             enc.set_bytes(4, &pre_p);
             enc.dispatch_threadgroups(MtlSize::grid_2d(num_heads, t_cnt), MtlSize::grid_1d(128));
 
-            enc.set_pipeline(&kernels.mla_project_v_batch_bf16);
+            enc.set_pipeline(&kernels.mla_quest().mla_project_v_batch_bf16);
             enc.set_buffer(0, &out_lat_dev, 0);
             enc.set_buffer(1, &w_uv_dev, 0);
             enc.set_buffer(2, &out_v_dev, 0);
@@ -6973,7 +6984,7 @@ fn verify_tree_attn_and_spec_verify(ctx: &MetalContext, kernels: &MetalKernels) 
         let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
         {
             let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
-            enc.set_pipeline(&kernels.swa_qk_norm_rope_tree_write_bf16);
+            enc.set_pipeline(&kernels.mla_quest().swa_qk_norm_rope_tree_write_bf16);
             enc.set_buffer(0, &q_dev, 0);
             enc.set_buffer(1, &k_dev, 0);
             enc.set_buffer(2, &v_dev, 0);
@@ -6987,7 +6998,7 @@ fn verify_tree_attn_and_spec_verify(ctx: &MetalContext, kernels: &MetalKernels) 
             enc.set_bytes(12, &tree_p);
             enc.dispatch_threadgroups(MtlSize::grid_2d(n_h + 2 * n_kv, t_n), MtlSize::grid_1d(256));
 
-            enc.set_pipeline(&kernels.paged_gqa_swa_ring_tree_verify);
+            enc.set_pipeline(&kernels.mla_quest().paged_gqa_swa_ring_tree_verify);
             enc.set_buffer(0, &q_dev, 0);
             enc.set_buffer(1, &kr_dev, 0);
             enc.set_buffer(2, &vr_dev, 0);
@@ -7125,7 +7136,7 @@ fn verify_tree_attn_and_spec_verify(ctx: &MetalContext, kernels: &MetalKernels) 
         let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
         {
             let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
-            enc.set_pipeline(&kernels.mla_split_q_bf16);
+            enc.set_pipeline(&kernels.mla_quest().mla_split_q_bf16);
             enc.set_buffer(0, &q_full_dev, 0);
             enc.set_buffer(1, &q_nope_dev, 0);
             enc.set_buffer(2, &q_rope_dev, 0);
@@ -7135,7 +7146,7 @@ fn verify_tree_attn_and_spec_verify(ctx: &MetalContext, kernels: &MetalKernels) 
                 MtlSize::grid_1d(256),
             );
 
-            enc.set_pipeline(&kernels.mla_absorb_q_batch_bf16);
+            enc.set_pipeline(&kernels.mla_quest().mla_absorb_q_batch_bf16);
             enc.set_buffer(0, &q_nope_dev, 0);
             enc.set_buffer(1, &w_uk_dev, 0);
             enc.set_buffer(2, &q_abs_dev, 0);
@@ -7145,7 +7156,7 @@ fn verify_tree_attn_and_spec_verify(ctx: &MetalContext, kernels: &MetalKernels) 
                 MtlSize::grid_1d(128),
             );
 
-            enc.set_pipeline(&kernels.mla_kv_rope_tree_append_bf16);
+            enc.set_pipeline(&kernels.mla_quest().mla_kv_rope_tree_append_bf16);
             enc.set_buffer(0, &kv_a_dev, 0);
             enc.set_buffer(1, &kv_norm_dev, 0);
             enc.set_buffer(2, &inv_dev, 0);
@@ -7155,7 +7166,7 @@ fn verify_tree_attn_and_spec_verify(ctx: &MetalContext, kernels: &MetalKernels) 
             enc.set_bytes(6, &mla_tree_p);
             enc.dispatch_threadgroups(MtlSize::grid_1d(t_n), MtlSize::grid_1d(256));
 
-            enc.set_pipeline(&kernels.mla_latent_tree_verify_bf16);
+            enc.set_pipeline(&kernels.mla_quest().mla_latent_tree_verify_bf16);
             enc.set_buffer(0, &q_abs_dev, 0);
             enc.set_buffer(1, &q_rope_dev, 0);
             enc.set_buffer(2, &latent_dev, 0);
@@ -7164,7 +7175,7 @@ fn verify_tree_attn_and_spec_verify(ctx: &MetalContext, kernels: &MetalKernels) 
             enc.set_bytes(5, &mla_tree_p);
             enc.dispatch_threadgroups(MtlSize::grid_2d(num_heads, t_n), MtlSize::grid_1d(128));
 
-            enc.set_pipeline(&kernels.mla_project_v_batch_bf16);
+            enc.set_pipeline(&kernels.mla_quest().mla_project_v_batch_bf16);
             enc.set_buffer(0, &out_lat_dev, 0);
             enc.set_buffer(1, &w_uv_dev, 0);
             enc.set_buffer(2, &out_v_dev, 0);

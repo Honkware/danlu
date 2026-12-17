@@ -14,7 +14,7 @@ categories.workspace = true
 default = []
 
 [dependencies]
-danlu-ir = { version = "0.2.1", path = "../danlu-ir" }
+danlu-ir = { version = "0.2.2", path = "../danlu-ir" }
 bytemuck.workspace = true
 half.workspace = true
 libc.workspace = true

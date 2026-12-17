@@ -20,8 +20,8 @@ pub use blocks::{
     repack_nvfp4_gguf_to_row_major, repack_q4k_to_r4,
 };
 pub use checkpoint::{
-    FileByteRange, GgmlType, GgufArchive, QuantError, SafetensorsArchive, TensorMeta, TensorSource,
-    write_gguf_file, write_gguf_file_with_arrays, write_safetensors_file,
+    FileByteRange, GgmlType, GgufArchive, MappedTensorRef, QuantError, SafetensorsArchive,
+    TensorMeta, TensorSource, write_gguf_file, write_gguf_file_with_arrays, write_safetensors_file,
 };
 pub use cuda_driver::{
     CudaBuffer, CudaDriverContext, CudaDriverDeviceInfo, CudaEvent, CudaFunction, CudaGraphExec,
@@ -36,9 +36,9 @@ pub use matmul::{
     dot_q4k_f32_with_scratch,
 };
 pub use metal_driver::{
-    MetalBuffer, MetalCommandBuffer, MetalComputeEncoder, MetalContext, MetalDeviceInfo,
-    MetalEncodeQosGuard, MetalLibrary, MetalPipeline, MetalResidencyGuard, MtlSize,
-    current_thread_qos_class, metal_device_count, probe_metal_device,
+    MetalBinaryArchive, MetalBuffer, MetalCommandBuffer, MetalComputeEncoder, MetalContext,
+    MetalDeviceInfo, MetalEncodeQosGuard, MetalLibrary, MetalPipeline, MetalResidencyGuard,
+    MtlSize, current_thread_qos_class, metal_device_count, probe_metal_device,
 };
 pub use ple::{HostPleStore, NgramHistory, PLE_NGRAM_HEADS, PLE_SHARDS, PLE_TOKEN_BYTES, PleParams};
 pub use ptx::{PtxTarget, pack_bf16_mma_16x32};

@@ -3,7 +3,7 @@ use crate::metal::MetalKernels;
 use crate::metal::forward::{
     METAL_TOPK_PARTS_CAP, MetalPagedKvPool, MetalScratch, encode_gated_pair_prehad, encode_linear,
     encode_lm_head_logits, encode_lm_head_topk_into_offset, encode_lm_head_topk_with_rot_into_offset,
-    lm_head_linear_supports_fused_topk, push_metal_ffn_bufs,
+    lm_head_linear_supports_fused_topk, push_metal_ffn_bufs, push_metal_gated_pair_bufs,
     push_metal_linear_bufs, tg_1d,
 };
 use crate::metal::weights::{
@@ -1172,47 +1172,7 @@ impl Gemma4AssistantState {
             push_metal_linear_bufs(&blk.wo, bufs);
             bufs.push(&blk.attn_post_norm);
             bufs.push(&blk.ffn_norm);
-            match &blk.ffn_gate_up {
-                MetalGatedPair::Bf16 { w, .. }
-                | MetalGatedPair::Q4K { w, .. }
-                | MetalGatedPair::Iq4Nl { w, .. }
-                | MetalGatedPair::Iq4Xs { w, .. }
-                | MetalGatedPair::Q5K { w, .. }
-                | MetalGatedPair::Q6K { w, .. }
-                | MetalGatedPair::Q8_0 { w, .. } => bufs.push(w),
-                MetalGatedPair::Fp8 { w, scales, .. } => {
-                    bufs.push(w);
-                    bufs.push(scales);
-                }
-                MetalGatedPair::Nvfp4 {
-                    packed,
-                    scales,
-                    scale2,
-                    ..
-                } => {
-                    bufs.push(packed);
-                    bufs.push(scales);
-                    bufs.push(scale2);
-                }
-                MetalGatedPair::Exl3 {
-                    gate_trellis,
-                    gate_suh,
-                    gate_svh,
-                    up_trellis,
-                    up_suh,
-                    up_svh,
-                    ..
-                } => {
-                    bufs.extend_from_slice(&[
-                        gate_trellis,
-                        gate_suh,
-                        gate_svh,
-                        up_trellis,
-                        up_suh,
-                        up_svh,
-                    ]);
-                }
-            }
+            push_metal_gated_pair_bufs(&blk.ffn_gate_up, bufs);
             push_metal_linear_bufs(&blk.ffn_down, bufs);
             bufs.push(&blk.ffn_post_norm);
             bufs.push(&blk.inv_freq_dev);
@@ -1350,7 +1310,7 @@ impl Gemma4AssistantState {
                 eps,
                 add_one: 0.0,
             };
-            enc.set_pipeline(&kernels.swa_qk_norm_rope_ring_write_bf16);
+            enc.set_pipeline(&kernels.mla_quest().swa_qk_norm_rope_ring_write_bf16);
             enc.set_buffer(0, &self.q_buf, 0);
             enc.set_buffer(1, &scratch.dummy, 0);
             enc.set_buffer(2, &scratch.dummy, 0);
@@ -1380,7 +1340,7 @@ impl Gemma4AssistantState {
                     scale: 1.0,
                     softcap: 0.0,
                 };
-                enc.set_pipeline(&kernels.paged_gqa_swa_ring_decode);
+                enc.set_pipeline(&kernels.mla_quest().paged_gqa_swa_ring_decode);
                 enc.set_buffer(0, &self.q_buf, 0);
                 enc.set_buffer(1, k_ring, slot_off);
                 enc.set_buffer(2, v_ring, slot_off);
@@ -1948,38 +1908,7 @@ fn try_load_gemma4_assistant(
             (full_kv_idx, full_kv_heads, 0)
         };
 
-        let gp_bytes = match &ffn_gate_up {
-            MetalGatedPair::Bf16 { w, .. }
-            | MetalGatedPair::Q4K { w, .. }
-            | MetalGatedPair::Iq4Nl { w, .. }
-            | MetalGatedPair::Iq4Xs { w, .. }
-            | MetalGatedPair::Q5K { w, .. }
-            | MetalGatedPair::Q6K { w, .. }
-            | MetalGatedPair::Q8_0 { w, .. } => w.bytes,
-            MetalGatedPair::Fp8 { w, scales, .. } => w.bytes + scales.bytes,
-            MetalGatedPair::Nvfp4 {
-                packed,
-                scales,
-                scale2,
-                ..
-            } => packed.bytes + scales.bytes + scale2.bytes,
-            MetalGatedPair::Exl3 {
-                gate_trellis,
-                gate_suh,
-                gate_svh,
-                up_trellis,
-                up_suh,
-                up_svh,
-                ..
-            } => {
-                gate_trellis.bytes
-                    + gate_suh.bytes
-                    + gate_svh.bytes
-                    + up_trellis.bytes
-                    + up_suh.bytes
-                    + up_svh.bytes
-            }
-        };
+        let gp_bytes = ffn_gate_up.byte_len();
         blk_vram += attn_norm.bytes
             + wq.byte_len()
             + q_norm.bytes

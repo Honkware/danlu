@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use thiserror::Error;
 
 pub const GGUF_MAGIC: u32 = 0x4655_4747;
@@ -191,6 +192,14 @@ impl TensorMeta {
     }
 }
 
+/// Handle to a byte slice inside an immutable memory-mapped checkpoint shard.
+pub struct MappedTensorRef {
+    pub shard_index: usize,
+    pub mmap: Arc<Mmap>,
+    pub byte_offset: usize,
+    pub byte_len: usize,
+}
+
 /// Zero-copy tensor storage abstraction over mapped or O_DIRECT checkpoint files.
 pub trait TensorSource: Send + Sync {
     fn model_config(&self) -> Option<&ModelConfig>;
@@ -201,6 +210,11 @@ pub trait TensorSource: Send + Sync {
     /// Reads tensor bytes with zero-copy borrowing for mapped shards and O_DIRECT pread for large files.
     fn read_tensor_cow<'a>(&'a self, name: &str) -> Result<Cow<'a, [u8]>, QuantError> {
         self.tensor_bytes(name).map(Cow::Borrowed)
+    }
+
+    /// Returns the underlying `Arc<Mmap>` shard and byte slice when backed by a memory-mapped file.
+    fn mapped_tensor_ref(&self, _name: &str) -> Option<MappedTensorRef> {
+        None
     }
 }
 
@@ -373,7 +387,7 @@ impl DirectFile {
 }
 
 enum ByteBacking {
-    Mmap(Mmap),
+    Mmap(Arc<Mmap>),
     Owned(Vec<u8>),
     #[cfg(target_os = "linux")]
     Direct(DirectFile),
@@ -382,8 +396,17 @@ enum ByteBacking {
 impl ByteBacking {
     fn as_slice_opt(&self) -> Option<&[u8]> {
         match self {
-            Self::Mmap(m) => Some(m),
+            Self::Mmap(m) => Some(m.as_ref()),
             Self::Owned(v) => Some(v),
+            #[cfg(target_os = "linux")]
+            Self::Direct(_) => None,
+        }
+    }
+
+    fn mmap_arc(&self) -> Option<Arc<Mmap>> {
+        match self {
+            Self::Mmap(m) => Some(Arc::clone(m)),
+            Self::Owned(_) => None,
             #[cfg(target_os = "linux")]
             Self::Direct(_) => None,
         }
@@ -418,7 +441,7 @@ impl ByteBacking {
 }
 
 pub struct SafetensorsArchive {
-    shards: Vec<Mmap>,
+    shards: Vec<Arc<Mmap>>,
     shard_paths: Vec<PathBuf>,
     tensors: HashMap<String, TensorMeta>,
     metadata: HashMap<String, String>,
@@ -486,7 +509,7 @@ impl SafetensorsArchive {
         let mut metadata = HashMap::new();
         parse_safetensors_shard(&mmap, 0, &mut tensors, &mut metadata)?;
         Ok(Self {
-            shards: vec![mmap],
+            shards: vec![Arc::new(mmap)],
             shard_paths: vec![path.to_path_buf()],
             tensors,
             metadata,
@@ -527,7 +550,7 @@ impl SafetensorsArchive {
             // SAFETY: checkpoint shard is opened read-only and stays immutable while mapped.
             let mmap = unsafe { Mmap::map(&file)? };
             parse_safetensors_shard(&mmap, file_idx, &mut shard_tensors, &mut metadata)?;
-            shards.push(mmap);
+            shards.push(Arc::new(mmap));
             shard_paths.push(shard_path);
         }
 
@@ -602,6 +625,22 @@ impl TensorSource for SafetensorsArchive {
         shard
             .get(start..end)
             .ok_or_else(|| QuantError::OutOfBounds(format!("tensor {name} out of shard bounds")))
+    }
+
+    fn mapped_tensor_ref(&self, name: &str) -> Option<MappedTensorRef> {
+        let meta = self.tensors.get(name)?;
+        let shard = self.shards.get(meta.range.file_index)?;
+        let byte_offset = usize::try_from(meta.range.offset).ok()?;
+        let byte_len = usize::try_from(meta.range.len).ok()?;
+        if byte_offset.checked_add(byte_len)? > shard.len() {
+            return None;
+        }
+        Some(MappedTensorRef {
+            shard_index: meta.range.file_index,
+            mmap: Arc::clone(shard),
+            byte_offset,
+            byte_len,
+        })
     }
 }
 
@@ -698,7 +737,7 @@ impl GgufArchive {
         // SAFETY: GGUF file is opened read-only and stays immutable while mapped.
         let mmap = unsafe { Mmap::map(&file)? };
         let parsed = parse_gguf_shard(&mmap, file_idx)?;
-        Ok((ByteBacking::Mmap(mmap), parsed))
+        Ok((ByteBacking::Mmap(Arc::new(mmap)), parsed))
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, QuantError> {
@@ -893,6 +932,23 @@ impl TensorSource for GgufArchive {
         let len = usize::try_from(meta.range.len)
             .map_err(|_| QuantError::OutOfBounds("tensor len overflows usize".into()))?;
         shard.read_range_cow(meta.range.offset, len, name)
+    }
+
+    fn mapped_tensor_ref(&self, name: &str) -> Option<MappedTensorRef> {
+        let meta = self.tensors.get(name)?;
+        let shard = self.shards.get(meta.range.file_index)?;
+        let mmap = shard.mmap_arc()?;
+        let byte_offset = usize::try_from(meta.range.offset).ok()?;
+        let byte_len = usize::try_from(meta.range.len).ok()?;
+        if byte_offset.checked_add(byte_len)? > mmap.len() {
+            return None;
+        }
+        Some(MappedTensorRef {
+            shard_index: meta.range.file_index,
+            mmap,
+            byte_offset,
+            byte_len,
+        })
     }
 }
 

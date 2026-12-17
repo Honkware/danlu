@@ -11,7 +11,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-danlu-ir = { version = "0.2.1", path = "../danlu-ir" }
+danlu-ir = { version = "0.2.2", path = "../danlu-ir" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
