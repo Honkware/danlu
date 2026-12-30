@@ -99,6 +99,7 @@ struct RawMetalApi {
     sel_supports_family: Sel,
     sel_new_command_queue: Sel,
     sel_new_buffer_with_length_options: Sel,
+    #[cfg(target_os = "macos")]
     sel_new_buffer_with_bytes_no_copy_length_options_deallocator: Sel,
     sel_contents: Sel,
     sel_new_library_with_source_options_error: Sel,
