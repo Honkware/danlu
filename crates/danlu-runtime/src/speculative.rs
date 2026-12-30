@@ -1035,7 +1035,7 @@ where
             adaptive_policy.observe_round(&draft_confs, matching_draft, draft_time_ms + verify_ms);
         } else {
             let per_draft_ms = (draft_calls > 0 && draft_time_ms > 0.0)
-                .then(|| draft_time_ms / (draft_calls as f64));
+                .then_some(draft_time_ms / (draft_calls as f64));
             voi_arbiter.observe_dflash_round(block_k, matching_draft);
             voi_arbiter.update_step_cost(block_k + 1, verify_ms, per_draft_ms);
             if let Ok(plan) = SpecTreePlan::from_linear(
